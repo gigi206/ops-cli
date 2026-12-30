@@ -724,6 +724,8 @@ per-event reason: `denied-default`, `denied-by-rule` (categorical: the rule text
 never disclosed, so a global-config rule the cage cannot read does not leak),
 `denied-method`, `asked-denied` (the [`ask`](ask) posture parked the request and it was
 not allowed, whether by an explicit deny, the timeout, or the pending-queue cap),
+`asked-abandoned` (it was allowed once the program that made it [had given up](ask), so it was
+not sent),
 `ws-injection-refused` (a WebSocket upgrade naming a host a
 [`[secret]` is injected into](../secrets/injection), which is refused rather than opened
 because nothing can redact the frames past the `101`), `http2-ask-unsupported` (an
@@ -762,7 +764,7 @@ it, and the client sees nothing of it: [`sbx net logs`](observability#sbx-net-lo
 [`sbx logs`](../cli/logs) say it on a line of its own.
 
 The statuses behind them: policy and guard refusals are `403` (`denied-*`,
-`asked-denied`, `http2-ask-unsupported`, `outbound-secret`, `ssrf-blocked`, `supervisor-denied`, `ip-literal`,
+`asked-denied`, `asked-abandoned`, `http2-ask-unsupported`, `outbound-secret`, `ssrf-blocked`, `supervisor-denied`, `ip-literal`,
 `ws-injection-refused`, `signer-refused`, `by-mismatch`), a too-large signer body is `413`, the shared
 ceilings are `503` (`splice-cap`, `connection-cap`, `supervisor-busy`,
 `body-buffer-cap`), a fronting mismatch is `421`,

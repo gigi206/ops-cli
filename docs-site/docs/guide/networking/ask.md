@@ -72,7 +72,12 @@ blocks inside the cage while it waits for your live decision.
 
 The tool sees the network appear (or a 403) the instant you answer. If it gave up first, on a
 timeout of its own, its line stays listed until you answer it or `ask_timeout` runs out, and an
-answer for that request alone comes too late: add `--session`, so that the retry passes.
+answer for that request alone comes too late: add `--session`, so that the retry passes. A request
+nobody waits for any more is not sent when you allow it, so a `POST` the tool tried three times takes
+effect once at most: [`sbx net logs`](observability) records the others as `asked-abandoned`. One that is
+safe to repeat, as a `GET` is, may still be sent, and so may one whose body is large. A tool that
+closes its sending side once its request is written, and goes on reading, looks like one that gave
+up: its `POST` is answered with a `403` even when you allow it, and a rule is what lets it through.
 
 The **Requests** page of the [web console](../cli/web#requests) lists the same requests and
 answers them, for once, for the session or [for good](../cli/web#always).

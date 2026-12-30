@@ -953,6 +953,10 @@ pub(crate) fn reason_in_words(reason: &str) -> &'static str {
         "denied-by-rule" => "an explicit deny rule in the network policy blocked it",
         "denied-method" => "the host is allowed, but not for this HTTP method",
         "asked-denied" => "the live decision was `deny`, or the ask timed out",
+        "asked-abandoned" => {
+            "the program that made the request had stopped waiting by the time it was allowed, so \
+             it was not sent"
+        }
         "outbound-secret" => {
             "the request was carrying a configured secret out of the cage (credential leak refused)"
         }
@@ -1796,6 +1800,7 @@ mod tests {
             "denied-by-rule",
             "denied-method",
             "asked-denied",
+            "asked-abandoned",
             "outbound-secret",
             "ssrf-blocked",
             "host-mismatch",

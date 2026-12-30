@@ -120,18 +120,18 @@ pub(super) fn handle_https_forward(
     // 5. The verdict — the SAME `https` decision a `CONNECT` to this host gets ([`decide_https`]):
     //    same rules, same denial shapes, same parking for an undecided host. Only the answer differs,
     //    written on the plaintext client socket this form arrived on.
-    let deciding: Option<Rule> = match decide_https(ctx, &host, port, &path, verb, AskPosture::Park)
-    {
-        Ok(rule) => rule,
-        Err(refusal) => {
-            return write_refusal(
-                &mut client,
-                refusal.status_line(),
-                refusal.tag(),
-                &refusal.message(ctx, &host, port, verb),
-            );
-        }
-    };
+    let deciding: Option<Rule> =
+        match decide_https(ctx, &host, port, &path, verb, AskPosture::Park(who)) {
+            Ok(rule) => rule,
+            Err(refusal) => {
+                return write_refusal(
+                    &mut client,
+                    refusal.status_line(),
+                    refusal.tag(),
+                    &refusal.message(ctx, &host, port, verb),
+                );
+            }
+        };
     // 5a. As on the tunneled plane: a destination reserved for named programs is refused to any
     //     other.
     if refused_by_reservation(

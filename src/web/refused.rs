@@ -29,11 +29,12 @@ use crate::sandbox::{ProcGranularity, reason_in_words};
 
 /// The reasons that come from the rules of a session, or from the person they ask. A rule changes
 /// these, and no other.
-const RULED: [&str; 5] = [
+const RULED: [&str; 6] = [
     "denied-default",
     "denied-method",
     "http2-ask-unsupported",
     ASKED,
+    LATE,
     BY_RULE,
 ];
 
@@ -43,6 +44,10 @@ const BY_RULE: &str = "denied-by-rule";
 /// The reason of what a person refused, or left without an answer. The session may hold a `deny`
 /// since, and asks about the next one otherwise.
 const ASKED: &str = "asked-denied";
+
+/// The reason of what a person allowed once the program had given up on it. It was not sent, and the
+/// next try is asked about again unless a rule lets it through.
+const LATE: &str = "asked-abandoned";
 
 /// How many addresses and programs a page is told about at once.
 const SORTED_MAX: usize = 100;
@@ -404,7 +409,7 @@ mod tests {
 
     /// The line of a request of `method` to `api.test` that was refused, as the page has it.
     fn request(proto: Proto, port: u16, method: &str, reason: &str, plane: Plane) -> Json {
-        let verdict = match RULED.contains(&reason) {
+        let verdict = match RULED.contains(&reason) && reason != LATE {
             true => LogVerdict::Deny,
             false => LogVerdict::Blocked,
         };
@@ -619,6 +624,22 @@ mod tests {
         let said = desk.refused(None, &about);
         assert_eq!(said["rule"]["rule"], "api.test", "{said}");
         assert_eq!(said["session"], Json::Null, "{said}");
+    }
+
+    /// The person let it through, too late for the program that asked: a rule lets its next try
+    /// through, in the session and in later launches.
+    #[test]
+    fn what_was_allowed_too_late_gets_a_rule_for_the_next_try() {
+        let desk = Desk::new();
+        desk.approved("network = \"ask\"\n");
+        let about = request(Proto::Https, 443, "POST", LATE, Plane::Agent);
+        let said = desk.refused(None, &about);
+        assert!(
+            said["why"].as_str().unwrap().contains("stopped waiting"),
+            "{said}"
+        );
+        assert_eq!(said["rule"]["rule"], "api.test", "{said}");
+        assert_eq!(said["session"], "api.test", "{said}");
     }
 
     /// An `allow` given to a session loses to the `deny` it was started with, as one that is saved

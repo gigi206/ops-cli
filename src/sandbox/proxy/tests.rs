@@ -8855,6 +8855,159 @@ fn an_asked_request_is_refused_when_denied() {
     );
 }
 
+/// What the client of a parked request does while it waits.
+#[derive(Clone, Copy, Debug)]
+enum Client {
+    Reads,
+    /// Nothing more comes from it, which is all the cage's forwarder passes on of one that left.
+    DoneSending,
+    Gone,
+}
+
+/// A request allowed once its client left is not sent, whichever plane it came in on, and is counted
+/// neither as allowed nor as denied. A client that is only done sending is one that may have left:
+/// what may not be repeated is not sent for it, and it is told so, while a `GET` still is.
+#[test]
+fn a_request_allowed_after_its_client_left_is_not_sent() {
+    use crate::sandbox::control::{LOG_RING_CAP, LogRing, LogVerdict, PendingState, Verdict};
+    trait Both: Read + Write {}
+    impl<T: Read + Write> Both for T {}
+    let comes = |what: &dyn Fn() -> bool| {
+        let by = Instant::now() + UPSTREAM_WAIT;
+        while !what() && Instant::now() < by {
+            thread::sleep(Duration::from_millis(5));
+        }
+        what()
+    };
+    const ABANDONED: (LogVerdict, &str) = (LogVerdict::Blocked, "asked-abandoned");
+    const ALLOWED: (LogVerdict, &str) = (LogVerdict::Allow, "allowed");
+    for (tunneled, method, client, wanted) in [true, false].into_iter().flat_map(|tunneled| {
+        [
+            ("POST", Client::Reads, ALLOWED),
+            ("POST", Client::DoneSending, ABANDONED),
+            ("POST", Client::Gone, ABANDONED),
+            ("GET", Client::DoneSending, ALLOWED),
+            ("GET", Client::Gone, ABANDONED),
+        ]
+        .map(|(method, client, wanted)| (tunneled, method, client, wanted))
+    }) {
+        let case = format!("{method}, {client:?}, tunneled: {tunneled}");
+        let (addr, upstream_ca, received) = spawn_upstream_capturing(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+        );
+        let mut roots = RootCertStore::empty();
+        roots.add(upstream_ca).unwrap();
+        let proxy_ca = Arc::new(Ca::ephemeral().unwrap());
+        let proxy_ca_der = proxy_ca.ca_cert_der();
+        let state = Arc::new(PendingState::new());
+        let log = Arc::new(LogRing::new(LOG_RING_CAP));
+        let dir = TmpDir::new();
+        let stats = Arc::new(crate::sandbox::egress_stats::EgressStats::new(
+            dir.join("stats"),
+            std::path::Path::new("/t"),
+            None,
+        ));
+        let ctx = Arc::new(
+            ProxyCtx::new(
+                proxy_ca,
+                EgressPolicy::default().with_default(DefaultAction::Ask),
+            )
+            .unwrap()
+            .with_upstream(Arc::new(client_tls(roots)))
+            .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([127, 0, 0, 1])])))
+            .with_events(crate::sandbox::proxy::events::for_log(
+                log.clone(),
+                Some(stats.clone()),
+            ))
+            .unwrap()
+            .with_pending_silent(state.clone()),
+        );
+        let settle = super::events::Settle(ctx.events.clone());
+        let path = dir.join("proxy.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        thread::spawn(move || {
+            let _ = serve(
+                listener,
+                ctx,
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            );
+        });
+
+        let mut sock = connect_to(&path);
+        let end = sock.try_clone().unwrap();
+        let (mut stream, target): (Box<dyn Both>, _) = if tunneled {
+            write!(sock, "CONNECT ask.test:{} HTTP/1.1\r\n\r\n", addr.port()).unwrap();
+            read_until_blank(&mut sock).unwrap();
+            let mut roots = RootCertStore::empty();
+            roots.add(proxy_ca_der).unwrap();
+            let name = ServerName::try_from("ask.test").unwrap();
+            let conn = ClientConnection::new(Arc::new(client_tls(roots)), name).unwrap();
+            (Box::new(StreamOwned::new(conn, sock)), "/".to_string())
+        } else {
+            (Box::new(sock), format!("https://ask.test:{}/", addr.port()))
+        };
+        let head = "Host: ask.test\r\nContent-Length: 0\r\nConnection: close";
+        write!(stream, "{method} {target} HTTP/1.1\r\n{head}\r\n\r\n").unwrap();
+        stream.flush().unwrap();
+        assert!(
+            comes(&|| !state.list().is_empty()),
+            "{case}: nothing parked"
+        );
+        let reader = match client {
+            Client::Reads => Some(stream),
+            Client::DoneSending => {
+                end.shutdown(std::net::Shutdown::Write).unwrap();
+                Some(stream)
+            }
+            Client::Gone => {
+                drop(stream);
+                None
+            }
+        };
+        drop(end);
+        answer_when_parked(&state, Verdict::Allow);
+        let response = reader.map(|mut stream| {
+            let mut text = String::new();
+            let _ = stream.read_to_string(&mut text);
+            text
+        });
+
+        let told = || log.snapshot(None, None, false).events;
+        assert!(comes(&|| !told().is_empty()), "{case}: nothing logged");
+        drop(settle);
+        let told = told();
+        assert_eq!(
+            (told[0].verdict, told[0].reason.as_str(), told.len()),
+            (wanted.0, wanted.1, 1),
+            "{case}"
+        );
+        let counted = stats
+            .snapshot()
+            .get("ask.test")
+            .copied()
+            .unwrap_or_default();
+        let sent = wanted == ALLOWED;
+        assert_eq!(
+            (counted.allow, counted.total()),
+            (sent.into(), sent.into()),
+            "{case}"
+        );
+        if sent {
+            let head = received.recv_timeout(UPSTREAM_WAIT).unwrap_or_default();
+            assert!(head.starts_with(method), "{case}: {head:?}");
+        }
+        if let Some(response) = response {
+            let status = if sent { "200" } else { "403" };
+            assert!(response.contains(status), "{case}: {response:?}");
+            assert_eq!(
+                response.contains("asked-abandoned"),
+                !sent,
+                "{case}: {response:?}"
+            );
+        }
+    }
+}
+
 /// A live manual rule (from a prior `--session` answer) short-circuits the ask: a remembered
 /// allow lets the request proceed to the upstream **without parking** (nobody answers a park on
 /// this proxy's link, so if the overlay did not decide, the request would be refused

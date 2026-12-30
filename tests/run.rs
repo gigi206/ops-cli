@@ -6052,9 +6052,10 @@ fn free_loopback_port() -> u16 {
 /// `ask` end to end through the real binary: a request no rule decides waits in the cage until the
 /// host answers it, and the operator reads what they answer. Three requests go to one URL, two
 /// `DELETE`s and a `GET`; the listing shows two decisions, each with its method, and answering the
-/// `GET` leaves the `DELETE`s waiting for their own answer.
+/// `GET` leaves the `DELETE`s waiting for their own answer. A `POST` whose program gave up before it
+/// was allowed is not sent, which the log tells.
 ///
-/// Every answer is a refusal, so nothing leaves the host. Skips (never fails) when the host cannot
+/// Nothing leaves the host: every other answer is a refusal. Skips (never fails) when the host cannot
 /// sandbox or the binary cache is unreachable.
 #[test]
 fn a_parked_request_waits_for_the_answer_given_to_its_own_method() {
@@ -6092,6 +6093,9 @@ fn a_parked_request_waits_for_the_answer_given_to_its_own_method() {
                 "ask() { curl -s --http1.1 -o /dev/null -w '%{http_code}' -X \"$1\" \
                  https://asked.test/v1/item > \"$2.part\"; mv \"$2.part\" \"$2\"; }\n\
                  cd \"$1\" || exit 1\n\
+                 { curl -s --http1.1 -m 10 -X POST https://asked.test/v1/item; echo $? > late.part; \
+                 sleep 2; \
+                 mv late.part late; } &\n\
                  ask GET read & ask DELETE first & ask DELETE second & wait",
             )
             .arg("sh")
@@ -6103,7 +6107,8 @@ fn a_parked_request_waits_for_the_answer_given_to_its_own_method() {
             .expect("spawn sbx run"),
     );
     let stderr = || std::fs::read_to_string(answer("stderr")).unwrap_or_default();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    // Ten seconds of it go to the program that gives up.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
     // The listing once it holds `connections` parked requests, as `(method, count, id)` per line.
     let mut parked = |connections: u64| -> Vec<(String, u64, String)> {
         loop {
@@ -6149,6 +6154,33 @@ fn a_parked_request_waits_for_the_answer_given_to_its_own_method() {
             String::from_utf8_lossy(&out.stderr)
         );
     };
+
+    let rows = parked(4);
+    // The end of what the program sent crosses the cage's forwarder on its way to the proxy, and
+    // nothing here sees it arrive: the pause before this file appears is a margin for it.
+    while !answer("late").exists() {
+        assert!(std::time::Instant::now() < deadline, "{}", stderr());
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let gave_up = std::fs::read_to_string(answer("late")).unwrap();
+    assert_eq!(gave_up.trim(), "28", "curl gives up on its own timeout");
+    let id = id_of(&rows, "POST", 1);
+    let out = sbx_here(&["net", "pending", "allow", &id]);
+    assert!(
+        out.status.success(),
+        "allow {id}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    loop {
+        let out = sbx_here(&["net", "logs"]);
+        let log = String::from_utf8_lossy(&out.stdout);
+        if let Some(line) = log.lines().find(|line| line.contains("POST")) {
+            assert!(line.contains("(asked-abandoned)"), "{log}");
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{log}");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
 
     let rows = parked(3);
     assert_eq!(rows.len(), 2, "one line per method: {rows:?}");

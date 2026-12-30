@@ -168,8 +168,9 @@ impl PendingState {
     /// Residual (a departed-client ghost): the wait is on the answer, not on socket I/O, so a cage
     /// tool that hits its *own* client-side timeout and disconnects mid-park is not noticed — the
     /// entry then sits in the queue (listed, and counting against `cap`) until answered or the
-    /// `ask_timeout` elapses. Reaping a departed client denies nothing live, so it is compatible with
-    /// the indefinite default; a future increment can poll the socket for a half-close while parked.
+    /// `ask_timeout` elapses. The proxy looks at the client's connection once the request is
+    /// allowed, and does not send what a client it can tell has left had asked for
+    /// (`Who::left` in [`super::proxy`]).
     pub(crate) fn enqueue(
         &self,
         host: &str,

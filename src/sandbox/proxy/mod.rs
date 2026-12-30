@@ -104,6 +104,7 @@
 //! | `403` | `by-mismatch`            | the program holding the connection is not one the destination is held for: a `[secret]` held for named programs (`by`) matched it under `by_other = "deny"` (see [`withheld_by_deny`]), or a `[network.reserve]` entry covers it (see [`refused_by_reservation`]) |
 //! | `403` | `ws-injection-refused`   | a WebSocket upgrade named a host a `[secret]` is injected into. The credential rides the handshake and the frames past the `101` are opaque, so nothing can redact a reflection of it — the upgrade is refused rather than opened |
 //! | `403` | `asked-denied`           | the `ask` posture parked the request and it was not allowed — deliberately conflating an explicit `sbx net pending deny`, the ask timeout, and the pending-queue cap (all three mean "no egress" in Mode B) |
+//! | `403` | `asked-abandoned`        | the `ask` posture parked the request and a person allowed it, after the program that made it had stopped waiting for the answer: it was not sent, and is not counted as allowed or denied (see [`Who::left`]) |
 //! | `403` | `http2-ask-unsupported`  | an `ask`-undecided host designated `[network] http2`. Every stream of one HTTP/2 connection is multiplexed onto a single runtime, so parking one to wait for `sbx net pending` would stall its siblings; the stream fails closed under its own reason instead of being parked (see [`AskPosture`]) |
 //! | `403` | `ssrf-blocked`           | the host resolved only to addresses outside the public Internet: loopback, private, link-local or metadata, or a range IANA sets aside (the local-use NAT64 `64:ff9b:1::/48` among them). A rule the operator wrote naming the exact host reaches a private one, a built-in rule never does, and none reaches a link-local one |
 //! | `403` | `supervisor-denied`      | the supervisor's own copy of the policy refused a connection the proxy had admitted. The proxy asks the supervisor for every upstream connection ([`link::Judge`]), and the two copies differ only while a `--session` rule the supervisor has sent is not yet in force in the proxy: refused in the safe direction, and counted as a denial |
@@ -416,11 +417,11 @@ const CONTROL_BYTE_DETAIL: &str = "a request line or header carries a control by
 /// Held per connection because the answer is: every request of a tunnel, and every stream of an
 /// HTTP/2 connection, travels on the one socket, held by the one program.
 pub(super) struct Who {
-    /// The descriptor of the connection the proxy accepted, copied only when the supervisor is
-    /// asked and the copy closed once it is handed over. Holding a copy for the life of the
-    /// connection would keep it open past the plane that closes it, and a client waiting for the
-    /// end of its response would wait for good. `None` where there is none to hand (a test that
-    /// serves a plane directly).
+    /// The descriptor of the connection the proxy accepted, looked at in place to tell whether the
+    /// client left ([`Self::left`]), and copied only when the supervisor is asked, the copy closed
+    /// once it is handed over. Holding a copy for the life of the connection would keep it open past
+    /// the plane that closes it, and a client waiting for the end of its response would wait for
+    /// good. `None` where there is none to hand (a test that serves a plane directly).
     client: Option<std::os::fd::RawFd>,
     /// What the request said about its client's connection ([`TAP_SOURCE_HEADER`]), which the
     /// supervisor believes only from the capture tap.
@@ -455,6 +456,38 @@ impl Who {
         let who = Self::nobody();
         let _ = who.named.set(Some(named));
         who
+    }
+
+    /// Whether the client of this connection stopped waiting for the answer to its `method` request,
+    /// so that sending the request would be for nobody.
+    ///
+    /// Asked of a request a person let go after it waited for them. A program gives up on a timeout
+    /// of its own and tries again, so several copies of one request may wait, and one answer lets
+    /// them all go: sent without looking, a `POST` would take effect once per copy.
+    ///
+    /// The end of what the client sends is all there is to see of a program that left: the cage's
+    /// forwarder passes it on, and holds the other way open for as long as an answer may take
+    /// ([`super::egress::HALF_CLOSED`]). A program that is done sending and still reads looks the
+    /// same, so that sign stops only a method that may not be repeated ([`idempotent_method`]). Any
+    /// request stops at a connection closed both ways. A body larger than the sockets hold hides
+    /// both: the forwarder is still writing it.
+    fn left(&self, method: &str) -> bool {
+        let Some(client) = self.client else {
+            return false;
+        };
+        let mut asked = libc::pollfd {
+            fd: client,
+            events: if idempotent_method(method) {
+                0
+            } else {
+                libc::POLLRDHUP
+            },
+            revents: 0,
+        };
+        // SAFETY: `asked` is one live pollfd, and its descriptor is the connection of the plane that
+        // asks, which keeps it open while it serves ([`Self::named`]).
+        let told = unsafe { libc::poll(&mut asked, 1, 0) };
+        told > 0 && asked.revents & (libc::POLLRDHUP | libc::POLLHUP | libc::POLLERR) != 0
     }
 
     /// The program the supervisor already named for this connection, without asking: `None` when it
@@ -733,6 +766,9 @@ enum PolicyRefusal {
     DeniedDefault,
     /// An `ask`-undecided host a live decision refused, or whose ask timeout elapsed.
     AskedDenied,
+    /// An `ask`-undecided host a live decision allowed, for a client that was gone by then
+    /// ([`Who::left`]).
+    AskedAbandoned,
     /// An `ask`-undecided host on a transport that cannot park one. Only the HTTP/2 path produces
     /// it, and it names that transport in its reason token so the refusal reads as the documented
     /// limitation it is rather than as an ordinary deny. See [`AskPosture::RefuseUnsupported`].
@@ -746,9 +782,10 @@ enum PolicyRefusal {
 /// nothing else. Every stream of an HTTP/2 connection is multiplexed onto ONE current-thread tokio
 /// runtime, so parking a single stream there would stall its siblings — it fails closed instead.
 #[derive(Clone, Copy)]
-enum AskPosture {
-    /// Block until a host-side `sbx net pending` answers, or the ask timeout elapses (deny).
-    Park,
+enum AskPosture<'a> {
+    /// Block until a host-side `sbx net pending` answers, or the ask timeout elapses (deny). The
+    /// connection the request came in on is what tells whether anyone still waits for it then.
+    Park(&'a Who),
     /// Refuse an undecided host outright, under [`PolicyRefusal::Http2AskUnsupported`].
     RefuseUnsupported,
 }
@@ -773,6 +810,7 @@ impl PolicyRefusal {
             Self::DeniedMethod => "denied-method",
             Self::DeniedDefault => "denied-default",
             Self::AskedDenied => "asked-denied",
+            Self::AskedAbandoned => "asked-abandoned",
             Self::Http2AskUnsupported => "http2-ask-unsupported",
         }
     }
@@ -797,6 +835,11 @@ impl PolicyRefusal {
             ),
             Self::AskedDenied => {
                 "this request was denied by a live decision or the ask timeout elapsed".to_string()
+            }
+            Self::AskedAbandoned => {
+                "this request was allowed after its client had stopped sending, \
+                                     as one that no longer waits does, so it was not sent"
+                    .to_string()
             }
             // Reached only by the HTTP/2 path, which frames a status and a reason token and sends no
             // body — so this sentence has no writer today. It is spelled anyway: the enum's contract
@@ -910,7 +953,7 @@ pub(super) fn allow_command(
 /// host:port as the deciding rule, so the SSRF guard admits a deliberately-approved internal target.
 ///
 /// Every refusal records its own outcome before returning, so a caller cannot answer one without
-/// counting it. `ask` is the one arm the callers do not all share, which is what [`AskPosture`]
+/// logging it. `ask` is the one arm the callers do not all share, which is what [`AskPosture`]
 /// carries: the two HTTP/1.1 paths park, the HTTP/2 path cannot and refuses.
 ///
 /// The cleartext `http://` path is the one consumer of the `https` policy that deliberately does NOT
@@ -923,7 +966,7 @@ fn decide_https(
     port: u16,
     path: &str,
     method: &str,
-    ask: AskPosture,
+    ask: AskPosture<'_>,
 ) -> Result<Option<Rule>, PolicyRefusal> {
     let refuse = |refusal: PolicyRefusal| {
         ctx.outcome(
@@ -954,10 +997,10 @@ fn decide_https(
         // Undecided. Parking blocks the calling thread until a person answers, which only a
         // transport that owns its thread may do — the other fails closed rather than stalling every
         // stream sharing its runtime.
-        Decision::Ask if matches!(ask, AskPosture::RefuseUnsupported) => {
-            refuse(PolicyRefusal::Http2AskUnsupported)
-        }
         Decision::Ask => {
+            let AskPosture::Park(who) = ask else {
+                return refuse(PolicyRefusal::Http2AskUnsupported);
+            };
             // Masked before it is parked, for the reason the logging branch masks before pushing: a
             // parked request is printed by `sbx net pending` (and by the park notice), so a token
             // riding in a query, or sent as the method, would reach the operator's terminal — and a `--json` capture — in
@@ -968,6 +1011,20 @@ fn decide_https(
             // announces the request never sees the ones the proxy learned.
             let shown = |text| ctx.redact_logged(host, text);
             match ctx.link.park(host, port, &shown(method), &shown(path)) {
+                // Logged and not counted: the policy refused nothing, and nothing was let out.
+                super::control::Verdict::Allow if who.left(method) => {
+                    let refusal = PolicyRefusal::AskedAbandoned;
+                    ctx.push_log(
+                        super::control::Proto::Https,
+                        host,
+                        port,
+                        Some(method),
+                        Some(path),
+                        super::control::LogVerdict::Blocked,
+                        refusal.tag(),
+                    );
+                    Err(refusal)
+                }
                 super::control::Verdict::Allow => Ok(Some(allowlist::host_port_rule(host, port))),
                 super::control::Verdict::Deny => refuse(PolicyRefusal::AskedDenied),
             }
