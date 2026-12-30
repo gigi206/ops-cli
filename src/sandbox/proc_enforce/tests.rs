@@ -184,15 +184,18 @@ pub(super) fn run_with_open_lens(
     root: &std::path::Path,
 ) -> (Option<i32>, String) {
     let owned: Vec<String> = patterns.iter().map(|p| (*p).to_string()).collect();
-    let lens = OpenLens::new(ContentScan::new(
-        crate::open_policy::OpenPolicy::compile(&owned, crate::open_policy::MAX_SCAN_DEFAULT)
-            .expect("the test patterns compile")
-            .expect("a non-empty list yields a policy"),
-        // The caller's fixture directory is the "project" here: everything else the payload
-        // opens — its loader, its libc — is out of scope exactly as the store is in a real
-        // launch. Canonicalised because the bound is applied to a resolved path.
-        std::fs::canonicalize(root).expect("canonical fixture root"),
-    ));
+    let lens = OpenLens::new(
+        ContentScan::new(
+            crate::open_policy::OpenPolicy::compile(&owned, crate::open_policy::MAX_SCAN_DEFAULT)
+                .expect("the test patterns compile")
+                .expect("a non-empty list yields a policy"),
+            // The caller's fixture directory is the "project" here: everything else the payload
+            // opens — its loader, its libc — is out of scope exactly as the store is in a real
+            // launch. Canonicalised because the bound is applied to a resolved path.
+            std::fs::canonicalize(root).expect("canonical fixture root"),
+        ),
+        Arc::default(),
+    );
     // Nothing is denied by exec policy here: the lens is what the test is about.
     let policy = ProcPolicy::new(ProcMode::Enforce, &[], &[]);
     let overlay = ProcOverlay::new();
@@ -1870,15 +1873,18 @@ fn a_rewrite_that_restores_the_modification_time_is_scanned_again() {
     let dir = TmpDir::new();
     let file = dir.path().join("rewritten.txt");
     std::fs::write(&file, b"API key: xx-ABC123DEF456GHI789\n").expect("write the clean fixture");
-    let lens = OpenLens::new(ContentScan::new(
-        crate::open_policy::OpenPolicy::compile(
-            &[r"sk-[A-Za-z0-9]{12,}".to_string()],
-            crate::open_policy::MAX_SCAN_DEFAULT,
-        )
-        .expect("the test pattern compiles")
-        .expect("a non-empty list yields a policy"),
-        std::fs::canonicalize(dir.path()).expect("canonical fixture root"),
-    ));
+    let lens = OpenLens::new(
+        ContentScan::new(
+            crate::open_policy::OpenPolicy::compile(
+                &[r"sk-[A-Za-z0-9]{12,}".to_string()],
+                crate::open_policy::MAX_SCAN_DEFAULT,
+            )
+            .expect("the test pattern compiles")
+            .expect("a non-empty list yields a policy"),
+            std::fs::canonicalize(dir.path()).expect("canonical fixture root"),
+        ),
+        Arc::default(),
+    );
     let name = file.to_str().expect("utf-8 fixture path");
     let me = std::process::id();
     assert!(
@@ -1924,7 +1930,10 @@ fn a_file_longer_than_the_scan_reads_is_reported() {
     let lens = |ceiling: usize| {
         let policy =
             crate::open_policy::OpenPolicy::compile(&["sk-[A-Z]{12}".to_string()], ceiling);
-        OpenLens::new(ContentScan::new(policy.unwrap().unwrap(), root.clone()))
+        OpenLens::new(
+            ContentScan::new(policy.unwrap().unwrap(), root.clone()),
+            Arc::default(),
+        )
     };
     let padded = |before: usize| format!("{}sk-ABCDEFGHIJKL", ".".repeat(before));
     let truncated = Some(super::open_lens::Uncovered::Truncated);
@@ -1957,6 +1966,47 @@ fn a_file_longer_than_the_scan_reads_is_reported() {
     }
 }
 
+/// A file whose content asks the patterns for too much work is closed, and said to be, once: open,
+/// a project's own list would let it pass whatever the user's looks for. A scan the launch ends
+/// before it is over decides nothing: the open is refused, and the file is looked at again.
+#[test]
+fn a_scan_that_does_not_end_opens_no_file() {
+    let dir = TmpDir::new();
+    let file = dir.path().join("costly");
+    let mut seed = 1u32;
+    let mut drawn = || {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+        b'a' + (seed >> 16 & 1) as u8
+    };
+    let content: Vec<u8> = (0..256 << 10).map(|_| drawn()).collect();
+    std::fs::write(&file, content).unwrap();
+    let patterns = ["a[ab]{60}c".to_string()];
+    let bounds = crate::open_policy::Bounds {
+        kept: 1 << 10,
+        ..crate::open_policy::Bounds::OF_A_LAUNCH
+    };
+    let policy = crate::open_policy::OpenPolicy::build_within(
+        bounds,
+        &patterns,
+        crate::open_policy::MAX_SCAN_DEFAULT,
+    );
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let stop = Arc::new(AtomicBool::new(true));
+    let lens = OpenLens::new(ContentScan::new(policy.unwrap(), root), stop.clone());
+    let opened = || {
+        let name = file.to_str().unwrap();
+        let outcome = open_is_refused(&lens, std::process::id(), libc::AT_FDCWD, name);
+        assert!(outcome.probe.is_none() && outcome.errno.is_none());
+        (outcome.refused, outcome.report.map(|r| r.uncovered))
+    };
+    assert_eq!(opened(), (true, None));
+    stop.store(false, Ordering::Relaxed);
+    let given_up = Some(super::open_lens::Uncovered::GaveUp);
+    assert_eq!(opened(), (true, Some(given_up)));
+    // Remembered: another scan would be given up too, and said again.
+    assert_eq!(opened(), (true, None));
+}
+
 /// The refusal a person reads is composed from the name the **cage** wrote, and a Linux path may
 /// carry a newline or an escape sequence. Both `diag::warn` sites in the open path put that name
 /// on a line that reaches the operator's terminal and the session log `sbx logs` reads, so an
@@ -1971,15 +2021,18 @@ fn a_reported_open_path_carries_no_byte_that_could_forge_a_line_the_operator_rea
     let secret = dir.path().join(forged);
     std::fs::write(&secret, b"API key: sk-ABC123DEF456GHI789\n").expect("write the fixture");
 
-    let lens = OpenLens::new(ContentScan::new(
-        crate::open_policy::OpenPolicy::compile(
-            &[r"sk-[A-Za-z0-9]{12,}".to_string()],
-            crate::open_policy::MAX_SCAN_DEFAULT,
-        )
-        .expect("the test pattern compiles")
-        .expect("a non-empty list yields a policy"),
-        std::fs::canonicalize(dir.path()).expect("canonical fixture root"),
-    ));
+    let lens = OpenLens::new(
+        ContentScan::new(
+            crate::open_policy::OpenPolicy::compile(
+                &[r"sk-[A-Za-z0-9]{12,}".to_string()],
+                crate::open_policy::MAX_SCAN_DEFAULT,
+            )
+            .expect("the test pattern compiles")
+            .expect("a non-empty list yields a policy"),
+            std::fs::canonicalize(dir.path()).expect("canonical fixture root"),
+        ),
+        Arc::default(),
+    );
     let outcome = open_is_refused(
         &lens,
         std::process::id(),
@@ -6541,7 +6594,10 @@ impl DecidingParts {
             .expect("a valid pattern")
             .expect("a non-empty policy");
         DecidingParts {
-            lens: Some(OpenLens::new(ContentScan::new(policy, PathBuf::from("/")))),
+            lens: Some(OpenLens::new(
+                ContentScan::new(policy, PathBuf::from("/")),
+                Arc::default(),
+            )),
             ..DecidingParts::new()
         }
     }
@@ -8531,15 +8587,18 @@ fn an_open_behind_an_absolute_link_reaches_the_file_the_cage_has() {
     };
     // A root nothing under test resolves into, so every answer below is about reaching the file and
     // never about its content.
-    let lens = OpenLens::new(ContentScan::new(
-        crate::open_policy::OpenPolicy::compile(
-            &[r"sk-[A-Za-z0-9]{12,}".to_string()],
-            crate::open_policy::MAX_SCAN_DEFAULT,
-        )
-        .expect("the test pattern compiles")
-        .expect("a non-empty list yields a policy"),
-        std::fs::canonicalize(dir.path()).expect("canonical fixture root"),
-    ));
+    let lens = OpenLens::new(
+        ContentScan::new(
+            crate::open_policy::OpenPolicy::compile(
+                &[r"sk-[A-Za-z0-9]{12,}".to_string()],
+                crate::open_policy::MAX_SCAN_DEFAULT,
+            )
+            .expect("the test pattern compiles")
+            .expect("a non-empty list yields a policy"),
+            std::fs::canonicalize(dir.path()).expect("canonical fixture root"),
+        ),
+        Arc::default(),
+    );
     // Every answer is taken before the cage is torn down, so the assertions run against a cage
     // that is already gone; `Reaped` tears it down on a panic too.
     let answers = {
@@ -8710,7 +8769,7 @@ fn a_task_reads_what_it_unmasks_without_a_scan_and_nothing_else() {
     let scan = ContentScan::new(policy, root.clone());
     let lifted = [root.join("prod.key"), root.join("keys")];
     let refused = |scan: ContentScan| -> Vec<&str> {
-        let lens = OpenLens::new(scan);
+        let lens = OpenLens::new(scan, Arc::default());
         let names = ["prod.key", "keys/a", "link", "alias", "prod.key2", "other"];
         let closed = |name: &&str| {
             let path = root.join(name);
@@ -8729,15 +8788,18 @@ fn a_task_reads_what_it_unmasks_without_a_scan_and_nothing_else() {
 /// A content lens whose project root is `root`, with a pattern nothing under test carries: every
 /// answer it gives is then about reaching a file, never about what the file holds.
 pub(super) fn reaching_lens(root: &std::path::Path) -> OpenLens {
-    OpenLens::new(ContentScan::new(
-        crate::open_policy::OpenPolicy::compile(
-            &[r"sk-[A-Za-z0-9]{12,}".to_string()],
-            crate::open_policy::MAX_SCAN_DEFAULT,
-        )
-        .expect("the test pattern compiles")
-        .expect("a non-empty list yields a policy"),
-        std::fs::canonicalize(root).expect("canonical fixture root"),
-    ))
+    OpenLens::new(
+        ContentScan::new(
+            crate::open_policy::OpenPolicy::compile(
+                &[r"sk-[A-Za-z0-9]{12,}".to_string()],
+                crate::open_policy::MAX_SCAN_DEFAULT,
+            )
+            .expect("the test pattern compiles")
+            .expect("a non-empty list yields a policy"),
+            std::fs::canonicalize(root).expect("canonical fixture root"),
+        ),
+        Arc::default(),
+    )
 }
 
 /// What [`open_is_refused`] answered for each `(dirfd, name)`: refused, the errno, reported.
@@ -10107,15 +10169,18 @@ fn a_file_the_scan_cannot_read_is_answered_as_the_cage_would_have_been() {
     std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000))
         .expect("make it unopenable for reading");
 
-    let lens = OpenLens::new(ContentScan::new(
-        crate::open_policy::OpenPolicy::compile(
-            &[r"sk-[A-Za-z0-9]{12,}".to_string()],
-            crate::open_policy::MAX_SCAN_DEFAULT,
-        )
-        .expect("the test pattern compiles")
-        .expect("a non-empty list yields a policy"),
-        std::fs::canonicalize(dir.path()).expect("canonical fixture root"),
-    ));
+    let lens = OpenLens::new(
+        ContentScan::new(
+            crate::open_policy::OpenPolicy::compile(
+                &[r"sk-[A-Za-z0-9]{12,}".to_string()],
+                crate::open_policy::MAX_SCAN_DEFAULT,
+            )
+            .expect("the test pattern compiles")
+            .expect("a non-empty list yields a policy"),
+            std::fs::canonicalize(dir.path()).expect("canonical fixture root"),
+        ),
+        Arc::default(),
+    );
     let outcome = open_is_refused(
         &lens,
         std::process::id(),

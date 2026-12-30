@@ -641,21 +641,9 @@ pub(crate) fn returns_within<T: Send + 'static>(
 /// What `work` gives back, and the processor time this thread spent on it: what a bound on a cost
 /// is held to, since the tests beside it take none of that.
 pub(crate) fn time_of_this_thread<T>(work: impl FnOnce() -> T) -> (T, std::time::Duration) {
-    let spent = || {
-        let mut now = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        // SAFETY: `now` is a live `timespec` for the call to fill.
-        assert_eq!(
-            unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut now) },
-            0
-        );
-        std::time::Duration::new(now.tv_sec as u64, now.tv_nsec as u32)
-    };
-    let before = spent();
+    let before = crate::open_policy::processor_time();
     let out = work();
-    (out, spent() - before)
+    (out, crate::open_policy::processor_time() - before)
 }
 
 /// A project config whose `apps` apps each hold about a mebibyte of network rules, written once: two

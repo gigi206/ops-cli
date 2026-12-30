@@ -319,8 +319,8 @@ mod tests {
             assert_eq!(told["gist"], gist, "{pattern}");
             let policy = OpenPolicy::compile(&[pattern.to_string()], MAX_SCAN_DEFAULT);
             let policy = policy.unwrap().unwrap();
-            assert!(policy.verdict(closes.as_bytes()).matched, "{pattern}");
-            assert!(!policy.verdict(leaves.as_bytes()).matched, "{pattern}");
+            assert!(policy.verdict(closes.as_bytes()).matched(), "{pattern}");
+            assert!(!policy.verdict(leaves.as_bytes()).matched(), "{pattern}");
         }
         // A text said to be looked for as it is holds no character that means something else.
         for special in SPECIAL {

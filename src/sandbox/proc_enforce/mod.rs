@@ -481,7 +481,7 @@ fn start_inner(
     let flag = guard.stop.clone();
     let counted = guard.undecidable.clone();
     let recording = guard.learned.clone();
-    let lens = open.map(OpenLens::new);
+    let lens = open.map(|scan| OpenLens::new(scan, guard.stop.clone()));
     let binfmt = read_binfmt_rules();
     let lens_armed = lens.is_some();
     guard.handle = Some(super::conncap::spawn_server(

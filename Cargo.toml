@@ -51,6 +51,10 @@ http = "1"
 libc = "0.2"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem", "crypto"] }
 regex = "1"
+# The automata `regex` is built on. The `[fs] scan` of a file is walked a byte at a time, so that one
+# made to cost is given up and a session that ends is not held by it; `regex` answers a whole search
+# or nothing.
+regex-automata = { version = "0.4", default-features = false, features = ["std", "syntax", "hybrid"] }
 # The parser `regex` is built on. It answers what a compiled regex does not expose, at the cost of
 # reading the pattern: whether an `[fs] scan` pattern can match without consuming a byte.
 regex-syntax = "0.8"

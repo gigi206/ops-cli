@@ -940,6 +940,7 @@ dependencies = [
  "proptest",
  "rcgen",
  "regex",
+ "regex-automata",
  "regex-syntax",
  "rustls",
  "seccompiler",

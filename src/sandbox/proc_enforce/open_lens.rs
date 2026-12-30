@@ -12,8 +12,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use crate::open_policy::Scanned;
 
 use super::notify::{notif_of, respond_continue, respond_errno};
 use super::open_serve::{Creation, serve_creation, serve_open};
@@ -160,6 +162,12 @@ pub(super) fn handle_open(
                     )),
                     Uncovered::Unread => crate::diag::warn(&format!(
                         "closed `{}` to {cage}: its content could not be read for the content scan",
+                        report.path
+                    )),
+                    Uncovered::GaveUp => crate::diag::warn(&format!(
+                        "closed `{}` to {cage}: the patterns of `[fs] scan` take too much work on \
+                         its content, so the scan gave it up before the end — what costs is a class \
+                         repeated many times, such as `a[a-z]{{1000}}`",
                         report.path
                     )),
                 }
@@ -447,6 +455,10 @@ impl ContentScan {
 /// sessions never share a verdict formed against another's patterns.
 pub(super) struct OpenLens {
     policy: crate::open_policy::OpenPolicy,
+    /// What the scans of this launch built and share.
+    memory: Mutex<crate::open_policy::Memory>,
+    /// Set once the launch is over, which ends a scan under way.
+    stop: Arc<AtomicBool>,
     cache: ScanCache,
     /// The project root, on the host, outside which nothing is scanned.
     ///
@@ -467,8 +479,11 @@ pub(super) struct OpenLens {
 }
 
 impl OpenLens {
-    pub(super) fn new(scan: ContentScan) -> OpenLens {
+    /// The lens of `scan`, whose scans end once `stop` is set.
+    pub(super) fn new(scan: ContentScan, stop: Arc<AtomicBool>) -> OpenLens {
         OpenLens {
+            memory: Mutex::new(scan.policy.memory()),
+            stop,
             policy: scan.policy,
             cache: ScanCache::default(),
             root: scan.root,
@@ -606,10 +621,11 @@ pub(super) fn open_is_refused(
         Ok(file) => file,
         Err(e) => return OpenOutcome::unexamined(path, &e),
     };
-    // Bounded in *size*, not in time. `S_ISREG` is true of a file on a FUSE mount, an NFS path or
-    // any other backing store that can stall, and this read is on the one thread every other open in
-    // the cage is queued behind — the same failure shape the `O_PATH` probe closes for a FIFO, left
-    // open here because bounding it needs a reader that can be abandoned rather than a ceiling.
+    // The read is bounded in *size*, not in time. `S_ISREG` is true of a file on a FUSE mount, an
+    // NFS path or any other backing store that can stall, and this read is on the one thread every
+    // other open in the cage is queued behind — the same failure shape the `O_PATH` probe closes
+    // for a FIFO, left open here because bounding it needs a reader that can be abandoned rather
+    // than a ceiling.
     //
     // One byte past the ceiling, which is what tells a file that goes on from one that ends there.
     let most = (policy.max_scan() as u64).saturating_add(1);
@@ -617,39 +633,37 @@ pub(super) fn open_is_refused(
     if let Err(e) = file.by_ref().take(most).read_to_end(&mut buf) {
         return OpenOutcome::unexamined(path, &e);
     }
-    let verdict = policy.verdict(&buf);
-    cache.put(id, verdict.matched);
-    if !verdict.matched {
-        // The dangerous truncation is *this* one. A file that matched is refused whatever was left
-        // unread, but a file that came back clean only because the scan stopped is a false negative,
-        // and staying silent about it would present a prefix as a whole-file result.
-        return OpenOutcome {
-            refused: false,
-            report: verdict.scanned.is_partial().then(|| OpenReport {
-                path: crate::sandbox::sanitize(path),
-                shapes: Vec::new(),
-                uncovered: Some(Uncovered::Truncated),
-            }),
-            probe: Some(probe),
-            errno: None,
-        };
-    }
-    // Naming the shapes costs a second walk, paid only here — on content already refused, once per
-    // file per launch.
-    let shapes: Vec<String> = policy
-        .matched_names(&buf)
-        .into_iter()
-        .map(str::to_string)
-        .collect();
-    // A refusal needs no descriptor: it is answered with an errno, and the syscall never runs.
+    let examined = {
+        let mut memory = lens.memory.lock().unwrap_or_else(PoisonError::into_inner);
+        policy.examine(&buf, &mut memory, &lens.stop)
+    };
+    // The dangerous truncation is of a file that did *not* match. One that did is refused whatever
+    // was left unread, but one that came back clean only because the scan ended early is a false
+    // negative, and staying silent about it would present a prefix as a whole-file result.
+    let (refused, uncovered) = match (examined.matched(), examined.scanned) {
+        (true, _) => (true, None),
+        (false, Scanned::Whole) => (false, None),
+        (false, Scanned::Truncated(_)) => (false, Some(Uncovered::Truncated)),
+        // Open, it would let a list written to cost pass whatever the lists beside it look for.
+        (false, Scanned::GaveUp) => (true, Some(Uncovered::GaveUp)),
+        // The launch is over, so nobody waits for this answer and nothing is known of the file.
+        (false, Scanned::Stopped) => {
+            return OpenOutcome {
+                refused: true,
+                ..OpenOutcome::ALLOWED
+            };
+        }
+    };
+    cache.put(id, refused);
     OpenOutcome {
-        refused: true,
-        report: Some(OpenReport {
+        refused,
+        report: (refused || uncovered.is_some()).then(|| OpenReport {
             path: crate::sandbox::sanitize(path),
-            shapes,
-            uncovered: None,
+            shapes: examined.shapes.iter().map(|s| s.to_string()).collect(),
+            uncovered,
         }),
-        probe: None,
+        // A refusal needs no descriptor: it is answered with an errno, and the syscall never runs.
+        probe: (!refused).then_some(probe),
         errno: None,
     }
 }
@@ -775,8 +789,8 @@ pub(super) struct OpenReport {
 
 /// What kept a scan from covering the whole file, for a report that names no pattern.
 ///
-/// The first leaves the file open and the second closes it, and in neither did its whole content
-/// decide that.
+/// The first leaves the file open and the others close it, and in none did its whole content decide
+/// that.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Uncovered {
     /// The scan reached [`super::super::super::open_policy::OpenPolicy::max_scan`] before the end
@@ -785,6 +799,9 @@ pub(super) enum Uncovered {
     /// The content could not be read at all, for a reason that is this process's own
     /// ([`OpenOutcome::unexamined`]).
     Unread,
+    /// The patterns asked for more work on this content than a file is given
+    /// ([`Scanned::GaveUp`]).
+    GaveUp,
 }
 
 /// Whether an `errno` from an open describes the **file** or this **process**.

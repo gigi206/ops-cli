@@ -737,6 +737,13 @@ of it. `io_uring` is denied in every cage, so this costs nothing by default; re-
 through [`[seccomp] allow`](seccomp) gives the cage a way to open a file the scan never sees, so
 leave it denied wherever `scan` is meant to hold.
 
+**What a pattern is written in.** The syntax is the one of the Rust
+[`regex`](https://docs.rs/regex/latest/regex/#syntax) crate, over the bytes of the file. One thing
+differs: `\b` and `\B` count the ASCII letters, the digits and `_` as the characters of a word, and
+no accented letter. `\bsk-` therefore finds `ésk-`, which closes more files, but `\bé` does not find
+an `é` that follows a space, and `\Bsk-` does not find `ésk-`. Leave the `\b` out where a shape begins
+or ends with such a letter.
+
 **Bounded on purpose.** Only files under the project are scanned: the read-only store, the
 system libraries and `/proc` are where the volume is and where your secrets are not.
 `scan_max_kb` bounds how much of one file is read, and a file longer than that is judged on its
@@ -772,9 +779,21 @@ being lowered, so an untrusted layer's `scan_max_kb` is refused rather than mere
 the refusal is named in the launch warnings. The patterns that layer listed are unaffected. A
 trusted project sets the ceiling as before.
 
-**One scanner per layer.** Every pattern a layer lists is compiled into a single scanner, so the
-cost of a scan does not grow with the length of the list; that scanner has a size ceiling, though,
-and a list too large to fit it compiles into nothing. It takes at most 1000 patterns, of 4096 bytes
+**A file that takes too much work is closed.** Most lists take a few hundredths of a second for each
+MiB of a file, and one of a few hundred long shapes a second or two over source code, several over
+base64 text. A pattern that repeats a class many times, such as `a[a-z]{1000}`, can ask for thousands
+of times more over a file made for it. Past an amount that grows with the length of the file, `sbx`
+gives the scan up, closes the file, and the launch names it. Left open instead, a project you have
+not trusted could list such a pattern to let through what your own patterns look for.
+
+The amount is one of work, so a slow machine closes the same files as a fast one. A minute of
+processor time for each MiB is the most a scan takes whatever its work: under a list of hundreds of
+long shapes, a machine many times slower than most could close a file for that alone. While a file is
+scanned the other opens of the cage wait, a few seconds for most of the files that are given up and
+that minute at the worst. Ending the session ends the scan.
+
+**One scanner per layer.** Every pattern a layer lists is compiled into a single scanner, which has
+a size ceiling: a list too large to fit it compiles into nothing. It takes at most 1000 patterns, of 4096 bytes
 each and 64 KiB in all. Classes that hold most of Unicode, such as `[\s\S]` or `\p{L}`, take the
 longest to read under `(?i)`, and a list holds about sixty of those. A list past any of these
 ceilings stops the launch, named with the

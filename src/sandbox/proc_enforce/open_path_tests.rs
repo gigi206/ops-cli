@@ -306,15 +306,18 @@ fn the_reads_made_with_no_descriptor_left() {
         let file = Path::new(dir).join("plain");
         std::fs::write(&file, "nothing a pattern matches\n")?;
         let file = file.to_str().expect("a UTF-8 path").to_string();
-        let lens = OpenLens::new(ContentScan::new(
-            crate::open_policy::OpenPolicy::compile(
-                &[r"sk-[A-Za-z0-9]{12,}".to_string()],
-                crate::open_policy::MAX_SCAN_DEFAULT,
-            )
-            .expect("the test pattern compiles")
-            .expect("a non-empty list yields a policy"),
-            std::fs::canonicalize(dir)?,
-        ));
+        let lens = OpenLens::new(
+            ContentScan::new(
+                crate::open_policy::OpenPolicy::compile(
+                    &[r"sk-[A-Za-z0-9]{12,}".to_string()],
+                    crate::open_policy::MAX_SCAN_DEFAULT,
+                )
+                .expect("the test pattern compiles")
+                .expect("a non-empty list yields a policy"),
+                std::fs::canonicalize(dir)?,
+            ),
+            Arc::default(),
+        );
         // Standing in `/proc`, so a relative `self` stands at the cage's `/proc` too.
         let mut caller = std::process::Command::new("sleep")
             .arg("30")

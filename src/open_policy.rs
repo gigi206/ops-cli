@@ -7,35 +7,37 @@
 //! matching semantics — which are security-relevant — are unit-tested without a cage, and the
 //! supervisor keeps the one thing it cannot delegate: reading the bytes.
 //!
-//! ## Why the whole set is one automaton
+//! ## Why patterns share an automaton
 //!
 //! A deployment names the credential shapes it cares about, and that list is long: dozens of vendor
-//! token prefixes, key headers, and per-project shapes. Running one search per pattern would make
-//! the scan cost grow with the list, so the policy compiles every pattern into a single
-//! [`regex::bytes::RegexSet`] and walks the bytes **once**, whatever the list's length. The set is
-//! built at launch, never per open.
+//! token prefixes, key headers, and per-project shapes. One search per pattern would read a content
+//! as many times, so the policy compiles them by groups, each into one automaton ([`scanner`]) that
+//! walks the bytes **once** for all of its patterns. They are built at launch, never per open.
 //!
 //! It matches over **bytes**, not `str`. A file an agent opens is arbitrary content, and a scanner
 //! that first had to prove UTF-8 would refuse to look at exactly the archives and binaries a
 //! credential can also sit in.
 //!
-//! ## Two questions, two costs
-//!
-//! Deciding an open asks only *is there a match* — [`OpenPolicy::verdict`] stops at the first one.
-//! Naming the pattern for the refusal message is a second, more expensive question, so
-//! [`OpenPolicy::matched_names`] is asked **only about content already refused**: the hot path pays
-//! for the answer it needs, and the rare path pays for the answer a person reads.
+//! The same scan names the patterns that matched, for the message a refusal shows: it goes on past
+//! the first match, which costs what is left of a content already refused.
 //!
 //! ## The scan is bounded, and says so
 //!
-//! Content past [`OpenPolicy::max_scan`] is not examined. A verdict therefore carries how much of
-//! the content it covers ([`Scanned`]), so a caller can report a partial scan as partial rather than
-//! present it as a clean bill of health — the rule the WebSocket capture already applies to a
-//! message that inflates past its own ceiling.
+//! Content past [`OpenPolicy::max_scan`] is not examined, and a content that asks for too much work
+//! is given up. What was found therefore comes with how much of the content it covers ([`Scanned`]),
+//! so a caller can tell a partial scan from a clean bill of health — the rule the WebSocket capture
+//! already applies to a message that inflates past its own ceiling.
 
-use regex::bytes::{RegexSet, RegexSetBuilder};
+use std::sync::atomic::AtomicBool;
+
+use regex_syntax::hir::Hir;
 
 mod cost;
+mod scanner;
+
+#[cfg(test)]
+pub(crate) use scanner::processor_time;
+pub(crate) use scanner::{Bounds, Memory};
 
 /// The most content one open's scan examines, in bytes, when the policy does not name its own.
 ///
@@ -46,10 +48,9 @@ pub(crate) const MAX_SCAN_DEFAULT: usize = 1 << 20;
 
 /// The compiled-program ceiling for the whole set, in bytes.
 ///
-/// `regex`'s own default is per-pattern and sized for a handful of them; a set naming hundreds of
-/// credential shapes exceeds it long before the memory matters. Raising it keeps a long list
-/// compilable, and keeps the failure — when it comes — a named refusal at launch rather than a
-/// pattern silently dropped.
+/// A set naming hundreds of credential shapes takes a few MiB. The ceiling keeps such a list
+/// compilable, and the failure of one that is not, when it comes, a named refusal at launch rather
+/// than a pattern silently dropped.
 pub(crate) const SET_SIZE_LIMIT: usize = 32 << 20;
 
 /// The most patterns one scanner is built from.
@@ -74,39 +75,44 @@ const MAX_COST: u64 = 1 << 26;
 /// The most characters of a pattern a message quotes.
 const QUOTED: usize = 200;
 
-/// How much of the content a verdict covers.
+/// How much of the content a scan covers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Scanned {
     /// Every byte of the content was examined.
     Whole,
     /// Only the first `usize` bytes were examined; the rest was not looked at.
     Truncated(usize),
+    /// The content asked for more work than one of its length is given. A list may join the
+    /// patterns of a project nobody approved to the user's own, so what was not examined for the
+    /// ones is not clean of the others.
+    GaveUp,
+    /// The scan was asked to stop before its end.
+    Stopped,
 }
 
-impl Scanned {
-    /// Whether anything was left unexamined — what a caller reports rather than hides.
-    pub(crate) fn is_partial(self) -> bool {
-        matches!(self, Scanned::Truncated(_))
-    }
-}
-
-/// What the policy says about one file's content.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Verdict {
-    /// Whether any pattern matched the examined bytes.
-    pub(crate) matched: bool,
+/// What a scan found in one file's content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Examined<'p> {
+    /// The patterns that matched the examined bytes, as the configuration writes them and in its
+    /// order. All of them where the scan was neither given up nor stopped.
+    pub(crate) shapes: Vec<&'p str>,
     /// How much of the content the answer rests on.
     pub(crate) scanned: Scanned,
+}
+
+impl Examined<'_> {
+    /// Whether any pattern matched.
+    pub(crate) fn matched(&self) -> bool {
+        !self.shapes.is_empty()
+    }
 }
 
 /// The resolved content policy: the patterns a launch scans opened files for.
 #[derive(Debug, Clone)]
 pub(crate) struct OpenPolicy {
-    set: RegexSet,
-    /// The pattern strings, in the set's own index order, so a match can be named.
-    ///
-    /// Kept beside the set rather than read back from it because a refusal names what the *config*
-    /// said, which is what a person can go and edit.
+    scanner: scanner::Scanner,
+    /// The pattern strings, in the scanner's own index order, so a match can be named: a refusal
+    /// names what the *config* said, which is what a person can go and edit.
     names: Vec<String>,
     max_scan: usize,
 }
@@ -198,6 +204,11 @@ pub(crate) fn quoted(pattern: &str) -> String {
 /// the same reason its syntax alone is looked at first, and one that costs too much to read
 /// ([`cost`]) is not read.
 pub(crate) fn validate_pattern(pattern: &str) -> Result<(), String> {
+    read(pattern).map(drop)
+}
+
+/// `pattern` read, or why no scanner carries it ([`validate_pattern`]).
+fn read(pattern: &str) -> Result<Hir, String> {
     check_text(pattern)?;
     let syntax = syntax(pattern)?;
     if cost::of(&syntax) > MAX_COST {
@@ -223,7 +234,7 @@ pub(crate) fn validate_pattern(pattern: &str) -> Result<(), String> {
                 .to_string(),
         );
     }
-    Ok(())
+    Ok(parsed)
 }
 
 /// The part of [`validate_pattern`] that takes no reading of the pattern: its length, and the
@@ -271,44 +282,59 @@ impl OpenPolicy {
             return Ok(None);
         }
         check_list(patterns)?;
-        // Validated one at a time first: `RegexSet`'s own error names the set, not the entry, and a
-        // person editing a list of hundreds needs the one that is wrong. Through
-        // [`validate_pattern`], so that what a pattern may be has one definition: the config layer
-        // asks the same function before a launch ever reaches here.
-        for pattern in patterns {
-            validate_pattern(pattern).map_err(|e| {
-                format!(
-                    "the pattern `{}` is not usable as a shape: {e}",
-                    quoted(pattern)
-                )
-            })?;
-        }
         Self::build_under(SET_SIZE_LIMIT, patterns, max_scan).map(Some)
     }
 
-    /// The scanner of `patterns`, each one [`validate_pattern`] accepts, under a program ceiling of
-    /// `size` bytes. The build stops where it passes the ceiling, so the ceiling bounds the time it
-    /// takes too, beside the reading of the patterns, which [`check_list`] bounds.
+    /// The scanner of `patterns`, a list [`check_list`] accepts, under a program ceiling of `size`
+    /// bytes. The build stops where it passes the ceiling, so the ceiling bounds the time it takes
+    /// too, beside the reading of the patterns, which [`check_list`] bounds.
+    ///
+    /// Read one at a time: a person editing a list of hundreds needs the entry that is wrong. As
+    /// [`validate_pattern`] reads them, so that what a pattern may be has one definition: the config
+    /// layer asks it before a launch ever reaches here.
     pub(crate) fn build_under(
         size: usize,
         patterns: &[String],
         max_scan: usize,
     ) -> Result<Self, String> {
-        let set = RegexSetBuilder::new(patterns)
-            .size_limit(size)
-            .build()
-            .map_err(|e| match patterns {
-                [one] => format!(
-                    "the pattern `{}` does not compile into a scanner: {e}",
-                    quoted(one)
-                ),
-                many => format!(
-                    "the {} patterns do not compile into one scanner: {e}",
-                    many.len()
-                ),
-            })?;
+        let bounds = Bounds {
+            size,
+            ..Bounds::OF_A_LAUNCH
+        };
+        Self::build_within(bounds, patterns, max_scan)
+    }
+
+    /// [`build_under`](Self::build_under), with every bound of its scans.
+    pub(crate) fn build_within(
+        bounds: Bounds,
+        patterns: &[String],
+        max_scan: usize,
+    ) -> Result<Self, String> {
+        let readings: Vec<Hir> = (patterns.iter())
+            .map(|pattern| {
+                let read = read(pattern).map(scanner::over_ascii_words);
+                read.map_err(|e| {
+                    format!(
+                        "the pattern `{}` is not usable as a shape: {e}",
+                        quoted(pattern)
+                    )
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        let ceiling = bounds.size >> 20;
+        let scanner = scanner::Scanner::build(&readings, bounds);
+        let scanner = scanner.ok_or_else(|| match patterns {
+            [one] => format!(
+                "the pattern `{}` does not compile into a scanner of {ceiling} MiB",
+                quoted(one)
+            ),
+            many => format!(
+                "the {} patterns do not compile into one scanner of {ceiling} MiB",
+                many.len()
+            ),
+        })?;
         Ok(OpenPolicy {
-            set,
+            scanner,
             names: patterns.to_vec(),
             max_scan: max_scan.max(1),
         })
@@ -319,29 +345,40 @@ impl OpenPolicy {
         self.max_scan
     }
 
-    /// Whether `content` carries any configured shape.
+    /// An empty memory for the scans of this policy, which those of one launch share.
+    pub(crate) fn memory(&self) -> Memory {
+        self.scanner.memory()
+    }
+
+    /// The configured shapes `content` carries, unless `stop` is set before that is known.
     ///
-    /// One pass over the bytes whatever the pattern count, stopping at the first match: the answer
-    /// an open needs is whether *some* pattern hit, never which.
-    pub(crate) fn verdict(&self, content: &[u8]) -> Verdict {
+    /// One pass over the bytes whatever the pattern count.
+    pub(crate) fn examine(
+        &self,
+        content: &[u8],
+        memory: &mut Memory,
+        stop: &AtomicBool,
+    ) -> Examined<'_> {
         let (window, scanned) = self.window(content);
-        Verdict {
-            matched: self.set.is_match(window),
-            scanned,
+        let mut matched = vec![false; self.names.len()];
+        let end = (self.scanner).walk(window, memory, stop, |index| matched[index] = true);
+        let shapes = self.names.iter().zip(matched);
+        Examined {
+            shapes: (shapes.filter(|(_, matched)| *matched))
+                .map(|(name, _)| name.as_str())
+                .collect(),
+            scanned: match end {
+                scanner::End::Reached => scanned,
+                scanner::End::GaveUp => Scanned::GaveUp,
+                scanner::End::Stopped => Scanned::Stopped,
+            },
         }
     }
 
-    /// The patterns that matched, for the message a refusal shows.
-    ///
-    /// Deliberately separate from [`OpenPolicy::verdict`]: this walks the set to completion, so it
-    /// is asked once about content already refused and never on the deciding path.
-    pub(crate) fn matched_names(&self, content: &[u8]) -> Vec<&str> {
-        let (window, _) = self.window(content);
-        self.set
-            .matches(window)
-            .into_iter()
-            .filter_map(|i| self.names.get(i).map(String::as_str))
-            .collect()
+    /// [`examine`](Self::examine) for a test, which scans one content and waits for the answer.
+    #[cfg(test)]
+    pub(crate) fn verdict(&self, content: &[u8]) -> Examined<'_> {
+        self.examine(content, &mut self.memory(), &AtomicBool::new(false))
     }
 
     /// The prefix of `content` this policy examines, and what that leaves out.
@@ -448,8 +485,8 @@ mod tests {
         let escaped = OpenPolicy::compile(&[r"sk-\x{202E}[0-9]+".to_string()], MAX_SCAN_DEFAULT)
             .expect("the escape spelling compiles")
             .expect("one pattern is a policy");
-        assert!(escaped.verdict("key sk-\u{202e}42".as_bytes()).matched);
-        assert!(!escaped.verdict(b"key sk-42").matched);
+        assert!(escaped.verdict("key sk-\u{202e}42".as_bytes()).matched());
+        assert!(!escaped.verdict(b"key sk-42").matched());
     }
 
     /// A pattern is read without being compiled, so a list costs one build whatever its length: one
@@ -466,7 +503,29 @@ mod tests {
         );
         let listed = OpenPolicy::compile(&["sk-[0-9]".to_string(), large], MAX_SCAN_DEFAULT)
             .expect_err("past the ceiling");
-        assert!(listed.contains("the 2 patterns do not compile"), "{listed}");
+        assert_eq!(
+            listed,
+            "the 2 patterns do not compile into one scanner of 32 MiB"
+        );
+    }
+
+    /// The ceiling is that of the list and not of each automaton: patterns that fit it apart, and
+    /// stand in two of them, are refused together.
+    #[test]
+    fn the_ceiling_of_a_scanner_is_shared_by_its_automata() {
+        let build = |patterns: &[String]| {
+            OpenPolicy::build_under(1 << 20, patterns, MAX_SCAN_DEFAULT).map(drop)
+        };
+        let large = |letter: char| format!("(?:{letter}{{100}}){{250}}");
+        let mut list = vec![large('a')];
+        list.extend((0..15).map(|n| format!("short{n}")));
+        build(&list).expect("one of them and the short ones fit");
+        build(&[large('b')]).expect("so does the other");
+        list.push(large('b'));
+        assert_eq!(
+            build(&list).expect_err("both are too many"),
+            "the 17 patterns do not compile into one scanner of 1 MiB"
+        );
     }
 
     /// A list longer than one scanner takes is refused on its length.
@@ -587,14 +646,14 @@ mod tests {
     #[test]
     fn a_configured_shape_is_found_anywhere_in_the_content() {
         let p = policy(&[r"sk-[A-Za-z0-9]{12,}", r"AKIA[0-9A-Z]{16}"]);
-        assert!(p.verdict(b"API key: sk-ABC123DEF456GHI789\n").matched);
+        assert!(p.verdict(b"API key: sk-ABC123DEF456GHI789\n").matched());
         assert!(
-            p.verdict(b"\n\n\n  aws = AKIA1234567890ABCDEF\n").matched,
+            p.verdict(b"\n\n\n  aws = AKIA1234567890ABCDEF\n").matched(),
             "a shape is not required to sit at the start of the content"
         );
         assert!(
             !p.verdict(b"just ordinary prose about sk- and AKIA\n")
-                .matched,
+                .matched(),
             "a prefix alone is not the shape: the pattern's own length rule decides"
         );
     }
@@ -606,7 +665,7 @@ mod tests {
         content.extend_from_slice(b"sk-ABC123DEF456GHI789");
         content.push(0xff);
         assert!(
-            p.verdict(&content).matched,
+            p.verdict(&content).matched(),
             "a credential inside a binary file must be found: refusing to look at non-UTF-8 would \
              leave the shapes an archive carries unscanned"
         );
@@ -623,7 +682,7 @@ mod tests {
 
         let v = p.verdict(&content);
         assert!(
-            !v.matched,
+            !v.matched(),
             "the shape sits past the ceiling, so it is not seen"
         );
         assert_eq!(
@@ -631,17 +690,12 @@ mod tests {
             Scanned::Truncated(16),
             "a verdict that covers a prefix must carry how far it looked"
         );
-        assert!(
-            v.scanned.is_partial(),
-            "a partial scan must be reportable as partial rather than read as a clean result"
-        );
 
         // Content that fits under the same ceiling is covered whole, so the two answers are
         // distinguishable: one rests on everything, the other on a prefix.
         let whole = p.verdict(b"sk-ABCDEFGHIJKL");
-        assert!(whole.matched);
+        assert!(whole.matched());
         assert_eq!(whole.scanned, Scanned::Whole);
-        assert!(!whole.scanned.is_partial());
     }
 
     #[test]
@@ -652,15 +706,314 @@ mod tests {
             r"ghp_[A-Za-z0-9]{36}",
         ]);
         let content = b"sk-ABC123DEF456GHI789 and AKIA1234567890ABCDEF";
-        let named = p.matched_names(content);
+        let named = p.verdict(content);
         assert_eq!(
-            named,
+            named.shapes,
             vec![r"sk-[A-Za-z0-9]{12,}", r"AKIA[0-9A-Z]{16}"],
             "the message names the patterns as the config wrote them, so they can be edited"
         );
         assert!(
-            p.matched_names(b"nothing here").is_empty(),
+            !p.verdict(b"nothing here").matched(),
             "content that passes names nothing"
+        );
+    }
+
+    /// The bounds of a launch, with `kept` bytes of states kept.
+    fn keeping(kept: usize) -> Bounds {
+        Bounds {
+            kept,
+            ..Bounds::OF_A_LAUNCH
+        }
+    }
+
+    /// `len` bytes drawn from `alphabet`, the same on every run.
+    fn drawn(len: usize, alphabet: &[u8], mut seed: u64) -> Vec<u8> {
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            alphabet[(seed % alphabet.len() as u64) as usize]
+        };
+        (0..len).map(|_| next()).collect()
+    }
+
+    /// The automaton is walked by hand, so what it finds is held to what a search by the engine
+    /// `regex` chooses finds: over text, over bytes that are no text, at the start and the end of a
+    /// content, for patterns that overlap, and with the states dropped along the way.
+    #[test]
+    fn a_scan_finds_what_a_search_for_each_pattern_does() {
+        let patterns = [
+            r"ab{2,4}c",
+            r"^ba",
+            r"[ab]{3}$",
+            r"(?i)CAB+",
+            r"\w\d",
+            r"[^a]c\s",
+            r"(?-u:\xff)a",
+            r"é+b",
+            r"(?m)^c$",
+            r"(?s)a.b\z",
+            r"a(?:b|bc|bcd)",
+            r"bb(?:a?c?){3}b",
+            r"cc",
+            r"c[ab]c",
+            r"(?i)bB",
+            r"\W\w$",
+            // More than one automaton takes.
+            r"^.{5}a",
+            r"\n[^\n]",
+            r"aaa?b",
+            r"(?-u:\xa9)",
+        ]
+        .map(String::from);
+        let set = regex::bytes::RegexSet::new(&patterns).unwrap();
+        let mut met = vec![0; patterns.len()];
+        let mut dropped = 0;
+        for kept in [Bounds::OF_A_LAUNCH.kept, 1 << 14] {
+            let policy = OpenPolicy::build_within(keeping(kept), &patterns, MAX_SCAN_DEFAULT);
+            let policy = policy.unwrap();
+            let mut memory = policy.memory();
+            for (seed, len) in (1..400).zip((0..40).cycle()) {
+                for alphabet in [&b"abc"[..], b"abBcC1 \n", b"ab\xc3\xa9\xff"] {
+                    let content = drawn(len, alphabet, seed * 0x9e37_79b9);
+                    let expected: Vec<usize> = set.matches(&content).into_iter().collect();
+                    let found = policy.examine(&content, &mut memory, &AtomicBool::new(false));
+                    let expected: Vec<&str> = (expected.iter())
+                        .inspect(|&&index| met[index] += 1)
+                        .map(|&index| &patterns[index][..])
+                        .collect();
+                    assert_eq!(found.scanned, Scanned::Whole, "{content:?}");
+                    assert_eq!(found.shapes, expected, "{content:?}");
+                }
+            }
+            dropped = memory.drops();
+        }
+        assert!(
+            met.iter().all(|&times| times > 0),
+            "a pattern idle: {met:?}"
+        );
+        assert!(dropped > 0, "the second pass keeps too much to drop any");
+    }
+
+    /// A word boundary counts the ASCII letters, digits and `_` alone, so an accented letter stands
+    /// for none: `\b` holds beside it where a word goes on, and `\B` no longer does. Every form of
+    /// either is read so, wherever it stands in a pattern.
+    #[test]
+    fn a_word_boundary_is_read_over_ascii() {
+        for (pattern, content, found) in [
+            (r"\bsk-1", " sk-1", true),
+            (r"\bsk-1", "xsk-1", false),
+            (r"\bsk-1", "ésk-1", true),
+            (r"\Bsk-1", "xsk-1", true),
+            (r"\Bsk-1", "ésk-1", false),
+            (r"\bé1", " é1", false),
+            (r"(?:x|(\bsk){1,2})-1", "ésk-1", true),
+            (r"\b{start}sk-1", "ésk-1", true),
+            (r"sk-1\b{end}", "sk-1é", true),
+            (r"\b{start-half}sk-1", "ésk-1", true),
+            (r"sk-1\b{end-half}", "sk-1é", true),
+            // Half a boundary asks after one side: a word that goes on, not one that is there.
+            (r"\b{start-half}-1", "é-1", true),
+            (r"1-\b{end-half}", "1-é", true),
+            (r"(?-u:\\b)sk-1", "ésk-1", false),
+            (r"(?-u:\b)sk-1", "ésk-1", true),
+            // What is no word boundary, for all that it is written like one, is left as it is.
+            (r"\\b[\w]", r"\bé", true),
+        ] {
+            let policy = policy(&[pattern]);
+            assert_eq!(
+                policy.verdict(content.as_bytes()).matched(),
+                found,
+                "{pattern} over {content}"
+            );
+        }
+    }
+
+    /// `count` patterns that cost: each byte of [`costly`] asks them for a state not met before.
+    fn costing(count: usize, kept: usize) -> OpenPolicy {
+        let mut patterns: Vec<String> = (0..count).map(|n| format!("a[ab]{{60}}{n:02}")).collect();
+        patterns.insert(0, "early".into());
+        OpenPolicy::build_within(keeping(kept), &patterns, 4 << 20).unwrap()
+    }
+
+    fn costly(len: usize) -> Vec<u8> {
+        drawn(len, b"ab", 88_172_645_463_325_252)
+    }
+
+    /// A content that asks for too many states is given up, for as many as its length allows, and
+    /// what was found before is still told.
+    #[test]
+    fn a_content_that_asks_for_too_much_is_given_up() {
+        let policy = costing(2, 64 << 10);
+        let mut memory = policy.memory();
+        let none = AtomicBool::new(false);
+        for (len, mib) in [(1 << 20, 1), (1 << 20, 1), ((1 << 20) + 1, 2)] {
+            let before = memory.drops();
+            let given_up = policy.examine(&costly(len), &mut memory, &none);
+            assert_eq!(given_up.scanned, Scanned::GaveUp);
+            assert!(!given_up.matched());
+            let fills = memory.drops() - before;
+            let allowed = mib * scanner::FILLS_PER_MIB;
+            assert!((allowed..=allowed + 1).contains(&fills), "{fills} fills");
+        }
+
+        let mut found = b"early ".to_vec();
+        found.extend(costly(1 << 20));
+        let found = policy.examine(&found, &mut memory, &none);
+        assert_eq!(
+            (found.shapes, found.scanned),
+            (vec!["early"], Scanned::GaveUp)
+        );
+        // The next content is scanned like any other.
+        let next = policy.examine(b"early", &mut memory, &none);
+        assert_eq!((next.shapes, next.scanned), (vec!["early"], Scanned::Whole));
+    }
+
+    /// What a content may ask for is one amount, whatever the number of patterns it is asked by: a
+    /// list written to cost would have it once for each of its automata otherwise.
+    #[test]
+    fn a_long_list_is_given_no_more_than_a_short_one() {
+        let content = costly(400);
+        for (count, end) in [(15, Scanned::Whole), (47, Scanned::GaveUp)] {
+            let policy = costing(count, 192 << 10);
+            assert_eq!(policy.verdict(&content).scanned, end, "{count} patterns");
+        }
+    }
+
+    /// The states kept are bounded for the scanner and not for each automaton, which has its share.
+    #[test]
+    fn the_automata_of_a_list_share_what_is_kept() {
+        let kept = 256 << 10;
+        let policy = costing(47, kept);
+        let mut memory = policy.memory();
+        let examined = policy.examine(&costly(200), &mut memory, &AtomicBool::new(false));
+        assert_eq!(examined.scanned, Scanned::Whole);
+        assert!(memory.drops() > 0, "less was built than what is kept");
+        assert!(memory.held() <= kept, "{} of {kept}", memory.held());
+    }
+
+    /// An automaton that needs more than its share is given it, and a fill is counted for as much.
+    #[test]
+    fn a_fill_counts_for_what_it_builds() {
+        let kept = 128 << 10;
+        let policy = costing(200, kept);
+        let mut memory = policy.memory();
+        let given_up = policy.examine(&costly(1 << 20), &mut memory, &AtomicBool::new(false));
+        assert_eq!(given_up.scanned, Scanned::GaveUp);
+        // Each automaton needs over 20 KiB, twice its share.
+        let most = scanner::FILLS_PER_MIB * kept / (20 << 10);
+        assert!((2..=most).contains(&memory.drops()), "{}", memory.drops());
+    }
+
+    /// A content that takes long is given up as well, whatever it builds: over states that hold many
+    /// places, each of the bytes that lead from one to another costs a step as wide, to a state that
+    /// is there already.
+    #[test]
+    fn a_content_that_takes_too_long_is_given_up() {
+        let every: Vec<u8> = (0..=255).collect();
+        // One pattern has thousands of places in every state, one makes the states many, and one
+        // tells each byte from the next.
+        let apart: String = (0..=254)
+            .step_by(2)
+            .map(|n| format!("\\x{n:02x}"))
+            .collect();
+        let patterns = [
+            "(?s-u:.){0,3000}!!!!!!!!".to_string(),
+            r"(?-u:[\x00-\x7f])(?s-u:.){7}!!!!!!!".to_string(),
+            format!("(?-u:zqzq[{apart}])"),
+        ];
+        let bounds = Bounds {
+            spent_per_mib: std::time::Duration::from_millis(50),
+            ..Bounds::OF_A_LAUNCH
+        };
+        let policy = OpenPolicy::build_within(bounds, &patterns, MAX_SCAN_DEFAULT).unwrap();
+        let content = drawn(256 << 10, &every, 7);
+        let mut memory = policy.memory();
+        let (examined, spent) = crate::testutil::time_of_this_thread(|| {
+            policy.examine(&content, &mut memory, &AtomicBool::new(false))
+        });
+        assert_eq!(examined.scanned, Scanned::GaveUp);
+        assert_eq!(memory.drops(), 0);
+        assert!(spent < std::time::Duration::from_secs(3), "{spent:?}");
+    }
+
+    /// Shapes written as the public lists of them are: a name anywhere in a word, then a value.
+    fn published(count: usize) -> Vec<String> {
+        (0..count)
+            .map(|n| {
+                let name: String = [n / 26, n % 26, n * 7 % 26, n * 11 % 26, n * 17 % 26]
+                    .map(|letter| char::from(b'a' + letter as u8))
+                    .iter()
+                    .collect();
+                let least = 20 + n % 4 * 12;
+                format!(
+                    r#"(?i)[a-z0-9_.-]{{0,50}}?{name}[ \ta-z0-9_.-]{{0,20}}[\s'"]{{0,3}}(?:=|:|=>)[\s'"=]{{0,5}}([a-z0-9=_-]{{{least}}})(?:['"\s;]|$)"#
+                )
+            })
+            .collect()
+    }
+
+    fn base64(len: usize) -> Vec<u8> {
+        let alphabet: Vec<u8> = (b'a'..=b'z')
+            .chain(b'A'..=b'Z')
+            .chain(b'0'..=b'9')
+            .chain(*b"+/")
+            .collect();
+        drawn(len, &alphabet, 88_172_645_463_325_252)
+    }
+
+    /// Two patterns multiply the states each asks for where they share an automaton, so a long list
+    /// has several: it builds what its parts do, a small part of what a file is given.
+    #[test]
+    fn a_long_list_builds_what_its_parts_do() {
+        let content = base64(16 << 10);
+        let built = |patterns: &[String]| {
+            let policy = policy(&patterns.iter().map(|p| &p[..]).collect::<Vec<_>>());
+            let mut memory = policy.memory();
+            let empty = memory.held();
+            let examined = policy.examine(&content, &mut memory, &AtomicBool::new(false));
+            assert_eq!((examined.scanned, memory.drops()), (Scanned::Whole, 0));
+            memory.held() - empty
+        };
+        let list = published(96);
+        let apart: usize = list.chunks(16).map(built).sum();
+        let whole = built(&list);
+        assert!(whole <= apart + apart / 10, "{whole}, and {apart} by parts");
+        let given = scanner::FILLS_PER_MIB * Bounds::OF_A_LAUNCH.kept;
+        assert!(whole < given / 32, "{whole} of {given}");
+    }
+
+    /// A list with word boundaries costs no more over a content that is no text, or that holds
+    /// letters written over several bytes, than over another.
+    #[test]
+    fn a_word_boundary_costs_the_same_over_any_content() {
+        let patterns: Vec<String> = (0..200)
+            .map(|n| format!(r"\bkey{n}[-_][A-Za-z0-9_-]{{{},}}\b", 20 + n % 20))
+            .collect();
+        let policy = OpenPolicy::compile(&patterns, MAX_SCAN_DEFAULT);
+        let policy = policy.unwrap().unwrap();
+        let every: Vec<u8> = (0..=255).collect();
+        let accented = "é".to_string() + &"une clé, k9 ".repeat(5000);
+        for content in [drawn(64 << 10, &every, 7), accented.into_bytes()] {
+            let (examined, spent) =
+                crate::testutil::time_of_this_thread(|| policy.verdict(&content));
+            assert_eq!(examined.scanned, Scanned::Whole);
+            assert!(spent < std::time::Duration::from_millis(400), "{spent:?}");
+        }
+    }
+
+    /// A scan ends once it is no longer wanted, whatever is left of the content.
+    #[test]
+    fn a_scan_asked_to_stop_ends_there() {
+        let stopped = policy(&["early"]);
+        let stopped = stopped.examine(
+            b"some text and then early",
+            &mut stopped.memory(),
+            &AtomicBool::new(true),
+        );
+        assert_eq!(
+            (stopped.shapes, stopped.scanned),
+            (vec![], Scanned::Stopped)
         );
     }
 
@@ -688,9 +1041,13 @@ mod tests {
             .expect("a long list compiles")
             .expect("a non-empty list yields a policy");
         assert!(
-            p.verdict(b"here is tok499-ABCDEFGHIJ in the text").matched,
+            p.verdict(b"here is tok499-ABCDEFGHIJ in the text")
+                .matched(),
             "the last entry of a long list is scanned for like the first"
         );
-        assert!(!p.verdict(b"here is tok500-ABCDEFGHIJ in the text").matched);
+        assert!(
+            !p.verdict(b"here is tok500-ABCDEFGHIJ in the text")
+                .matched()
+        );
     }
 }
