@@ -11402,6 +11402,13 @@ fn a_secrets_by_entries_are_a_name_an_absolute_path_or_a_sha256() {
         "sha256:abc",
         &format!("sha256:{}", "AB".repeat(32)),
         "g\nh",
+        "/",
+        "/usr/bin/",
+        "/usr//bin/gh",
+        "/usr/./bin/gh",
+        "/usr/bin/../gh",
+        ".",
+        "..",
     ] {
         let e = with(&[bad]).unwrap_err();
         assert!(e.contains("`by` entry"), "{bad:?}: {e}");

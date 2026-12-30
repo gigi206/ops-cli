@@ -475,7 +475,8 @@ fn validate_by_other(raw: &RawHostSecret) -> Result<ByOther, String> {
 /// The `by` entries of a credential or of a `[network.reserve]` destination, each checked for the
 /// form it is written in: `sha256:` and 64 lowercase hex digits, an absolute path, or a bare file
 /// name. Anything else is refused, named, rather than read as a program no executable could ever
-/// be.
+/// be: a path is compared with the one the kernel gives of the running program, which holds no `.`,
+/// no `..` and no doubled or closing `/`.
 pub(super) fn validate_by(entries: &[String]) -> Result<Vec<String>, String> {
     entries
         .iter()
@@ -496,6 +497,16 @@ pub(super) fn validate_by(entries: &[String]) -> Result<Vec<String>, String> {
                 return Err(format!(
                     "`by` entry `{shown}` is a relative path; name the program, or give its \
                      absolute path inside the cage"
+                ));
+            } else if entry
+                .strip_prefix('/')
+                .unwrap_or(entry)
+                .split('/')
+                .any(|part| matches!(part, "" | "." | ".."))
+            {
+                return Err(format!(
+                    "`by` entry `{shown}` is no program's path: write it without `.`, `..`, a \
+                     doubled `/` or a closing one"
                 ));
             }
             Ok(entry.clone())

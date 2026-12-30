@@ -352,7 +352,7 @@ Each entry names a program one of three ways:
 | Entry | Matches |
 |---|---|
 | `"gh"` | an executable whose file name is `gh` |
-| `"/nix/store/…-gh-2.62.0/bin/gh"` | that exact executable path inside the cage |
+| `"/nix/store/…-gh-2.62.0/bin/gh"` | that exact executable path inside the cage, written with no `.`, `..`, doubled or closing `/` |
 | `"sha256:<64 lowercase hex>"` | an executable with exactly that content |
 
 The program is the one that holds the connection, which is not always the command you typed: git
