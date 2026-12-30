@@ -62,6 +62,11 @@ your **host loopback** (a local database, a model server, a dev server) and your
 **LAN** wholesale: a filtering posture reaches an address there only through an allow
 rule that names that exact host (see [the SSRF guard](architecture#the-ssrf-guard)).
 
+The namespace also holds the **abstract Unix sockets** of the machine. They are names and not files,
+so no bind shows them and no mask closes them: under `shared` the cage can connect to any service
+that listens on one, and an [X server](../configuration/gui#why-wayland-only-never-x11) usually
+does. Under every other posture the namespace is the cage's own and holds none of them.
+
 `shared` is the documented **escape hatch** from the filtering default: set
 `network = "shared"` in your global config to make open networking the baseline for
 every project, the untrusted ones included. An untrusted project cannot choose this posture

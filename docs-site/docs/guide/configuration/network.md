@@ -56,7 +56,7 @@ read as a rule in force.
 | Mode | What reaches |
 |---|---|
 | `none` | nothing (an empty network namespace) |
-| `shared` | the host network |
+| `shared` | the host network, its loopback and [abstract sockets](../networking/modes#shared) included |
 | `deny` | **deny-by-default**: only `allow`-listed hosts reach (an allowlist). The default when unset, then carrying no rules of its own |
 | `allow` | **allow-by-default**: every host reaches except `deny`-listed ones (a denylist) |
 | `ask` | park-and-confirm: an undecided host blocks until you answer |

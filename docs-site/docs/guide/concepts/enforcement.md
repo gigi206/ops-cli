@@ -407,6 +407,10 @@ clipboard snooping, foreign-toplevel control), which is the basis for the
 "Wayland, never X11" rule. That isolation is **compositor-dependent**: a compositor that
 advertises those protocols to ordinary clients weakens it, and sbx cannot detect the difference.
 
+The rule is about what this hole exposes. `network = "shared"` leaves the cage in the host's network
+namespace, where an X server may listen on an abstract socket that no mount closes: see
+[why Wayland only](../configuration/gui#why-wayland-only-never-x11).
+
 ## See also
 
 - [Security model](security-model): the bind layout, the primary control

@@ -173,7 +173,8 @@ fields that open those are named for what they are, and the cost is written besi
   session bus and the login keyring stay out.
 - [`gpu = true`](../configuration/gpu) and [`[devices]`](../configuration/devices) expose
   hardware nodes, whose drivers are kernel surface the seccomp filter does not cover.
-- `network = "shared"` removes egress filtering entirely, which is the point of it.
+- `network = "shared"` removes egress filtering entirely, which is the point of it, and gives the
+  cage the [abstract sockets](../networking/modes#shared) of the host, an X server's among them.
 
 ### What the egress proxy cannot tell you
 

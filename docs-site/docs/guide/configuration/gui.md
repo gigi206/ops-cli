@@ -26,8 +26,9 @@ See also: [Security model](../concepts/security-model) · [`[app.<name>]`](apps)
 
 ## `none` (default)
 
-No display access. The cage cannot connect to any compositor. This is the right
-posture for a headless agent or a CLI tool.
+No display access. The cage cannot connect to any compositor, with one exception that is not this
+field's: under `network = "shared"` it may reach [an X server](#why-wayland-only-never-x11). This is
+the right posture for a headless agent or a CLI tool.
 
 ## `offscreen`
 
@@ -82,6 +83,13 @@ agent can have a display *and* filtered egress at once.
 X11 is deliberately never offered. An X client can snoop on and drive every other
 window (keylogging, screen capture, synthetic input), which Wayland's per-client
 isolation prevents on a well-behaved compositor.
+
+[`network = "shared"`](../networking/modes#shared) can still open what this field does not. An X
+server, the one a Wayland session runs for X programs included, usually listens on an abstract
+socket as well, and that posture gives the cage those of the host. Whether the server answers is its
+own setting: one that admits every program of your account lets the cage in, and one that asks for
+the session's token refuses it, as long as no bind shows the cage the file that holds the token. The
+`xhost` command, run on the host without arguments, lists whom the server admits.
 
 ### App argv, not GUI state
 
