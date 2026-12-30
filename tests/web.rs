@@ -431,13 +431,16 @@ fn page(home: &Path) -> Option<(Browser, Reaped)> {
     Some((browser, console))
 }
 
-/// Write the plugin `kp`, which can be installed, in the directory `at`.
+/// Write a plugin which can be installed, named as the directory `at` is.
 fn write_plugin(at: &Path) {
+    let name = at.file_name().unwrap().to_str().unwrap();
     use std::os::unix::fs::PermissionsExt as _;
     std::fs::create_dir_all(at).unwrap();
     std::fs::write(
         at.join("plugin.toml"),
-        "name = \"kp\"\ntype = \"resolver\"\nscheme = \"kp\"\nexec = \"resolve\"\n",
+        format!(
+            "name = \"{name}\"\ntype = \"resolver\"\nscheme = \"{name}\"\nexec = \"resolve\"\n"
+        ),
     )
     .unwrap();
     let resolve = at.join("resolve");
@@ -550,6 +553,116 @@ fn the_page_reads_what_the_other_verbs_answer() {
     page.until("sbx.text('#check-credentials ~ .answer').includes('SBX_TEST_ABSENT')");
     page.presses("Check this machine");
     page.until("/This machine can(not)? run a sandbox/.test(sbx.text('.page'))");
+    assert_eq!(page.wrong(), Vec::<String>::new());
+}
+
+/// A version that lets a plugin do more says so on its card and among what its store lists, and is
+/// taken only once that is agreed to.
+#[test]
+fn a_plugin_that_would_do_more_is_taken_once_that_is_agreed_to() {
+    if !common::git_works() {
+        skip_incapable!("skipping: no working git on PATH");
+        return;
+    }
+    let home = TmpDir::new("w");
+    let repo = home.path().join("store");
+    let [plugin, still] = ["kp", "still"].map(|name| repo.join("plugins").join(name));
+    write_plugin(&plugin);
+    write_plugin(&still);
+    let Some((mut page, _console)) = page(home.path()) else {
+        return;
+    };
+    let sbx = |args: &[&str]| {
+        let mut command = common::isolated_sbx("");
+        for (var, at) in [
+            ("XDG_CONFIG_HOME", "config"),
+            ("XDG_STATE_HOME", "state"),
+            ("XDG_DATA_HOME", "data"),
+        ] {
+            command.env(var, home.path().join(at));
+        }
+        let out = command
+            .arg("plugins")
+            .args(args)
+            .output()
+            .expect("spawn sbx");
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{args:?}: {said}");
+    };
+    let key = home.path().join("key");
+    let publishes = || {
+        let [repo, key] = [&repo, &key].map(|path| path.to_str().unwrap());
+        sbx(&["store", "publish", repo, "--key", key]);
+        if !Path::new(repo).join(".git").exists() {
+            common::git_run(Path::new(repo), &["init", "-q"]);
+        }
+        common::git_run(Path::new(repo), &["add", "-A"]);
+        common::git_run(Path::new(repo), &["commit", "-qm", "publish"]);
+    };
+    publishes();
+    let trusted = std::fs::read_to_string(repo.join("pubkey")).unwrap();
+    let url = common::file_url(&repo);
+    let add = ["store", "add", "--name", "mine", "--url", &url, "--key"];
+    sbx(&[&add[..], &[trusted.trim()]].concat());
+    for name in ["kp", "still"] {
+        sbx(&["store", "install", "mine", name]);
+    }
+    let manifest = std::fs::read_to_string(plugin.join("plugin.toml")).unwrap();
+    std::fs::write(
+        plugin.join("plugin.toml"),
+        format!("{manifest}[sandbox]\nnetwork = true\nprograms = [\"pass\"]\n"),
+    )
+    .unwrap();
+    std::fs::write(still.join("NOTES"), "another build\n").unwrap();
+    publishes();
+    sbx(&["store", "update", "mine"]);
+
+    page.goes("#/plugins");
+    page.until("sbx.text('.offers').includes('reach the network')");
+    // Laid out as text, and not as the row of a plugin with its button.
+    page.until(
+        "getComputedStyle(document.querySelector('.offers .notice li')).display === 'list-item'",
+    );
+    page.presses("Take the version the store lists for all 2…");
+    page.until("sbx.text('dialog').includes('kp may then: reach the network; run')");
+    page.until("!sbx.text('dialog').includes('still')");
+    page.agrees("Cancel");
+    page.clicks("document.querySelector('.entries .entry summary')");
+    page.until("sbx.text('.inside > .notice.waits').includes('run these programs: pass')");
+
+    // One sbx would refuse says why, whole, and is not offered.
+    let checkout = home
+        .path()
+        .join("data/sbx/stores/mine/checkout/plugins/kp/plugin.toml");
+    let listed = std::fs::read_to_string(&checkout).unwrap();
+    std::fs::write(&checkout, format!("{listed}state = true\n")).unwrap();
+    page.goes("#/checks");
+    page.goes("#/plugins");
+    page.until("sbx.text('.offers .notice.bad').includes('does not match the catalogue')");
+    page.clicks("document.querySelector('.entries .entry summary')");
+    page.until("sbx.text('.inside > .notice.bad').includes('does not match the catalogue')");
+    // Narrower than the digests the refusal quotes.
+    page.sized(390, 844, false);
+    page.until(
+        "[...document.querySelectorAll('.notice')].every((el) => el.scrollWidth <= el.clientWidth)",
+    );
+    page.until(
+        "![...document.querySelectorAll('.inside > .row button, .offers li:first-child button')].some((el) => el.textContent.startsWith('Take'))",
+    );
+    page.sized(1280, 900, false);
+    std::fs::write(&checkout, listed).unwrap();
+    page.goes("#/checks");
+    page.goes("#/plugins");
+    page.clicks("document.querySelector('.entries .entry summary')");
+    page.until("sbx.text('.inside > .notice.waits').includes('reach the network')");
+    page.presses("Take the store's version…");
+    page.until("sbx.text('dialog').includes('Let kp do more?')");
+    page.until("sbx.text('dialog').includes('reach the network')");
+    let installed = home.path().join("data/sbx/plugins/kp/plugin.toml");
+    assert_eq!(std::fs::read_to_string(&installed).unwrap(), manifest);
+    page.agrees("Take it");
+    page.reads("it may now reach the network");
+    assert_ne!(std::fs::read_to_string(&installed).unwrap(), manifest);
     assert_eq!(page.wrong(), Vec::<String>::new());
 }
 

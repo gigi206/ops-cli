@@ -583,6 +583,120 @@ fn upgrading_follows_the_digest_and_keeps_what_is_installed_when_it_cannot() {
     }
 }
 
+/// Another build of a plugin may reach more than the one installed. What it gains is said before it
+/// is taken, to a person and in the document the console reads, and once it is in place. A build
+/// that gains nothing says nothing, and one the upgrade would refuse is refused before.
+#[test]
+fn an_upgrade_says_what_a_plugin_may_do_more() {
+    if !common::git_works() {
+        skip_incapable!("skipping: no working git on PATH");
+        return;
+    }
+    let home = TmpDir::new("plugins");
+    let repo = TmpDir::new("plugins");
+    let plugins = repo.path().join("plugins");
+    let key = home.path().join("signing-key");
+    let publishes = |version: &str, grant: &str| {
+        for name in ["kp", "still"] {
+            versioned_plugin(&plugins, name, name, version, version);
+        }
+        let manifest = plugins.join("kp/plugin.toml");
+        let text = std::fs::read_to_string(&manifest).unwrap();
+        std::fs::write(&manifest, format!("{text}[sandbox]\n{grant}")).unwrap();
+        signed_store(home.path(), repo.path(), &key, None)
+    };
+    let (url, pubkey) = publishes("1.0.0", "programs = [\"gpg\"]\n");
+    let add = ["plugins", "store", "add", "--name", "mine", "--url", &url];
+    run(&[&add[..], &["--key", &pubkey]].concat(), home.path());
+    for name in ["kp", "still"] {
+        run(&["plugins", "store", "install", "mine", name], home.path());
+    }
+    publishes(
+        "1.1.0",
+        "programs = [\"gpg\", \"pass\"]\nnetwork = true\nallow_paths = [\"/srv/kp\"]\n",
+    );
+    run(&["plugins", "store", "update", "mine"], home.path());
+
+    let gains = [
+        "reach the network",
+        "read `/srv/kp`",
+        "run these programs: `pass`",
+    ];
+    let told = |out: &str, lead: &str| -> Vec<String> {
+        out.lines()
+            .filter_map(|line| line.trim_start().strip_prefix(lead))
+            .map(|gain| gain.trim().to_string())
+            .collect()
+    };
+    let listed = || {
+        let doc = document(&["plugins", "store", "list", "--json"], home.path());
+        doc["stores"][0]["plugins"].clone()
+    };
+    let dry = run(&["plugins", "upgrade", "--dry-run"], home.path());
+    assert_eq!(told(&dry, "it could then"), gains, "{dry}");
+    let doc = listed();
+    assert_eq!(doc[0]["gains"], serde_json::json!(gains), "{doc:#}");
+    assert_eq!(doc[1]["gains"], serde_json::json!([]), "{doc:#}");
+    assert_eq!(doc[0]["refused"], serde_json::Value::Null, "{doc:#}");
+
+    // A checkout that is not what the catalogue pins is read no further than its digest.
+    let checkout = home.path().join("sbx/stores/mine/checkout/plugins/kp");
+    let manifest = std::fs::read_to_string(checkout.join("plugin.toml")).unwrap();
+    std::fs::write(
+        checkout.join("plugin.toml"),
+        format!("{manifest}state = true\n"),
+    )
+    .unwrap();
+    let (code, out, err) = run_both(&["plugins", "upgrade", "--dry-run"], home.path());
+    assert_eq!(code, 1, "{out}{err}");
+    assert!(err.contains("cannot upgrade `kp`"), "{err}");
+    assert_eq!(told(&out, "it could then"), [""; 0], "{out}");
+    let doc = listed();
+    assert_eq!(doc[0]["gains"], serde_json::Value::Null, "{doc:#}");
+    let refused = doc[0]["refused"].to_string();
+    assert!(
+        refused.contains("does not match the catalogue"),
+        "{refused}"
+    );
+    std::fs::write(checkout.join("plugin.toml"), manifest).unwrap();
+
+    let done = run(&["plugins", "upgrade"], home.path());
+    assert_eq!(told(&done, "it may now"), gains, "{done}");
+    let doc = listed();
+    assert_eq!(doc[0]["state"], "installed", "{doc:#}");
+    assert_eq!(doc[0]["gains"], serde_json::Value::Null, "{doc:#}");
+
+    // Another scheme, then another kind.
+    let manifest = plugins.join("kp/plugin.toml");
+    for (body, gains) in [
+        (
+            "type = \"resolver\"\nscheme = \"kq\"\n",
+            &["answer for `kq://`, where it answered for `kp://`"][..],
+        ),
+        (
+            "type = \"broker\"\n[broker]\ncage_env = [\"SOCK\"]\n\
+             framing = \"length-u32-be\"\nmax_frame = 4096\n",
+            &[
+                "act as a broker, where it was a resolver",
+                "set these variables in the cage: `SOCK`",
+            ],
+        ),
+    ] {
+        std::fs::write(
+            &manifest,
+            format!("name = \"kp\"\nexec = \"resolve\"\n{body}"),
+        )
+        .unwrap();
+        signed_store(home.path(), repo.path(), &key, None);
+        run(&["plugins", "store", "update", "mine"], home.path());
+        assert_eq!(listed()[0]["gains"], serde_json::json!(gains));
+        let dry = run(&["plugins", "upgrade", "--dry-run"], home.path());
+        assert_eq!(told(&dry, "it could then"), gains, "{dry}");
+        let done = run(&["plugins", "upgrade"], home.path());
+        assert_eq!(told(&done, "it may now"), gains, "{done}");
+    }
+}
+
 #[test]
 fn a_store_that_changes_its_key_is_named_and_rotated_only_deliberately() {
     if !common::git_works() {

@@ -4051,6 +4051,12 @@ pub(super) const PAGES: &[Page] = &[
             fails leaves what you had. Comparisons read the *cached* catalogue — run\n\
             `sbx plugins store update` first for a fresh answer.\n\
             \n\
+            What the new build may do that the installed one could not is said under it, a line\n\
+            for each kind of right: the network, a path, a variable, a program, a credential.\n\
+            It is said and not refused, so read `--dry-run` before an upgrade: the same lines are\n\
+            there. A build that is not what the signed catalogue pins, or whose manifest is not\n\
+            valid, is refused by it as by the upgrade, with exit code 1.\n\
+            \n\
             The programs `[plugin.<name>] programs` names are then built, as an install builds\n\
             them, for each plugin replaced. Given a name, they are built whether or not there was\n\
             anything to replace, whatever the plugin came from: that is how one configured after\n\

@@ -1049,14 +1049,26 @@ fn locate_in_checkout(checkout: &Path, rel: &Path) -> Located {
     Located::Dir(at)
 }
 
-/// The shared body: verify a store's listed plugin and place it, replacing the build `held` names
-/// or, without one, refusing a name already taken.
-fn place_plugin(
+/// What the build a store lists of an installed plugin may do that the installed one cannot
+/// ([`crate::plugins::Installed::gains`]), with nothing placed. The checkout is held to what the
+/// signed catalogue pins before its manifest is read, as an upgrade holds it: the answer is about
+/// the build that would be placed, and a build an upgrade would refuse is refused here.
+pub(crate) fn gains_ahead(
     layout: &crate::store::Layout,
     store_name: &str,
     plugin_name: &str,
-    held: Option<&crate::plugins::origin::Origin>,
-) -> Result<crate::plugins::Installed, String> {
+) -> Result<Vec<String>, String> {
+    let (_, plugin_dir) = verified_entry(layout, store_name, plugin_name)?;
+    crate::plugins::gains_of(layout, plugin_name, &plugin_dir)
+}
+
+/// What a store's cached catalogue lists under `plugin_name`, and the directory of the checkout it
+/// lists it at, which holds the very content the signed catalogue pins.
+fn verified_entry(
+    layout: &crate::store::Layout,
+    store_name: &str,
+    plugin_name: &str,
+) -> Result<(crate::plugins::catalogue::CatalogueEntry, PathBuf), String> {
     crate::plugins::validate_install_name(store_name)?;
     if !layout.store_path(store_name).exists() {
         return Err(format!(
@@ -1065,8 +1077,8 @@ fn place_plugin(
         ));
     }
 
-    let catalogue = cached_catalogue(layout, store_name)?;
-    let entry = catalogue.plugins.get(plugin_name).ok_or_else(|| {
+    let mut catalogue = cached_catalogue(layout, store_name)?;
+    let entry = catalogue.plugins.remove(plugin_name).ok_or_else(|| {
         // The name an install was asked for, as the user typed it: nothing before this lookup holds
         // it to a charset, so a line break in it is written out.
         format!(
@@ -1114,10 +1126,22 @@ fn place_plugin(
     };
 
     // The content gate: the directory must reproduce the digest the signed catalogue pinned, so the
-    // bytes about to be installed are exactly what was listed and signed. The claim below carries
-    // the same digest, and the install checks it again on the copy it places, since an update of
-    // this store can replace the checkout between this check and that copy.
-    crate::plugins::catalogue::verify_entry(entry, &plugin_dir)?;
+    // bytes about to be installed are exactly what was listed and signed.
+    crate::plugins::catalogue::verify_entry(&entry, &plugin_dir)?;
+    Ok((entry, plugin_dir))
+}
+
+/// The shared body: verify a store's listed plugin and place it, replacing the build `held` names
+/// or, without one, refusing a name already taken. The claim it is placed under carries the digest
+/// that was verified, and the install checks it again on the copy it places, since an update of
+/// this store can replace the checkout between the check and that copy.
+fn place_plugin(
+    layout: &crate::store::Layout,
+    store_name: &str,
+    plugin_name: &str,
+    held: Option<&crate::plugins::origin::Origin>,
+) -> Result<crate::plugins::Installed, String> {
+    let (entry, plugin_dir) = verified_entry(layout, store_name, plugin_name)?;
 
     // The store's URL is carried into the record so a later listing still names where the plugin
     // came from after the store itself is removed; a store whose configuration cannot be read is

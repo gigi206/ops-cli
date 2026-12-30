@@ -80,6 +80,11 @@ a `state`, and in `why` the words the listing shows in brackets:
 | `taken` | cannot be installed: another plugin holds its name or its scheme, or a link or a file sits under its name |
 | `contested` | cannot be installed: several plugins claim its name or its scheme |
 
+For an `other-build`, `gains` lists what the listed build may do that the installed one cannot, as
+`upgrade` says it. `refused` says why that build cannot be read for them, its content not being what
+the signed catalogue pins or its manifest not being valid: an upgrade refuses it too, and `gains` is
+null. Both are null for any other entry.
+
 A resolver is named by the `scheme://` it claims. A [broker](../configuration/broker)
 claims none, so `info` takes the name `[broker.<name>]` binds, and its page adds the
 protocol facts a launch acts on (the framing, the frame ceiling, how long `sbx` waits
@@ -231,6 +236,21 @@ sbx plugins upgrade kp                 # one plugin only
 `upgrade` compares the **digest**, not the version string, and reads the *cached*
 catalogue: hence `store update` first. The installed tree is kept until the new one
 verifies, so a failed upgrade leaves what you had.
+
+A build carries its own [grant](../plugins/manifest), so another build of a plugin may reach
+more than the one you installed. `upgrade` says so under the plugin, one line for each kind of
+right it gains, and `--dry-run` says it before anything is placed:
+
+```
+  kp  update available: v1.0.0 → v1.1.0 (store 'mine', rev 4)
+    it could then reach the network
+    it could then read `/home/you/.config/kp`
+```
+
+A change of kind or of scheme is a line too, and so is a path the manifest no longer hides. The
+upgrade is not held back by any of them. A build whose content is not what the signed catalogue
+pins, or whose manifest is not valid, is refused by `--dry-run` as it is by the upgrade, with exit
+code 1.
 
 An upgrade then builds the [programs](../plugins/configuring) configured for each plugin it
 replaced. Given a name, it builds them whether or not there was anything to replace, which is how

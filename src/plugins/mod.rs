@@ -33,6 +33,7 @@
 
 pub(crate) mod broker;
 pub(crate) mod catalogue;
+mod gains;
 pub(crate) mod origin;
 pub(crate) mod programs;
 pub(crate) mod signer;
@@ -323,11 +324,12 @@ impl PluginKind {
 /// Render names as `` `a`, `b`, `c` `` — the one shape every conflict message uses, so a listing
 /// and a refusal never disagree about how they spell the plugins to remove. Each name is written
 /// out: a directory placed by hand may be named anything, and a line break in one would start a
-/// line of its own.
+/// line of its own. So is a backtick, which would end the quotation: what follows it would read as
+/// sbx's words, in a terminal and in the console, which draws as code what stands between two.
 pub(crate) fn quoted_list(names: &[String]) -> String {
     names
         .iter()
-        .map(|n| format!("`{}`", crate::diag::visible(n)))
+        .map(|n| format!("`{}`", crate::diag::visible(n).replace('`', "\\x60")))
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -1755,6 +1757,44 @@ pub(crate) struct Installed {
     /// What was installed. Carried rather than inferred from the absence of a scheme: with more
     /// than one scheme-less kind, "no scheme" no longer names a type.
     pub(crate) kind: PluginKind,
+    /// What it may do that the build it replaced could not, each as a clause that follows "it may".
+    /// All it may do where it replaced none, or one whose manifest can no longer be read.
+    pub(crate) gains: Vec<String>,
+}
+
+/// What the plugin at `source` may do that the one installed as `name` cannot, as
+/// [`Installed::gains`] says it once the one has replaced the other.
+pub(crate) fn gains_of(
+    layout: &crate::store::Layout,
+    name: &str,
+    source: &Path,
+) -> Result<Vec<String>, String> {
+    let exp = Expansion::from_env();
+    let after = load_source(source, &exp)?;
+    let before = installed_at(&layout.plugins_dir().join(name), &exp);
+    Ok(gains::gained(before.as_ref(), &after))
+}
+
+/// The plugin installed at `dest`, or `None` where there is none whose manifest can be read.
+fn installed_at(dest: &Path, exp: &Expansion) -> Option<Plugin> {
+    load_one(dest, exp).ok().flatten()
+}
+
+/// The plugin at `source`, which is about to be installed, or why it is none.
+fn load_source(source: &Path, exp: &Expansion) -> Result<Plugin, String> {
+    load_one(source, exp)
+        .map_err(|e| {
+            format!(
+                "{} is not a usable plugin: {e}",
+                crate::diag::visible_path(source)
+            )
+        })?
+        .ok_or_else(|| {
+            format!(
+                "{} is not a plugin (no plugin.toml)",
+                crate::diag::visible_path(source)
+            )
+        })
 }
 
 /// Install a resolver plugin from a local source directory into `<data>/plugins/<name>/`, where it
@@ -1967,19 +2007,7 @@ fn install_inner(
 
     // Validate the source up front (fail fast, before copying): a real plugin with a sound manifest
     // and a runnable executable. This also yields the name and scheme the install keys on.
-    let probe = load_one(source, &exp)
-        .map_err(|e| {
-            format!(
-                "{} is not a usable plugin: {e}",
-                crate::diag::visible_path(source)
-            )
-        })?
-        .ok_or_else(|| {
-            format!(
-                "{} is not a plugin (no plugin.toml)",
-                crate::diag::visible_path(source)
-            )
-        })?;
+    let probe = load_source(source, &exp)?;
 
     // Reconcile a store catalogue's advertised identity against the authoritative manifest before
     // anything else: a divergence means the listing does not describe what would be installed, so
@@ -2127,18 +2155,22 @@ fn install_inner(
     }
     // The staged copy is the real artifact: validate it, not just the source, and hold it to the
     // identity every check above was run against.
-    let staged_ok = load_one(&stage, &exp)
+    let staged = load_one(&stage, &exp)
         .map_err(|e| format!("the staged plugin failed validation: {e}"))
         .and_then(|opt| opt.ok_or_else(|| "the staged plugin lost its manifest".to_string()))
         .and_then(|p| {
             same_identity(&probe, &p)?;
             p.check_exec()
-                .map_err(|why| format!("the staged executable is {why}"))
+                .map_err(|why| format!("the staged executable is {why}"))?;
+            Ok(p)
         });
-    if let Err(e) = staged_ok {
-        tidy(&staging);
-        return Err(e);
-    }
+    let staged = match staged {
+        Ok(staged) => staged,
+        Err(e) => {
+            tidy(&staging);
+            return Err(e);
+        }
+    };
     // A store install is held to the catalogue's digest once more, on the staged copy, the bytes
     // that get placed. The caller checked the checkout, but `sbx plugins store update` replaces
     // that checkout in one rename and takes no lock an install waits on, so the tree copied need
@@ -2169,6 +2201,7 @@ fn install_inner(
     // checked below is what is placed over. A key free before the copy may have been claimed since.
     let placed = hold(layout, Tree::Plugins).and_then(|_held| {
         refuse_a_claimed_key(layout, &probe, &dest, &exp)?;
+        let gains = gains::gained(installed_at(&dest, &exp).as_ref(), &staged);
         match placement {
             Placement::Fresh => {
                 refuse_a_state_left_behind(layout, &name)?;
@@ -2223,16 +2256,16 @@ fn install_inner(
             }
             crate::diag::warn(&unrecorded(layout, &name, &why));
         }
-        Ok(())
+        Ok(gains)
     });
     // Emptied by a first install, holding the plugin a replacement took out, or the staged copy
     // nothing took: whichever it is, no longer needed, and removed with the lock let go.
     tidy(&staging);
-    placed?;
     Ok(Installed {
         name,
         scheme: probe.scheme().map(str::to_string),
         kind: probe.kind(),
+        gains: placed?,
     })
 }
 

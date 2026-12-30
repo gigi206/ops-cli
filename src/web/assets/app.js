@@ -5655,7 +5655,7 @@ function drawInstalled({ resolvers, brokers, signers, conflicts, name_conflicts:
       try {
         const { told: about, unread: why, said } = await call("plugin", { project, key: plugin.scheme ?? plugin.name });
         if (why) inside.dataset.failed = "true";
-        inside.replaceChildren(...[why ? unread(why) : drawDetail(plugin, about, said), h("div", { class: "row end" }, entry && takes(entry, { what: "upgrade", plugin: plugin.dir }), removes(plugin.dir))].flat(Infinity).filter(Boolean));
+        inside.replaceChildren(...[why ? unread(why) : drawDetail(plugin, about, said), entry && drawGains(entry), h("div", { class: "row end" }, entry && takes(entry, { what: "upgrade", plugin: plugin.dir }), removes(plugin.dir))].flat(Infinity).filter(Boolean));
       } catch (error) {
         inside.dataset.failed = "true";
         inside.replaceChildren(unread(error.message));
@@ -5672,11 +5672,22 @@ function drawInstalled({ resolvers, brokers, signers, conflicts, name_conflicts:
     ...conflicts.map(({ scheme, plugins }) => contested(`${scheme}://`, plugins)),
     ...names.map(({ name, plugins }) => contested(name, plugins)),
     all.length ? h("div", { class: "entries" }, all.map(card)) : h("p", { class: "lead" }, `No plugin is installed yet. ${stores.length ? "Install one that a store lists." : "Add a store, then install one it lists."}`),
-    moved.length > 1 && h("div", { class: "row more-of" }, acts(`Take the version the store lists for all ${moved.length}`, { what: "upgrade", plugin: null }, { title: `Change ${moved.length} plugins?`, text: "Each becomes the version its store lists, which can be an earlier one. What it kept stays.", yes: "Change them" })),
+    moved.length > 1 && h("div", { class: "row more-of" }, acts(`Take the version the store lists for all ${moved.length}…`, { what: "upgrade", plugin: null }, { title: `Change ${moved.length} plugins?`, text: ["Each becomes the version its store lists, which can be an earlier one. What it kept stays.", ...moved.map(other).filter(({ gains }) => gains?.length).map(({ name, gains }) => [h("b", {}, name), " may then: ", coded(gains.join("; ")), "."])], yes: "Change them" })),
   ];
 }
 
-const takes = ({ version }, of) => acts(version ? `Take v${version}` : "Take the store's version", of, undefined, "primary");
+/** The button that takes the build a store lists, once the person agrees to what it may do more. None
+ * where sbx would refuse that build. */
+const takes = ({ name, version, gains, refused }, of) => {
+  const more = gains?.length > 0;
+  return !refused && acts(`Take ${version ? `v${version}` : "the store's version"}${more ? "…" : ""}`, of,
+    more && { title: `Let ${name} do more?`, text: ["This version may do what the installed one cannot. It may:", ...gains.map(coded)], yes: "Take it" }, "primary");
+};
+
+/** What the build a store lists may do that the installed one cannot, or why sbx refuses that build. */
+const drawGains = ({ gains, refused }) => (refused
+  ? h("div", { class: "notice bad" }, h("p", {}, "The version its store lists cannot be taken: ", coded(refused)))
+  : gains?.length > 0 && h("div", { class: "notice waits" }, h("p", {}, "The version its store lists may do more. It may:"), h("ul", {}, gains.map((gain) => h("li", {}, coded(gain))))));
 
 /** All that a plugin declares, in the words of the person who lets it in. */
 function drawDetail(plugin, about, said) {
@@ -5716,7 +5727,8 @@ function drawStores(stores) {
   if (!stores.length) return h("p", { class: "lead" }, "No store is configured.");
   const offer = (store) => (entry) => h("li", {},
     h("div", {}, h("b", {}, entry.name), " ", h("small", {}, [PLUGIN_KINDS[entry.kind](entry), entry.version && `v${entry.version}`].filter(Boolean).join(", ")), entry.description && h("p", { class: "help" }, entry.description),
-      entry.why && h("p", { class: `hint${["disabled", "contested"].includes(entry.state) ? " bad" : ""}` }, entry.state === "disabled" ? `Installed and not used: ${entry.why}` : entry.why)),
+      entry.why && h("p", { class: `hint${["disabled", "contested"].includes(entry.state) ? " bad" : ""}` }, entry.state === "disabled" ? `Installed and not used: ${entry.why}` : entry.why),
+      drawGains(entry)),
     entry.state === "free" ? acts("Install", { what: "take", store: store.name, plugin: entry.name })
       : entry.state === "other-build" ? takes(entry, { what: "upgrade", plugin: entry.name })
         : entry.state === "installed" && h("span", { class: "hint" }, "Installed"));

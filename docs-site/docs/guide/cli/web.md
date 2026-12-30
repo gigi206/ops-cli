@@ -740,7 +740,8 @@ page names.
 cannot run, and when its store lists another version. Opened, it tells where the plugin comes from
 and all it may reach: the network, the programs it runs, the files and the variables it reads, and,
 for a [broker](../plugins/broker) or a [signer](../plugins/signer), what it sees and whether it is
-handed a credential. Installing a plugin does not put it to use: a setting has to name it.
+handed a credential. When the version its store lists may do more, the card and the store's list say
+what, and **Take v…** asks before it goes on. Installing a plugin does not put it to use: a setting has to name it.
 **Plugin settings** in the menu gives it the [values and the programs](../plugins/configuring) it
 asks for.
 
@@ -749,7 +750,7 @@ asks for.
 | **Install**, on an entry of a store | [`sbx plugins store install`](plugins#stores) |
 | **Install it**, under **A plugin in a folder** | [`sbx plugins install`](plugins#plugins) |
 | **Take v…**, on a plugin | [`sbx plugins upgrade`](plugins#keep-them-current), for that plugin |
-| **Take the version the store lists for all *N***, under the plugins | [`sbx plugins upgrade`](plugins#keep-them-current), for all that differ |
+| **Take the version the store lists for all *N*…**, under the plugins | [`sbx plugins upgrade`](plugins#keep-them-current), for all that differ |
 | **Remove** | [`sbx plugins rm`](plugins#plugins) |
 | **Look for new versions**, on a store | [`sbx plugins store update`](plugins#stores) |
 | **Change the key**, on a store | [`sbx plugins store rekey`](plugins#stores) |

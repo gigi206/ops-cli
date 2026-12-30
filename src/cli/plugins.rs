@@ -2314,6 +2314,8 @@ fn plugins_store_list(only_installed: bool, only_store: Option<&str>, json: bool
                             .map(|i| i.standing(e.name, e.scheme, e.version, e.sha256, name))
                             .filter(|standing| !(untold && matches!(standing, Standing::Free)));
                         let told = standing.as_ref().map(Standing::told);
+                        let gains = matches!(standing, Some(Standing::OtherBuild(_)))
+                            .then(|| stores::gains_ahead(layout, name, e.name));
                         serde_json::json!({
                             "name": e.name,
                             "kind": e.kind.token(),
@@ -2323,6 +2325,8 @@ fn plugins_store_list(only_installed: bool, only_store: Option<&str>, json: bool
                             "sha256": e.sha256,
                             "state": told.map(|(state, _)| state),
                             "why": told.and_then(|(_, why)| why),
+                            "gains": gains.as_ref().and_then(|gains| gains.as_ref().ok()),
+                            "refused": gains.as_ref().and_then(|gains| gains.as_ref().err()),
                         })
                     })
                     .collect(),
@@ -2580,6 +2584,14 @@ fn store_verdict(
     })
 }
 
+/// Tell what a build may do that the one it replaces could not ([`plugins::Installed::gains`]), a
+/// line for each after `lead`, under the line of its plugin.
+fn tell_gains(lead: &str, gains: &[String], pal: &style::Palette) {
+    for gain in gains {
+        outln!("    {}{lead} {gain}{}", pal.warn, pal.reset);
+    }
+}
+
 /// The plugin the arguments of `upgrade` name and whether they ask for a dry run, or the usage exit
 /// having said what they do not.
 fn parse_upgrade_args(args: &[OsString]) -> Result<(Option<&str>, bool), ExitCode> {
@@ -2716,12 +2728,19 @@ fn plugins_upgrade(args: &[OsString]) -> ExitCode {
                 v.store,
                 v.rev
             );
+            match stores::gains_ahead(&layout, &v.store, dir_name) {
+                Ok(gains) => tell_gains("it could then", &gains, &pal),
+                Err(why) => {
+                    failed += 1;
+                    diag::error(&format!("sbx: cannot upgrade `{dir_name}`: {why}"));
+                }
+            }
             continue;
         }
         match stores::upgrade_plugin(&layout, &v.store, dir_name, &installed.origin) {
             // Past tense needs its own sentence: the pending wording ("update available: …") reads
             // as a thing still to do once it has been done.
-            Ok(_) => {
+            Ok(placed) => {
                 let listed = v.listed_version.trim();
                 let moved = if have.is_empty() || listed.is_empty() {
                     format!("from store '{}'", v.store)
@@ -2732,6 +2751,7 @@ fn plugins_upgrade(args: &[OsString]) -> ExitCode {
                 };
                 let verb = move_verb(have, listed);
                 outln!("  {n}{dir_name}{r}  {ok}{verb}{r} {dim}({moved}){r}");
+                tell_gains("it may now", &placed.gains, &pal);
             }
             Err(why) => {
                 failed += 1;

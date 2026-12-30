@@ -96,7 +96,8 @@ only its group or others may execute counts as not executable), and their bytes:
 so it catches an edited resolver script **and** an edited `plugin.toml`. The
 manifest is the sharper of the two: it carries the `[sandbox]` grant, so editing
 it in place widens what the plugin may reach, and the registry would otherwise
-honor that without a word.
+honor that without a word. A build that comes from a store may widen it as well:
+`sbx plugins upgrade --dry-run` [lists what each would gain](../cli/plugins#keep-them-current).
 
 Four states, deliberately distinct:
 
