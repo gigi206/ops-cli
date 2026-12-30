@@ -1633,6 +1633,7 @@ fn an_output_claim_refuses_a_name_that_addresses_the_tree_holding_it() {
             .claim_output(&task)
             .err()
             .unwrap_or_else(|| panic!("{name:?} was let name an output directory"));
+        let e = e.to_string();
         assert!(
             e.contains("cannot name an output directory"),
             "the refusal says what the name addresses: {e}"
@@ -1927,7 +1928,7 @@ fn a_second_invocation_of_the_same_task_is_refused_while_the_first_holds_it() {
     let engine = engine_with_project(root.path(), vec![task.clone()]);
 
     let held = engine.claim_output(&task).expect("the first claim");
-    let e = engine.claim_output(&task).unwrap_err();
+    let e = engine.claim_output(&task).unwrap_err().to_string();
     assert!(e.contains("still writing"), "the refusal must say why: {e}");
     drop(held);
     engine
@@ -1959,7 +1960,10 @@ fn an_invocation_failing_before_its_command_keeps_the_previous_artifact() {
     let e = engine
         .run("db-query", &params, &BTreeMap::new(), next_invocation())
         .expect_err("a credential no source resolves fails the invocation");
-    assert!(matches!(e, TaskError::Credential(_)), "{e:?}");
+    assert!(
+        matches!(&e, TaskError::Credential { var, .. } if var == "PGPASSWORD"),
+        "{e:?}"
+    );
     assert_eq!(
         std::fs::read(dir.join("dump.sql")).expect("the previous artifact"),
         b"yesterday"
@@ -2016,7 +2020,7 @@ fn a_second_session_of_the_project_is_refused_the_directory_while_the_first_hold
     let held = first
         .claim_output(&task)
         .expect("the first session's claim");
-    let e = second.claim_output(&task).unwrap_err();
+    let e = second.claim_output(&task).unwrap_err().to_string();
     assert!(
         e.contains("another session"),
         "the refusal must say why: {e}"

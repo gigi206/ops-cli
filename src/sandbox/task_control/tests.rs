@@ -1463,6 +1463,69 @@ fn an_output_that_is_not_text_arrives_as_the_command_wrote_it() {
     assert_eq!(result.stderr.as_deref(), Some(&b"caf\xe9"[..]));
 }
 
+/// An invocation the host fails tells its caller what failed and the number the host's log has it
+/// under. Where the credential is kept, or where sbx keeps its files, is in that log alone: the
+/// socket is one a cage reaches.
+#[test]
+fn a_failure_of_the_host_is_told_to_the_cage_without_the_hosts_paths() {
+    let params = BTreeMap::from([("sql".to_string(), AWKWARD.to_string())]);
+    let given = |plane: &TaskPlane, params: &BTreeMap<String, String>| {
+        let (socket, host) = (&plane.cage_socket, client::Reach::Host);
+        let answer = client::run(socket, host, "probe", params, &BTreeMap::new());
+        let answer = answer.expect("an answer");
+        let line = read_log(&plane.log_socket).expect("the log").concat();
+        (answer.id, answer.error.expect("it fails"), line)
+    };
+    let asked = |plane: &TaskPlane| given(plane, &params);
+    let told = |id| format!("`sbx task logs {id}`, run outside the cage, says why");
+
+    let kept = TmpDir::new();
+    let source = kept.join("where-the-password-is");
+    let mut task = probe_task();
+    task.secrets = vec![crate::config::TaskSecret {
+        var: "PGPASSWORD".into(),
+        sources: vec![crate::config::SecretSource::File(source.clone())],
+        encode: crate::config::Encoding::Raw,
+        description: None,
+    }];
+    let Some((_data, plane, _script)) = plane_and_client(vec![task]) else {
+        skip_incapable!("skipping: bash, socat or head is not on PATH");
+        return;
+    };
+    let (id, said, line) = asked(&plane);
+    let failed = format!("cannot resolve the credential `PGPASSWORD`; {}", told(id));
+    assert_eq!(said, failed);
+    assert!(line.contains(source.to_str().expect("UTF-8")), "{line}");
+
+    // A refusal is about what the caller sent, and is told to it whole.
+    let (_, said, line) = given(&plane, &BTreeMap::new());
+    assert!(said.contains("`sql`"), "{said}");
+    assert!(!said.contains("outside the cage"), "{said}");
+    assert!(line.contains(&said), "{line}");
+
+    // The directory of the locks is a file, so the lock on the output directory cannot be taken.
+    let Some((data, project, plane)) = plane_with_output("exit 0") else {
+        skip_incapable!("skipping: bash, socat or head is not on PATH");
+        return;
+    };
+    let layout = crate::store::Layout::under(data.path());
+    let root = super::super::task::output_root_for(&layout, project.path()).expect("the tree");
+    let locks = root.with_file_name("task-out.locks");
+    std::fs::create_dir_all(root.parent().expect("a parent")).expect("the project's directory");
+    std::fs::write(&locks, "").expect("a file in its place");
+    let (id, said, line) = asked(&plane);
+    let failed = format!("sbx could not run the operation; {}", told(id));
+    assert_eq!(said, failed);
+    assert!(line.contains(locks.to_str().expect("UTF-8")), "{line}");
+
+    // Nor does a project that is gone, under which that directory would be.
+    std::fs::remove_dir(project.path()).expect("the project");
+    let (id, said, line) = asked(&plane);
+    let failed = format!("sbx could not run the operation; {}", told(id));
+    assert_eq!(said, failed);
+    assert!(line.contains("no project tree"), "{line}");
+}
+
 /// Reading a result does not consume it: a caller whose terminal scrolled gets a second look.
 #[test]
 fn a_collected_result_stays_collectable() {

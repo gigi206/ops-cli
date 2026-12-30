@@ -392,18 +392,23 @@ pub(crate) enum TaskError {
     Unknown(String),
     /// A caller-supplied parameter or environment variable was refused.
     Refused(Refusal),
-    /// A credential could not be resolved host-side. The message names the *source*, never a value.
-    Credential(String),
-    /// The cage could not be built or run.
+    /// The credential `var` could not be resolved host-side. `why` names its *source*, never a
+    /// value, and is for the host alone ([`TaskError::answered`]).
+    Credential { var: String, why: String },
+    /// The cage could not be built or run. It may name a path of the host, and is for the host
+    /// alone too.
     Io(io::Error),
 }
 
+/// The whole sentence, as the host's own log records it.
 impl std::fmt::Display for TaskError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             TaskError::Unknown(name) => write!(f, "no such task `{name}`"),
             TaskError::Refused(why) => write!(f, "{why}"),
-            TaskError::Credential(why) => write!(f, "cannot resolve the credential: {why}"),
+            TaskError::Credential { var, why } => {
+                write!(f, "cannot resolve the credential `{var}`: {why}")
+            }
             TaskError::Io(e) => write!(f, "{e}"),
         }
     }
@@ -413,6 +418,19 @@ impl TaskError {
     /// A refusal whose sentence is the same for the caller, the log and an announcement.
     fn refused(why: String) -> TaskError {
         TaskError::Refused(why.into())
+    }
+
+    /// What the caller of the invocation `id` is told, on the socket a cage reaches: a refusal
+    /// whole, since it is about what the caller sent or what the project declares, and of a failure
+    /// of the host only what failed. Where a credential is kept and where sbx keeps its files are
+    /// the host's, which reads them in its own log under that number.
+    pub(crate) fn answered(&self, id: u64) -> String {
+        let failed = match self {
+            TaskError::Unknown(_) | TaskError::Refused(_) => return self.to_string(),
+            TaskError::Credential { var, .. } => format!("cannot resolve the credential `{var}`"),
+            TaskError::Io(_) => "sbx could not run the operation".to_string(),
+        };
+        format!("{failed}; `sbx task logs {id}`, run outside the cage, says why")
     }
 }
 
@@ -824,7 +842,7 @@ impl TaskEngine {
         // invocation of the same task is refused against.
         let output = match task.output {
             false => None,
-            true => Some(self.claim_output(task).map_err(TaskError::refused)?),
+            true => Some(self.claim_output(task)?),
         };
         if output.is_some() {
             values.insert(
@@ -880,7 +898,10 @@ impl TaskEngine {
         let mut secret_env = Vec::new();
         for secret in &task.secrets {
             let plaintext = resolve_secret(secret, &self.config_root, &self.bwrap, &self.brokers)
-                .map_err(TaskError::Credential)?;
+                .map_err(|why| TaskError::Credential {
+                var: secret.var.clone(),
+                why,
+            })?;
             needles.extend(credential_needles(secret, &plaintext, self.redact_min_len));
             secret_env.push((secret.var.clone(), secret.encode.render(&plaintext)));
         }
@@ -1613,30 +1634,31 @@ impl TaskEngine {
     /// only the two spellings it was written for is how this arrived here in the first place. The
     /// empty name is the third spelling of the tree itself: `Path::join("")` answers the path it is
     /// joined onto.
-    fn claim_output(&self, task: &TaskSpec) -> Result<OutputClaim, String> {
+    fn claim_output(&self, task: &TaskSpec) -> Result<OutputClaim, TaskError> {
         if task.name.is_empty() || task.name == "." || task.name == ".." || task.name.contains('/')
         {
-            return Err(format!(
+            return Err(TaskError::refused(format!(
                 "`{}` cannot name an output directory — it addresses a place outside the tree that \
                  holds them rather than one inside it",
                 task.name
-            ));
+            )));
         }
         {
             let mut held = locked(&self.output_held);
             if !held.insert(task.name.clone()) {
-                return Err(format!(
+                return Err(TaskError::refused(format!(
                     "another invocation of `{}` is still writing to its output directory — a task's \
                      directory is one per task, so two at once would interleave",
                     task.name
-                ));
+                )));
             }
         }
         let root = match self.output_root() {
             Ok(root) => root,
             Err(e) => {
                 locked(&self.output_held).remove(&task.name);
-                return Err(format!("no project tree for this task's output ({e})"));
+                let said = format!("no project tree for this task's output ({e})");
+                return Err(TaskError::Io(io::Error::new(e.kind(), said)));
             }
         };
         // The set above holds the name within this process; another session of the same project
@@ -1649,20 +1671,21 @@ impl TaskEngine {
             Ok(Some(lock)) => lock,
             Ok(None) => {
                 locked(&self.output_held).remove(&task.name);
-                return Err(format!(
+                return Err(TaskError::refused(format!(
                     "another session of this project is running `{}` and writing to its output \
                      directory — a task's directory is one per task, so two at once would \
                      interleave",
                     task.name
-                ));
+                )));
             }
             Err(e) => {
                 locked(&self.output_held).remove(&task.name);
-                return Err(format!(
+                let said = format!(
                     "cannot take the lock on `{}`'s output directory ({}): {e}",
                     task.name,
                     lock_path.display()
-                ));
+                );
+                return Err(TaskError::Io(io::Error::new(e.kind(), said)));
             }
         };
         Ok(OutputClaim {

@@ -1221,15 +1221,15 @@ fn serve_run(
             write_outcome(writer, id, &outcome)
         }
         Err(e) => {
-            let reason = e.to_string();
-            log.push(refusal(id, name, &reason));
+            log.push(refusal(id, name, &e.to_string()));
             drop(live);
             // The id first, then the refusal: this request was admitted, so it *has* an invocation,
             // and the log records the refusal under that number. Without it a caller could not find
             // its own refusal in `sbx task logs`. It precedes `err` because that line ends the
-            // answer — a reader stops there.
+            // answer — a reader stops there. The log has the reason whole, and the answer what a
+            // cage may read of it.
             writeln!(writer, "id {id}")?;
-            writeln!(writer, "err {}", sanitize(&reason))
+            writeln!(writer, "err {}", sanitize(&e.answered(id)))
         }
     }
 }

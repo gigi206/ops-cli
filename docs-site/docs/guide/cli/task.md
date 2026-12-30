@@ -240,14 +240,16 @@ id
 
 **Exit codes.** The command's own exit code is returned, so an operation composes in a script like
 the program it wraps. A **refusal** is exit **125** and runs nothing: an unknown operation, a value
-outside its declared bound, a variable not in `env_allow`, or an exhausted session quota. 125 rather
-than 2 so it stays distinguishable from the wrapped command exiting 2 itself, the same
-convention `env` and `docker` use for that distinction. A session that cannot be reached is exit
-**1** and ran nothing. An answer that stops early once the session has read the request is exit
-**1** too, and says `the operation may have run; its result is unknown`: running it again may run
-it twice. So is an answer to `list` or `secrets` that stops early, of which nothing is printed, and
-a run whose output could not be written where the caller sent it (a full disk): the operation has
-run then.
+outside its declared bound, a variable not in `env_allow`, or an exhausted session quota. So is an
+operation sbx could not start: the answer names the credential that did not resolve, or says that
+sbx could not run it, and the reason is in [`sbx task logs`](#logs) under the invocation's id, for
+the host alone, since it may say where the credential is kept. 125 rather than 2 so it stays
+distinguishable from the wrapped command exiting 2 itself, the same convention `env` and `docker`
+use for that distinction. A session that cannot be reached is exit **1** and ran nothing. An answer
+that stops early once the session has read the request is exit **1** too, and says `the operation
+may have run; its result is unknown`: running it again may run it twice. So is an answer to `list`
+or `secrets` that stops early, of which nothing is printed, and a run whose output could not be
+written where the caller sent it (a full disk): the operation has run then.
 
 **Output.** stdout and stderr come back only if the declaration shows them, and every credential
 value found in either is replaced by `${NAME}` first. sbx reports, on stderr, when the output was
