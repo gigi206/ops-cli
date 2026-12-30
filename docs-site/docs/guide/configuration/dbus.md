@@ -81,8 +81,10 @@ The app probes *that* portal and gets three things:
   ways of asking that a toast stay on screen until it is clicked away: `urgency = critical`, and an
   expiry of `0` or past one minute, which becomes the desktop's own. It runs in `sbx` itself,
   outside the cage's memory limit, so it serves one call at a time and refuses outright a call
-  larger than 1 MiB, which an icon of 512 by 512 RGBA pixels sent as raw image data already is. A
-  caged app's ordinary notification is unaffected.
+  larger than 1 MiB, which an icon of 512 by 512 RGBA pixels sent as raw image data already is. Ten
+  new notifications may follow one another; past that one a second goes through and the app is told
+  the others are refused (`LimitsExceeded`). An app that updates the one it has on screen, to show
+  its progress, may do so ten times a second. A caged app's ordinary notification is unaffected.
 
 The **host's** keyring is never exposed: the private bus carries only sbx's own portal, relays
 and services, and touches no host socket. What answers `org.freedesktop.secrets` there is a

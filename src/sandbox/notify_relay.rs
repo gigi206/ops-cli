@@ -58,6 +58,9 @@
 //!   [`theme_name`]). The trigger to revisit: a hint of the specification the cage can make the host
 //!   daemon persist or execute, or one that decides something the arguments above were held to,
 //!   where the question stops being size.
+//!
+//!   Nor does it decide how many toasts there are: ten may follow one another, and then one a
+//!   second is relayed and the others are refused ([`RAISED_BURST`]).
 //! - **Insistence.** Two fields ask the desktop to keep a toast on screen until a person clicks it
 //!   away: `urgency = critical` and `expire_timeout = 0`, and an expiry of days asks the same.
 //!   Neither is something sbx sends for its own announcements — [`super::notify_sink`] writes the
@@ -124,6 +127,7 @@
 //! notifications (the picker and at-launch theme, served entirely in-cage, are unaffected).
 
 use crate::diag;
+use crate::sandbox::conncap::Pacer;
 use crate::sandbox::locks::locked;
 use crate::sandbox::notify_sink::{Toaster, Unraised};
 use futures_util::future::BoxFuture;
@@ -135,7 +139,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use zbus::OwnedVariant;
 use zbus::message::{Flags, Header, Type};
 use zbus::zvariant::{DynamicDeserialize, DynamicType};
@@ -177,6 +181,25 @@ const CALLS_QUEUED: NonZeroUsize = NonZeroUsize::new(2).unwrap();
 /// [`OwnedIds`], so the cage can neither replace nor close that notification, and its signals do
 /// not cross back.
 const HOST_CALL_DEADLINE: Duration = Duration::from_secs(5);
+/// How many new notifications the cage may raise back to back, and how long it then waits for each
+/// one more.
+///
+/// Raising one puts words on the user's screen and work on a host daemon, outside the cage's
+/// limits, and what a cage raises without end takes the place of what sbx itself has to say there.
+/// One past the burst is refused with `LimitsExceeded` rather than held: calls are served one at a
+/// time, so holding it would hold every call behind it, those of the cage's other applications
+/// among them, for as long as a flood of them takes to go by.
+const RAISED_BURST: u32 = 10;
+const RAISED_EVERY: Duration = Duration::from_secs(1);
+
+/// The same for a notification that replaces one the cage has on screen, which takes no more of it.
+///
+/// An application that shows its progress sends one after another, and the last is the one that
+/// says how it ended. So one past the burst waits for its turn instead of being refused, and the
+/// wait is short enough that the calls behind it hardly notice.
+const REPLACED_BURST: u32 = 20;
+const REPLACED_EVERY: Duration = Duration::from_millis(100);
+
 /// How often the relay looks for the private-bus socket while the cage is not yet up.
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -865,9 +888,51 @@ struct Served {
     /// launch's secrets and shared by `Arc`, exactly as the refusal notifier holds it. Empty until
     /// then, and empty for a launch with no secrets.
     needles: crate::sandbox::notify_sink::Needles,
+    /// How fast the cage may raise new notifications ([`RAISED_BURST`]).
+    raised: Mutex<Pacer>,
+    /// How fast it may replace those it has on screen ([`REPLACED_BURST`]).
+    replaced: Mutex<Pacer>,
 }
 
 impl Served {
+    /// The relay's side of a cage whose notifications go to `host`.
+    fn new(
+        host: Box<dyn HostBus>,
+        ours: Arc<OwnedIds>,
+        needles: crate::sandbox::notify_sink::Needles,
+    ) -> Self {
+        let now = Instant::now();
+        Served {
+            host,
+            ours,
+            needles,
+            raised: Mutex::new(Pacer::new(RAISED_BURST, RAISED_EVERY, now)),
+            replaced: Mutex::new(Pacer::new(REPLACED_BURST, REPLACED_EVERY, now)),
+        }
+    }
+
+    /// Hold the cage to the pace of a notification that replaces the one named `replaces_id`, or of
+    /// a new one where that is 0.
+    async fn paced(&self, replaces_id: u32) -> fdo::Result<()> {
+        if replaces_id == 0 {
+            let taken = locked(&self.raised).take(Instant::now());
+            return taken.map_err(|_| {
+                fdo::Error::LimitsExceeded(format!(
+                    "more than {RAISED_BURST} notifications in a row: one more is relayed every \
+                     {} s",
+                    RAISED_EVERY.as_secs()
+                ))
+            });
+        }
+        loop {
+            let taken = locked(&self.replaced).take(Instant::now());
+            match taken {
+                Ok(()) => return Ok(()),
+                Err(left) => async_io::Timer::after(left).await,
+            };
+        }
+    }
+
     /// Replace this launch's credentials with their placeholders before a string leaves for the
     /// host daemon.
     ///
@@ -1000,6 +1065,7 @@ impl Served {
         } else {
             0
         };
+        self.paced(replaces_id).await?;
         // The identity fields are the supervisor's to write, not the cage's: see the module header
         // for what a verbatim `app_name` and a verbatim icon path each buy an agent inside the cage.
         let relayed_hints = self.redacted_hints(capped_urgency(hints));
@@ -1585,11 +1651,7 @@ async fn relay(
         RelayTarget::Mac => Box::new(MacQueue::new(PathBuf::from(super::lima_mac::NOTIFY_MOUNT))),
         RelayTarget::Windows => Box::new(WindowsToasts::new(Toaster::default())),
     };
-    let served = Served {
-        host: destination,
-        ours: Arc::clone(&ours),
-        needles,
-    };
+    let served = Served::new(destination, Arc::clone(&ours), needles);
     // A future of its own, polled beside the signal pump and raced with the shutdown, never awaited
     // inside a branch: a call waiting on the host daemon holds neither the host's signals nor the
     // teardown.
@@ -1634,7 +1696,6 @@ async fn relay(
 mod tests {
     use super::*;
     use crate::testutil::{bus_address, test_bus};
-    use std::time::Instant;
 
     /// How long a test waits for a bus, a name or a signal before it fails rather than hangs.
     const SOCKET_WAIT: Duration = Duration::from_secs(10);
@@ -1767,11 +1828,11 @@ mod tests {
 
     /// The relay in front of the Mac's notification directory at `dir`.
     fn served_by_mac(dir: &std::path::Path) -> Served {
-        Served {
-            host: Box::new(MacQueue::new(dir.to_path_buf())),
-            ours: Arc::new(OwnedIds::default()),
-            needles: Arc::new(std::sync::RwLock::new(Vec::new())),
-        }
+        Served::new(
+            Box::new(MacQueue::new(dir.to_path_buf())),
+            Arc::new(OwnedIds::default()),
+            Arc::new(std::sync::RwLock::new(Vec::new())),
+        )
     }
 
     /// Every note the relay queued under `dir`, as text.
@@ -1866,11 +1927,11 @@ mod tests {
     /// The relay in front of Windows toasts raised through `toaster`.
     fn served_by_windows(toaster: Toaster) -> (Served, Arc<OwnedIds>) {
         let ours = Arc::new(OwnedIds::default());
-        let served = Served {
-            host: Box::new(WindowsToasts::new(toaster)),
-            ours: Arc::clone(&ours),
-            needles: Arc::new(std::sync::RwLock::new(Vec::new())),
-        };
+        let served = Served::new(
+            Box::new(WindowsToasts::new(toaster)),
+            Arc::clone(&ours),
+            Arc::new(std::sync::RwLock::new(Vec::new())),
+        );
         (served, ours)
     }
 
@@ -1968,23 +2029,23 @@ mod tests {
 
     /// The interface the private bus serves, in front of a recording host.
     fn served(host: &FakeHost) -> Served {
-        Served {
-            host: Box::new(host.clone()),
-            ours: Arc::new(OwnedIds::default()),
-            needles: Arc::new(std::sync::RwLock::new(Vec::new())),
-        }
+        Served::new(
+            Box::new(host.clone()),
+            Arc::new(OwnedIds::default()),
+            Arc::new(std::sync::RwLock::new(Vec::new())),
+        )
     }
 
     /// A relay whose launch has resolved one credential, so a test can watch what leaves for the
     /// host daemon.
     fn served_with_needle(host: &FakeHost, name: &str, value: &str) -> Served {
-        Served {
-            host: Box::new(host.clone()),
-            ours: Arc::new(OwnedIds::default()),
-            needles: Arc::new(std::sync::RwLock::new(vec![
+        Served::new(
+            Box::new(host.clone()),
+            Arc::new(OwnedIds::default()),
+            Arc::new(std::sync::RwLock::new(vec![
                 crate::sandbox::proxy::SecretNeedle::named(name, value.as_bytes().to_vec()),
             ])),
-        }
+        )
     }
 
     /// The relay carries text the *cage* wrote to a daemon that journals it, and journald keeps it
@@ -2382,6 +2443,79 @@ mod tests {
         zbus::Variant::from(value)
             .try_into()
             .expect("a string is a hint value")
+    }
+
+    /// Raise one notification at `served`, a new one or the replacement of `replaces_id`.
+    fn raise(served: &Served, replaces_id: u32) -> fdo::Result<u32> {
+        let text = |of: &str| of.to_string();
+        let (none, hints) = (Vec::new(), HashMap::new());
+        let app = text("caged-app");
+        let (summary, body) = (text("summary"), text("body"));
+        let call = served.notify(app, replaces_id, text(""), summary, body, none, hints, -1);
+        zbus::block_on(call)
+    }
+
+    /// The cage does not decide how many toasts the desktop shows: past the burst a new one is
+    /// refused, one is relayed again when its time has come, and what the cage has on screen can be
+    /// replaced and closed meanwhile.
+    #[test]
+    fn a_flood_of_new_notifications_is_refused_past_the_burst() {
+        /// A pace whose burst is spent at `since`.
+        fn spent(every: Duration, since: Instant) -> Pacer {
+            let mut pace = Pacer::new(1, every, since);
+            pace.take(since).unwrap();
+            pace
+        }
+
+        let host = FakeHost::default();
+        let served = served(&host);
+        let began = Instant::now();
+        let ids: Vec<u32> = (0..100).map_while(|_| raise(&served, 0).ok()).collect();
+        let earned = began.elapsed().as_secs() as u32;
+        let relayed = ids.len() as u32;
+        assert!(
+            (RAISED_BURST..=RAISED_BURST + earned).contains(&relayed),
+            "{relayed} relayed"
+        );
+
+        *locked(&served.raised) = spent(Duration::from_secs(3600), Instant::now());
+        for new in [0, 999_999] {
+            assert!(
+                matches!(raise(&served, new), Err(fdo::Error::LimitsExceeded(_))),
+                "a new one, asking to replace {new}"
+            );
+        }
+        assert_eq!(locked(&host.calls).len(), ids.len(), "forwarded nowhere");
+        assert!(raise(&served, ids[1]).is_ok());
+        zbus::block_on(served.close_notification(ids[0])).unwrap();
+        assert_eq!(host.closed(), [ids[0]]);
+
+        *locked(&served.raised) =
+            spent(Duration::from_secs(3600), began - Duration::from_secs(3600));
+        assert!(raise(&served, 0).is_ok(), "its time has come");
+        assert!(raise(&served, 0).is_err());
+    }
+
+    /// A notification that replaces one of the cage's own is never refused, since the last of a
+    /// series says how it ended: past the burst each waits for its turn.
+    #[test]
+    fn a_replacement_past_the_burst_waits_for_its_turn() {
+        let host = FakeHost::default();
+        let served = served(&host);
+        let mut id = raise(&served, 0).unwrap();
+        let began = Instant::now();
+        let more = 3;
+        for _ in 0..REPLACED_BURST + more {
+            id = raise(&served, id).unwrap();
+        }
+        let took = began.elapsed();
+        assert!(took >= REPLACED_EVERY * (more - 1), "{took:?}");
+        assert_eq!(
+            locked(&host.calls).len() as u32,
+            1 + REPLACED_BURST + more,
+            "each reached the daemon"
+        );
+        assert!(host.replaced()[1..].iter().all(|&id| id != 0));
     }
 
     /// The cage writes the words of a toast; it does not decide how many reach the host daemon.
@@ -3369,7 +3503,7 @@ mod tests {
     /// are waiting at once: a relay that reads them from two streams hands over either first.
     #[test]
     fn a_daemons_signals_for_the_cages_own_notification_reach_the_cage() {
-        const PAIRS: u32 = 20;
+        const PAIRS: u32 = RAISED_BURST;
         let dir = crate::testutil::TmpDir::new();
         let (host, sock) = (dir.join("host"), dir.join("bus"));
         let (Some(_host_bus), Some(_private_bus)) = (test_bus(&host), test_bus(&sock)) else {
@@ -3510,13 +3644,14 @@ mod tests {
     /// A close that comes right behind the answer to its `Notify` still reaches the cage, after the
     /// id it names: the relay learns that the notification is the cage's from that answer, and a
     /// signal ruled on first would be dropped as somebody else's. Repeated, since which of the two
-    /// the relay looks at first is a matter of timing.
+    /// the relay looks at first is a matter of timing, and by one relay after another, since each
+    /// passes on no more than a burst.
     #[test]
     fn a_close_right_behind_the_answer_is_still_the_cages() {
-        const REPEATS: u32 = 200;
+        const RELAYS: u32 = 20;
         let dir = crate::testutil::TmpDir::new();
-        let (host, sock) = (dir.join("host"), dir.join("bus"));
-        let (Some(_host_bus), Some(_private_bus)) = (test_bus(&host), test_bus(&sock)) else {
+        let host = dir.join("host");
+        let Some(_host_bus) = test_bus(&host) else {
             skip_incapable!("skipping: no dbus-daemon on PATH");
             return;
         };
@@ -3528,24 +3663,28 @@ mod tests {
                 .await
                 .expect("the daemon owns the name");
             let daemon = closes_at_once(&daemon).fuse();
-            let _relay =
-                NotifyRelay::start_on(sock.clone(), Some(host_address), Default::default());
             let cage = async {
-                let app = cage_app(&sock).await;
-                let rule = MatchRule::builder()
-                    .msg_type(Type::Signal)
-                    .interface(IFACE)
-                    .build()
-                    .expect("a well-formed rule");
-                let mut signals = MessageStream::for_match_rule(rule, &app, None)
-                    .await
-                    .expect("the cage subscribes");
-                for _ in 0..REPEATS {
-                    let reply = call_notify(&app, 64).await.expect("the relay answers");
-                    let id: u32 = reply.body().deserialize().expect("an id");
-                    let closed = next_signal(&mut signals).await;
-                    let (closed, _): (u32, u32) = closed.body().deserialize().unwrap();
-                    assert_eq!(closed, id);
+                for n in 0..RELAYS {
+                    let sock = dir.join(&format!("bus-{n}"));
+                    let _private_bus = test_bus(&sock).expect("the daemon found above");
+                    let host = Some(host_address.clone());
+                    let _relay = NotifyRelay::start_on(sock.clone(), host, Default::default());
+                    let app = cage_app(&sock).await;
+                    let rule = MatchRule::builder()
+                        .msg_type(Type::Signal)
+                        .interface(IFACE)
+                        .build()
+                        .expect("a well-formed rule");
+                    let mut signals = MessageStream::for_match_rule(rule, &app, None)
+                        .await
+                        .expect("the cage subscribes");
+                    for _ in 0..RAISED_BURST {
+                        let reply = call_notify(&app, 64).await.expect("the relay answers");
+                        let id: u32 = reply.body().deserialize().expect("an id");
+                        let closed = next_signal(&mut signals).await;
+                        let (closed, _): (u32, u32) = closed.body().deserialize().unwrap();
+                        assert_eq!(closed, id);
+                    }
                 }
             }
             .fuse();
