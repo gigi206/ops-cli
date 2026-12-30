@@ -151,8 +151,9 @@ grants it.
 What the project's mise files declare is listed too, whenever a declaration is new or written
 otherwise:
 
-- a tool, as `mise: <tool>@<version>`, marked when it carries options such as `postinstall`,
-  which are named;
+- a tool, as `mise: <tool>@<version>` with the version sbx installs, marked when it carries options
+  such as `postinstall`, which are named. Other versions that are new follow it, as in
+  `mise: node@20, also 22`: sbx equips [the first one only](../configuration/tools#non-nix-backends-auto-equipped-in-cage);
 - a variable of `[env]`, as `mise: env.<NAME>` and without its value, marked when the name is
   [reserved](../configuration/env#the-reserved-names) or when a template runs a command to work
   the value out;

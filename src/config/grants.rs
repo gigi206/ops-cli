@@ -1095,7 +1095,7 @@ const MISE_NAMED: usize = 50;
 /// Why a declaration that holds a command is marked ([`runs_a_command`]).
 const BY_A_COMMAND: &str = "worked out by a command the project's mise file has run";
 
-/// How many options of a tool its line names before it counts the rest.
+/// How many options of a tool its line names before it counts the rest, and how many versions.
 const OPTIONS_NAMED: usize = 5;
 
 /// What the mise files among `inputs` declare, each part with every declaration of it, as written,
@@ -1178,6 +1178,20 @@ fn tool_options(spec: &toml::Value) -> BTreeSet<&str> {
     }
 }
 
+/// The versions a tool's `spec` asks for, in its order.
+fn tool_versions(spec: &toml::Value) -> Vec<&str> {
+    match spec {
+        toml::Value::String(version) => vec![version],
+        toml::Value::Table(spec) => spec
+            .get("version")
+            .and_then(toml::Value::as_str)
+            .into_iter()
+            .collect(),
+        toml::Value::Array(specs) => specs.iter().flat_map(tool_versions).collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// Whether a declaration holds a template that runs a command: mise evaluates one wherever it reads
 /// the file, for a variable another declaration covers as well.
 fn runs_a_command(value: &toml::Value) -> bool {
@@ -1201,9 +1215,10 @@ fn runs_a_command(value: &toml::Value) -> bool {
 /// stops being covered is. A name declared nowhere any more is nothing to approve.
 ///
 /// The tools are read through the parser provisioning uses
-/// ([`parse_nix_tools`](crate::sandbox::nixhub::parse_nix_tools)); the sops files the inputs also
-/// carry are skipped. A file that does not parse is a grant of its own, since what it declares is
-/// unknown rather than nothing.
+/// ([`parse_nix_tools`](crate::sandbox::nixhub::parse_nix_tools)), so the version a line gives is the
+/// one sbx installs, the first of those declared. Any other that is new is named after it, since it
+/// can be all that changed. The sops files the inputs also carry are skipped. A file that does not
+/// parse is a grant of its own, since what it declares is unknown rather than nothing.
 pub(crate) fn mise_grants(
     before: Option<&crate::trust::TrustInputs>,
     after: &crate::trust::TrustInputs,
@@ -1227,10 +1242,21 @@ pub(crate) fn mise_grants(
     let others = (declared.non_nix.iter()).map(|t| (t.token.clone(), &t.version));
     let mut told = Vec::new();
     for (token, version) in nix.chain(others) {
-        let tool = format!("{token}@{version}");
-        let Some(specs) = changed(&MisePart::Tool(token)) else {
+        let mut tool = format!("{token}@{version}");
+        let part = MisePart::Tool(token);
+        let Some(specs) = changed(&part) else {
             continue;
         };
+        let known = had.get(&part).into_iter().flatten();
+        let mut told_of: BTreeSet<&str> = known.flat_map(tool_versions).collect();
+        told_of.insert(version);
+        let others: Vec<&str> = (specs.iter().flat_map(tool_versions))
+            .filter(|other| !other.is_empty() && told_of.insert(other))
+            .collect();
+        if !others.is_empty() {
+            let others = crate::diag::first_named(&others, OPTIONS_NAMED);
+            tool.push_str(&format!(", also {others}"));
+        }
         let options: Vec<&str> = specs
             .first()
             .map(tool_options)
@@ -3586,7 +3612,7 @@ mod tests {
         type Files = &'static [(&'static str, &'static str)];
         type Named = &'static [(&'static str, Risk)];
         let (low, high) = ("mise.toml", "mise.local.toml");
-        let cases: [(&str, Files, Files, Named); 25] = [
+        let cases: [(&str, Files, Files, Named); 31] = [
             (
                 "a variable",
                 &[],
@@ -3739,7 +3765,7 @@ mod tests {
                     "mise.toml",
                     "[tools]\nnode = [\"20\", { version = \"22\", postinstall = \"x\" }]",
                 )],
-                &[("node@20 (postinstall)", Notable)],
+                &[("node@20, also 22 (postinstall)", Notable)],
             ),
             (
                 "more options than a line names",
@@ -3754,7 +3780,58 @@ mod tests {
                 "a second version",
                 &[("mise.toml", "[tools]\nnode = [\"20\"]")],
                 &[("mise.toml", "[tools]\nnode = [\"20\", \"22\"]")],
-                &[("node@20", Info)],
+                &[("node@20, also 22", Info)],
+            ),
+            (
+                "a first version beside one that was there",
+                &[("mise.toml", "[tools]\nnode = [\"20\", \"22\"]")],
+                &[("mise.toml", "[tools]\nnode = [\"21\", \"22\"]")],
+                &[("node@21", Info)],
+            ),
+            (
+                "the same versions in another order",
+                &[("mise.toml", "[tools]\nnode = [\"20\", \"22\"]")],
+                &[("mise.toml", "[tools]\nnode = [\"22\", \"20\"]")],
+                &[("node@22", Info)],
+            ),
+            (
+                "more versions than a line names, one of them twice",
+                &[],
+                &[(
+                    "mise.toml",
+                    "[tools]\nnode = [\"1\", { version = \"2\" }, \"3\", \"3\", \"4\", \"5\", \"6\", \"7\", \"1\"]",
+                )],
+                &[("node@1, also 2, 3, 4, 5, 6 and 1 more", Info)],
+            ),
+            (
+                "a version the file above covers",
+                &[
+                    ("mise.toml", "[tools]\nnode = \"18\""),
+                    ("mise.local.toml", "[tools]\nnode = \"20\""),
+                ],
+                &[
+                    ("mise.toml", "[tools]\nnode = \"19\""),
+                    ("mise.local.toml", "[tools]\nnode = \"20\""),
+                ],
+                &[("node@20, also 19", Info)],
+            ),
+            (
+                "a version above one the file covers still",
+                &[
+                    ("mise.toml", "[tools]\nnode = \"18\""),
+                    ("mise.local.toml", "[tools]\nnode = \"20\""),
+                ],
+                &[
+                    ("mise.toml", "[tools]\nnode = \"18\""),
+                    ("mise.local.toml", "[tools]\nnode = \"21\""),
+                ],
+                &[("node@21", Info)],
+            ),
+            (
+                "a version left empty",
+                &[],
+                &[("mise.toml", "[tools]\nnode = \"\"")],
+                &[("node@latest", Info)],
             ),
             (
                 "a version a command gives",
@@ -3772,7 +3849,7 @@ mod tests {
                 "another version among those of a plain list",
                 &[(".tool-versions", "ruby 3.3 3.2 # one")],
                 &[(".tool-versions", "ruby 3.3 3.1 # two")],
-                &[("ruby@3.3", Info)],
+                &[("ruby@3.3, also 3.1", Info)],
             ),
             (
                 "a comment of a plain list",
