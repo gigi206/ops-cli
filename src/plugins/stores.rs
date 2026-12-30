@@ -1144,12 +1144,17 @@ fn place_plugin(
     let (entry, plugin_dir) = verified_entry(layout, store_name, plugin_name)?;
 
     // The store's URL is carried into the record so a later listing still names where the plugin
-    // came from after the store itself is removed; a store whose configuration cannot be read is
-    // no reason to refuse an install whose content gate has already passed.
-    let url = read_configured(layout, store_name).ok().map(|c| c.url);
+    // came from after the store itself is removed, and its key so that another store given the same
+    // name is not taken for it; a store whose configuration cannot be read is no reason to refuse
+    // an install whose content gate has already passed.
+    let store = read_configured(layout, store_name).ok();
+    let key = store
+        .as_ref()
+        .map(|store| crate::plugins::catalogue::to_hex(&store.pubkey));
     let origin = crate::plugins::origin::Origin::Store {
         store: store_name.to_string(),
-        url,
+        url: store.map(|store| store.url),
+        key,
         sha256: Some(entry.sha256.clone()),
     };
     if let Some(held) = held {
@@ -3406,6 +3411,7 @@ mod tests {
             crate::plugins::origin::Origin::Store {
                 store: "default".to_string(),
                 url: Some(url.clone()),
+                key: Some(crate::plugins::catalogue::to_hex(&pubkey)),
                 sha256: Some(catalogue.plugins["pass"].sha256.clone()),
             }
         );
@@ -3497,6 +3503,7 @@ mod tests {
             crate::plugins::origin::Origin::Store {
                 store: "first".to_string(),
                 url: Some(first_url),
+                key: Some(crate::plugins::catalogue::to_hex(&first_key)),
                 sha256: Some(
                     cached_catalogue(&layout, "first").unwrap().plugins["pass"]
                         .sha256

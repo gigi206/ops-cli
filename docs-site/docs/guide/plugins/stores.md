@@ -97,10 +97,11 @@ mark each entry:
 | Marker | What it means |
 |---|---|
 | *(none)* | offered: neither its name nor its scheme is taken, so it installs |
-| `[installed]` | in place, and it came from **this** store |
+| `[installed]` | in place from a store of this name, as the very tree this one lists |
 | `[update available: vX → vY]` | the catalogue pins a different tree, and the versions order that way |
 | `[installed vX, the store lists a different build …]` | a different tree the versions cannot separate: a republish, or an unorderable pair |
 | `[ahead of the store: …]` | you hold a newer version than the store lists (it rolled back) |
+| `[…; signed by another key than the one installed]` | any of the three above, from a store whose key is not the one it had when the plugin was installed: a bare `upgrade` leaves the plugin as it is |
 | `[name taken by …]` | another plugin holds the name (another store, or a local install) |
 | `[name taken by a symbolic link]`, `[name taken by a file]` | no plugin, but something sits under that name in `<data>/plugins/`: sbx neither follows nor removes it, so an install is refused until you remove it by hand |
 | `[scheme x:// taken by …]` | the name is free, but an installed plugin already claims that scheme |
@@ -262,6 +263,11 @@ no-op success.
 Rotating is not the same as `store rm` + `store add`: that path also ends with a new
 key pinned, but silently, which is why `rekey` exists. It forgets the rollback floor too: the
 store added again has none, so whatever revision it serves is accepted.
+
+Either way, the plugins already installed from the store keep the key they came under. sbx says so
+beside each one the store lists another build of, and a bare `sbx plugins upgrade` leaves it as it
+is: [upgrade it by name](../cli/plugins#keep-them-current) once you know the new key is that of a
+publisher you trust.
 
 **`store install`** uses only the cached, verified catalogue: it re-verifies the
 plugin's pinned hash and places it exactly as a local install would: no network for the plugin

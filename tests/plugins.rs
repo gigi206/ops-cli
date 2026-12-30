@@ -583,6 +583,90 @@ fn upgrading_follows_the_digest_and_keeps_what_is_installed_when_it_cannot() {
     }
 }
 
+/// A store removed and another added under its name is not the one a plugin came from. A listing
+/// says that the build it offers is signed by another key, and an upgrade of every plugin leaves
+/// that one as it is: it takes the plugin only by name, which then belongs to the new store. A
+/// plugin whose record has no key is moved as before, and so is a build that is the same.
+#[test]
+fn a_bare_upgrade_leaves_a_plugin_whose_store_is_signed_by_another_key() {
+    if !common::git_works() {
+        skip_incapable!("skipping: no working git on PATH");
+        return;
+    }
+    let home = TmpDir::new("plugins");
+    let [first, second] = ["first", "second"].map(|name| {
+        let repo = TmpDir::new("plugins");
+        for (plugin, body) in [("kp", name), ("old", name), ("same", "same")] {
+            versioned_plugin(&repo.path().join("plugins"), plugin, plugin, "1.0.0", body);
+        }
+        let key = home.path().join(name);
+        let (url, pubkey) = signed_store(home.path(), repo.path(), &key, None);
+        (repo, url, pubkey)
+    });
+    let add = |(_, url, key): &(TmpDir, String, String)| {
+        let args = [
+            "plugins", "store", "add", "--name", "mine", "--url", url, "--key", key,
+        ];
+        run(&args, home.path())
+    };
+    add(&first);
+    for plugin in ["kp", "old", "same"] {
+        run(
+            &["plugins", "store", "install", "mine", plugin],
+            home.path(),
+        );
+    }
+    let record = home.path().join("sbx/plugins/.origins/old.toml");
+    let kept = std::fs::read_to_string(&record).unwrap();
+    let (key, rest): (Vec<_>, Vec<_>) = kept.lines().partition(|line| line.starts_with("key = "));
+    assert_eq!(key.len(), 1, "{kept}");
+    std::fs::write(&record, rest.join("\n")).unwrap();
+    run(&["plugins", "store", "rm", "mine"], home.path());
+    add(&second);
+
+    let body = |plugin: &str| {
+        let exec = home.path().join("sbx/plugins").join(plugin).join("resolve");
+        std::fs::read_to_string(exec).unwrap()
+    };
+    let other = "the store lists a different build of v1.0.0; signed by another key than the one \
+                 installed";
+    let listing = run(&["plugins", "store", "list"], home.path());
+    assert_eq!(listing.matches(other).count(), 1, "{listing}");
+    assert!(listing.contains("[installed]"), "{listing}");
+    let document = run(&["plugins", "store", "list", "--json"], home.path());
+    let document: serde_json::Value = serde_json::from_str(&document).unwrap();
+    let told: Vec<_> = document["stores"][0]["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| (entry["name"].as_str().unwrap(), &entry["other_key"]))
+        .collect();
+    let (yes, no, unasked) = (true.into(), false.into(), serde_json::Value::Null);
+    assert_eq!(told, [("kp", &yes), ("old", &no), ("same", &unasked)]);
+
+    let left = "left as it is: `sbx plugins upgrade kp` takes it";
+    for (args, moved) in [
+        (&["plugins", "upgrade", "--dry-run"][..], false),
+        (&["plugins", "upgrade"], true),
+    ] {
+        let said = run(args, home.path());
+        assert!(said.contains(other), "{args:?}: {said}");
+        assert_eq!(said.matches(left).count(), 1, "{args:?}: {said}");
+        assert!(!said.contains("it now comes under"), "{args:?}: {said}");
+        assert!(body("kp").contains("first"), "{args:?}: {said}");
+        assert_eq!(body("old").contains("second"), moved, "{args:?}: {said}");
+    }
+
+    let said = run(&["plugins", "upgrade", "kp"], home.path());
+    assert!(body("kp").contains("second"), "{said}");
+    assert!(!said.contains("left as it is"), "{said}");
+    let taken = "it now comes under the key store 'mine' has today, another than the one it was \
+                 installed under";
+    assert_eq!(said.matches(taken).count(), 1, "{said}");
+    let listing = run(&["plugins", "store", "list"], home.path());
+    assert!(!listing.contains("another key"), "{listing}");
+}
+
 /// Another build of a plugin may reach more than the one installed. What it gains is said before it
 /// is taken, to a person and in the document the console reads, and once it is in place. A build
 /// that gains nothing says nothing, and one the upgrade would refuse is refused before.

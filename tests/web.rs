@@ -590,8 +590,8 @@ fn a_plugin_that_would_do_more_is_taken_once_that_is_agreed_to() {
         assert!(out.status.success(), "{args:?}: {said}");
     };
     let key = home.path().join("key");
-    let publishes = || {
-        let [repo, key] = [&repo, &key].map(|path| path.to_str().unwrap());
+    let signs = |key: &Path| {
+        let [repo, key] = [&repo, key].map(|path| path.to_str().unwrap());
         sbx(&["store", "publish", repo, "--key", key]);
         if !Path::new(repo).join(".git").exists() {
             common::git_run(Path::new(repo), &["init", "-q"]);
@@ -599,6 +599,7 @@ fn a_plugin_that_would_do_more_is_taken_once_that_is_agreed_to() {
         common::git_run(Path::new(repo), &["add", "-A"]);
         common::git_run(Path::new(repo), &["commit", "-qm", "publish"]);
     };
+    let publishes = || signs(&key);
     publishes();
     let trusted = std::fs::read_to_string(repo.join("pubkey")).unwrap();
     let url = common::file_url(&repo);
@@ -663,6 +664,22 @@ fn a_plugin_that_would_do_more_is_taken_once_that_is_agreed_to() {
     page.agrees("Take it");
     page.reads("it may now reach the network");
     assert_ne!(std::fs::read_to_string(&installed).unwrap(), manifest);
+    page.presses("Done");
+
+    // Once the store is signed by another key, each is taken alone, with that said.
+    std::fs::write(plugin.join("NOTES"), "another build\n").unwrap();
+    signs(&home.path().join("second.key"));
+    let second = std::fs::read_to_string(repo.join("pubkey")).unwrap();
+    sbx(&["store", "rekey", "mine", "--key", second.trim(), "--yes"]);
+    page.goes("#/checks");
+    page.goes("#/plugins");
+    page.until("sbx.text('.offers').split('signed by another key').length === 3");
+    page.until("!sbx.text('.page').includes('the store lists for all')");
+    page.presses("Take the store's version…");
+    page.until("sbx.text('dialog').includes('Take kp under another key?')");
+    page.until("!sbx.text('dialog').includes('may do what')");
+    page.agrees("Take it");
+    page.reads("kp  upgraded");
     assert_eq!(page.wrong(), Vec::<String>::new());
 }
 

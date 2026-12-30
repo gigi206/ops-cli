@@ -37,10 +37,12 @@ pub(crate) enum Origin {
         sha256: Option<String>,
     },
     /// A configured signed store (`sbx plugins store install <store> <plugin>`), with the store's
-    /// URL and the content hash of the tree that was placed.
+    /// URL, the key pinned for it, in hexadecimal, and the content hash of the tree that was
+    /// placed.
     Store {
         store: String,
         url: Option<String>,
+        key: Option<String>,
         sha256: Option<String>,
     },
     /// No record — installed before origins were recorded, or placed by hand.
@@ -66,9 +68,12 @@ impl Origin {
                 path,
                 sha256: digest,
             },
-            Origin::Store { store, url, .. } => Origin::Store {
+            Origin::Store {
+                store, url, key, ..
+            } => Origin::Store {
                 store,
                 url,
+                key,
                 sha256: digest,
             },
             Origin::Unknown => Origin::Unknown,
@@ -124,6 +129,15 @@ impl Origin {
         matches!(self, Origin::Store { store, .. } if store == name)
     }
 
+    /// Whether this plugin was installed from a store signed by another key than `pinned`, the one
+    /// of the store that bears its name now: a store removed and another added under its name, or
+    /// one whose key was replaced. A record without a key, written before sbx recorded it, tells
+    /// nothing.
+    pub(crate) fn under_another_key(&self, pinned: &[u8; 32]) -> bool {
+        matches!(self, Origin::Store { key: Some(key), .. }
+            if *key != crate::plugins::catalogue::to_hex(pinned))
+    }
+
     /// Whether two origins name the same source, ignoring what may have moved within it (a store's
     /// URL, a pinned hash, a local path). It separates "you already have this from somewhere else"
     /// from "you already have this from here" — the second is a re-install, which a plain
@@ -139,8 +153,9 @@ impl Origin {
 
     /// Whether this record names the same store build as `other`: the store, and the digest of the
     /// tree that was placed — what an upgrade compares a plugin's store listing against before it
-    /// decides to replace it. The URL is left out, since it follows the store's configuration
-    /// rather than the plugin. A record without a digest names no build, so it matches nothing.
+    /// decides to replace it. The URL and the key are left out, since they follow the store's
+    /// configuration rather than the plugin. A record without a digest names no build, so it
+    /// matches nothing.
     pub(crate) fn same_store_build(&self, other: &Origin) -> bool {
         match (self, other) {
             (
@@ -174,11 +189,19 @@ impl Origin {
                 }
                 Some(s)
             }
-            Origin::Store { store, url, sha256 } => {
+            Origin::Store {
+                store,
+                url,
+                key,
+                sha256,
+            } => {
                 let mut s = String::from("kind = \"store\"\n");
                 push_field(&mut s, "store", store);
                 if let Some(url) = url {
                     push_field(&mut s, "url", url);
+                }
+                if let Some(key) = key {
+                    push_field(&mut s, "key", key);
                 }
                 if let Some(hash) = sha256 {
                     push_field(&mut s, "sha256", hash);
@@ -198,6 +221,7 @@ struct RawOrigin {
     path: Option<String>,
     store: Option<String>,
     url: Option<String>,
+    key: Option<String>,
     sha256: Option<String>,
 }
 
@@ -254,6 +278,7 @@ fn parse(text: &str) -> Origin {
             Some(store) if crate::plugins::validate_install_name(&store).is_ok() => Origin::Store {
                 store,
                 url: clean(raw.url),
+                key: clean(raw.key),
                 sha256: clean(raw.sha256),
             },
             // A store record with no store name, or with one no store can have, names nothing —
@@ -315,12 +340,30 @@ mod tests {
         let origin = Origin::Store {
             store: "mine".to_string(),
             url: Some("https://example.invalid/plugins.git".to_string()),
+            key: Some("c".repeat(64)),
             sha256: Some("a".repeat(64)),
         };
         record(&layout, "kp", &origin).unwrap();
         assert_eq!(read(&layout, "kp"), origin);
         assert!(read(&layout, "kp").is_store("mine"));
         assert!(!read(&layout, "kp").is_store("other"));
+    }
+
+    /// Only a recorded key that is not the one pinned now tells of another publisher: a record that
+    /// has none, and a plugin of no store, tell nothing.
+    #[test]
+    fn a_store_signed_by_another_key_is_told_by_the_recorded_one() {
+        let from = |key: Option<&str>| Origin::Store {
+            store: "mine".to_string(),
+            url: None,
+            key: key.map(str::to_string),
+            sha256: None,
+        };
+        let pinned = [0xcc; 32];
+        assert!(from(Some(&"ab".repeat(32))).under_another_key(&pinned));
+        assert!(!from(Some(&"cc".repeat(32))).under_another_key(&pinned));
+        assert!(!from(None).under_another_key(&pinned));
+        assert!(!Origin::Unknown.under_another_key(&pinned));
     }
 
     #[test]
@@ -356,6 +399,7 @@ mod tests {
             &Origin::Store {
                 store: "mine".to_string(),
                 url: None,
+                key: None,
                 sha256: None,
             },
         )
@@ -410,6 +454,7 @@ mod tests {
             Origin::Store {
                 store: "mine".to_string(),
                 url: None,
+                key: None,
                 sha256: None,
             }
         );
@@ -532,6 +577,7 @@ mod tests {
         let a = Origin::Store {
             store: "mine".to_string(),
             url: Some("https://example.invalid/a.git".to_string()),
+            key: None,
             sha256: Some("a".repeat(64)),
         };
         // The same store after a re-publish: a new hash (and even a moved URL) is still the same
@@ -539,12 +585,14 @@ mod tests {
         let moved = Origin::Store {
             store: "mine".to_string(),
             url: Some("https://example.invalid/moved.git".to_string()),
+            key: None,
             sha256: Some("b".repeat(64)),
         };
         assert!(a.same_source_as(&moved));
         let other = Origin::Store {
             store: "other".to_string(),
             url: None,
+            key: None,
             sha256: None,
         };
         assert!(!a.same_source_as(&other));

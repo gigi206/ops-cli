@@ -4062,6 +4062,11 @@ pub(super) const PAGES: &[Page] = &[
             there. A build that is not what the signed catalogue pins, or whose manifest is not\n\
             valid, is refused by it as by the upgrade, with exit code 1.\n\
             \n\
+            A store signed by another key than when a plugin was installed from it may be another\n\
+            publisher's: its key was rotated, or it was removed and another was added under its\n\
+            name. A bare `upgrade` names such a plugin and leaves it as it is; `upgrade <name>`\n\
+            takes it.\n\
+            \n\
             The programs `[plugin.<name>] programs` names are then built, as an install builds\n\
             them, for each plugin replaced. Given a name, they are built whether or not there was\n\
             anything to replace, whatever the plugin came from: that is how one configured after\n\

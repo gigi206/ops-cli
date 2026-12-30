@@ -5638,7 +5638,8 @@ function drawInstalled({ resolvers, brokers, signers, conflicts, name_conflicts:
   const listed = (plugin) => plugin.origin.kind === "store" && stores.find(({ name }) => name === plugin.origin.store)?.plugins.find(({ name }) => name === plugin.dir);
   const other = (plugin) => { const entry = listed(plugin); return entry && entry.state === "other-build" && entry; };
   const all = [["resolver", resolvers], ["broker", brokers], ["signer", signers]].flatMap(([kind, plugins]) => plugins.map((plugin) => ({ kind, ...plugin })));
-  const moved = all.filter(other);
+  // sbx takes them all at once, but for one whose store is signed by another key.
+  const moved = all.filter((plugin) => other(plugin) && !other(plugin).other_key);
   const card = (plugin) => {
     const entry = other(plugin);
     const wrong = [!plugin.healthy && "cannot run", PLUGIN_CHANGED[plugin.integrity]].filter(Boolean);
@@ -5676,12 +5677,16 @@ function drawInstalled({ resolvers, brokers, signers, conflicts, name_conflicts:
   ];
 }
 
-/** The button that takes the build a store lists, once the person agrees to what it may do more. None
- * where sbx would refuse that build. */
-const takes = ({ name, version, gains, refused }, of) => {
+/** The button that takes the build a store lists, once the person agrees to what it may do more and to
+ * the key it is signed by, when that is another one. None where sbx would refuse that build. */
+const takes = ({ name, version, gains, refused, other_key: signed }, of) => {
   const more = gains?.length > 0;
-  return !refused && acts(`Take ${version ? `v${version}` : "the store's version"}${more ? "…" : ""}`, of,
-    more && { title: `Let ${name} do more?`, text: ["This version may do what the installed one cannot. It may:", ...gains.map(coded)], yes: "Take it" }, "primary");
+  const text = [
+    signed && "Its store is signed by another key than when this plugin was installed: it may be another publisher's. Take it only if you know whose key that is.",
+    ...(more ? ["This version may do what the installed one cannot. It may:", ...gains.map(coded)] : []),
+  ].filter(Boolean);
+  return !refused && acts(`Take ${version ? `v${version}` : "the store's version"}${text.length ? "…" : ""}`, of,
+    text.length > 0 && { title: signed ? `Take ${name} under another key?` : `Let ${name} do more?`, text, yes: "Take it" }, "primary");
 };
 
 /** What the build a store lists may do that the installed one cannot, or why sbx refuses that build. */

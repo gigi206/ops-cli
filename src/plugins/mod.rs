@@ -4881,6 +4881,7 @@ mod tests {
         origin::Origin::Store {
             store: "mine".to_string(),
             url: Some("https://example.invalid/plugins.git".to_string()),
+            key: None,
             sha256: Some("b".repeat(64)),
         }
     }

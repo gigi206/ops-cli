@@ -303,9 +303,34 @@ struct InstalledPlugin {
     /// The digest recorded when this plugin was placed, when there is one — the installed side of
     /// the comparison against a catalogue's pinned `sha256`.
     digest: Option<String>,
+    /// Whether the store it came from is signed by another key now
+    /// ([`plugins::origin::Origin::under_another_key`]).
+    other_key: bool,
     /// The ambiguous key this plugin claims, when it is one of several claimants — the plugin is
     /// in place but disabled, which a bare `[installed]` marker would hide.
     disabled_over: Option<Contested>,
+}
+
+impl InstalledPlugin {
+    /// What a listing says of another build than this one, which its store lists as `listed`.
+    fn moved_to(&self, listed: &str) -> String {
+        let have = self.version.as_deref().unwrap_or("").trim();
+        let mut said = drift_wording(have, listed);
+        if self.other_key {
+            said.push_str("; signed by another key than the one installed");
+        }
+        said
+    }
+}
+
+/// Whether the store `origin` names is signed by another key than the one it had when the plugin
+/// was installed. A store that is gone, or whose configuration cannot be read, tells nothing.
+fn signed_by_another(layout: &store::Layout, origin: &plugins::origin::Origin) -> bool {
+    let plugins::origin::Origin::Store { store, .. } = origin else {
+        return false;
+    };
+    stores::read_configured(layout, store)
+        .is_ok_and(|store| origin.under_another_key(&store.pubkey))
 }
 
 /// The key an installed plugin is disabled over, in the namespace it claims it in. Both are
@@ -512,12 +537,14 @@ impl InstalledIndex {
                 let origin = plugins::origin::read(layout, &name);
                 let disabled_over = disabled.get(&name).cloned();
                 let digest = origin.digest().map(str::to_string);
+                let other_key = signed_by_another(layout, &origin);
                 by_name.insert(
                     name,
                     InstalledPlugin {
                         origin,
                         version,
                         digest,
+                        other_key,
                         disabled_over,
                     },
                 );
@@ -592,7 +619,7 @@ impl InstalledIndex {
             let have = installed.version.as_deref().unwrap_or("").trim();
             if let (Some(theirs), Some(ours)) = (listed_sha256, installed.digest.as_deref()) {
                 if theirs != ours {
-                    return Standing::OtherBuild(drift_wording(have, listed));
+                    return Standing::OtherBuild(installed.moved_to(listed));
                 }
                 return Standing::Installed;
             }
@@ -2314,8 +2341,10 @@ fn plugins_store_list(only_installed: bool, only_store: Option<&str>, json: bool
                             .map(|i| i.standing(e.name, e.scheme, e.version, e.sha256, name))
                             .filter(|standing| !(untold && matches!(standing, Standing::Free)));
                         let told = standing.as_ref().map(Standing::told);
-                        let gains = matches!(standing, Some(Standing::OtherBuild(_)))
-                            .then(|| stores::gains_ahead(layout, name, e.name));
+                        let other = matches!(standing, Some(Standing::OtherBuild(_)));
+                        let gains = other.then(|| stores::gains_ahead(layout, name, e.name));
+                        let held = installed.as_ref().and_then(|i| i.by_name.get(e.name));
+                        let other_key = other.then(|| held.is_some_and(|held| held.other_key));
                         serde_json::json!({
                             "name": e.name,
                             "kind": e.kind.token(),
@@ -2325,6 +2354,7 @@ fn plugins_store_list(only_installed: bool, only_store: Option<&str>, json: bool
                             "sha256": e.sha256,
                             "state": told.map(|(state, _)| state),
                             "why": told.and_then(|(_, why)| why),
+                            "other_key": other_key,
                             "gains": gains.as_ref().and_then(|gains| gains.as_ref().ok()),
                             "refused": gains.as_ref().and_then(|gains| gains.as_ref().err()),
                         })
@@ -2624,6 +2654,9 @@ fn parse_upgrade_args(args: &[OsString]) -> Result<(Option<&str>, bool), ExitCod
 /// and the install recorded the tree it placed, so "you already have this" is a fact rather than a
 /// version comparison's guess — and a republish under an unchanged version is still seen.
 ///
+/// A build whose store is signed by another key than the installed one's is taken only for the
+/// plugin asked for by name: the store may be another one under the same name.
+///
 /// The replacement keeps the installed plugin until the new tree is in place, so an upgrade that
 /// fails leaves what was there. That is the whole reason this is a verb and not documentation
 /// telling a user to `rm` and install again: `rm` deletes first, and a failure after it leaves
@@ -2721,13 +2754,28 @@ fn plugins_upgrade(args: &[OsString]) -> ExitCode {
             continue;
         };
         let have = installed.version.as_deref().unwrap_or("").trim();
-        let wording = drift_wording(have, v.listed_version.trim());
-        if dry_run {
+        // Bare, the command moves every plugin along its own store. One signed by another key may
+        // be another publisher's under the same name: only the person who names the plugin takes
+        // it.
+        let held = installed.other_key && name.is_none();
+        if dry_run || held {
             outln!(
-                "  {n}{dir_name}{r}  {warn}{wording}{r} {dim}(store '{}', rev {}){r}",
+                "  {n}{dir_name}{r}  {warn}{}{r} {dim}(store '{}', rev {}){r}",
+                installed.moved_to(v.listed_version.trim()),
                 v.store,
                 v.rev
             );
+        }
+        if held {
+            outln!(
+                "    {warn}left as it is: `sbx plugins upgrade {}` takes it{r}",
+                crate::config::view::shell_word(dir_name)
+            );
+        }
+        if held && !dry_run {
+            continue;
+        }
+        if dry_run {
             match stores::gains_ahead(&layout, &v.store, dir_name) {
                 Ok(gains) => tell_gains("it could then", &gains, &pal),
                 Err(why) => {
@@ -2751,6 +2799,13 @@ fn plugins_upgrade(args: &[OsString]) -> ExitCode {
                 };
                 let verb = move_verb(have, listed);
                 outln!("  {n}{dir_name}{r}  {ok}{verb}{r} {dim}({moved}){r}");
+                if installed.other_key {
+                    outln!(
+                        "    {warn}it now comes under the key store '{}' has today, another than \
+                         the one it was installed under{r}",
+                        v.store
+                    );
+                }
                 tell_gains("it may now", &placed.gains, &pal);
             }
             Err(why) => {
@@ -3828,6 +3883,7 @@ mod tests {
                     origin: origin.clone(),
                     version: version.map(str::to_string),
                     digest: origin.digest().map(str::to_string),
+                    other_key: false,
                     disabled_over: None,
                 },
             );
@@ -3856,6 +3912,7 @@ mod tests {
                     origin: origin.clone(),
                     version: None,
                     digest: None,
+                    other_key: false,
                     disabled_over: Some(Contested::Scheme(scheme.to_string())),
                 },
             );
@@ -3885,6 +3942,7 @@ mod tests {
                     origin: Origin::Unknown,
                     version: None,
                     digest: None,
+                    other_key: false,
                     disabled_over: None,
                 },
             )]),
@@ -3909,6 +3967,7 @@ mod tests {
             Origin::Store {
                 store: "mine".to_string(),
                 url: None,
+                key: None,
                 sha256: None,
             },
             Some("1.0.0"),
@@ -3930,6 +3989,7 @@ mod tests {
             Origin::Store {
                 store: "mine".to_string(),
                 url: None,
+                key: None,
                 sha256: None,
             },
             None,
@@ -4009,6 +4069,7 @@ mod tests {
         let store = Origin::Store {
             store: "mine".to_string(),
             url: None,
+            key: None,
             sha256: None,
         };
         let idx = conflicted_index("kp", &["kp", "kp-fork"], store);
@@ -4222,6 +4283,7 @@ mod tests {
                 Origin::Store {
                     store: "mine".to_string(),
                     url: None,
+                    key: None,
                     sha256: None,
                 },
                 v,
@@ -4250,6 +4312,7 @@ mod tests {
             Origin::Store {
                 store: "mine".to_string(),
                 url: None,
+                key: None,
                 sha256: Some(digest.to_string()),
             },
             Some(version),

@@ -80,10 +80,11 @@ a `state`, and in `why` the words the listing shows in brackets:
 | `taken` | cannot be installed: another plugin holds its name or its scheme, or a link or a file sits under its name |
 | `contested` | cannot be installed: several plugins claim its name or its scheme |
 
-For an `other-build`, `gains` lists what the listed build may do that the installed one cannot, as
-`upgrade` says it. `refused` says why that build cannot be read for them, its content not being what
-the signed catalogue pins or its manifest not being valid: an upgrade refuses it too, and `gains` is
-null. Both are null for any other entry.
+For an `other-build`, `other_key` is `true` when the store is signed by another key than when the
+plugin was installed from it, and `gains` lists what the listed build may do that the installed one
+cannot, as `upgrade` says it. `refused` says why that build cannot be read for them, its content not
+being what the signed catalogue pins or its manifest not being valid: an upgrade refuses it too, and
+`gains` is null. All three are null for any other entry.
 
 A resolver is named by the `scheme://` it claims. A [broker](../configuration/broker)
 claims none, so `info` takes the name `[broker.<name>]` binds, and its page adds the
@@ -251,6 +252,16 @@ A change of kind or of scheme is a line too, and so is a path the manifest no lo
 upgrade is not held back by any of them. A build whose content is not what the signed catalogue
 pins, or whose manifest is not valid, is refused by `--dry-run` as it is by the upgrade, with exit
 code 1.
+
+A plugin follows the publisher it was installed from, which its store's key tells. Once that store
+is signed by another key, because [`rekey`](../plugins/stores) replaced it or because the store was
+removed and another added under its name, a bare `upgrade` names the plugin and leaves it as it is,
+with exit code 0. Asked for by name, it is taken, and follows the new key from then on:
+
+```
+  kp  update available: v1.0.0 → v1.1.0; signed by another key than the one installed (store 'mine', rev 1)
+    left as it is: `sbx plugins upgrade kp` takes it
+```
 
 An upgrade then builds the [programs](../plugins/configuring) configured for each plugin it
 replaced. Given a name, it builds them whether or not there was anything to replace, which is how
