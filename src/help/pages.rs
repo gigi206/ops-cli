@@ -2004,10 +2004,11 @@ pub(super) const PAGES: &[Page] = &[
             written.\n\
             \n\
             [FAIL] is what stops a launch: a file that cannot be read or parsed, a restriction that\n\
-            cannot be applied, a posture sbx does not know. One that names an app stops that app\n\
-            alone. [warn] is what a launch says and goes on from: a value or an unknown key it leaves\n\
-            out, and also a remark on a setting that does apply, such as a syscall `[seccomp] allow`\n\
-            reopens.\n\
+            cannot be applied, a posture sbx does not know, two packages rooted under one name, one\n\
+            host port forwarded twice, a NUL byte in an [env] value. One that names an app stops\n\
+            that app alone. [warn] is what a launch says and goes on from: a value or an unknown key\n\
+            it leaves out, and also a remark on a setting that does apply, such as a syscall\n\
+            `[seccomp] allow` reopens.\n\
             \n\
             The exit code is 1 when there is a [FAIL], 0 otherwise. With --strict a [warn] exits 1\n\
             too, which is what catches a mistyped key in a CI job.\n\

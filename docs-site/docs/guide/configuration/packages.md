@@ -27,6 +27,7 @@ keeps its own build. A launch refuses two entries that would share one of those 
 a `nix:` entry named `deb-foo` beside a `deb:` one named `foo`, or `jq.expr` beside `jq`, and
 an entry named `nix-tools` or `apps`, where the project's `nix:` mise tools and the apps' roots
 go. It names them before anything is built: rename one.
+[`sbx config check`](../cli/config#sbx-config-check) says the same without a launch.
 
 The load drops, with a warning, an entry whose name holds anything but letters, digits, `_`,
 `-` and `.`, or whose value no backend reads. `sbx config set` refuses to write either.

@@ -277,3 +277,19 @@ pub(crate) const CHANNEL_ENV_KEYS: &[&str] = &[
     launch::WAYLAND_DISPLAY_ENV,
     launch::RUNTIME_DIR_ENV,
 ];
+
+/// What a launch of `cfg` stops on while it prepares the cage, of what `cfg` alone tells: packages
+/// two of which would root at one place, a host port two forwards claim, a variable whose value
+/// holds a NUL byte. Each is the launch's own check, so what is said here is what it would say.
+///
+/// The rest of what stops a launch there, a source that does not resolve or a port another program
+/// holds, is only known by trying.
+pub(crate) fn foreseen_refusals(cfg: &crate::config::Resolved) -> Vec<String> {
+    let ports = forward::relays(&cfg.network).then(|| forward::claimed_twice(&cfg.forward));
+    let env = cfg.env.iter();
+    packages::refused_by_name(&cfg.packages)
+        .into_iter()
+        .chain(ports.flatten())
+        .chain(env.filter_map(|(key, value)| argv::holds_nul(key, value)))
+        .collect()
+}

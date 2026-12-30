@@ -134,6 +134,33 @@ pub(crate) struct Forward {
     pub(crate) cage_uds: PathBuf,
 }
 
+/// Whether a launch under `network` relays its `forward` ports. Under `network = "shared"` the
+/// cage's loopback is the host's, and nothing is bound for them.
+pub(super) fn relays(network: &crate::config::NetworkPolicy) -> bool {
+    !matches!(network, crate::config::NetworkPolicy::Shared)
+}
+
+/// Why `ports` cannot all be bound, when two of them claim one host port.
+///
+/// The bind error alone would blame the host ("already in use — another login, or a host service on
+/// :9200") for what is sbx's own configuration double-booking a port, so the two cage ports that
+/// collided are named and the caller knows which entry to change. Resolution keys forwards by cage
+/// port, so this is reachable only across *different* cage ports, never from a duplicate of one.
+pub(super) fn claimed_twice(ports: &[ForwardPort]) -> Option<String> {
+    let mut claimed = std::collections::HashMap::with_capacity(ports.len());
+    ports.iter().find_map(|second| {
+        let first = *claimed.entry(second.host).or_insert(second.cage);
+        (first != second.cage).then(|| {
+            format!(
+                "`forward` claims host port {host} twice — for cage port {first} and for cage \
+                 port {second}. One host port reaches one cage port; give each its own.",
+                host = second.host,
+                second = second.cage,
+            )
+        })
+    })
+}
+
 /// Start the host listeners for `ports` and return the cage wiring plus a guard owning the on-disk
 /// dir and the accept threads. Each listener is bound before this returns, so the host port answers
 /// (its backlog queues connections) from the moment the launch is up — never a first-request race
@@ -167,25 +194,9 @@ pub(crate) fn start(
             format!("`forward` entry `{zero}` names port 0, which is not a port"),
         ));
     }
-    // Two forwards claiming one host port cannot both be bound, and the bind error alone would
-    // blame the host ("already in use — another login, or a host service on :9200") for what is
-    // sbx's own configuration double-booking a port. Caught here, ahead of the bind, so the message
-    // names the two cage ports that collided and the caller knows which entry to change. Resolution
-    // keys forwards by cage port, so this is reachable only across *different* cage ports — never
-    // from a duplicate of one.
-    for (i, a) in ports.iter().enumerate() {
-        if let Some(b) = ports[i + 1..].iter().find(|b| b.host == a.host) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "`forward` claims host port {host} twice — for cage port {first} and for \
-                     cage port {second}. One host port reaches one cage port; give each its own.",
-                    host = a.host,
-                    first = a.cage,
-                    second = b.cage,
-                ),
-            ));
-        }
+    // Two forwards claiming one host port cannot both be bound: said ahead of the bind.
+    if let Some(why) = claimed_twice(&ports) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, why));
     }
 
     let parent = layout.data_dir().join("forward");

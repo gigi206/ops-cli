@@ -1714,7 +1714,7 @@ fn forward_ports<'a>(
     let mut forward_guard = None;
     let mut forward_binds: Vec<binds::ExtraBind> = Vec::new();
     if !prep.cfg.forward.is_empty() {
-        if matches!(prep.cfg.network, crate::config::NetworkPolicy::Shared) {
+        if !forward::relays(&prep.cfg.network) {
             crate::diag::warn(&format!(
                 "forward ports {} declared but `network = \"shared\"` already exposes the \
                  cage loopback to the host — no forwarder needed",

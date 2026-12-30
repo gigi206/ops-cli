@@ -173,7 +173,7 @@ $ sbx config check
 
 | Finding | What it is |
 |---|---|
-| `[FAIL]` | what stops a launch: a file that cannot be read or parsed, a restriction that cannot be applied, a posture sbx does not know. One that names an app stops that app alone |
+| `[FAIL]` | what stops a launch: a file that cannot be read or parsed, a restriction that cannot be applied, a posture sbx does not know, two packages [rooted under one name](../configuration/packages), one host port [forwarded twice](../networking/forward), a NUL byte in an `[env]` value. One that names an app stops that app alone |
 | `[warn]` | what a launch says and goes on from: a value or an unknown key it leaves out, and also a remark on a setting that does apply, such as a syscall [`[seccomp] allow`](../configuration/seccomp) reopens |
 
 | Option | Meaning |

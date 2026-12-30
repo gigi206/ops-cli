@@ -1,10 +1,11 @@
 //! `sbx config check` — what a launch from here would say of the configuration, as an exit code.
 //!
 //! Nothing is validated in this module. The files are resolved by the engine a launch uses
-//! ([`config::load_approved`]) and what that resolution refused or warned about is reported, so the
-//! answer cannot differ from the launch's. Two things are the verb's own: the project is judged as
-//! it applies once approved, because a checkout nobody approved is the usual place to run it, and
-//! the findings of every app are gathered, where a launch only meets those of the app it runs.
+//! ([`config::load_approved`]) and what that resolution refused or warned about is reported, with
+//! what the launch's own checks refuse of the result ([`crate::sandbox::foreseen_refusals`]), so
+//! the answer cannot differ from the launch's. Two things are the verb's own: the project is judged
+//! as it applies once approved, because a checkout nobody approved is the usual place to run it,
+//! and the findings of every app are gathered, where a launch only meets those of the app it runs.
 
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -14,6 +15,7 @@ use std::process::ExitCode;
 
 use crate::cli::doctor::{tag_fail, tag_ok, tag_warn};
 use crate::config::{self, PROJECT_CONFIG, Resolved};
+use crate::sandbox::foreseen_refusals;
 use crate::trust::TrustState;
 use crate::{config_cwd, diag, print_json, style};
 
@@ -142,6 +144,8 @@ fn findings(resolved: Resolved, unloaded: Vec<String>) -> (Vec<Finding>, Vec<Fin
     let (baseline, apps, said) = resolved.taken_apart();
     let mut errors = of(None, baseline.refusals.clone());
     errors.extend(of(None, unloaded));
+    let foreseen = foreseen_refusals(&baseline);
+    errors.extend(of(None, foreseen.clone()));
     let mut warnings = of(None, beyond(&said, &baseline.refusals));
     let said: HashSet<&String> = said.iter().collect();
     for (name, app) in &apps {
@@ -152,6 +156,9 @@ fn findings(resolved: Resolved, unloaded: Vec<String>) -> (Vec<Finding>, Vec<Fin
         launched.warnings.retain(|w| !said.contains(w));
         warnings.extend(of(Some(name), beyond(&launched.warnings, &app.refusals)));
         errors.extend(of(Some(name), app.refusals.clone()));
+        let mut own = foreseen_refusals(&launched);
+        own.retain(|why| !foreseen.contains(why));
+        errors.extend(of(Some(name), own));
     }
     (errors, warnings)
 }
@@ -264,6 +271,50 @@ mod tests {
         let _state = EnvVar::set("XDG_STATE_HOME", state.path());
         let project = TmpDir::new();
         config::load_as(project.path(), text.as_bytes(), TrustState::Trusted).unwrap()
+    }
+
+    /// What a launch refuses once it prepares the cage, and the configuration alone tells, is an
+    /// error here too: of any launch when the baseline has it, of the app that brings it otherwise,
+    /// and never of both.
+    #[test]
+    fn what_a_launch_refuses_of_the_files_is_an_error() {
+        let errors = |text: &str| -> Vec<(Option<String>, String)> {
+            let (errors, _) = findings(approved(text), Vec::new());
+            let said = errors.into_iter();
+            said.map(|finding| (finding.app, finding.message)).collect()
+        };
+        let app = "[app.a]\ncmd = [\"x\"]\n";
+        for (top, in_app, says) in [
+            (
+                "[packages]\nnix-tools = \"nix:jq\"\n",
+                "packages = { nix-tools = \"nix:jq\" }\n",
+                "`nix-tools` would be rooted at `nix-tools`",
+            ),
+            (
+                "forward = [\"9000:1\", \"9000:2\"]\n",
+                "forward = [\"9000:1\", \"9000:2\"]\n",
+                "claims host port 9000 twice",
+            ),
+            (
+                "[env]\nWORD = \"a\\u0000b\"\n",
+                "env = { WORD = \"a\\u0000b\" }\n",
+                "the value of `WORD` contains a NUL byte",
+            ),
+        ] {
+            for (text, of) in [
+                (format!("{top}{app}"), None),
+                (format!("{app}{in_app}"), Some("a".to_string())),
+            ] {
+                let said = errors(&text);
+                assert!(
+                    matches!(&said[..], [(app, why)] if *app == of && why.contains(says)),
+                    "{text}: {said:?}"
+                );
+            }
+        }
+        // Nothing is relayed under a shared network, so no port is claimed there.
+        let shared = "network = \"shared\"\nforward = [\"9000:1\", \"9000:2\"]\n";
+        assert_eq!(errors(shared), []);
     }
 
     /// Thousands of apps are read one by one, without a copy of the whole table for each.

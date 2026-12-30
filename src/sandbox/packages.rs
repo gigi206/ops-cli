@@ -24,7 +24,7 @@
 use crate::config::{Backend, PROJECT_CONFIG, Package, untrusted_reason};
 use crate::store::{self, Layout};
 use crate::trust::TrustState;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -457,44 +457,62 @@ fn gcroot_name(p: &Package) -> Option<String> {
 /// so a name that roots in one launch roots in every other. Refused before anything is built, so no
 /// build of either is spent on a root that cannot hold.
 fn refuse_shared_roots(admitted: &[&Package]) -> io::Result<()> {
-    let rooted: Vec<(&str, String)> = admitted
-        .iter()
-        .filter_map(|p| gcroot_name(p).map(|root| (p.name.as_str(), root)))
-        .collect();
-    let refused = |why: String| Err(io::Error::new(io::ErrorKind::InvalidInput, why));
-    for (i, (name, root)) in rooted.iter().enumerate() {
+    match shared_root(admitted) {
+        Some(why) => Err(io::Error::new(io::ErrorKind::InvalidInput, why)),
+        None => Ok(()),
+    }
+}
+
+/// Why a launch refuses `packages` by their names alone ([`refuse_shared_roots`]), for a caller
+/// that starts none.
+pub(super) fn refused_by_name(packages: &[Package]) -> Option<String> {
+    shared_root(&admit(packages).0)
+}
+
+/// What [`refuse_shared_roots`] refuses `admitted` for: the first package, in the order declared,
+/// that roots where sbx keeps a directory of its own or where an earlier one roots or stamps its
+/// build.
+fn shared_root(admitted: &[&Package]) -> Option<String> {
+    // Each root, and the package that has it: a configuration may declare thousands.
+    let mut rooted: HashMap<String, &str> = HashMap::with_capacity(admitted.len());
+    for package in admitted {
+        let Some(root) = gcroot_name(package) else {
+            continue;
+        };
+        let name = package.name.as_str();
         let directory = match root.as_str() {
             super::nixhub::TOOL_ROOTS => Some("the project's `nix:` mise tools"),
             APP_ROOTS => Some("the packages of each app launched in the project"),
             _ => None,
         };
         if let Some(what) = directory {
-            return refused(format!(
+            return Some(format!(
                 "package `{name}` would be rooted at `{root}`, the directory that roots {what}: \
                  rename it"
             ));
         }
-        for (other, other_root) in &rooted[i + 1..] {
-            if root == other_root {
-                return refused(format!(
-                    "packages `{name}` and `{other}` would both be rooted at `{root}`, where \
-                     each build replaces the other's: rename one of them"
-                ));
-            }
-            for ((first, first_root), (second, second_root)) in [
-                ((name, root), (other, other_root)),
-                ((other, other_root), (name, root)),
-            ] {
-                if first_root.strip_suffix(".expr") == Some(second_root.as_str()) {
-                    return refused(format!(
-                        "package `{first}` would be rooted at `{first_root}`, where package \
-                         `{second}` keeps the stamp of its build: rename one of them"
-                    ));
-                }
-            }
+        if let Some(earlier) = rooted.get(&root) {
+            return Some(format!(
+                "packages `{earlier}` and `{name}` would both be rooted at `{root}`, where each \
+                 build replaces the other's: rename one of them"
+            ));
         }
+        let stamp = |root: &str, first: &str, second: &str| {
+            Some(format!(
+                "package `{first}` would be rooted at `{root}`, where package `{second}` keeps \
+                 the stamp of its build: rename one of them"
+            ))
+        };
+        if let Some(stamped) = root.strip_suffix(".expr").and_then(|r| rooted.get(r)) {
+            return stamp(&root, name, stamped);
+        }
+        let own = format!("{root}.expr");
+        if let Some(earlier) = rooted.get(&own) {
+            return stamp(&own, earlier, name);
+        }
+        rooted.insert(root, name);
     }
-    Ok(())
+    None
 }
 
 /// The `(name, content, attr)` of the *admitted* inline-flake packages — the ones the launcher

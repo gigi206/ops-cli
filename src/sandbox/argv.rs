@@ -351,6 +351,28 @@ fn env_args_slot(argv: &[OsString]) -> io::Result<usize> {
         })
 }
 
+/// Why a launch refuses the variable `key` of value `value`, when either holds a NUL byte.
+///
+/// Which half carried it decides what the message may quote, and the two are not the same case. A
+/// NUL in the *value* is reported by naming the key: that is what a person needs to find the
+/// declaration, and printing the value would print a credential. A NUL in the *name* is reported
+/// without quoting anything, since the name is then the poisoned half. The key is written out
+/// ([`crate::diag::visible`]): a project's mise `[env]` hands names over unchecked, and one
+/// carrying a line break would start a line of its own.
+pub(super) fn holds_nul(key: &str, value: &str) -> Option<String> {
+    let carrier = if key.as_bytes().contains(&0) {
+        "a variable name".to_string()
+    } else if value.as_bytes().contains(&0) {
+        format!("the value of `{}`", crate::diag::visible(key))
+    } else {
+        return None;
+    };
+    Some(format!(
+        "refusing to launch: {carrier} contains a NUL byte, which would break out of its own \
+         argument and add arguments of its own"
+    ))
+}
+
 /// The descriptor carrying the cage's environment, in bwrap's own `--args` encoding (NUL-separated
 /// arguments), or `None` when the cage sets no variables.
 ///
@@ -370,29 +392,8 @@ fn env_fd(spec: &SandboxSpec) -> io::Result<Option<File>> {
     }
     let mut bytes = Vec::new();
     for (key, value) in spec.secret_env.iter().chain(spec.env.iter()) {
-        // Which half carried it decides what the message may quote, and the two are not the same
-        // case. A NUL in the *value* is reported by naming the key: that is what a person needs to
-        // find the declaration, and printing the value would print a credential. A NUL in the
-        // *name* is reported without quoting anything — the old message said "the value of `{key}`"
-        // and then printed `key`, so it both mislabelled the half and echoed the poisoned bytes it
-        // exists to refuse into the terminal reading it. The key is written out (`diag::visible`):
-        // a project's mise `[env]` hands names over unchecked, and one carrying a line break would
-        // start a line of its own.
-        let carrier = if key.as_bytes().contains(&0) {
-            Some("a variable name".to_string())
-        } else if value.as_bytes().contains(&0) {
-            Some(format!("the value of `{}`", crate::diag::visible(key)))
-        } else {
-            None
-        };
-        if let Some(carrier) = carrier {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "refusing to launch: {carrier} contains a NUL byte, which would break out of \
-                     its own argument and add arguments of its own"
-                ),
-            ));
+        if let Some(why) = holds_nul(key, value) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, why));
         }
         for part in ["--setenv", key.as_str(), value.as_str()] {
             bytes.extend_from_slice(part.as_bytes());
