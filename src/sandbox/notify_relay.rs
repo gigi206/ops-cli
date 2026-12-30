@@ -3170,15 +3170,18 @@ mod tests {
                 ids.push(id);
             }
 
-            // A token for a notification the cage never raised is another application's.
+            // Signals about a notification the cage never raised are another application's: each of
+            // them, passed on, would be the first the cage reads.
+            let foreign = FIRST_ID + PAIRS;
+            for (member, text) in [("ActivationToken", "foreign"), ("ActionInvoked", "default")] {
+                daemon
+                    .emit_signal(None::<&str>, OBJECT, IFACE, member, &(foreign, text))
+                    .await
+                    .expect("the daemon emits");
+            }
+            let closed = &(foreign, 2u32);
             daemon
-                .emit_signal(
-                    None::<&str>,
-                    OBJECT,
-                    IFACE,
-                    "ActivationToken",
-                    &(FIRST_ID + PAIRS, "foreign"),
-                )
+                .emit_signal(None::<&str>, OBJECT, IFACE, "NotificationClosed", closed)
                 .await
                 .expect("the daemon emits");
             for &id in &ids {
