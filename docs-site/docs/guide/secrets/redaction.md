@@ -146,8 +146,11 @@ than the inbound case above:
   injection-target responses, because it mutates a stream the cage will read), a capture
   is not a stream anyone consumes: masking it costs nothing and is applied to all of it.
 - **Masked on the way in, at a single door.** The bytes are masked *before* they are
-  stored, so the ring never holds a value sbx knows for a secret, and no reader can forget to
-  mask. A credential sbx was never told of [is shown](../networking/observability#what-a-capture-can-still-show).
+  stored, so the ring never holds a declared value [long enough](#the-length-floor) to be looked
+  for, and no reader can forget to mask. One the cage
+  [obtained for itself](#credentials-the-cage-obtained-for-itself) is masked in the exchanges
+  with its own service alone. A credential sbx was never told of
+  [is shown](../networking/observability#what-a-capture-can-still-show).
 - **Over whole buffers.** The masking sees a finished part rather than each socket read,
   so a value straddling two reads is one contiguous run by then and is masked exactly.
 
@@ -212,9 +215,10 @@ would have nothing to match it against.
 So the proxy remembers it. When an allowed request carries an authentication header
 (`Authorization`, `x-api-key`, and a short list of siblings), the token it holds is
 kept as a needle, along with the host it was going to, and from then on it is treated
-like a declared secret's value: refused if the cage sends it to any **other** host, and hidden from
-the capture. A response is masked only when it comes from a host a declared secret is injected into,
-so a token the cage obtained for a host with no `[secret]` comes back as it was sent.
+like a declared secret's value: refused if the cage sends it to any **other** host, and masked in
+the record of the exchanges with that one. A response is masked only when it comes from a host a
+declared secret is injected into, so a token the cage obtained for a host with no `[secret]` comes
+back as it was sent.
 
 Its own service is the exception, and it has to be. A session token exists to be sent
 back to the service that issued it, on every request after the sign-in; refusing it

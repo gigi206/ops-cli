@@ -48,7 +48,9 @@ about it: it sits at rest in a file the agent can read.
 It is not left unwatched, though. The proxy terminates the cage's TLS, so it sees
 that credential the first time the cage authenticates with it, and from then on it
 is scanned for like a declared one: refused if it is sent to any host other than its
-own service, and hidden from `sbx net logs`. A response is masked only when it comes from a host a
+own service, and masked in what `sbx net logs` shows of the exchanges with that service. An
+exchange that carried it anywhere else shows it, because that is the leak you need to see: read
+a log before pasting it anywhere. A response is masked only when it comes from a host a
 declared secret is injected into, so this token comes back as it was sent. See
 [observed credentials](redaction#credentials-the-cage-obtained-for-itself).
 

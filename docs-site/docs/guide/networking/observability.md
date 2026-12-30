@@ -421,9 +421,10 @@ one request at a time, [from its line in the activity](../cli/web#activity).
 
 The masking knows the values sbx was given and those it
 [learned](../secrets/redaction#credentials-the-cage-obtained-for-itself) from the session's own
-traffic. Anything else the cage sent or received is shown as it crossed: a password in a form or
-a JSON body, a session cookie, a key in a URL, a declared value shorter than
-[`[redact] min_len`](../secrets/redaction). Read a capture before pasting it in a bug report.
+traffic, these last in the exchanges with the service they are for. Anything else the cage sent or
+received is shown as it crossed: a password in a form or a JSON body, a session cookie, a key in a
+URL, a declared value shorter than [`[redact] min_len`](../secrets/redaction), a learned one in the
+request that carried it to another service. Read a capture before pasting it in a bug report.
 
 #### What a capture covers
 
