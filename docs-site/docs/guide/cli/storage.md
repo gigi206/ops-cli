@@ -319,6 +319,16 @@ A pointer (`storage.toml`) that cannot be read stops sbx the same way, but its r
 volume, since none was read: it names the pointer to repair, or to remove, which
 `sbx storage unuse` does where it can.
 
+**One image, one mount.** Two mounts of the same image write into it without knowing of each
+other, which can destroy the volume. So sbx looks for the image among the attached loop devices by
+the file it is, whatever name it was attached by, a hard link or a directory mounted elsewhere
+included. When another tool attached it a second time, sbx goes on with the one that is mounted.
+With neither mounted, or with both, it stops and names each device with the `udisksctl` commands
+that leave one. It stops too when a volume with the same btrfs identifier is mounted from a file it
+cannot find, since that may be this image by a name it no longer has. `udisksctl` asks for an
+administrator's password to unmount or release what another account mounted or attached. A copy of
+the image is a volume of its own.
+
 The mount point is read back rather than assumed: `udisks` decides it, and it varies by version
 (`/run/media` or `/media`) and gains a suffix if the label collides: so always take it from
 `use` or `status`. The label is `sbx-storage` unless `init` was given another with `--label`:
