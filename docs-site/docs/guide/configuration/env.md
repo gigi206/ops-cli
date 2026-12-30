@@ -194,7 +194,8 @@ choose which of the project's files the cage's mise reads, `MISE_ENV`, `MISE_AUT
 `MISE_OVERRIDE_CONFIG_FILENAMES`, `MISE_OVERRIDE_TOOL_VERSIONS_FILENAMES` and
 `MISE_DEFAULT_CONFIG_FILENAME`. sbx sets them itself, to the files
 [the trust gate](../concepts/trust) covers, those the project lists under `mise_files`
-included, so a value of yours would have no effect: a warning names it instead.
+included, so a value of yours would have no effect: a warning names it instead. In the `[env]` of
+a mise file, they still reach [a mise started by mise](../concepts/trust#what-a-re-approval-shows).
 
 ## Environment overrides for a single launch
 

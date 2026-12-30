@@ -1098,6 +1098,11 @@ const BY_A_COMMAND: &str = "worked out by a command the project's mise file has 
 /// How many options of a tool its line names before it counts the rest, and how many versions.
 const OPTIONS_NAMED: usize = 5;
 
+/// Why a variable that chooses the files mise reads is marked: sbx holds the cage's own mise to the
+/// files the trust covers ([`crate::sandbox::MISE_FILE_ENV_KEYS`]), and what that mise starts gets
+/// the `[env]` of those files, another mise included.
+const BY_ANOTHER_FILE: &str = "has a mise started by mise read files no approval covers";
+
 /// What the mise files among `inputs` declare, each part with every declaration of it, as written,
 /// in the order mise ranks the files ([`crate::trust::by_precedence`]). A file that does not parse
 /// declares nothing here.
@@ -1284,6 +1289,9 @@ pub(crate) fn mise_grants(
     for part in now.keys().filter(|part| changed(part).is_some()) {
         told.push(match part {
             MisePart::Tool(_) => continue,
+            MisePart::Env(name) if crate::sandbox::MISE_FILE_ENV_KEYS.contains(&name.as_str()) => {
+                (format!("env.{name}"), Risk::Notable, BY_ANOTHER_FILE)
+            }
             MisePart::Env(name) => {
                 let (risk, why) = match env_risk(super::is_reserved_env_key(name)) {
                     (Risk::Info, _) if now[part].iter().any(runs_a_command) => {
@@ -3888,6 +3896,21 @@ mod tests {
             let mut said = said.to_vec();
             said.sort();
             assert_eq!(got, said, "{what}");
+        }
+    }
+
+    /// A variable that chooses the files mise reads says so, whichever it is and whatever works its
+    /// value out: the mise it reaches reads what the review does not show.
+    #[test]
+    fn a_variable_that_has_mise_read_other_files_says_so() {
+        for name in crate::sandbox::MISE_FILE_ENV_KEYS {
+            for value in ["prod", "{{ exec(command='x') }}"] {
+                let text = format!("[env]\n{name} = \"{value}\"\n");
+                let got = mise_grants(None, &inputs(&[("mise.toml", &text)]));
+                let what = format!("env.{name}");
+                assert_eq!(seen(&got), [("mise", what.as_str(), Risk::Notable)]);
+                assert_eq!(got[0].why, BY_ANOTHER_FILE);
+            }
         }
     }
 

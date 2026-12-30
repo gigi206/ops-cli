@@ -176,7 +176,10 @@ environment `MISE_ENV` selects. `sbx trust` covers none of these, so the cage's 
 kept off them: a launch names the ones it finds, except an environment's, and what they
 declare belongs in one of the files above, or in a file the project lists under
 [`mise_files`](#other-mise-files-mise_files). `MISE_ENV`, `MISE_AUTO_ENV` and the variables
-that rename mise's files have no effect in an `[env]`, and sbx says so. A parent
+that rename mise's files have no effect in the `[env]` of a `.sbx.toml`, and sbx says so.
+In the `[env]` of a mise file they have none on the cage's own mise either, but what it
+starts gets them: a `mise` that `mise exec` or `mise run` starts then reads the files they
+name, which no approval covers, and the review marks each of them for that. A parent
 directory's config and the user-global one lie outside the project, so the gate does not
 read them.
 

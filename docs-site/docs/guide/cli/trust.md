@@ -156,7 +156,8 @@ otherwise:
   `mise: node@20, also 22`: sbx equips [the first one only](../configuration/tools#non-nix-backends-auto-equipped-in-cage);
 - a variable of `[env]`, as `mise: env.<NAME>` and without its value, marked when the name is
   [reserved](../configuration/env#the-reserved-names) or when a template runs a command to work
-  the value out;
+  the value out. `MISE_ENV` and the others that choose the files mise reads
+  [say so](../concepts/trust#what-a-re-approval-shows);
 - a directive of `[env]`, as `mise: env._.source`, and any other section by its name, such as
   `hooks` or `settings`, both marked. The tasks are listed without a mark, since mise runs one
   only when it is asked to.
