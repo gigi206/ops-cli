@@ -2045,6 +2045,58 @@ fn staged_launch(data: &Path, project: &Path, runtime: Runtime, schemes: &[&str]
     .expect("build spec")
 }
 
+/// A project in one of sbx's own directories is shown to the cage read-only, and the launch says
+/// so: a write there would change what sbx runs or trusts on the host. The run is a process of its
+/// own, whose error stream is read and whose environment places those directories.
+#[test]
+fn a_project_in_one_of_sbxs_own_directories_is_mounted_read_only() {
+    let ran = crate::testutil::run_alone(concat!(
+        module_path!(),
+        "::projects_in_sbxs_directories_and_beside_them"
+    ));
+    assert!(ran.ended_well(), "{}{}", ran.stdout, ran.stderr);
+    let told = ran.stderr.matches("mounting it read-only").count();
+    assert_eq!(told, 4, "once for each that is: {}", ran.stderr);
+}
+
+/// What [`a_project_in_one_of_sbxs_own_directories_is_mounted_read_only`] runs alone.
+#[test]
+#[ignore = "run alone, by the test that reads what it warns"]
+fn projects_in_sbxs_directories_and_beside_them() {
+    crate::testutil::when_run_alone(|dir| {
+        let dir = std::fs::canonicalize(dir)?;
+        let _lock = crate::testutil::env_lock();
+        let _placed = [
+            ("XDG_CONFIG_HOME", "config"),
+            ("XDG_DATA_HOME", "share"),
+            ("XDG_STATE_HOME", "state"),
+            ("SBX_DATA_DIR", "data"),
+        ]
+        .map(|(key, at)| crate::testutil::EnvVar::set(key, dir.join(at)));
+        for (project, written) in [
+            ("config/sbx", false),
+            ("config/sbx/notes", false),
+            ("state/sbx/trusted", false),
+            ("data/engine", false),
+            ("config/sbx-notes", true),
+            ("notes", true),
+        ] {
+            let project = dir.join(project);
+            std::fs::create_dir_all(&project)?;
+            let runtime = Runtime::ProjectDefault;
+            let spec = staged_launch(&dir.join("data"), &project, runtime, &["https"]);
+            let mounted = spec.mounts.iter().find(|m| m.dest() == project);
+            let as_asked = match mounted {
+                Some(Mount::Bind { .. }) => written,
+                Some(Mount::RoBind { .. }) => !written,
+                _ => false,
+            };
+            assert!(as_asked, "{}: {mounted:?}", project.display());
+        }
+        Ok(())
+    });
+}
+
 /// The directory `spec`'s launch staged its cage's files in, read off the bind of the URL router's.
 fn staged_etc(spec: &SandboxSpec) -> PathBuf {
     spec.mounts
