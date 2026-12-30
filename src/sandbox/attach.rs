@@ -919,20 +919,6 @@ unsafe fn refuse(report: libc::c_int, step: Step) -> ! {
     }
 }
 
-/// Have the calling process killed when its parent ends, and report whether that parent, whose pid
-/// was `parent`, is still there. Set after the join, whose change of credentials clears it.
-///
-/// # Safety
-///
-/// Async-signal-safe: raw syscalls only.
-unsafe fn dies_with(parent: libc::pid_t) -> bool {
-    // SAFETY: two raw syscalls with integer arguments.
-    unsafe {
-        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) == 0
-            && libc::getppid() == parent
-    }
-}
-
 /// Enter the cage's namespaces and `exec` the confined shell. Called between `fork` and
 /// `exec` in the pty supervisor's child; **never returns** (execs the shell in a
 /// grandchild, then `_exit`s with its status, or `_exit`s on any failure).
@@ -979,16 +965,18 @@ pub(super) unsafe fn enter_and_exec(
                 refuse(report, Step::Join);
             }
         }
-        // A command with no terminal of its own ends with the `sbx session attach` that ran it. On a
-        // pty the hangup does that, and leaves the shell the time to end as it wants; with inherited
-        // stdio the command is in a session of its own, where neither a Ctrl+C in the terminal nor a
-        // signal sent to sbx reaches it, so each of the two processes is tied to the one above it.
-        // `alive` is how the second knows the first is still there: it is in another pid namespace,
-        // where `getppid` answers 0 whatever became of it. Its write end is held by this process
-        // alone, so the read end hangs up when this process is gone.
+        // A command with no terminal of its own ends with the `sbx session attach` that ran it. On
+        // a pty the hangup does that, and leaves the shell the time to end as it wants; with
+        // inherited stdio the command is in a session of its own, where neither a Ctrl+C in the
+        // terminal nor a signal sent to sbx reaches it, so each of the two processes is tied to the
+        // one above it. `alive` is how the second knows the first is still there: it is in another
+        // pid namespace, where `getppid` answers 0 whatever became of it. Its write end is held by
+        // this process alone, so the read end hangs up when this process is gone. All of it after
+        // the join, whose change of credentials clears the tie.
         let mut alive = [-1 as libc::c_int; 2];
         if matches!(tty, TtyMode::Inherit)
-            && (!dies_with(client) || libc::pipe2(alive.as_mut_ptr(), libc::O_CLOEXEC) != 0)
+            && (!super::tied::dies_with(client)
+                || libc::pipe2(alive.as_mut_ptr(), libc::O_CLOEXEC) != 0)
         {
             refuse(report, Step::Tie);
         }

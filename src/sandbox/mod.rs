@@ -42,6 +42,7 @@ mod pty;
 mod reply;
 mod smoke;
 mod spec;
+mod tied;
 // What a cage built outside `sandbox` is described with: the storage helper's.
 pub(crate) use spec::{Mount, NetPolicy, SandboxSpec, store_tool_mounts};
 

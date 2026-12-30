@@ -197,6 +197,9 @@ What makes it a control rather than a suggestion:
 
 - **Anything but a clean approval is a refusal.** Cancelled, closed, crashed, or a helper
   that will not start all mean no signature.
+- **The prompt ends with the sandbox.** One still on the screen when the session ends is closed, and
+  signs nothing. sbx closes the helper it started: a helper that has another program draw the
+  window, as a script does that starts one without `exec`, can leave that window for you to close.
 - **A key you never granted never prompts.** An unlisted key is refused before any dialog,
   so a cage cannot make your desktop ask questions by asking for keys it does not have.
 - **One prompt at a time.** Confirmations are serialised, so a burst of requests is a queue

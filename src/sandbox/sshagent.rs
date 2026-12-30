@@ -323,11 +323,14 @@ impl Confirmer {
     /// Put `prompt` in front of the user and report whether they approved. Anything other than a
     /// clean, successful exit is a refusal — a helper that cannot start, is killed, or reports
     /// cancellation all mean the same thing here, and the fail-closed reading is the only safe one.
+    ///
+    /// The helper ends with this process: a window left on the screen would ask about a session
+    /// that is over, and could be answered for the next one's.
     fn allows(&self, prompt: &str) -> bool {
         // A poisoned gate means another prompt's thread panicked; take the lock anyway rather than
         // turning one panic into a broker that can never confirm again.
         let _held = super::locks::locked(&self.gate);
-        std::process::Command::new(&self.askpass)
+        super::tied::ends_with_this_process(&mut std::process::Command::new(&self.askpass))
             .arg(prompt)
             // What OpenSSH's own agent sets so a helper draws a yes/no dialog rather than a
             // passphrase entry. A helper that does not know the variable shows its text entry and
@@ -1806,6 +1809,68 @@ mod tests {
         crate::testutil::output_past_etxtbsy(std::process::Command::new(&path).arg("warm"));
         std::fs::remove_file(&log).expect("the helper records each run");
         path
+    }
+
+    /// The pid the helper of `dir` left there, while it shows its window: a sleep of a length no
+    /// other test asks for.
+    fn asking(dir: &Path) -> Option<u32> {
+        let pid = std::fs::read_to_string(dir.join("pid")).ok()?;
+        let pid = pid.trim().parse().ok()?;
+        let runs = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+        memchr::memmem::find(&runs, b"300.364").map(|_| pid)
+    }
+
+    /// Whether `met` holds within ten seconds.
+    fn within_ten_seconds(met: impl Fn() -> bool) -> bool {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !met() {
+            if std::time::Instant::now() >= until {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        true
+    }
+
+    /// A question about a session that is over is not left on the screen.
+    #[test]
+    fn a_confirmation_ends_with_the_session_that_asks_for_it() {
+        let dir = crate::testutil::TmpDir::new();
+        let askpass = dir.path().join("askpass");
+        let pid = crate::testutil::sh_word(&dir.path().join("pid"));
+        crate::testutil::write_script(
+            &askpass,
+            &format!("[ \"$1\" = warm ] && exit\necho $$ > {pid}\nexec sleep 300.364"),
+        );
+        crate::testutil::output_past_etxtbsy(std::process::Command::new(&askpass).arg("warm"));
+        let entry = concat!(module_path!(), "::a_session_ends_while_it_asks");
+        let ran = crate::testutil::run_within(
+            crate::testutil::alone(entry, dir.path()).stdin(std::process::Stdio::null()),
+            entry,
+        );
+        let gone = within_ten_seconds(|| asking(dir.path()).is_none());
+        if let Some(left) = asking(dir.path()) {
+            // SAFETY: plain integer arguments, for the process this test had started.
+            unsafe { libc::kill(left as libc::pid_t, libc::SIGKILL) };
+        }
+        assert!(ran.ended_well(), "{}{}", ran.stdout, ran.stderr);
+        assert!(gone, "the window outlives the session");
+    }
+
+    /// The body of [`a_confirmation_ends_with_the_session_that_asks_for_it`]: the session is the
+    /// process, which ends while the window is there.
+    #[test]
+    #[ignore = "run alone by `a_confirmation_ends_with_the_session_that_asks_for_it`"]
+    fn a_session_ends_while_it_asks() {
+        crate::testutil::when_run_alone(|dir| {
+            let dir = Path::new(dir);
+            let confirmer = Confirmer::new(dir.join("askpass"));
+            std::thread::spawn(move || confirmer.allows("Allow it?"));
+            match within_ten_seconds(|| asking(dir).is_some()) {
+                true => Ok(()),
+                false => Err(std::io::Error::other("the helper never asked")),
+            }
+        });
     }
 
     /// The confirmation is a *gate*, not a notification: a declined prompt means the host agent is

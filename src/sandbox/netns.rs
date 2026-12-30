@@ -671,10 +671,8 @@ fn keep_only(keep: &[RawFd]) {
 /// already has: the signal is armed against the parent at the time of the call, so a holder that
 /// ended before it is caught by the check that follows.
 fn die_with(holder: libc::pid_t) {
-    // SAFETY: `prctl` with `PR_SET_PDEATHSIG` takes a signal number and touches no memory.
-    unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) };
-    // SAFETY: `getppid` takes no argument and cannot fail.
-    if unsafe { libc::getppid() } != holder {
+    // SAFETY: raw syscalls only, as the function states.
+    if !unsafe { super::tied::dies_with(holder) } {
         std::process::exit(0);
     }
 }
@@ -1324,7 +1322,7 @@ fn start_tap(tap: &TapWiring) -> io::Result<std::process::Child> {
     // The configurer has closed every descriptor of the holder's but the two pipes and the report
     // end, which are close-on-exec: the tap is handed its own files and nothing else.
     let mut cmd = cage.into_command_alone();
-    let child = tap_stdio(&mut cmd).pre_exec_pdeathsig().spawn();
+    let child = super::tied::ends_with_this_process(tap_stdio(&mut cmd)).spawn();
     // Read by bwrap by now, or never; closed here, so the configurer holds none for the session.
     drop(cmd);
     child
@@ -1484,27 +1482,6 @@ fn degraded(why: &str) {
         "transparent capture unavailable ({why}); a client that ignores the proxy variables will \
          fail to connect rather than be routed"
     ));
-}
-
-/// `Command::pre_exec` with the one call the tap needs between fork and exec.
-trait PreExecPdeathsig {
-    fn pre_exec_pdeathsig(&mut self) -> &mut Self;
-}
-
-impl PreExecPdeathsig for std::process::Command {
-    fn pre_exec_pdeathsig(&mut self) -> &mut Self {
-        use std::os::unix::process::CommandExt;
-        // SAFETY: the closure runs in the forked child before `execve`, where only
-        // async-signal-safe calls are allowed. `prctl` is one: it takes no allocation, no lock and
-        // no pointer into this process's heap, and its failure is ignored (the tap would then
-        // outlive the cage only until its own reads fail).
-        unsafe {
-            self.pre_exec(|| {
-                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
-                Ok(())
-            })
-        }
-    }
 }
 
 // Netlink protocol constants (stable Linux UAPI from <linux/netlink.h>, <linux/rtnetlink.h>,
