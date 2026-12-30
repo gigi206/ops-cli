@@ -332,9 +332,12 @@ pub(crate) const UNLISTED: &str = "what it grants cannot be listed whole, since 
 
 /// What approving a config brings, as [`render_approval`] shows it.
 pub(crate) struct Approval {
-    /// What it grants ([`config::grants`]), and what the mise files it covers declare
-    /// ([`config::mise_grants`]).
+    /// What it grants ([`config::grants`]), what the mise files it covers declare
+    /// ([`config::mise_grants`]) and the sops files it covers ([`config::sops_grants`]).
     pub(crate) grants: Vec<config::Grant>,
+    /// Whether the contents last approved say the same: what changed is a comment, or how the files
+    /// are written.
+    same: bool,
     /// What a launch stops on once it is given, and does not without it
     /// ([`config::refusals_introduced`]).
     pub(crate) stops: Vec<String>,
@@ -379,10 +382,17 @@ fn approval_of(
         let stops = config::refusals_introduced(&before, &after);
         let whole = !after.leaves_app_rules_out();
         let mut grants = config::grants(before, after);
-        grants.extend(config::mise_grants(approved.map(|(_, was)| was), covered));
+        let was = approved.map(|(_, was)| was);
+        grants.extend(config::mise_grants(was, covered));
+        grants.extend(config::sops_grants(was, covered));
         config::sort_grants(&mut grants);
+        let read = |sbx: &[u8]| std::str::from_utf8(sbx).ok()?.parse::<toml::Table>().ok();
+        let same = approved.is_some_and(|(old, was)| {
+            read(old) == read(now) && config::covers_the_same(was, covered)
+        });
         Approval {
             grants,
+            same,
             stops,
             whole,
         }
@@ -493,7 +503,12 @@ const APPS_NAMED: usize = 5;
 /// [`visible`], since the config is the project's. A pure presenter.
 fn render_approval(approval: &Result<Approval, String>, pal: &style::Palette) -> String {
     let (dim, r) = (pal.dim, pal.reset);
-    let Approval { grants, stops, .. } = match approval {
+    let Approval {
+        grants,
+        same,
+        stops,
+        ..
+    } = match approval {
         Ok(approval) => approval,
         Err(e) => {
             return format!(
@@ -504,7 +519,11 @@ fn render_approval(approval: &Result<Approval, String>, pal: &style::Palette) ->
     };
     let mut out = String::new();
     if grants.is_empty() {
-        out.push_str(&format!("  {dim}no security field changes{r}\n"));
+        let said = match same {
+            true => "no security field changes",
+            false => "nothing more is granted",
+        };
+        out.push_str(&format!("  {dim}{said}{r}\n"));
     }
     for g in grants {
         let mark = match g.risk {
@@ -1161,6 +1180,7 @@ mod tests {
         let approval = |grants, stops: &[&str]| {
             Ok(Approval {
                 grants,
+                same: stops.is_empty(),
                 stops: stops.iter().map(ToString::to_string).collect(),
                 whole: true,
             })
@@ -1193,7 +1213,7 @@ mod tests {
         // in it.
         assert_eq!(
             render_approval(&approval(vec![], &["one\n!! forged\u{202e}", "two"]), &p),
-            "  no security field changes\n  \
+            "  nothing more is granted\n  \
              a launch then stops: one\\x0a!! forged\\u{202e}\n  \
              a launch then stops: two\n"
         );

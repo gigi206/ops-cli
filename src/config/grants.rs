@@ -1307,6 +1307,56 @@ pub(crate) fn mise_grants(
     out
 }
 
+/// The sops files `after` covers that `before` did not, or held with other contents. The host's
+/// `sops` decrypts one, and its metadata says which keys it asks for and where, so an approval is
+/// given on both. `None` is the first approval.
+pub(crate) fn sops_grants(
+    before: Option<&crate::trust::TrustInputs>,
+    after: &crate::trust::TrustInputs,
+) -> Vec<Grant> {
+    let held = |tag: &str| {
+        let mut files = before.into_iter().flatten();
+        files.find(|(name, _)| name == tag).map(|(_, bytes)| bytes)
+    };
+    let files = after.iter();
+    let sops = files.filter_map(|(tag, bytes)| {
+        let path = tag.strip_prefix(crate::trust::SOPS_TAG_PREFIX)?;
+        let why = match held(tag) {
+            Some(was) if was == bytes => return None,
+            Some(_) => {
+                "its values, or the keys its metadata has the host's sops ask for, are not the \
+                 approved ones"
+            }
+            None => "the host's sops decrypts it, with the keys its metadata names",
+        };
+        Some(grant("sops", path.to_string(), Risk::Notable, why))
+    });
+    sops.collect()
+}
+
+/// Whether two contents of the files a trust covers beside the config declare the same: the same
+/// parts of the mise files ([`mise_parts`]), none of which is unread, and the same sops files.
+pub(crate) fn covers_the_same(
+    before: &crate::trust::TrustInputs,
+    after: &crate::trust::TrustInputs,
+) -> bool {
+    let split = |inputs: &crate::trust::TrustInputs| {
+        let files = inputs.iter().cloned();
+        files.partition::<crate::trust::TrustInputs, _>(|(name, _)| {
+            name.starts_with(crate::trust::SOPS_TAG_PREFIX)
+        })
+    };
+    let ((sops, mise), (sops_now, mise_now)) = (split(before), split(after));
+    let unread = |mise| {
+        !crate::sandbox::nixhub::parse_nix_tools(mise)
+            .unparsed
+            .is_empty()
+    };
+    sops == sops_now
+        && (mise == mise_now
+            || !unread(&mise) && !unread(&mise_now) && mise_parts(&mise) == mise_parts(&mise_now))
+}
+
 /// How a variable the cage is given is weighed, and why: `steers` for one that chooses what a
 /// program loads or runs.
 fn env_risk(steers: bool) -> (Risk, &'static str) {
@@ -3761,6 +3811,63 @@ mod tests {
             let mut said = said.to_vec();
             said.sort();
             assert_eq!(got, said, "{what}");
+        }
+    }
+
+    /// A sops file is approved with the config that names it, its values and its metadata alike: one
+    /// that is new or holds other contents is named, one that is as it was or is gone is not.
+    #[test]
+    fn a_sops_file_new_or_changed_is_named() {
+        let was = inputs(&[
+            ("mise.toml", ""),
+            ("sops:kept.yaml", "a"),
+            ("sops:changed.yaml", "a"),
+            ("sops:gone.yaml", "a"),
+        ]);
+        let now = inputs(&[
+            ("mise.toml", "[env]\nA = \"1\"\n"),
+            ("sops:kept.yaml", "a"),
+            ("sops:changed.yaml", "b"),
+            ("sops:new.yaml", "a"),
+        ]);
+        let got = sops_grants(Some(&was), &now);
+        let named = [
+            ("sops", "changed.yaml", Risk::Notable),
+            ("sops", "new.yaml", Risk::Notable),
+        ];
+        assert_eq!(seen(&got), named);
+        assert_ne!(got[0].why, got[1].why);
+        assert_eq!(sops_grants(None, &now).len(), 3);
+    }
+
+    /// Two contents of the covered files declare the same when only their writing differs, which a
+    /// file that does not parse cannot be said to do.
+    #[test]
+    fn the_covered_files_declare_the_same_whatever_their_writing() {
+        type Files<'a> = &'a [(&'a str, &'a str)];
+        let one = "[env]\nA = \"1\"\n[hooks]\nenter = \"x\"\n";
+        let cases: [(Files, Files, bool); 9] = [
+            (&[], &[], true),
+            (&[("mise.toml", one)], &[("mise.toml", one)], true),
+            (
+                &[("mise.toml", one)],
+                &[("mise.toml", "# why\nenv.A = '1'\nhooks = { enter = 'x' }")],
+                true,
+            ),
+            (
+                &[("mise.toml", one)],
+                &[("mise.toml", "[env]\nA = \"1\"\n")],
+                false,
+            ),
+            (&[("mise.toml", one)], &[], false),
+            (&[("mise.toml", "")], &[("mise.toml", "[")], false),
+            (&[("mise.toml", "[")], &[("mise.toml", "")], false),
+            (&[("mise.toml", "[")], &[("mise.toml", "[")], true),
+            (&[("sops:s", "a")], &[("sops:s", "b")], false),
+        ];
+        for (before, after, same) in cases {
+            let got = covers_the_same(&inputs(before), &inputs(after));
+            assert_eq!(got, same, "{before:?} then {after:?}");
         }
     }
 

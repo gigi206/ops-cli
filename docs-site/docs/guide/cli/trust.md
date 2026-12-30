@@ -123,8 +123,9 @@ another verb, or a host one of the app's own credentials goes to. That holds for
 project gains as well. The marks are heuristics over what is granted, not a verdict: none of them
 refuses anything.
 
-A change that touches no security field (a comment, `timezone`) says so:
-`no security field changes`. When the contents do not resolve at all, the review says the
+Contents that say the same as those you approved, a comment or the way they are written aside, read
+`no security field changes`. Any other change with nothing to list, such as a bind or a hook taken
+out or another `timezone`, reads `nothing more is granted`. When the contents do not resolve at all, the review says the
 grants could not be computed and shows the diff alone.
 
 Approving contents can also stop a launch, when what they let apply is refused there. The
@@ -133,7 +134,7 @@ not already stop on:
 
 ```text
 sbx: .sbx.toml changed since it was trusted; trusting it grants:
-  no security field changes
+  nothing more is granted
   a launch then stops: app `my`: uses a bundle whose `deny` entries (`evil.example`) …
 ```
 
@@ -163,6 +164,10 @@ The files are compared as they are written, and mise is not run: a declaration t
 higher rank covers is listed as well. Past fifty lines with one explanation the rest is counted,
 and the diff shows them all. A mise file that does not parse is flagged, since what it declares is
 unknown.
+
+A [sops file](../concepts/trust#sops-files-the-config-names) the config names is listed as
+`sops: <path>`, marked, when it is new or when anything in it changed: its values, or the metadata
+that says which keys the host's `sops` asks for.
 
 `sbx trust --show` prints the same list under the verdict whenever the config is not
 trusted, and records nothing: it is the way to read what an approval would grant before

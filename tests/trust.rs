@@ -392,6 +392,102 @@ fn what_a_mise_file_gains_beside_its_tools_is_named_among_the_grants() {
     }
 }
 
+/// A review with no grant to name tells a change no launch reads from one that takes something
+/// away: what a file no longer declares was approved, and is no longer what applies.
+#[test]
+fn a_change_that_only_takes_away_is_not_said_to_change_nothing() {
+    let state = TmpDir::new("trust");
+    let proj = TmpDir::new("trust");
+    let cfg = proj.path().join(".sbx.toml");
+    let mise = proj.path().join("mise.toml");
+    let binds = "binds = [\"/opt/tools\"]\n";
+    let hooks = "[hooks]\nenter = \"true\"\n";
+    let review = |sbx_toml: &str, mise_toml: &str| {
+        std::fs::write(&cfg, sbx_toml).unwrap();
+        std::fs::write(&mise, mise_toml).unwrap();
+        let out = sbx()
+            .args(["trust", "--yes"])
+            .arg(&cfg)
+            .env("XDG_STATE_HOME", state.path())
+            .output()
+            .expect("spawn sbx trust");
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let (unread, taken) = (
+        "  no security field changes\n",
+        "  nothing more is granted\n",
+    );
+    for (sbx_toml, mise_toml, said) in [
+        (format!("# why\n{binds}"), hooks.to_string(), unread),
+        (binds.to_string(), format!("# why\n{hooks}"), unread),
+        (String::new(), hooks.to_string(), taken),
+        (binds.to_string(), String::new(), taken),
+        (
+            format!("{binds}timezone = \"UTC\"\n"),
+            hooks.to_string(),
+            taken,
+        ),
+    ] {
+        review(binds, hooks);
+        let got = review(&sbx_toml, &mise_toml);
+        assert!(got.contains(said), "{sbx_toml:?} {mise_toml:?}\n{got}");
+        let other = if said == taken { unread } else { taken };
+        assert!(!got.contains(other), "{sbx_toml:?} {mise_toml:?}\n{got}");
+    }
+
+    // With no approved contents to say the same as, a first approval that brings nothing says that.
+    let untouched = TmpDir::new("trust");
+    let own_pool = "[apps]\nread_project_pool = false\n";
+    std::fs::write(untouched.path().join(".sbx.toml"), own_pool).unwrap();
+    let out = sbx()
+        .args(["trust", "--show"])
+        .current_dir(untouched.path())
+        .env("XDG_STATE_HOME", state.path())
+        .output()
+        .expect("spawn sbx trust --show");
+    let got = String::from_utf8_lossy(&out.stdout);
+    assert!(got.contains(taken) && !got.contains(unread), "{got}");
+}
+
+/// A sops file a config names decides which keys the host's `sops` asks for, so one that changed is
+/// named in the review though the config names it as it did.
+#[test]
+fn a_sops_file_that_changes_is_named_among_the_grants() {
+    let state = TmpDir::new("trust");
+    let proj = TmpDir::new("trust");
+    let cfg = proj.path().join(".sbx.toml");
+    let sops = proj.path().join("s.yaml");
+    std::fs::write(
+        &cfg,
+        "[secret.\"api.example.com\"]\nfrom = \"sops://s.yaml#k\"\n\
+         header = \"Authorization\"\ntype = \"bearer\"\n",
+    )
+    .unwrap();
+    let review = |contents: &str| {
+        std::fs::write(&sops, contents).unwrap();
+        let out = sbx()
+            .args(["trust", "--yes"])
+            .arg(&cfg)
+            .env("XDG_STATE_HOME", state.path())
+            .output()
+            .expect("spawn sbx trust");
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let first = review("k: one\n");
+    assert!(
+        first.contains("  !  sops: s.yaml — the host's sops decrypts it"),
+        "{first}"
+    );
+    let again = review("k: two\n");
+    assert!(
+        again.contains("  !  sops: s.yaml — its values, or the keys"),
+        "{again}"
+    );
+    assert!(!again.contains("  secret: "), "{again}");
+}
+
 #[test]
 fn trust_covers_a_sibling_mise_file_and_editing_it_re_arms() {
     let state = TmpDir::new("trust");
