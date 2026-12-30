@@ -187,7 +187,8 @@ rule a `[network]` does not take, names each one left to write there, and goes o
 other apps.
 
 A saved rule goes through the same grammar as one you type at
-[`sbx net allow`](rules): a destination no rule can be written for is refused, with
+[`sbx net allow`](rules): a host [no rule can name](rules#exact-host) is saved as a pattern, and
+a destination no rule can be written for is refused, with
 exit code 2 and nothing written, rather than saved as an entry the next launch would
 drop. The request stays answered either way.
 

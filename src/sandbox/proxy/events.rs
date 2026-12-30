@@ -894,9 +894,10 @@ fn unlisted_sighting(name: &str) -> String {
 /// `a connection`.
 ///
 /// The command that would allow the host is offered only where allowing is a sound suggestion, a
-/// host nothing allowed (`denied-default`), and spelled by the [`super::allow_command`] the refusal
-/// bodies use, so the toast and the body never tell the user to run different commands. The method
-/// picks among the rules that function writes, and no part of it is shown.
+/// host nothing allowed (`denied-default`), and where a rule can, and spelled by the
+/// [`super::allow_command`] the refusal bodies use, so the toast and the body never tell the user
+/// to run different commands. The method picks among the rules that function writes, and no part of
+/// it is shown.
 fn announcement(
     proto: Proto,
     host: &str,
@@ -913,7 +914,7 @@ fn announcement(
     // explicit deny rule, or by a security guard (a credential on its way out, an SSRF target), must
     // never carry one: telling the user to allow a credential leak would be actively harmful advice,
     // and re-allowing what they deliberately denied is not the fix either.
-    let fix = if named && reason == "denied-default" {
+    let fix = (named && reason == "denied-default").then(|| {
         super::allow_command(
             sinks.app.as_deref(),
             &sinks.unscoped,
@@ -922,9 +923,7 @@ fn announcement(
             port,
             method,
         )
-    } else {
-        String::new()
-    };
+    });
     Some(Block {
         event: NotifyEvent::Network,
         subject: if named {
@@ -934,7 +933,7 @@ fn announcement(
         },
         reason: reason.to_string(),
         detail: reason_in_words(reason).to_string(),
-        fix,
+        fix: fix.flatten().unwrap_or_default(),
     })
 }
 
@@ -1774,6 +1773,17 @@ mod tests {
         assert_eq!(b.reason, "denied-default");
         assert_eq!(b.fix, "sbx net allow api.example.com");
         assert!(b.detail.contains("no rule"));
+
+        // One no rule can name is allowed by a pattern, and by nothing in the clear.
+        let (host, sinks) = ("h_t.test", Sinks::default());
+        for (proto, fix) in [
+            (Proto::Https, r"sbx net allow 're:^https://h_t\.test/'"),
+            (Proto::Http, ""),
+        ] {
+            let port = if proto == Proto::Http { 80 } else { 443 };
+            let said = announcement(proto, host, port, Some("GET"), "denied-default", &sinks);
+            assert_eq!(said.unwrap().fix, fix);
+        }
     }
 
     #[test]

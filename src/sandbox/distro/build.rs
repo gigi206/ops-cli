@@ -219,11 +219,13 @@ fn without_asking(policy: &EgressPolicy) -> EgressPolicy {
 }
 
 /// The destinations `events` say were refused because no rule names them, each once, spelled as the
-/// rule that would admit it and quoted for a message.
+/// rule that would admit it where there is one ([`crate::sandbox::proxy::rule_for`]) and quoted for
+/// a message.
 fn unnamed_hosts<'a>(events: impl Iterator<Item = &'a LogEvent>) -> Vec<String> {
     let mut hosts = Vec::new();
     for e in events.filter(|e| e.reason == crate::sandbox::proxy::NO_RULE) {
-        let rule = crate::sandbox::proxy::rule_destination(e.proto, &e.host, e.port);
+        let rule = crate::sandbox::proxy::rule_for(e.proto, &e.host, e.port)
+            .unwrap_or_else(|| crate::sandbox::proxy::rule_destination(e.proto, &e.host, e.port));
         let quoted = format!("`{}`", crate::diag::visible(&rule));
         if !hosts.contains(&quoted) {
             hosts.push(quoted);

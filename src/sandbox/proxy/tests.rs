@@ -7143,11 +7143,11 @@ fn allow_suggestion_names_the_app_when_set() {
     let of = |ctx: &ProxyCtx| {
         ctx.allow_suggestion(crate::sandbox::control::Proto::Https, "h.test", 443, "GET")
     };
-    assert_eq!(of(&bare), "sbx net allow h.test");
+    assert_eq!(of(&bare), "Allow it: sbx net allow h.test");
     let app = ProxyCtx::new(Arc::new(Ca::ephemeral().unwrap()), policy(&[]))
         .unwrap()
         .with_app(Some("demo-app".into()));
-    assert_eq!(of(&app), "sbx net allow h.test --app demo-app");
+    assert_eq!(of(&app), "Allow it: sbx net allow h.test --app demo-app");
 }
 
 /// A request the policy does not allow is refused with 403 inside the tunnel, and the upstream

@@ -26,7 +26,7 @@ use crate::proc_policy::{ProcMode, ProcPolicy, ProcRule, Verdict};
 use crate::sandbox::control::Proto;
 use crate::sandbox::netlearn::{decision, settles};
 use crate::sandbox::{
-    AddrRefusal, builtin_allow_rules, ip_refusal, rule_destination, union_with_builtin,
+    AddrRefusal, builtin_allow_rules, ip_refusal, rule_destination, rule_for, union_with_builtin,
 };
 use crate::session::Session;
 use crate::trust::{ConfigRead, TrustState};
@@ -354,7 +354,8 @@ impl Asked {
                 port,
                 each,
             } => {
-                let to = rule_destination(*proto, host, *port);
+                let to = rule_for(*proto, host, *port)
+                    .unwrap_or_else(|| rule_destination(*proto, host, *port));
                 let methods = match each.iter().all(|(method, _)| method == "WS") {
                     true => "WS",
                     false => "*",
@@ -842,6 +843,8 @@ mod tests {
             ("api.test", 8443, "api.test:8443"),
             ("2001:db8::1", 8443, "[2001:db8::1]:8443"),
             ("2001:db8::1", 443, "[2001:db8::1]"),
+            // No rule names a host with a `_`, so a pattern does.
+            ("h_t.test", 443, r"re:^https://h_t\.test/"),
         ] {
             let mut asked = request(port, &["GET"]);
             if let Asked::Requests { host, .. } = &mut asked {
@@ -849,6 +852,7 @@ mod tests {
             }
             let plan = desk.plan(None, true, &asked);
             assert_eq!(plan["rule"], rule, "{plan}");
+            assert_eq!(asked.rules(false).last().as_deref(), Some(rule));
         }
     }
 

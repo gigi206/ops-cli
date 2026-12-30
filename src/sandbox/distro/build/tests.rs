@@ -760,7 +760,10 @@ fn a_command_refused_a_host_says_which_one_to_allow_and_waits_for_no_answer() {
             });
             let asked = [
                 ("first", vec!["earlier.test"]),
-                ("second", vec!["absent.test", "shut.test", "absent.test"]),
+                (
+                    "second",
+                    vec!["absent.test", "shut.test", "absent.test", "h_t.test"],
+                ),
             ];
             let answers = asked.map(|(at, hosts)| {
                 let proxy = proxy_given_in(&tmp.join(at));
@@ -787,7 +790,8 @@ fn a_command_refused_a_host_says_which_one_to_allow_and_waits_for_no_answer() {
         let said = ran.expect_err("the second command fails").to_string();
         for part in [
             "`second-command` exited 7",
-            " it `absent.test`: ",
+            // The rule for each, a pattern for the one no rule can name.
+            r" it `absent.test` and `re:^https://h_t\.test/`: ",
             "`allow`",
         ] {
             assert!(said.contains(part), "{default:?}: {part}: {said}");

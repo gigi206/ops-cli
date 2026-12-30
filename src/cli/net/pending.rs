@@ -48,7 +48,8 @@ fn collect_pending(
 }
 
 /// The rule `--save` writes for `request`, which a launch of `app` parked: one that decides the same
-/// request in the launches to come.
+/// request in the launches to come. A host no rule can name takes a pattern
+/// ([`sandbox::rule_for`]), and one no request names is left as it is, for the write to refuse.
 ///
 /// A request parks inside TLS whatever its port, so the rule names the port and never the
 /// `http://` plane. A rule that names no method decides them all, except an allow rule of an app,
@@ -63,7 +64,9 @@ fn saved_rule(
     request: &DrainedRequest,
     app: Option<&config::ResolvedApp>,
 ) -> String {
-    let destination = destination(request);
+    let https = sandbox::control::Proto::Https;
+    let destination = sandbox::rule_for(https, &request.host, request.port.unwrap_or(443))
+        .unwrap_or_else(|| destination(request));
     match (verdict, &request.method, app) {
         (sandbox::control::Verdict::Allow, Some(method), Some(app))
             if !app.default_methods.admits(method) =>
@@ -74,7 +77,7 @@ fn saved_rule(
     }
 }
 
-/// The destination of `request`, as a rule names it.
+/// The destination of `request`, as a rule names it where one can.
 fn destination(request: &DrainedRequest) -> String {
     let port = request.port.unwrap_or(443);
     sandbox::rule_destination(sandbox::control::Proto::Https, &request.host, port)
@@ -2031,6 +2034,8 @@ mod tests {
                 ("api.test", 8443, "api.test:8443"),
                 ("2001:db8::1", 443, "[2001:db8::1]"),
                 ("2001:db8::1", 8443, "[2001:db8::1]:8443"),
+                ("h_t.test", 443, r"re:^https://h_t\.test/"),
+                ("h_t.test", 8443, r"re:^https://h_t\.test:8443/"),
             ] {
                 let request = DrainedRequest {
                     host: host.into(),

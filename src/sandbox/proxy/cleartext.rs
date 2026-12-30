@@ -144,8 +144,7 @@ pub(super) fn handle_cleartext(
                 "403 Forbidden",
                 "denied-default",
                 &format!(
-                    "cleartext `http://{host}:{port}` is not allowed by the network policy. \
-                     Allow it: {}",
+                    "cleartext `http://{host}:{port}` is not allowed by the network policy. {}",
                     ctx.allow_suggestion(crate::sandbox::control::Proto::Http, &host, port, method)
                 ),
             );

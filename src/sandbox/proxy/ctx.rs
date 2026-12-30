@@ -528,9 +528,10 @@ impl ProxyCtx {
         }
     }
 
-    /// The copy-paste `sbx net allow` command a `denied-default` refusal body suggests for a
-    /// `method` request to `host` and `port` on the plane `proto`, scoped to the app this launch
-    /// runs: see [`allow_command`](super::allow_command).
+    /// The sentence of a `denied-default` refusal body that says how to allow a `method` request to
+    /// `host` and `port` on the plane `proto`: the `sbx net allow` command to copy, scoped to the
+    /// app this launch runs ([`allow_command`](super::allow_command)), and what a pattern leaves
+    /// out where the command holds one.
     pub(super) fn allow_suggestion(
         &self,
         proto: crate::sandbox::control::Proto,
@@ -538,14 +539,24 @@ impl ProxyCtx {
         port: u16,
         method: &str,
     ) -> String {
-        super::allow_command(
+        let command = super::allow_command(
             self.app.as_deref(),
             self.policy.unscoped_methods(),
             proto,
             host,
             port,
             Some(method),
-        )
+        );
+        let Some(command) = command else {
+            return format!("No rule can name `{host}` in the clear");
+        };
+        if super::rule_for(proto, host, port).is_some_and(|rule| rule.starts_with("re:")) {
+            return format!(
+                "No rule can name `{host}`; a pattern allows it, unless its address is a private \
+                 one: {command}"
+            );
+        }
+        format!("Allow it: {command}")
     }
 
     /// Push one event into the live log **without** touching the stat counters — for the outcomes the

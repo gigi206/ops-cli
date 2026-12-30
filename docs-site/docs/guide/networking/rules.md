@@ -73,6 +73,18 @@ A bare host is an **inspected L7** rule on **port 443** (see [ports](#ports) and
 thing, the `https://` scheme only selects the L7 layer and the 443 default, which a
 bare host already has.
 
+A rule spells a host as a hostname: letters, digits, `-` and `.`. A request may also name one with a
+`_` (`my_bucket.example.com`), which no exact host matches. A `*.example.com` covers it, and so
+does a [pattern](#regex) for it alone, which is what sbx offers and saves for such a host:
+
+```toml
+allow = ['re:^https://my_bucket\.example\.com/']
+```
+
+Neither names the host exactly, so neither opens it at a private address (see the [SSRF
+guard](architecture#the-ssrf-guard)). In the clear, only a wildcard reaches it
+(`http://*.example.com`).
+
 ## Subdomain wildcard
 
 `*.domain` matches the apex domain **and** any subdomain:

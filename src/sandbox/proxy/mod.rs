@@ -838,7 +838,7 @@ impl PolicyRefusal {
             // surface a `403` body, and a boundary nobody hears about is one that looks like it never
             // bit. Scoped to the app when this is an `sbx app` launch.
             Self::DeniedDefault => format!(
-                "`{host}:{port}` is not allowed by the network policy. Allow it: {}",
+                "`{host}:{port}` is not allowed by the network policy. {}",
                 ctx.allow_suggestion(super::control::Proto::Https, host, port, method)
             ),
             Self::AskedDenied => {
@@ -901,8 +901,27 @@ pub(crate) fn rule_destination(proto: super::control::Proto, host: &str, port: u
     }
 }
 
+/// The rule for requests to `host` and `port` on the plane `proto`: the [`rule_destination`], or a
+/// `re:` pattern for that host and port alone where the grammar takes no such rule, a name with a
+/// `_` being one a request may carry and a rule may not. `None` where neither can be written: a
+/// pattern is read on the inspected plane, so it opens nothing in the clear.
+///
+/// A pattern names no host exactly, so unlike the destination it opens no private address.
+pub(crate) fn rule_for(proto: super::control::Proto, host: &str, port: u16) -> Option<String> {
+    let named = rule_destination(proto, host, port);
+    if allowlist::classify(&named).is_ok() {
+        return Some(named);
+    }
+    let host = allowlist::canonical_host(host);
+    let inspected = proto == super::control::Proto::Https && allowlist::is_request_host(&host);
+    inspected.then(|| {
+        let authority = rule_destination(proto, &host, port);
+        format!("re:^https://{}/", regex::escape(&authority))
+    })
+}
+
 /// The allow rule that admits a `method` request to `destination`, a destination spelled by
-/// [`rule_destination`], where a rule that names no method stands for `unscoped`
+/// [`rule_for`], where a rule that names no method stands for `unscoped`
 /// ([`crate::allowlist::EgressPolicy::unscoped_methods`]).
 ///
 /// The destination alone, unless the request's method is one such a rule leaves out: an app reads
@@ -925,7 +944,8 @@ fn admitting_rule(
 
 /// The copy-paste `sbx net allow` command that admits a `method` request to `host` and `port`,
 /// refused on the plane `proto` in a launch that runs `app` and reads a rule with no method as
-/// `unscoped`: the rule [`admitting_rule`] spells, quoted for the shell it is pasted into.
+/// `unscoped`: the rule [`admitting_rule`] spells, quoted for the shell it is pasted into. `None`
+/// where no rule can be written for it ([`rule_for`]).
 ///
 /// When the launch is an `sbx app <name>`, the command names the app, so the rule goes to that
 /// app's config rather than the project baseline, which is what the user almost always means when
@@ -941,13 +961,13 @@ pub(super) fn allow_command(
     host: &str,
     port: u16,
     method: Option<&str>,
-) -> String {
-    let rule = admitting_rule(rule_destination(proto, host, port), method, unscoped);
+) -> Option<String> {
+    let rule = admitting_rule(rule_for(proto, host, port)?, method, unscoped);
     let rule = crate::config::view::shell_word(&rule);
-    match app {
+    Some(match app {
         Some(name) => format!("sbx net allow {rule} --app {name}"),
         None => format!("sbx net allow {rule}"),
-    }
+    })
 }
 
 /// The `https` policy verdict for one inspected request: the deciding rule, or the refusal to answer
@@ -3279,7 +3299,10 @@ mod suggestion_tests {
             let ctx = ProxyCtx::new(Arc::new(Ca::ephemeral().unwrap()), empty())
                 .unwrap()
                 .with_app(Some("demo".into()));
-            let told = |proto| ctx.allow_suggestion(proto, "api.test", 8443, method);
+            let told = |proto| {
+                let said = ctx.allow_suggestion(proto, "api.test", 8443, method);
+                said.strip_prefix("Allow it: ").expect(&said).to_string()
+            };
             for (command, scheme) in [(told(Proto::Https), ""), (told(Proto::Http), "http://")] {
                 let body = PolicyRefusal::DeniedDefault.message(&ctx, "api.test", 8443, method);
                 assert!(!scheme.is_empty() || body.ends_with(&command), "{body}");
@@ -3306,6 +3329,70 @@ mod suggestion_tests {
                 assert!(matches!(decided, Decision::AllowedBy(_)), "{command}");
             }
         }
+    }
+
+    /// A request may name a host with a `_`, which no rule spells: the command holds a pattern, and
+    /// says so. The pattern is a rule a config takes, for that host and that port alone, under the
+    /// method the request was refused on. A cleartext request has none, since a pattern opens
+    /// nothing in the clear, and is offered no command.
+    #[test]
+    fn a_host_no_rule_can_name_is_allowed_by_a_pattern() {
+        use super::super::control::Proto;
+        let reads = allowlist::Methods::Only(vec!["GET".into(), "HEAD".into()]);
+        for (host, port, method, rule) in [
+            ("h_t.test", 443, "GET", r"re:^https://h_t\.test/"),
+            ("H_T.test", 443, "GET", r"re:^https://h_t\.test/"),
+            ("h_t.test", 8443, "POST", r"{*} re:^https://h_t\.test:8443/"),
+            ("h_t.test", 443, "WS", r"{WS} re:^https://h_t\.test/"),
+            (
+                "my-h_t.test",
+                8443,
+                "GET",
+                r"re:^https://my\-h_t\.test:8443/",
+            ),
+        ] {
+            let empty = || {
+                let mut policy = allowlist::EgressPolicy::new(Vec::new(), Vec::new());
+                policy.apply_default_methods(&reads);
+                policy
+            };
+            let ctx = ProxyCtx::new(Arc::new(Ca::ephemeral().unwrap()), empty()).unwrap();
+            let body = PolicyRefusal::DeniedDefault.message(&ctx, host, port, method);
+            assert!(
+                body.contains("No rule can name") && body.contains("private"),
+                "{body}"
+            );
+            assert_eq!(suggested_rule(&body), format!("'{rule}'"));
+
+            let mut written = empty().with_rules(
+                vec![allowlist::classify(rule).expect("a rule a config takes")],
+                Vec::new(),
+            );
+            written.apply_default_methods(&reads);
+            for (to, on, admitted) in [
+                (host, port, true),
+                (host, 9999, false),
+                ("hxt.test", port, false),
+                ("h_txtest", port, false),
+                ("h_t.test.other.test", port, false),
+                ("x.h_t.test", port, false),
+            ] {
+                let decided = written.explain(to, on, "/v1", method);
+                assert_eq!(
+                    matches!(decided, Decision::AllowedBy(_)),
+                    admitted,
+                    "{rule} on {to}:{on}"
+                );
+            }
+
+            let clear = ctx.allow_suggestion(Proto::Http, host, port, method);
+            assert!(
+                clear.ends_with("in the clear") && !clear.contains("sbx net allow"),
+                "{clear}"
+            );
+        }
+        // A name no request carries is not one to write a pattern for.
+        assert_eq!(rule_for(Proto::Https, "*", 443), None);
     }
 
     /// The rule token a `denied-default` body offers: everything the printed `sbx net allow`
