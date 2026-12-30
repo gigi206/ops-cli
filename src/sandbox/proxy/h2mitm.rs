@@ -4262,6 +4262,19 @@ mod tests {
         requests: Vec<Outgoing>,
         trace: &H2Trace,
     ) -> Vec<H2Answer> {
+        let nobody = super::super::Who::nobody();
+        through_h2_proxy_as(ctx, &nobody, connect_host, port, requests, trace)
+    }
+
+    /// [`through_h2_proxy_sending`], over a connection the supervisor names `who` for.
+    fn through_h2_proxy_as(
+        ctx: &ProxyCtx,
+        who: &super::super::Who,
+        connect_host: &str,
+        port: u16,
+        requests: Vec<Outgoing>,
+        trace: &H2Trace,
+    ) -> Vec<H2Answer> {
         use std::sync::atomic::Ordering;
         use std::time::Duration;
         let _settle = super::super::events::Settle(ctx.events.clone());
@@ -4328,7 +4341,7 @@ mod tests {
                         accepted = conn.accept() => match accepted {
                             Some(Ok((req, respond))) => inflight.push(async {
                                 trace.entered.fetch_add(1, Ordering::Relaxed);
-                                stream(req, respond, connect_host, port, ctx, &super::super::Who::nobody(), &pool).await;
+                                stream(req, respond, connect_host, port, ctx, who, &pool).await;
                                 trace.returned.fetch_add(1, Ordering::Relaxed);
                             }),
                             _ => break,
@@ -4792,6 +4805,79 @@ mod tests {
             trace.seen_one().header("authorization"),
             Some("Bearer clé-privée")
         );
+    }
+
+    /// What is held for named programs is held on this plane too: a destination reserved for them
+    /// is refused to any other, and so is one whose credential is theirs under `by_other = "deny"`.
+    /// Under `bare` the other program's request leaves, without the credential.
+    #[test]
+    fn a_program_that_is_not_named_gets_neither_the_destination_nor_the_credential() {
+        use super::super::tests::named;
+        use crate::allowlist::{Reservation, classify};
+        use crate::config::ByOther;
+        use crate::sandbox::control::LogVerdict;
+        use crate::sandbox::proxy::{HeaderInjection, Who};
+        use std::sync::atomic::Ordering;
+
+        let gh = vec!["gh".to_string()];
+        let dest = || classify("grpc.test:*").unwrap();
+        for (held, program, relayed, credential) in [
+            ("the destination", "/usr/bin/gh", true, None),
+            ("the destination", "/usr/bin/curl", false, None),
+            ("deny", "/usr/bin/gh", true, Some("Bearer sbx-issued")),
+            ("deny", "/usr/bin/curl", false, None),
+            ("bare", "/usr/bin/gh", true, Some("Bearer sbx-issued")),
+            ("bare", "/usr/bin/curl", true, None),
+        ] {
+            let case = format!("{held}, asked by {program}");
+            let trace = Arc::new(H2Trace::default());
+            let (addr, upstream_ca) = spawn_h2_upstream(
+                1,
+                vec![b"h2".to_vec()],
+                UpstreamReply::grpc("PONG"),
+                Arc::clone(&trace),
+            );
+            let policy = EgressPolicy::new(vec![dest()], vec![]);
+            let (policy, by_other) = match held {
+                "the destination" => {
+                    let reserved = Reservation::new(dest(), gh.clone()).unwrap();
+                    (policy.with_reserved(vec![reserved]), None)
+                }
+                "deny" => (policy, Some(ByOther::Deny)),
+                _ => (policy, Some(ByOther::Bare)),
+            };
+            let (mut ctx, _stats, log, _dir) = relaying_ctx_under(upstream_ca, policy);
+            if let Some(by_other) = by_other {
+                let value = "Bearer sbx-issued".to_string();
+                let fixed = HeaderInjection::fixed(dest(), "authorization".to_string(), value);
+                ctx = ctx.with_injections(vec![fixed.for_programs(&gh, by_other)]);
+            }
+            let request = Outgoing {
+                request: grpc_request(&[]),
+                body: None,
+                trailers: None,
+            };
+            let who = Who::named_as(named(program));
+            let port = addr.port();
+            let answer =
+                through_h2_proxy_as(&ctx, &who, "grpc.test", port, vec![request], &trace).remove(0);
+
+            let events = log.snapshot(None, None, false).events;
+            let told: Vec<_> = events.iter().map(|e| (e.verdict, &*e.reason)).collect();
+            if relayed {
+                assert_eq!(answer.status, StatusCode::OK, "{case}");
+                let seen = trace.seen_one();
+                assert_eq!(seen.header("authorization"), credential, "{case}");
+                assert_eq!(told, [(LogVerdict::Allow, "allowed")], "{case}");
+            } else {
+                assert_eq!(answer.status, StatusCode::FORBIDDEN, "{case}");
+                let reason = answer.header("x-sbx-egress-reason");
+                assert_eq!(reason, Some(BY_MISMATCH), "{case}");
+                assert_eq!(told, [(LogVerdict::Blocked, BY_MISMATCH)], "{case}");
+                let dialed = trace.upstream_tcp.load(Ordering::Relaxed);
+                assert_eq!(dialed, 0, "{case}: the upstream is not asked");
+            }
+        }
     }
 
     /// The `Accept-Encoding` rule, on this plane, from the upstream's own account of what arrived.
