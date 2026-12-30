@@ -461,7 +461,9 @@ callers rather than requests, and the default is far above any realistic paralle
 from one cage. Raise it for a workload that genuinely fetches in that much parallel and is
 being refused for it, and [`sbx net logs`](../networking/observability) names that refusal.
 Leave it alone otherwise: the direction that matters is up, and raising it raises exactly
-what the cap bounds. Zero is warned and ignored; a cage that should reach nothing is
+what the cap bounds. It also lowers what each HTTP/2 connection may
+[hold of small messages](../networking/architecture) nobody has read yet, since they share one
+part of the host's memory. Zero is warned and ignored; a cage that should reach nothing is
 `network = "none"`.
 
 A connection is held for as long as its client keeps sending. A body the proxy holds is capped

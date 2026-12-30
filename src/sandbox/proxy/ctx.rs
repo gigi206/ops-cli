@@ -178,6 +178,11 @@ pub(crate) struct ProxyCtx {
     /// connection. Resolved here so the refusal, the reservation and the message that explains
     /// them cannot read three different numbers.
     pub(super) body: super::BodyLimits,
+    /// The overhead of small DATA frames an HTTP/2 connection may run up before they are read
+    /// ([`super::h2mitm::small_frames`]).
+    pub(super) small_frames: usize,
+    /// The HTTP/2 connections this launch has said it closed.
+    pub(super) closed: super::h2mitm::Closed,
 }
 
 impl ProxyCtx {
@@ -245,6 +250,8 @@ impl ProxyCtx {
             ram,
         );
         Ok(ProxyCtx {
+            small_frames: super::h2mitm::small_frames(policy_max_conns, ram),
+            closed: super::h2mitm::Closed::default(),
             ca,
             server_config,
             server_config_h2,

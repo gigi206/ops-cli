@@ -783,6 +783,22 @@ for pool reuse stay under 256 KiB per body; past that they stream. The request-b
 budget is 16 times the per-request cap, capped at a sixteenth of the host's memory and
 never below the per-request cap itself.
 
+HTTP/2 has a ceiling of its own. Its flow control counts the bytes a peer sends ahead of
+its reader, not the memory each frame takes, so the overhead of frames under 256 bytes is
+bounded too. Each connection may run up 1 MiB of it, or less where `max_connections` of them,
+with one upstream connection each, would come to more than a sixteenth of the host's memory.
+The overhead is counted as HTTP/2 implementations charge it, and the frames can take two to
+three times as much while they arrive. On a host with 16 GiB or more and the default
+`max_connections`, a gRPC stream of short messages may run a whole window (65,535 bytes)
+ahead of a client that pauses, down to messages of 16 bytes. With less memory or more
+connections the messages have to be longer to go that far, and a connection always gets
+25 KiB. A peer that goes past its share has its connection closed with `ENHANCE_YOUR_CALM`,
+and every request on it ends. When that peer is the upstream, the cage sees
+`502 upstream-closed`, or a stream reset once the answer has begun. When it is a program of
+the cage, still writing, it may see its connection cut before it reads the reason. sbx warns
+the first time it closes a connection to a program, and to a server, for each reason HTTP/2
+names.
+
 On an `http2` host three more reasons exist: `http2-handshake` (a TLS handshake that
 failed or did not complete within the socket timeout: no common ALPN, a client that
 refused the minted certificate or closed, or one that sent nothing), `http2-required`

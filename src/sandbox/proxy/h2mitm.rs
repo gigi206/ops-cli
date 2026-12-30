@@ -60,6 +60,50 @@ const MAX_STREAMS: u32 = 256;
 /// of `16 << 20` — 16 MiB per connection, kept alive by the tunnel's pool — so leaving the upstream
 /// leg unbounded left the larger of the two doors open.
 const MAX_HEADER_LIST: u32 = 64 * 1024;
+/// The most overhead of small DATA frames an h2 connection may run up before they are read, on
+/// either leg ([`small_frames`]). h2 charges a frame what it falls short of 256 bytes by, gives it
+/// back once the frame is read, and closes the connection, with every stream on it, when this is
+/// spent.
+///
+/// Flow control counts the bytes a peer sends ahead of its reader, 65,535 on a connection, and not
+/// the memory each frame takes however little it carries. This is what lets that whole window
+/// arrive in frames of 16 bytes: a gRPC stream of short messages may come in one burst, or go on
+/// while a client pauses.
+const MOST_SMALL_FRAMES: usize = 65_535 * 16;
+/// What h2 allows by itself, and the least a connection gets: a hundred frames of next to nothing.
+const LEAST_SMALL_FRAMES: usize = 256 * 100;
+
+/// The overhead of small DATA frames each connection may run up, on a host with `ram` bytes of memory
+/// whose proxy serves `max_conns` connections at once.
+///
+/// What is charged is memory of the host's, outside the cage's own limit, that a cage reaches by
+/// opening connections and reading nothing. So the connections of a proxy that serves all it may are
+/// held together to the share of the host that request bodies are
+/// ([`super::BODY_BUDGET_RAM_SHARE`]), counting two legs for each: a tunnel's streams share one
+/// upstream connection, and it opens another only for another credential set or behind an upstream
+/// that binds an identity to the connection ([`UpstreamPool`]). The share is of what h2 charges; the
+/// frames take more than that, up to between two and three times as much while they arrive.
+///
+/// A host whose memory is not known gets the most, as bodies do.
+pub(super) fn small_frames(max_conns: usize, ram: Option<u64>) -> usize {
+    let Some(ram) = ram else {
+        return MOST_SMALL_FRAMES;
+    };
+    let legs = (max_conns as u64).saturating_mul(2).max(1);
+    let each = ram / super::BODY_BUDGET_RAM_SHARE / legs;
+    usize::try_from(each)
+        .unwrap_or(MOST_SMALL_FRAMES)
+        .clamp(LEAST_SMALL_FRAMES, MOST_SMALL_FRAMES)
+}
+
+/// The HTTP/2 settings of the leg the cage is on.
+fn cage_leg(ctx: &ProxyCtx) -> h2::server::Builder {
+    let mut leg = h2::server::Builder::new();
+    leg.max_concurrent_streams(MAX_STREAMS)
+        .max_header_list_size(MAX_HEADER_LIST)
+        .data_frame_budget(ctx.small_frames);
+    leg
+}
 
 /// Entry from the sync [`super::handle_client`]: run the whole HTTP/2 MITM for one CONNECT on a
 /// per-connection current-thread runtime, confined here.
@@ -188,10 +232,7 @@ async fn serve(
         return Ok(());
     }
 
-    let handshake = h2::server::Builder::new()
-        .max_concurrent_streams(MAX_STREAMS)
-        .max_header_list_size(MAX_HEADER_LIST)
-        .handshake::<_, Bytes>(tls);
+    let handshake = cage_leg(ctx).handshake::<_, Bytes>(tls);
     let mut conn = match tokio::time::timeout(ctx.timeout, handshake).await {
         Ok(Ok(c)) => c,
         _ => return Ok(()),
@@ -276,7 +317,12 @@ async fn accept_streams<T>(
                 }
                 // Accept error, or the client sent GOAWAY / closed the connection: stop taking
                 // new streams, then drain the ones already in flight below.
-                Some(Err(_)) | None => break,
+                Some(Err(e)) => {
+                    let dest = format!("{connect_host}:{port}");
+                    ctx.closed.say(&e, Peer::Program, &dest);
+                    break;
+                }
+                None => break,
             },
             Some(()) = inflight.next(), if !inflight.is_empty() => {}
             // An established tunnel carrying nothing, for longer than the launch's idle bound.
@@ -1652,7 +1698,7 @@ async fn open_upstream(
         .await
         .map_err(Unopened::Refused)?;
         let peer = tcp.peer_addr().ok().map(|addr| addr.ip());
-        match handshaken(tcp, &checked.asked.host, ctx).await {
+        match handshaken(tcp, &checked.asked, ctx).await {
             Ok(send) => return Ok((send, peer)),
             Err(_) if at + 1 < of => from = at + 1,
             Err(reason) => return Err(Unopened::Failed(reason)),
@@ -1694,7 +1740,7 @@ async fn answer<T: Send + 'static>(
 /// connection was opened for this stream or for the one before it.
 async fn handshaken(
     tcp: std::net::TcpStream,
-    host: &str,
+    asked: &Asked,
     ctx: &ProxyCtx,
 ) -> Result<h2::client::SendRequest<Bytes>, &'static str> {
     // Nagle off, as on the HTTP/1.1 paths: h2 writes headers and DATA as separate frames, so the
@@ -1705,7 +1751,7 @@ async fn handshaken(
         .set_nonblocking(true)
         .and_then(|()| tokio::net::TcpStream::from_std(tcp))
         .map_err(|_| "upstream-unreachable")?;
-    let name = upstream_server_name(host).map_err(|_| "upstream-cert-rejected")?;
+    let name = upstream_server_name(&asked.host).map_err(|_| "upstream-cert-rejected")?;
     let connector = tokio_rustls::TlsConnector::from(ctx.upstream_h2.clone());
     let upstream_tls = match tokio::time::timeout(ctx.timeout, connector.connect(name, tcp)).await {
         Ok(Ok(t)) => t,
@@ -1721,6 +1767,7 @@ async fn handshaken(
     }
     let (send_req, connection) = h2::client::Builder::new()
         .max_header_list_size(MAX_HEADER_LIST)
+        .data_frame_budget(ctx.small_frames)
         // The same both-legs rule `MAX_HEADER_LIST` states, applied to the two settings that bound
         // how much *state* a remote server can make the host hold. The proxy is a MITM and a remote
         // server is untrusted here by the same rule that makes its certificate worth validating.
@@ -1750,10 +1797,65 @@ async fn handshaken(
     // The connection driver owns only the TLS stream + h2 state (it does not borrow `ctx`), so it is
     // `'static` and can be spawned on this tunnel's runtime; it is cancelled when the runtime is
     // dropped, which is what bounds a pooled connection's life to its tunnel.
+    let dest = format!("{}:{}", asked.host, asked.port);
+    let closed = ctx.closed.clone();
     tokio::spawn(async move {
-        let _ = connection.await;
+        if let Err(e) = connection.await {
+            closed.say(&e, Peer::Server, &dest);
+        }
     });
     send_req.ready().await.map_err(|_| "upstream-closed")
+}
+
+/// The two ends an h2 tunnel to one destination relays between, each on a connection of its own.
+#[derive(Clone, Copy)]
+enum Peer {
+    Program,
+    Server,
+}
+
+/// The connections sbx has said it closed: each peer and reason once for a launch. A cage opens
+/// connections and ends them on what it likes as fast as it can write, so a line for each would be
+/// its to print on the user's terminal.
+#[derive(Clone, Default)]
+pub(super) struct Closed(Arc<std::sync::atomic::AtomicU32>);
+
+impl Closed {
+    /// Say that the connection to `peer`, for `dest`, that ended on `e` is one sbx closed, if it is
+    /// ([`closed_by_sbx`]) and none has been said for that peer and reason.
+    fn say(&self, e: &h2::Error, peer: Peer, dest: &str) {
+        if let Some((reason, said)) = closed_by_sbx(e, peer, dest)
+            && self.first(peer, reason)
+        {
+            crate::diag::warn(&said);
+        }
+    }
+
+    /// Whether this is the first connection to `peer` closed for `reason`, which it then is not.
+    fn first(&self, peer: Peer, reason: h2::Reason) -> bool {
+        // One bit for each of the reasons HTTP/2 names (0 to 13), any other sharing the last, and
+        // sixteen for each peer.
+        let bit = 1 << (u32::from(reason).min(15) + 16 * peer as u32);
+        self.0.fetch_or(bit, std::sync::atomic::Ordering::Relaxed) & bit == 0
+    }
+}
+
+/// What is said of the connection to `peer`, for `dest`, that ended on `e`, and the reason it gives,
+/// where the end is sbx's own act: h2 closed it over what the peer sent. Nothing else would tell it
+/// from a peer that goes away: the upstream's streams are answered or reset the same, and a program
+/// that is still writing may lose its connection before it reads the reason. `None` for an end that
+/// is the peer's, or the network's.
+fn closed_by_sbx(e: &h2::Error, peer: Peer, dest: &str) -> Option<(h2::Reason, String)> {
+    let reason = e.reason().filter(|_| e.is_library() && e.is_go_away())?;
+    let (whose, sent) = match peer {
+        Peer::Program => ("a program's HTTP/2 connection", "the program sent"),
+        Peer::Server => ("the HTTP/2 connection", "the server sent"),
+    };
+    let said = format!(
+        "sbx closed {whose} to `{dest}`, with every request on it, over what {sent}: {reason} \
+         ({reason:?}) — said once a session for this reason"
+    );
+    Some((reason, said))
 }
 
 /// Whether a response binds an authenticated identity to the **connection** rather than to the
@@ -2192,7 +2294,7 @@ mod tests {
                     .send_response(http::Response::new(()), false)
                     .unwrap();
                 {
-                    let driver = async { while conn.accept().await.is_some() {} };
+                    let driver = async { while let Some(Ok(_)) = conn.accept().await {} };
                     tokio::pin!(driver);
                     tokio::select! {
                         r = send_granted(&mut stream, Bytes::from(vec![b'x'; PAYLOAD]), &bound, "test") => r.unwrap(),
@@ -2200,7 +2302,7 @@ mod tests {
                     }
                 }
                 let _ = stream.send_data(Bytes::new(), true);
-                while conn.accept().await.is_some() {}
+                while let Some(Ok(_)) = conn.accept().await {}
             };
 
             tokio::time::timeout(std::time::Duration::from_secs(30), async {
@@ -2267,7 +2369,7 @@ mod tests {
                 let mut stream = respond
                     .send_response(http::Response::new(()), false)
                     .unwrap();
-                let driver = async { while conn.accept().await.is_some() {} };
+                let driver = async { while let Some(Ok(_)) = conn.accept().await {} };
                 tokio::pin!(driver);
                 tokio::select! {
                     r = send_granted(&mut stream, Bytes::from(vec![b'x'; PAYLOAD]), &bound, "test") => r,
@@ -2510,7 +2612,7 @@ mod tests {
                         &UpstreamPool::default(),
                     )
                     .await;
-                    while conn.accept().await.is_some() {}
+                    while let Some(Ok(_)) = conn.accept().await {}
                 };
                 tokio::time::timeout(Duration::from_secs(30), async {
                     tokio::select! {
@@ -2628,7 +2730,7 @@ mod tests {
                     &UpstreamPool::default(),
                 )
                 .await;
-                while conn.accept().await.is_some() {}
+                while let Some(Ok(_)) = conn.accept().await {}
             };
             // A bound so a regression that stalls the exchange fails the test instead of hanging
             // the whole suite; the real exchange is in-memory and takes microseconds.
@@ -2741,7 +2843,7 @@ mod tests {
                     let mut conn = h2::server::handshake(server_io).await.unwrap();
                     let (req, respond) = conn.accept().await.unwrap().unwrap();
                     stream(req, respond, "grpc.test", 443, &ctx, &super::super::Who::nobody(), &UpstreamPool::default()).await;
-                    while conn.accept().await.is_some() {}
+                    while let Some(Ok(_)) = conn.accept().await {}
                 };
                 // The bound is also the assertion for the `ask` case: a verdict that parked would
                 // block this leg forever, so a regression that starts parking fails here instead of
@@ -3487,6 +3589,8 @@ mod tests {
                 let tls = acceptor.accept(sock).await.unwrap();
                 let mut conn = h2::server::Builder::new()
                     .initial_window_size(window)
+                    // What holds small frames back is to be the proxy's limit, never this one's.
+                    .data_frame_budget(NO_LIMIT)
                     .handshake::<_, Bytes>(tls)
                     .await
                     .unwrap();
@@ -3494,13 +3598,16 @@ mod tests {
                 let answering = answer(req.into_body(), respond);
                 tokio::pin!(answering);
                 tokio::select! {
-                    () = &mut answering => while conn.accept().await.is_some() {},
-                    _ = async { while conn.accept().await.is_some() {} } => answering.await,
+                    () = &mut answering => while let Some(Ok(_)) = conn.accept().await {},
+                    _ = async { while let Some(Ok(_)) = conn.accept().await {} } => answering.await,
                 }
             });
         });
         (addr, ca_der)
     }
+
+    /// No limit on what small frames may take, for a stand-in that is not what a test is about.
+    const NO_LIMIT: usize = usize::MAX / 2;
 
     /// Drive one stream through the real handler as [`through_h2_proxy_sending`] does, with a
     /// `client` that holds both halves of it, and the task that drives its connection: aborted, the
@@ -3508,6 +3615,23 @@ mod tests {
     fn holding_an_h2_stream<T, F>(
         ctx: &ProxyCtx,
         port: u16,
+        client: impl FnOnce(
+            h2::client::ResponseFuture,
+            h2::SendStream<Bytes>,
+            tokio::task::JoinHandle<()>,
+        ) -> F,
+    ) -> T
+    where
+        F: std::future::Future<Output = T>,
+    {
+        holding_an_h2_stream_granting(ctx, port, 65_535, client)
+    }
+
+    /// [`holding_an_h2_stream`], with a client that grants its stream `window` bytes.
+    fn holding_an_h2_stream_granting<T, F>(
+        ctx: &ProxyCtx,
+        port: u16,
+        window: u32,
         client: impl FnOnce(
             h2::client::ResponseFuture,
             h2::SendStream<Bytes>,
@@ -3526,7 +3650,12 @@ mod tests {
         rt.block_on(async {
             let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
             let client = async {
-                let (mut send, conn) = h2::client::handshake(client_io).await.unwrap();
+                let (mut send, conn) = h2::client::Builder::new()
+                    .initial_window_size(window)
+                    .data_frame_budget(NO_LIMIT)
+                    .handshake::<_, Bytes>(client_io)
+                    .await
+                    .unwrap();
                 let driven = tokio::spawn(async move {
                     let _ = conn.await;
                 });
@@ -3534,13 +3663,15 @@ mod tests {
                 client(answer, body, driven).await
             };
             let proxy = async {
-                let mut conn = h2::server::handshake(server_io).await.unwrap();
+                let mut conn = cage_leg(ctx).handshake(server_io).await.unwrap();
                 let pool = UpstreamPool::default();
                 let who = super::super::Who::nobody();
                 let (req, respond) = conn.accept().await.unwrap().unwrap();
                 let relayed = stream(req, respond, "grpc.test", port, ctx, &who, &pool);
                 // The connection is driven beside the stream and past it, as the tunnel drives it.
-                tokio::join!(relayed, async { while conn.accept().await.is_some() {} });
+                tokio::join!(relayed, async {
+                    while let Some(Ok(_)) = conn.accept().await {}
+                });
                 std::future::pending::<()>().await
             };
             tokio::time::timeout(Duration::from_secs(20), async {
@@ -3552,6 +3683,333 @@ mod tests {
             .await
             .expect("an end of the stream was never told to the other side")
         })
+    }
+
+    /// Sends `count` DATA frames of `size` bytes, as fast as the peer's window lets it, and says
+    /// whether the peer took them all.
+    async fn send_small(send: &mut h2::SendStream<Bytes>, count: usize, size: usize) -> bool {
+        for _ in 0..count {
+            send_under_flow_control(send, Bytes::from(vec![b'x'; size]), false).await;
+        }
+        std::future::poll_fn(|cx| match send.poll_reset(cx) {
+            std::task::Poll::Ready(_) => std::task::Poll::Ready(false),
+            std::task::Poll::Pending => std::task::Poll::Ready(true),
+        })
+        .await
+    }
+
+    /// Reads a message to its end: how many bytes came, and whether it ended whole.
+    async fn read_whole(body: &mut h2::RecvStream) -> (usize, bool) {
+        let mut read = 0;
+        while let Some(chunk) = body.data().await {
+            let Ok(chunk) = chunk else {
+                return (read, false);
+            };
+            read += chunk.len();
+            let _ = body.flow_control().release_capacity(chunk.len());
+        }
+        (read, body.trailers().await.is_ok())
+    }
+
+    /// The overhead one connection may run up is its part of the host's memory, whatever the number of
+    /// connections, between what h2 allows by itself and what a window of short messages takes.
+    #[test]
+    fn small_frames_are_held_to_a_share_of_the_host() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(small_frames(512, Some(64 * GIB)), MOST_SMALL_FRAMES);
+        assert_eq!(small_frames(512, Some(16 * GIB)), MOST_SMALL_FRAMES);
+        assert_eq!(small_frames(512, Some(8 * GIB)), 512 * 1024);
+        assert_eq!(small_frames(4096, Some(16 * GIB)), 128 * 1024);
+        assert_eq!(small_frames(512, Some(GIB / 4)), LEAST_SMALL_FRAMES);
+        assert_eq!(small_frames(512, None), MOST_SMALL_FRAMES);
+        for odd in [0, usize::MAX] {
+            assert!(small_frames(odd, Some(GIB)) >= LEAST_SMALL_FRAMES);
+        }
+    }
+
+    /// A context is built with what the launch asked for, on the host the supervisor read.
+    #[test]
+    fn a_context_holds_small_frames_to_the_connections_it_serves() {
+        use super::super::link::{Judge, joined};
+        let of = |conns, ram| {
+            let policy = EgressPolicy::default().with_max_connections(conns);
+            let judge = Arc::new(Judge::new(&policy.encode().unwrap()).unwrap());
+            let (link, _supervisor) = joined(judge, None, None);
+            let ca = Arc::new(super::super::Ca::ephemeral().unwrap());
+            ProxyCtx::linked(ca, policy, link, ram)
+                .unwrap()
+                .small_frames
+        };
+        const GIB: u64 = 1 << 30;
+        assert_eq!(of(None, Some(8 * GIB)), 512 * 1024);
+        assert_eq!(of(Some(1024), Some(8 * GIB)), 256 * 1024);
+        assert_eq!(of(None, Some(4 * GIB)), 256 * 1024);
+        assert_eq!(of(None, None), MOST_SMALL_FRAMES);
+    }
+
+    /// A window of 16-byte messages, sent ahead of a reader that grants a sixty-fourth of it and
+    /// reads nothing until they are out, so nearly all of them wait in the proxy. Each way, since
+    /// either side of a gRPC call may stream. The ceiling is set here: a machine with little memory
+    /// has a lower one.
+    #[test]
+    fn a_stream_of_small_messages_runs_a_window_ahead_of_its_reader() {
+        const SIZE: usize = 16;
+        const COUNT: usize = 65_535 / SIZE;
+        const GRANTED: u32 = 1024;
+        const WHOLE: (usize, bool) = (COUNT * SIZE, true);
+        let status = || {
+            let mut trailers = http::HeaderMap::new();
+            trailers.insert("grpc-status", "0".parse().unwrap());
+            trailers
+        };
+
+        // The answer: the client reads nothing until the upstream has sent all of it.
+        let (sent, all_sent) = tokio::sync::oneshot::channel();
+        let (addr, upstream_ca) =
+            spawn_h2_upstream_answering(65_535, move |_body, mut respond| async move {
+                let mut send = respond.send_response(Response::new(()), false).unwrap();
+                let _ = sent.send(send_small(&mut send, COUNT, SIZE).await);
+                let _ = send.send_trailers(status());
+            });
+        let (mut ctx, _stats, _log, _dir) = relaying_ctx(upstream_ca);
+        ctx.small_frames = MOST_SMALL_FRAMES;
+        let got = holding_an_h2_stream_granting(
+            &ctx,
+            addr.port(),
+            GRANTED,
+            |answer, _body, _conn| async move {
+                let mut body = answer.await.unwrap().into_body();
+                let all = all_sent.await.unwrap();
+                (all, read_whole(&mut body).await)
+            },
+        );
+        assert_eq!(got, (true, WHOLE), "upstream to cage");
+
+        // The request: the upstream reads nothing until the client has sent all of it.
+        let (sent, all_sent) = tokio::sync::oneshot::channel();
+        let (addr, upstream_ca) =
+            spawn_h2_upstream_answering(GRANTED, move |mut body, mut respond| async move {
+                let all = all_sent.await.unwrap_or(false);
+                let (read, whole) = read_whole(&mut body).await;
+                let answer = Response::builder().header("got", format!("{all} {read} {whole}"));
+                let _ = respond.send_response(answer.body(()).unwrap(), true);
+            });
+        let (mut ctx, _stats, _log, _dir) = relaying_ctx(upstream_ca);
+        ctx.small_frames = MOST_SMALL_FRAMES;
+        let got = in_a_tunnel(
+            &Arc::new(ctx),
+            addr.port(),
+            "grpc.test",
+            |mut send| async move {
+                let (answer, mut body) = send.send_request(grpc_request(&[]), false).unwrap();
+                let _ = sent.send(send_small(&mut body, COUNT, SIZE).await);
+                let _ = body.send_trailers(status());
+                let answer = answer.await.map_err(|e| e.to_string())?;
+                Ok::<_, String>(answer.headers()["got"].to_str().unwrap().to_string())
+            },
+        );
+        let whole = format!("true {} true", WHOLE.0);
+        assert_eq!(got, Some(Ok(whole)), "cage to upstream");
+    }
+
+    /// Smaller frames still, that nobody reads, are what the proxy does not hold for a peer, on
+    /// either leg: their connection is closed, and sbx says that it closed it.
+    ///
+    /// Each in a process of its own, whose errors are read once it has ended.
+    #[test]
+    fn a_window_of_one_byte_frames_nobody_reads_ends_its_connection() {
+        for (entry, said) in [
+            (
+                concat!(
+                    module_path!(),
+                    "::the_proxy_behind_a_window_of_one_byte_frames"
+                ),
+                "sbx closed the HTTP/2 connection to `grpc.test:",
+            ),
+            (
+                concat!(
+                    module_path!(),
+                    "::the_proxy_before_a_window_of_one_byte_frames"
+                ),
+                "sbx closed a program's HTTP/2 connection to `grpc.test:",
+            ),
+        ] {
+            let ran = crate::testutil::run_alone(entry);
+            assert!(ran.ended_well(), "{}{}", ran.stdout, ran.stderr);
+            let lines = closed_lines(&ran.stderr);
+            assert_eq!(lines.len(), 1, "{entry}: {}", ran.stderr);
+            assert!(
+                lines[0].contains(said) && lines[0].contains("(ENHANCE_YOUR_CALM)"),
+                "{}",
+                lines[0]
+            );
+        }
+    }
+
+    /// The lines of `stderr` that say sbx closed a connection.
+    fn closed_lines(stderr: &str) -> Vec<&str> {
+        let said = |line: &&str| line.contains("sbx closed ");
+        stderr.lines().filter(said).collect()
+    }
+
+    /// What a cage can end its connections on, as often as it likes, is said once for each reason
+    /// and not for each connection, and one reason does not use up the line of another.
+    #[test]
+    fn connections_closed_for_one_reason_are_said_once() {
+        let ran =
+            crate::testutil::run_alone(concat!(module_path!(), "::a_cage_that_breaks_http2_often"));
+        assert!(ran.ended_well(), "{}{}", ran.stdout, ran.stderr);
+        let lines = closed_lines(&ran.stderr);
+        assert_eq!(lines.len(), 2, "{}", ran.stderr);
+        assert!(
+            lines[0].contains("(PROTOCOL_ERROR)") && lines[1].contains("(FRAME_SIZE_ERROR)"),
+            "{lines:?}"
+        );
+    }
+
+    /// Each peer has a line of its own for each reason, whatever number the reason is.
+    #[test]
+    fn a_connection_closed_is_first_for_its_peer_and_reason() {
+        let closed = Closed::default();
+        for reason in [0, 11, 13, u32::MAX] {
+            for peer in [Peer::Program, Peer::Server] {
+                assert!(closed.first(peer, reason.into()), "{reason}");
+                assert!(!closed.first(peer, reason.into()), "{reason}");
+            }
+        }
+    }
+
+    /// The connections [`connections_closed_for_one_reason_are_said_once`] counts the lines of, in
+    /// the process it reads; anywhere else it does nothing.
+    #[test]
+    #[ignore = "run alone by the test that reads what it said"]
+    fn a_cage_that_breaks_http2_often() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        crate::testutil::when_run_alone(|_| {
+            let ca = Arc::new(super::super::Ca::ephemeral().unwrap());
+            let ctx = ProxyCtx::new(ca, EgressPolicy::default()).unwrap();
+            // A DATA frame on no stream, and one longer than sbx takes.
+            let on_no_stream = [0, 0, 1, 0, 0, 0, 0, 0, 0, b'x'];
+            let too_long = [0, 0x80, 0, 0, 0, 0, 0, 0, 1, b'x'];
+            for frame in [on_no_stream, on_no_stream, too_long, too_long] {
+                let (mut near, far) = tokio::io::duplex(64 * 1024);
+                runtime()?.block_on(async {
+                    let client = async {
+                        // The preface, and SETTINGS that ask for nothing.
+                        near.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n").await?;
+                        near.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).await?;
+                        near.write_all(&frame).await?;
+                        near.read_to_end(&mut Vec::new()).await
+                    };
+                    let proxy = async {
+                        let mut conn = cage_leg(&ctx).handshake(far).await.unwrap();
+                        let pool = UpstreamPool::default();
+                        let who = super::super::Who::nobody();
+                        accept_streams(&mut conn, "grpc.test", 443, &ctx, &who, &pool).await;
+                    };
+                    tokio::join!(client, proxy).0
+                })?;
+            }
+            Ok(())
+        });
+    }
+
+    /// The frames of a program, before an upstream that takes none of them, in the process
+    /// [`a_window_of_one_byte_frames_nobody_reads_ends_its_connection`] reads; anywhere else it does
+    /// nothing.
+    #[test]
+    #[ignore = "run alone by the test that reads what it said"]
+    fn the_proxy_before_a_window_of_one_byte_frames() {
+        crate::testutil::when_run_alone(|_| {
+            let (addr, upstream_ca) =
+                spawn_h2_upstream_answering(1024, |body, mut respond| async move {
+                    let _ = std::future::poll_fn(|cx| respond.poll_reset(cx)).await;
+                    drop(body);
+                });
+            let (mut ctx, _stats, _log, _dir) = relaying_ctx(upstream_ca);
+            ctx.small_frames = MOST_SMALL_FRAMES;
+            let ended = in_a_tunnel(
+                &Arc::new(ctx),
+                addr.port(),
+                "grpc.test",
+                |mut send| async move {
+                    let (answer, mut body) = send.send_request(grpc_request(&[]), false).unwrap();
+                    send_small(&mut body, 65_535, 1).await;
+                    let _ = body.send_trailers(http::HeaderMap::new());
+                    tokio::time::timeout(std::time::Duration::from_secs(20), answer).await
+                },
+            );
+            let ended = ended.unwrap().expect("the proxy held them all");
+            assert!(ended.is_err(), "{ended:?}");
+            Ok(())
+        });
+    }
+
+    /// The frames of an upstream, behind a client that reads none of them, in the process
+    /// [`a_window_of_one_byte_frames_nobody_reads_ends_its_connection`] reads; anywhere else it does
+    /// nothing.
+    #[test]
+    #[ignore = "run alone by the test that reads what it said"]
+    fn the_proxy_behind_a_window_of_one_byte_frames() {
+        crate::testutil::when_run_alone(|_| {
+            let (sent, all_sent) = tokio::sync::oneshot::channel();
+            let (addr, upstream_ca) =
+                spawn_h2_upstream_answering(65_535, move |_body, mut respond| async move {
+                    let mut send = respond.send_response(Response::new(()), false).unwrap();
+                    send_small(&mut send, 65_535, 1).await;
+                    let _ = send.send_trailers(http::HeaderMap::new());
+                    let _ = sent.send(());
+                });
+            let (ctx, _stats, _log, _dir) = relaying_ctx(upstream_ca);
+            let port = addr.port();
+            let whole = holding_an_h2_stream_granting(
+                &ctx,
+                port,
+                1024,
+                |answer, _body, _conn| async move {
+                    all_sent.await.unwrap();
+                    // The end of the connection may overtake the head of the answer.
+                    match answer.await {
+                        Ok(answer) => read_whole(&mut answer.into_body()).await.1,
+                        Err(_) => false,
+                    }
+                },
+            );
+            assert!(!whole, "the proxy held a whole window of one-byte frames");
+            Ok(())
+        });
+    }
+
+    /// Only an end that is sbx's own act is said to be: not one the upstream decides, nor a
+    /// connection that is lost.
+    #[test]
+    fn an_upstream_that_ends_its_connection_is_not_said_to_be_closed_by_sbx() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        for lost in [false, true] {
+            let ended = rt.block_on(async {
+                let (near, far) = tokio::io::duplex(1024 * 1024);
+                let (client, server) =
+                    tokio::join!(h2::client::handshake(near), h2::server::handshake(far));
+                let ((_send, conn), mut server): (
+                    (h2::client::SendRequest<Bytes>, _),
+                    h2::server::Connection<_, Bytes>,
+                ) = (client.unwrap(), server.unwrap());
+                if lost {
+                    drop(server);
+                    return conn.await;
+                }
+                server.abrupt_shutdown(h2::Reason::ENHANCE_YOUR_CALM);
+                tokio::join!(conn, server.accept()).0
+            });
+            if let Err(e) = &ended {
+                let said = closed_by_sbx(e, Peer::Server, "grpc.test:443");
+                assert_eq!(said, None, "{e}");
+            }
+            assert!(lost || ended.is_err(), "the upstream's reason is an error");
+        }
     }
 
     /// The reason a stream was reset for, as the half `send` of it learns it, or `None` when it is
@@ -5401,7 +5859,7 @@ mod tests {
                     let (req, respond) = conn.accept().await.unwrap().unwrap();
                     stream(req, respond, "grpc.test", 443, &ctx, &super::super::Who::nobody(), &UpstreamPool::default())
                         .await;
-                    while conn.accept().await.is_some() {}
+                    while let Some(Ok(_)) = conn.accept().await {}
                 };
                 tokio::time::timeout(Duration::from_secs(30), async {
                     tokio::select! {
@@ -5502,6 +5960,64 @@ mod tests {
         );
     }
 
+    /// Opens a tunnel to `grpc.test:port` through [`handle`], its entry, under the server name `sni`,
+    /// and runs `client` on it. `None` when the tunnel closed before it took a stream. The tunnel has
+    /// ended by the time this returns.
+    fn in_a_tunnel<T, F>(
+        ctx: &Arc<ProxyCtx>,
+        port: u16,
+        sni: &str,
+        client: impl FnOnce(h2::client::SendRequest<Bytes>) -> F,
+    ) -> Option<T>
+    where
+        F: std::future::Future<Output = T>,
+    {
+        use tokio::io::AsyncReadExt;
+        let (near, proxied) = std::os::unix::net::UnixStream::pair().unwrap();
+        let tunnel = {
+            let ctx = Arc::clone(ctx);
+            std::thread::spawn(move || {
+                handle(
+                    proxied,
+                    "grpc.test",
+                    port,
+                    &ctx,
+                    &super::super::Who::nobody(),
+                )
+            })
+        };
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ctx.ca.ca_cert_der()).unwrap();
+        let mut tls = super::super::ca::client_tls(roots);
+        tls.alpn_protocols = vec![b"h2".to_vec()];
+        let name = rustls::pki_types::ServerName::try_from(sni.to_string()).unwrap();
+        let out = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                near.set_nonblocking(true).unwrap();
+                let mut near = tokio::net::UnixStream::from_std(near).unwrap();
+                let mut established = [0; b"HTTP/1.1 200 Connection established\r\n\r\n".len()];
+                near.read_exact(&mut established).await.unwrap();
+                let tls = tokio_rustls::TlsConnector::from(Arc::new(tls))
+                    .connect(name, near)
+                    .await
+                    .ok()?;
+                let (send, conn) = h2::client::handshake(tls).await.ok()?;
+                let driver = tokio::spawn(async move {
+                    let _ = conn.await;
+                });
+                let out = client(send).await;
+                driver.abort();
+                Some(out)
+            });
+        // The client end is gone with the runtime, so the tunnel has ended and every record it
+        // queued can be waited for.
+        tunnel.join().unwrap().unwrap();
+        out
+    }
+
     /// The server name the client's handshake sends is bound to the CONNECT here as on the HTTP/1.1
     /// plane, by the one check both call (`sni_bound_to`), and read in [`serve`], past the handshake
     /// the other tests on this plane start after. A name that is not the tunnel's host is recorded
@@ -5515,7 +6031,6 @@ mod tests {
         use crate::allowlist::classify;
         use crate::sandbox::control::{LOG_RING_CAP, LogRing};
         use std::time::Duration;
-        use tokio::io::AsyncReadExt;
 
         let ca = Arc::new(super::super::Ca::ephemeral().unwrap());
         let answered = |sni: &str| {
@@ -5534,64 +6049,21 @@ mod tests {
                 // the cloud-metadata address: refused by the address guard whatever the rule says
                 .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([169, 254, 169, 254])]))),
             );
-            let (client, proxied) = std::os::unix::net::UnixStream::pair().unwrap();
-            let tunnel = {
-                let ctx = Arc::clone(&ctx);
-                std::thread::spawn(move || {
-                    handle(
-                        proxied,
-                        "grpc.test",
-                        443,
-                        &ctx,
-                        &super::super::Who::nobody(),
-                    )
-                })
-            };
-            let mut roots = rustls::RootCertStore::empty();
-            roots.add(ca.ca_cert_der()).unwrap();
-            let mut tls = super::super::ca::client_tls(roots);
-            tls.alpn_protocols = vec![b"h2".to_vec()];
-            let name = rustls::pki_types::ServerName::try_from(sni.to_string()).unwrap();
-            let answer = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(async {
-                    client.set_nonblocking(true).unwrap();
-                    let mut client = tokio::net::UnixStream::from_std(client).unwrap();
-                    let mut established = [0; b"HTTP/1.1 200 Connection established\r\n\r\n".len()];
-                    client.read_exact(&mut established).await.unwrap();
-                    let tls = tokio_rustls::TlsConnector::from(Arc::new(tls))
-                        .connect(name, client)
-                        .await
-                        .ok()?;
-                    let (mut send, conn) = h2::client::handshake(tls).await.ok()?;
-                    let driver = tokio::spawn(async move {
-                        let _ = conn.await;
-                    });
-                    let req = Request::builder()
-                        .method(Method::POST)
-                        .uri("https://grpc.test/pkg.Svc/Method")
-                        .header("content-type", "application/grpc")
-                        .body(())
-                        .unwrap();
-                    let (resp, _body) = send.send_request(req, true).ok()?;
-                    let resp = tokio::time::timeout(Duration::from_secs(30), resp)
-                        .await
-                        .expect("the tunnel answers or closes");
-                    driver.abort();
-                    let resp = resp.ok()?;
-                    let reason = resp
-                        .headers()
-                        .get("x-sbx-egress-reason")
-                        .and_then(|v| v.to_str().ok())
-                        .unwrap_or_default()
-                        .to_string();
-                    Some((resp.status(), reason))
-                });
-            // The client end is gone with the runtime, so the tunnel has ended and every record it
-            // queued can be waited for.
-            tunnel.join().unwrap().unwrap();
+            let answer = in_a_tunnel(&ctx, 443, sni, |mut send| async move {
+                let (resp, _body) = send.send_request(grpc_request(&[]), true).ok()?;
+                let resp = tokio::time::timeout(Duration::from_secs(30), resp)
+                    .await
+                    .expect("the tunnel answers or closes")
+                    .ok()?;
+                let reason = resp
+                    .headers()
+                    .get("x-sbx-egress-reason")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default()
+                    .to_string();
+                Some((resp.status(), reason))
+            })
+            .flatten();
             drop(super::super::events::Settle(ctx.events.clone()));
             let reasons: Vec<String> = log
                 .snapshot(None, None, false)
