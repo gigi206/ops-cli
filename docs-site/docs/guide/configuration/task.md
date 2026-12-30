@@ -16,7 +16,7 @@ explained.
 
 ```toml
 [task.db-query]
-description = "Read-only SQL against staging"
+description = "Query staging through a read-only role"
 cmd     = ["psql", "-h", "db.staging.internal", "-c", "{sql}"]
 params  = { sql = "^SELECT [A-Za-z0-9_,.*= ']{1,400}$" }
 network = ["tcp://db.staging.internal:5432"]
@@ -114,8 +114,8 @@ cmd         = ["cargo", "fmt", "--check"]
 spawn       = []              # a supervisor that permits nothing beyond the command
 ```
 
-**A bounded parameter.** The caller supplies a value; the pattern is what makes it
-safe, and it must match the whole value.
+**A bounded parameter.** The caller supplies a value; the pattern says which ones are
+accepted, and it must match the whole value.
 
 ```toml
 [task.gh-issue]
@@ -131,7 +131,7 @@ only it: the calling agent never holds it.
 
 ```toml
 [task.db-query]
-description = "Read-only SQL against staging"
+description = "Query staging through a read-only role"
 cmd         = ["psql", "-h", "db.staging.internal", "-c", "{sql}"]
 params      = { sql = "^SELECT [A-Za-z0-9_,.*= ']{1,400}$" }
 network     = ["tcp://db.staging.internal:5432"]
@@ -141,6 +141,10 @@ spawn       = []
 [task.db-query.secret]
 PGPASSWORD = { from = "sops://secrets.enc.yaml#db.password", description = "staging DB password" }
 ```
+
+The pattern bounds the shape of the query, not what it may do: it admits `SELECT … INTO`, which
+creates a table in PostgreSQL. What makes this operation read-only is the database role the password
+belongs to, so give that role the right to read and nothing else.
 
 **A credential that enters no cage at all.** Where the operation is an HTTP call,
 `inject` is strictly stronger than `secret`: the task's own proxy adds the header on

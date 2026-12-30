@@ -57,7 +57,7 @@ credentials this process never holds and cannot read. Invoke one with:
 Prefer them over reaching for the underlying tool: the tool is usually absent here, and the
 credential is attached host-side, so an operation succeeds where a direct attempt cannot.
 
-- `db-query` — Read-only SQL against staging
+- `db-query` — Query staging through a read-only role
     parameter `sql`: matching `^SELECT [a-z, ]+$`, required
     credentials: PGPASSWORD
 ```
@@ -109,7 +109,7 @@ in: with two sessions open, the rows alone cannot tell you. `sbx task ls` is an 
 $ sbx task list
 session 318106 — /home/you/work/api
 NAME      PARAMS  TIMEOUT  DESCRIPTION
-db-query  sql         20s  Read-only SQL against staging
+db-query  sql         20s  Query staging through a read-only role
 gh-issue  repo        30s  List a repository's issues
 ```
 
@@ -121,7 +121,7 @@ stderr and another declares an output directory, and they come back for every ro
 $ sbx task list
 session 318106 — /home/you/work/api
 NAME       PARAMS  TIMEOUT  STDOUT  STDERR  OUTPUT  DESCRIPTION
-db-query   sql         20s  show    show    -       Read-only SQL against staging
+db-query   sql         20s  show    show    -       Query staging through a read-only role
 nightly    -         3600s  show    hide    yes     Dump the reporting tables
 sbx: note: an operation marked OUTPUT writes into /opt/sbx/task-out/<operation>
 ```
@@ -152,7 +152,7 @@ which, and the answer is where you go to change it:
 $ sbx task ls
 session 318106 — /home/you/work/api
 NAME       PARAMS  TIMEOUT  DECLARED IN  DESCRIPTION
-db-query   sql         20s  project      Read-only SQL against staging
+db-query   sql         20s  project      Query staging through a read-only role
 gh-issue   repo        30s  bundle:gh    List a repository's issues
 deploy     env        300s  app:agent    Roll the staging deployment
 ```
@@ -179,7 +179,7 @@ $ sbx task ls
 session 4081336 — /home/you/work/api
 session 4170408 — /home/you/work/web
 SESSION  NAME        PARAMS  TIMEOUT  RUNNING  DESCRIPTION
-4081336  db-query    sql         20s        -  Read-only SQL against staging
+4081336  db-query    sql         20s        -  Query staging through a read-only role
 4081336  slow-count  -          120s        2  counts for a minute
 4170408  build       -           30s        -  another project's operation
 ```

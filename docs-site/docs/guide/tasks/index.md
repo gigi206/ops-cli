@@ -11,7 +11,7 @@ token without the value ever entering its own cage.
 
 ```toml
 [task.db-query]
-description = "Read-only SQL against staging"
+description = "Query staging through a read-only role"
 cmd     = ["psql", "-h", "db.staging.internal", "-c", "{sql}"]
 params  = { sql = "^SELECT [A-Za-z0-9_,.*= ']{1,400}$" }
 network = ["tcp://db.staging.internal:5432"]
@@ -23,6 +23,10 @@ PGPASSWORD = "sops://secrets.enc.yaml#db.password"
 > A task cage has **no network at all** unless `network` says otherwise, so the line above is not
 > decoration, without it `psql` has nowhere to connect. A `tcp://` rule also gives the cage
 > [somewhere to reach that host](network), so `-h db.staging.internal` works verbatim.
+>
+> The pattern on `sql` bounds the shape of the query, not what it may do: it admits `SELECT … INTO`,
+> which creates a table in PostgreSQL. The operation is read-only because the database role behind
+> the password may only read.
 
 The agent then runs:
 
