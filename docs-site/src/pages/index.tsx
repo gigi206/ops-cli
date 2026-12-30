@@ -29,7 +29,7 @@ const TRANSCRIPT: { kind: 'cmd' | 'ok' | 'detail' | 'plain' | 'blank'; text?: st
   { kind: 'cmd', text: 'sbx trust' },
   { kind: 'plain', text: 'sbx: trusted .sbx.toml' },
   { kind: 'blank' },
-  { kind: 'cmd', text: 'sbx app import examples/app/opencode.toml --with-deps' },
+  { kind: 'cmd', text: 'sbx app import ~/ops-cli/examples/app/opencode.toml --with-deps' },
   { kind: 'plain', text: "imported app profile 'opencode' -> ~/.config/sbx/apps/opencode.toml" },
   { kind: 'detail', text: 'launch it with: sbx app run opencode' },
   { kind: 'blank' },
@@ -39,9 +39,11 @@ const TRANSCRIPT: { kind: 'cmd' | 'ok' | 'detail' | 'plain' | 'blank'; text?: st
 // What the hero's copy button hands over, and what it prints above it. `--with-deps`
 // is load-bearing rather than a convenience: a profile names the bundle and the egress
 // group it needs, and importing it alone launches an agent without the tool and the
-// egress it asked for. The flag follows those references from the files beside it.
+// egress it asked for. The flag follows those references from the files beside it, which
+// come from a copy of the repository: what an installation brings is the binary alone.
 const COMMAND = [
-  'sbx app import examples/app/opencode.toml --with-deps',
+  'git clone --depth 1 -b latest https://github.com/gigi206/ops-cli ~/ops-cli',
+  'sbx app import ~/ops-cli/examples/app/opencode.toml --with-deps',
   'sbx app run opencode',
 ];
 
@@ -146,14 +148,16 @@ const OPENING: Beat[] = [
     store: 100,
     legs: { bind: '', egress: 'flow', upstream: 'flow', answer: '' },
     verdict: 'pass',
-    proxy: 'CONNECT api.anthropic.com:443',
-    upstream: 'api.anthropic.com',
+    // A credential the config declares, as the secrets block's own sample does: the
+    // agent's own sign-in is a file of its home, which is in the cage.
+    proxy: 'CONNECT api.github.com:443',
+    upstream: 'api.github.com',
     inject: true,
     you: [{ kind: 'note', text: 'you are doing something else' }],
     feed: [
-      { feed: 'proc', token: 'observe', subject: 'node' },
+      { feed: 'proc', token: 'observe', subject: 'curl -s https://api.github.com/user' },
       { feed: 'proc', token: 'observe', subject: 'rg --json TODO' },
-      { feed: 'net', token: 'allow', subject: 'api.anthropic.com:443' },
+      { feed: 'net', token: 'allow', subject: 'api.github.com:443' },
     ],
   },
 ];
@@ -330,8 +334,11 @@ const FIELD_DOC: Record<string, string> = {
   '[service]': '/docs/configuration/service',
   '[task.<name>]': '/docs/configuration/task',
   '[app.<name>]': '/docs/configuration/apps',
-  '[network.groups]': '/docs/networking/groups',
-  '[bundle.<name>]': '/docs/configuration/bundles',
+  '[broker.<name>]': '/docs/configuration/broker',
+  '[plugin.<name>]': '/docs/plugins/configuring',
+  'net-groups/<name>.toml': '/docs/networking/groups',
+  'bundles/<name>.toml': '/docs/configuration/bundles',
+  '[mise]': '/docs/configuration/nixpkgs#mise-engine-the-engines-own-source',
 };
 
 // The split of concepts/trust, in the two panels the gate actually has. `[fs]`
@@ -348,12 +355,12 @@ const FIELD_PANELS: {
       {
         label: 'Free',
         note: 'Setting one can only harm the cage that set it.',
-        fields: ['env', 'timezone'],
+        fields: ['timezone'],
       },
       {
         label: 'Closing, outside the gate',
         note:
-          'Every entry subtracts; there is no syntax that grants — except `scan_max_kb`, which the gate holds: a lower ceiling widens what a scan reads past.',
+          'Every entry subtracts; there is no syntax that grants. Its two settings, scan_max_kb and git_writable, can widen what the cage reaches, so the gate holds them.',
         fields: ['[fs]'],
       },
     ],
@@ -364,8 +371,9 @@ const FIELD_PANELS: {
     groups: [
       {
         label: 'Dropped from an untrusted project, with a warning',
-        note: 'Two of them are global-only: no project may declare them.',
+        note: 'Applied once you approve the file. When it changes, a launch stops until you approve it again.',
         fields: [
+          'env',
           'binds',
           'network',
           'secret',
@@ -391,9 +399,14 @@ const FIELD_PANELS: {
           '[service]',
           '[task.<name>]',
           '[app.<name>]',
-          '[network.groups]',
-          '[bundle.<name>]',
+          '[broker.<name>]',
+          '[plugin.<name>]',
         ],
+      },
+      {
+        label: 'Global only: ignored from any project, approved or not',
+        note: 'As are the socket and the secret of a [broker.<name>].',
+        fields: ['net-groups/<name>.toml', 'bundles/<name>.toml', '[mise]'],
       },
     ],
   },
@@ -534,7 +547,7 @@ const FEED_HEAD = [
 
 const FEED_LINES: { at: string; feed: string; token: string; subject: string }[] = [
   { at: '12:04:31', feed: 'proc', token: 'observe', subject: 'curl -s https://api.example.com' },
-  { at: '12:04:31', feed: 'net', token: 'deny', subject: 'api.example.com:443  (no-rule)' },
+  { at: '12:04:31', feed: 'net', token: 'deny', subject: 'api.example.com:443  (denied-default)' },
   { at: '12:04:32', feed: 'fs', token: 'write', subject: './retry.sh' },
   { at: '12:04:33', feed: 'proc', token: 'observe', subject: 'sh ./retry.sh' },
 ];
@@ -575,7 +588,8 @@ allow = ["api.anthropic.com", "crates.io"]
 
 [app.agent]
 cmd     = "opencode"
-network = { mode = "deny", allow = ["api.anthropic.com"] }
+use     = ["opencode"]   # its package, and the hosts it needs
+network = { mode = "deny", allow = ["{*} https://api.anthropic.com"] }
 
 [secret."api.anthropic.com"]
 from   = "env://ANTHROPIC_API_KEY"
@@ -585,7 +599,8 @@ type   = "raw"`;
 // The portable form: the same fields, at the top level, the filename being the
 // app name. Documented in configuration/apps.md.
 const PROFILE_FILE = `cmd     = "opencode"
-network = { mode = "deny", allow = ["api.anthropic.com"] }
+use     = ["opencode"]   # its package, and the hosts it needs
+network = { mode = "deny", allow = ["{*} https://api.anthropic.com"] }
 
 [secret."api.anthropic.com"]
 from   = "env://ANTHROPIC_API_KEY"
@@ -720,7 +735,7 @@ const NET_SURFACES = [
   },
   {
     cmd: 'sbx net logs',
-    detail: "Every decision, live, in the session's memory and never on disk.",
+    detail: "Every decision, live, in the session's memory. On disk only under [observe] record.",
     to: '/docs/cli/net',
   },
   {
@@ -991,7 +1006,7 @@ function Command(): ReactNode {
       <button
         type="button"
         className="home__command-copy"
-        aria-label="Copy both commands"
+        aria-label="Copy the commands"
         onClick={() => {
           navigator.clipboard?.writeText(COMMAND.join('\n')).then(
             () => setCopied(true),
@@ -1168,8 +1183,8 @@ function Bell(): ReactNode {
   );
 }
 
-/** What the agent spawns, in the order its own feed records them. */
-const PROCS = ['node', 'rg', 'curl'];
+/** What the agent has running under it, in the order the beats show them. */
+const PROCS = ['curl', 'rg', 'node'];
 
 /** How long one beat holds before the session moves on, in milliseconds. */
 const BEAT_MS = 2600;
@@ -1462,14 +1477,14 @@ function Session(): ReactNode {
               <p className="eg__head">
                 <Wall />
                 <b>sbx proxy</b>
-                <span className="eg__layer">L7 · inspected</span>
+                <span className="eg__layer eg__layer--below">L7 · inspected</span>
                 <span className="eg__chip">{VERDICT_WORD[beat.verdict ?? 'idle']}</span>
               </p>
               <p className="eg__detail">{beat.proxy}</p>
               <p className={beat.inject ? 'eg__inject eg__inject--on' : 'eg__inject'}>
                 <Key />
                 <span>
-                  <b>secret header injected</b>
+                  <b>a declared secret, injected</b>
                   Authorization: Bearer ••••••  ·  absent from the cage
                 </span>
               </p>
@@ -1560,8 +1575,8 @@ export default function Home(): ReactNode {
         <section className="home__hero">
           {/* The keep in the morning fog. Muted, looping, decorative: it carries
               no information the page needs, so it is aria-hidden, it drifts
-              under the copy as the page scrolls, and CSS drops it entirely under
-              prefers-reduced-motion. The hatch beneath it is what the hero shows
+              under the copy as the page scrolls, and the script attaches no footage
+              under prefers-reduced-motion. The hatch beneath it is what the hero shows
               before the footage decodes. */}
           <div className="home__hero-media" id="home-hero-media">
             <video
@@ -2072,7 +2087,8 @@ export default function Home(): ReactNode {
                       The proxy refuses an outbound request carrying a configured value and
                       masks one a cooperating upstream reflects back. On an open WebSocket
                       neither is possible, so sbx names the secret and says plainly that
-                      nothing was blocked. Backstops, not the boundary: any encoding evades a
+                      nothing was blocked, unless <code>websocket_secret = "block"</code>{' '}
+                      has it close the tunnel. Backstops, not the boundary: any encoding evades a
                       byte-exact scan.
                     </p>
                   </div>
@@ -2177,7 +2193,7 @@ export default function Home(): ReactNode {
                   <TabItem value="project" label=".sbx.toml" default>
                     <CodeBlock language="toml">{PROFILE_SAMPLE}</CodeBlock>
                   </TabItem>
-                  <TabItem value="profile" label="agent.profile.toml">
+                  <TabItem value="profile" label="~/.config/sbx/apps/agent.toml">
                     <CodeBlock language="toml">{PROFILE_FILE}</CodeBlock>
                   </TabItem>
                 </Tabs>
@@ -2237,8 +2253,10 @@ export default function Home(): ReactNode {
                   </pre>
                 </Pane>
                 <p className="home__aside">
-                  Each lens is a ring in the supervisor's or the proxy's memory, never on
-                  disk, read over a per-session control socket that is never bound into the
+                  Each lens is a ring in the supervisor's or the proxy's memory, written to
+                  disk only under{' '}
+                  <Link to="/docs/configuration/observe"><code>[observe] record</code></Link>,
+                  and read over a per-session control socket that is never bound into the
                   cage. Each is a lens, not a fence: only the exec lens has an enforcing
                   sibling. <Link to="/docs/cli/logs"><code>sbx logs</code></Link> is the only
                   reader for the two plugin feeds.
@@ -2320,7 +2338,7 @@ export default function Home(): ReactNode {
               <p className="home__kicker home__kicker--accent">the surface</p>
               <h2 className="home__section-title">The verbs you reach for.</h2>
               <p className="home__aside home__aside--lead">
-                Twelve of them carry most of the work. The{' '}
+                Eight of them carry most of the work. The{' '}
                 <Link to="/docs/cli/">full reference</Link> covers the rest: networking,
                 secrets, plugins, and the rest of the housekeeping.
               </p>

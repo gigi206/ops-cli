@@ -13,7 +13,7 @@ const prismKeep: PrismTheme = {
   styles: [
     {
       types: ['comment', 'prolog', 'cdata', 'doctype'],
-      style: { color: '#7F7565', fontStyle: 'italic' },
+      style: { color: '#918573', fontStyle: 'italic' },
     },
     {
       // Bracket and separator carry the body colour, so `[table]` reads as one

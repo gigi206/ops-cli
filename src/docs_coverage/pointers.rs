@@ -1,7 +1,16 @@
 //! What the guide sends its reader to: the files it has them import, the commands it has them run,
 //! and the lists that say they are complete.
 
+use std::collections::BTreeSet;
 use std::path::Path;
+
+use super::guide;
+
+/// The front page of the site, whose commands are its own.
+fn front_page() -> String {
+    let page = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs-site/src/pages/index.tsx");
+    std::fs::read_to_string(page).expect("the front page exists")
+}
 
 /// A provider's recipe tells the refusal of sbx from the answer of the service.
 ///
@@ -30,4 +39,54 @@ fn every_recipe_tells_the_refusal_of_sbx_from_the_services() {
     }
     assert!(read > 40, "{read} recipe(s) read");
     assert!(offenders.is_empty(), "{offenders:#?}");
+}
+
+/// The front page sorts the fields as the page on trust does: what it says any project may set is
+/// what that page says, and what it says waits for trust holds every field that page names there.
+#[test]
+fn the_front_page_sorts_the_fields_as_the_trust_page_does() {
+    let bare = |field: &str| field.trim_matches(['[', ']']).to_string();
+    let trust =
+        std::fs::read_to_string(guide().join("concepts/trust.md")).expect("the page exists");
+    let row = trust
+        .lines()
+        .find(|line| line.starts_with("| Fields |"))
+        .expect("the page has its table of fields");
+    let quoted = regex::Regex::new(r"`([^`]+)`").expect("compiles");
+    let cells: Vec<BTreeSet<String>> = row
+        .split('|')
+        .skip(2)
+        .map(|cell| quoted.captures_iter(cell).map(|c| bare(&c[1])).collect())
+        .collect();
+
+    let front = front_page();
+    let panels = front
+        .split_once("const FIELD_PANELS")
+        .and_then(|(_, rest)| rest.split_once("\n];"))
+        .expect("the front page has its panels of fields")
+        .0;
+    let (any, trusted) = panels
+        .split_once("gated: true")
+        .expect("one panel waits for trust");
+    let lists = regex::Regex::new(r"(?s)fields: \[(.*?)\n?\s*\],").expect("compiles");
+    let literal = regex::Regex::new(r"'([^']+)'").expect("compiles");
+    let fields = |panel: &str| -> BTreeSet<String> {
+        lists
+            .captures_iter(panel)
+            .flat_map(|list| {
+                literal
+                    .captures_iter(&list[1])
+                    .map(|c| bare(&c[1]))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    };
+    let ungated: BTreeSet<String> = cells[0].union(&cells[1]).cloned().collect();
+    assert_eq!(fields(any), ungated, "what any project may set");
+    let named = fields(trusted);
+    let missing: Vec<&String> = cells[2]
+        .iter()
+        .filter(|field| !named.contains(*field))
+        .collect();
+    assert!(missing.is_empty(), "the front page leaves out {missing:?}");
 }

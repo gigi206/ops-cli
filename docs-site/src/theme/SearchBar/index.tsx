@@ -31,7 +31,12 @@ function loadScript(src: string): Promise<void> {
       el.dataset.loaded = 'true';
       resolve();
     };
-    el.onerror = () => reject(new Error(`failed to load ${src}`));
+    // The tag goes with its failure: one left behind would never fire again, and a later mount
+    // would wait on it for good.
+    el.onerror = () => {
+      el.remove();
+      reject(new Error(`failed to load ${src}`));
+    };
     document.head.appendChild(el);
   });
 }

@@ -27,7 +27,7 @@
   --keep-ink: #1c1a17;
   --keep-body: #4a443c;
   --keep-muted: #6b6257;
-  --keep-faint: #8c8378;
+  --keep-faint: #736b62;
   --keep-code-header: #f4efe7;
 
   /* The code surface is the one constant across both modes: ink on stone. */
@@ -144,7 +144,7 @@ html[data-theme='dark']:root {
   --keep-ink: #f5efe7;
   --keep-body: #c8beaf;
   --keep-muted: #a89d8e;
-  --keep-faint: #7f7565;
+  --keep-faint: #928674;
   --keep-code-header: #241f19;
 
   --keep-deny: #ff7a6b;
@@ -839,7 +839,7 @@ pre {
   --home-glow: rgba(180, 85, 47, 0.14);
   --home-shadow: rgba(28, 26, 23, 0.1);
   --home-card-sheen: rgba(255, 255, 255, 0.55);
-  --home-olive: #6f8b3a;
+  --home-olive: #5d7430;
   --home-deep: #f4efe7;
   --home-rule: rgba(180, 85, 47, 0.07);
   /* A warm edge a short step off the neutral border, not the accent itself: the
@@ -2802,7 +2802,7 @@ a.home__chip:focus-visible {
 .live__col-bar {
   margin: 0;
   font-family: var(--ifm-font-family-monospace);
-  font-size: 0.5625rem;
+  font-size: 0.625rem;
   letter-spacing: 0.11em;
   text-transform: uppercase;
   color: var(--keep-faint);
@@ -3092,7 +3092,7 @@ a.home__chip:focus-visible {
   gap: 0.5rem;
   margin: 0;
   font-family: var(--ifm-font-family-monospace);
-  font-size: 0.5625rem;
+  font-size: 0.625rem;
   letter-spacing: 0.1em;
   text-transform: uppercase;
   color: var(--keep-faint);
@@ -3106,7 +3106,7 @@ a.home__chip:focus-visible {
   gap: 0 0.45rem;
   margin: 0.5rem 0 0;
   font-family: var(--ifm-font-family-monospace);
-  font-size: 0.5625rem;
+  font-size: 0.625rem;
   line-height: 1.6;
   color: var(--keep-muted);
 }
@@ -3132,7 +3132,7 @@ a.home__chip:focus-visible {
   border-radius: 999px;
   background: var(--keep-surface);
   font-family: var(--ifm-font-family-monospace);
-  font-size: 0.5625rem;
+  font-size: 0.625rem;
   color: var(--keep-muted);
 }
 
@@ -3180,7 +3180,7 @@ a.home__chip:focus-visible {
   justify-content: space-between;
   margin-top: 0.3rem;
   font-family: var(--ifm-font-family-monospace);
-  font-size: 0.5625rem;
+  font-size: 0.625rem;
   color: var(--keep-faint);
 }
 
@@ -3193,7 +3193,7 @@ a.home__chip:focus-visible {
   padding-top: 0.4rem;
   border-top: 1px solid var(--keep-border);
   font-family: var(--ifm-font-family-monospace);
-  font-size: 0.5rem;
+  font-size: 0.625rem;
   line-height: 1.6;
   color: var(--keep-faint);
 }
@@ -3230,6 +3230,7 @@ a.home__chip:focus-visible {
 
 .eg__head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 0.4rem;
   margin: 0;
@@ -3242,20 +3243,33 @@ a.home__chip:focus-visible {
   font-weight: 400;
 }
 
+.eg__head b,
+.eg__layer,
+.eg__chip {
+  white-space: nowrap;
+}
+
 .eg__layer {
   margin-left: auto;
-  font-size: 0.5rem;
+  font-size: 0.625rem;
   letter-spacing: 0.08em;
   text-transform: uppercase;
   color: var(--keep-faint);
 }
 
+/* Beside a verdict there is no room left on the line, so the layer takes the next one. */
+.eg__layer--below {
+  order: 1;
+  flex-basis: 100%;
+  margin-left: 0;
+}
+
 .eg__chip {
-  margin-left: 0.35rem;
+  margin-left: auto;
   padding: 0.05rem 0.35rem;
   border: 1px solid var(--keep-border);
   border-radius: 999px;
-  font-size: 0.5rem;
+  font-size: 0.625rem;
   letter-spacing: 0.1em;
   text-transform: uppercase;
   color: var(--keep-faint);
@@ -3264,7 +3278,7 @@ a.home__chip:focus-visible {
 .eg__detail {
   margin: 0.25rem 0 0;
   font-family: var(--ifm-font-family-monospace);
-  font-size: 0.5625rem;
+  font-size: 0.625rem;
   line-height: 1.5;
   color: var(--keep-muted);
   word-break: break-all;
@@ -3293,7 +3307,7 @@ a.home__chip:focus-visible {
 
 .eg--net em {
   margin-top: 0.15rem;
-  font-size: 0.5625rem;
+  font-size: 0.625rem;
   color: var(--keep-muted);
   word-break: break-all;
 }
@@ -3384,7 +3398,7 @@ a.home__chip:focus-visible {
   max-height: 0;
   overflow: hidden;
   font-family: var(--ifm-font-family-monospace);
-  font-size: 0.5625rem;
+  font-size: 0.625rem;
   line-height: 1.5;
   color: var(--keep-muted);
   opacity: 0;
@@ -3409,7 +3423,7 @@ a.home__chip:focus-visible {
 .eg__aside {
   margin: 0.3rem 0 0;
   font-family: var(--ifm-font-family-monospace);
-  font-size: 0.5rem;
+  font-size: 0.625rem;
   letter-spacing: 0.06em;
   color: var(--keep-faint);
 }
@@ -3485,7 +3499,7 @@ a.home__chip:focus-visible {
   border-radius: 0 8px 8px 0;
   background: var(--keep-deny-soft);
   font-family: var(--ifm-font-family-monospace);
-  font-size: 0.5625rem;
+  font-size: 0.625rem;
   line-height: 1.5;
   color: var(--deny);
 }
@@ -3584,7 +3598,7 @@ a.home__chip:focus-visible {
   gap: 0.6rem;
   margin: 0;
   font-family: var(--ifm-font-family-monospace);
-  font-size: 0.5625rem;
+  font-size: 0.625rem;
   letter-spacing: 0.11em;
   text-transform: uppercase;
   color: var(--keep-faint);
