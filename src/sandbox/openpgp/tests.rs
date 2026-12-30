@@ -515,8 +515,47 @@ const RELEASE_SIGNATURE: &str = include_str!("release_signature.asc");
 const RELEASE_CLEARSIGNED: &str = include_str!("release_clearsigned.txt");
 const RELEASE_KEY: &str = include_str!("release_key.asc");
 
+/// A key its holder has revoked, as GnuPG exports it, and its fingerprint.
+const REVOKED_KEY: &str = include_str!("revoked_key.asc");
+const REVOKED_FINGERPRINT: &str = "1375FD72955DF73AAC9527815A73C7E74261B581";
+
 /// The fingerprint GnuPG prints for that key.
 const RELEASE_FINGERPRINT: &str = "26ACE327BA7E05F4EA034779C5F90367D49ED880";
+
+/// A key whose holder has revoked it is read as such, and no other is: neither one without a
+/// revocation, nor one whose certificate carries that of a subkey, nor one with a signature of
+/// another version whose second byte happens to be that type.
+#[test]
+fn a_key_is_read_as_revoked_where_its_certificate_says_so() {
+    let key = parse_public_key(REVOKED_KEY).expect("the key parses");
+    assert_eq!(hex(&key.fingerprint), REVOKED_FINGERPRINT);
+    assert!(key.revoked);
+    for (name, armored) in [
+        ("the first", KEY),
+        ("the bare one", KEY_BARE),
+        ("the second", KEY_OTHER),
+        ("the third", RELEASE_KEY),
+    ] {
+        let key = parse_public_key(armored).expect("the key parses");
+        assert!(!key.revoked, "{name}");
+    }
+
+    let bare = dearmor(KEY_BARE, KEY_ARMOR.0).expect("the armor reads");
+    let with = |signature: &[u8]| {
+        let mut bytes = bare.clone();
+        bytes.extend_from_slice(&packet(0x89, signature));
+        parse_public_key(&armored_key(&bytes)).expect("the key parses")
+    };
+    assert!(with(&[4, 0x20, 1, 10]).revoked);
+    assert!(!with(&[4, 0x28, 1, 10]).revoked, "a subkey's revocation");
+    assert!(!with(&[4, 0x13, 1, 10]).revoked, "a certification");
+    assert!(!with(&[3, 0x20, 1, 10]).revoked, "another version");
+    assert!(!with(&[4]).revoked, "a signature cut short");
+    let mut named = bare.clone();
+    named.extend_from_slice(&packet(0xb5, &[4, 0x20, 1, 10]));
+    let named = parse_public_key(&armored_key(&named)).expect("the key parses");
+    assert!(!named.revoked, "a user ID that begins like one");
+}
 
 /// A detached signature holds over the exact bytes of its document, so a change a clearsigned
 /// document would absorb, such as a space at the end of a line, is refused here. It holds under the

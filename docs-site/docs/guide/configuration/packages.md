@@ -994,14 +994,16 @@ signature by that same key. A repository that is re-keyed, or an index served by
 
 Two behaviours are worth knowing before you meet them.
 
-A repository that publishes neither form, one signed in a way `sbx` does not read, or one whose key
-`keys.openpgp.org` does not return, keeps the plain TLS trust level a direct `deb:` URL has and
-**says so** on the resolve. Nothing is pinned, so nothing is enforced later, and the warning returns
-the first time each project resolves that locator, and at every `sbx upgrade`, since those are the
-times the question is actually asked. Once a key has been pinned that latitude ends: a signature
-that then disappears is refused, because a missing attestation on a repository that used to carry
-one is not the same event as one that never did. The pin itself is not per project, so a key learned
-while working on one project is enforced in all of them.
+A repository that publishes neither form, one signed in a way `sbx` does not read, one whose key
+`keys.openpgp.org` does not return, or one whose key it returns as revoked, keeps the plain TLS
+trust level a direct `deb:` URL has and **says so** on the resolve. Nothing is pinned, so nothing is
+enforced later, and the warning returns the first time each project resolves that locator, and at
+every `sbx upgrade`, since those are the times the question is actually asked. Once a key has been
+pinned that latitude ends: a signature that then disappears is refused, because a missing
+attestation on a repository that used to carry one is not the same event as one that never did. A
+revocation published after the pin is not seen, since no keyserver is asked again, and the date a
+key stops being valid is not read at all. The pin itself is not per project, so a key learned while
+working on one project is enforced in all of them.
 
 A signed `Release` may carry a `Valid-Until`, the date by which its repository means to have
 republished it. Past it, `sbx` **warns** and goes on. The signature still holds; what has lapsed is

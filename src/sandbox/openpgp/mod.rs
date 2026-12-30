@@ -17,7 +17,9 @@
 //!   against one form of its document and never tried against another;
 //! * **RSA** (public-key algorithm 1) with **SHA-512** or **SHA-256** — the two an apt vendor
 //!   signs with. MD5 and SHA-1 are refused, not merely deprecated;
-//! * a **version 4** RSA public key, as a single packet.
+//! * a **version 4** RSA public key, as a single packet. Of the packets that may follow it, one
+//!   thing is read: whether one is a version 4 signature that revokes the key
+//!   ([`PublicKey::revoked`]). The date a key stops being valid is not.
 //!
 //! Everything is parsed from byte slices with checked indexing, so a malformed input is an error
 //! and never a panic. The one thing this module does not do is decide *what* to trust: a caller
@@ -42,9 +44,16 @@ pub(crate) fn hex(fpr: &Fingerprint) -> String {
 /// had its fingerprint derived from the very bytes that carry `n` and `e`.
 pub(crate) struct PublicKey {
     pub(crate) fingerprint: Fingerprint,
+    /// Whether the certificate carries a revocation of this key. Read and not verified: whoever
+    /// serves a certificate can add one to it, or leave its own out, so it is a reason to trust the
+    /// key less and its absence is a reason for nothing.
+    pub(crate) revoked: bool,
     modulus: Vec<u8>,
     exponent: Vec<u8>,
 }
+
+/// The type of a signature by which a primary key is revoked. A subkey's is another.
+const KEY_REVOCATION: u8 = 0x20;
 
 /// The header an armored block opens with, and the one it closes with.
 const KEY_ARMOR: (&str, &str) = ("-----BEGIN PGP PUBLIC KEY BLOCK-----", "-----END PGP");
@@ -241,8 +250,12 @@ pub(crate) fn parse_public_key(armored: &str) -> Result<PublicKey, String> {
     h.update(body);
     let mut fingerprint = [0u8; 20];
     fingerprint.copy_from_slice(h.finish().as_ref());
+    let revoked = packets.iter().any(|(tag, body)| {
+        *tag == 2 && body.first() == Some(&4) && body.get(1) == Some(&KEY_REVOCATION)
+    });
     Ok(PublicKey {
         fingerprint,
+        revoked,
         modulus: modulus.to_vec(),
         exponent: exponent.to_vec(),
     })

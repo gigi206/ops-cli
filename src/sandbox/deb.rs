@@ -542,10 +542,11 @@ enum Attested {
 /// rather than resolved. This is the trust model [`crate::plugins::stores`] already applies to a
 /// plugin store, for the same reason.
 ///
-/// A first pin that cannot be established — no signed `Release`, no reachable key, a signature this
-/// module does not read — leaves the resolve at the trust level it has always had and says so. It
-/// does not fail the launch: the repository's own availability, and a keyserver's, would otherwise
-/// decide whether a project can be provisioned. Once a key is pinned that latitude ends.
+/// A first pin that cannot be established — no signed `Release`, no reachable key, one published as
+/// revoked, a signature this module does not read — leaves the resolve at the trust level it has
+/// always had and says so. It does not fail the launch: the repository's own availability, and a
+/// keyserver's, would otherwise decide whether a project can be provisioned. Once a key is pinned
+/// that latitude ends.
 ///
 /// Under [`RollMode::DryRun`] every check is the same and the first pin is not written: which key a
 /// repository is held to from then on is decided by the roll, not by a run asked only to report.
@@ -648,6 +649,15 @@ fn attest_index(
                     }
                 };
             match anchored_key(&armored, Some(claimed)) {
+                // What a holder publishes once a key is lost or taken. A pin would hold the
+                // repository to it from then on, so there is none.
+                Ok((key, _)) if key.revoked => {
+                    return Ok(Attested::Unpinned(format!(
+                        "the key {} its `{}` is signed with is published as revoked",
+                        openpgp::hex(&claimed),
+                        signed.file()
+                    )));
+                }
                 Ok((key, anchor)) => (key, Some(armored), anchor),
                 Err(e) => {
                     return Ok(Attested::Unpinned(format!(
@@ -2111,6 +2121,42 @@ SHA256: 3333333333333333333333333333333333333333333333333333333333333333
             Ok(Attested::Unpinned(why)) => assert!(why.contains("SHA-256 or SHA-512"), "{why}"),
             Ok(Attested::Yes) => panic!("an `InRelease` not read was passed over"),
             Err(e) => panic!("a first pin over a form sbx does not read refused: {e}"),
+        }
+    }
+
+    /// A repository signed with a key its holder has revoked is not pinned to it, and says so. A
+    /// key pinned already is the one enforced, whatever has been published of it since.
+    #[test]
+    fn a_key_published_as_revoked_is_not_pinned() {
+        let tmp = TmpDir::new();
+        let dir = tmp.join("served");
+        let nix = serving(&tmp, &dir);
+        let key = include_str!("openpgp/revoked_key.asc");
+        std::fs::write(dir.join("key.asc"), key).expect("the key is served");
+        let signed = include_str!("openpgp/revoked_clearsigned.txt");
+        serve_signed(&dir, &[("InRelease", signed)]);
+        for pinned in [false, true] {
+            let layout = Layout::under(&tmp.join(&format!("pinned-{pinned}")));
+            let pin = pinned_key_path(&layout, &inrelease_url(SERVED_FROM).unwrap());
+            if pinned {
+                write_pinned_key(&pin, key).unwrap();
+            }
+            match attest_index(
+                &nix,
+                &layout,
+                SERVED_FROM,
+                SERVED_INDEX,
+                false,
+                RollMode::Apply,
+            ) {
+                Ok(Attested::Yes) => assert!(pinned, "a revoked key was pinned"),
+                Ok(Attested::Unpinned(why)) => {
+                    assert!(!pinned, "{why}");
+                    assert!(why.contains("is published as revoked"), "{why}");
+                }
+                Err(e) => panic!("pinned {pinned}: {e}"),
+            }
+            assert_eq!(pin.exists(), pinned);
         }
     }
 
