@@ -520,7 +520,7 @@ pub(super) fn handle_https_forward(
 
     if let Some((head, body)) = &forwarded {
         // Exactly one retry, and only for a connection that came from the pool — see the tunneled
-        // path for why the peek, and why the read bound is lifted before it.
+        // path for why the answer is waited for, and why the read bound is lifted before it.
         loop {
             // The flush is part of the write: a parked connection that fails it is as gone as one
             // that fails the write, and is retried below like it.
@@ -531,13 +531,13 @@ pub(super) fn handle_https_forward(
             {
                 Ok(()) => {
                     begin_response_stream(&upstream.sock);
-                    if !from_pool || upstream_spoke(&upstream.sock) {
+                    if !from_pool || upstream_spoke(&mut upstream) {
                         break;
                     }
                 }
                 // The same two cases as the tunneled path, for the same reasons: a fresh connection
                 // that refuses the write closed under it, a parked one is a far side that is gone
-                // and reached us as a reset rather than at the peek.
+                // and reached us as a reset rather than at the check.
                 Err(_) if !from_pool => {
                     return NoFinalHead::UpstreamClosed.refuse(
                         &mut client,

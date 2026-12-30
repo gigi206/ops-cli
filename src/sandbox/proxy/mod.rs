@@ -1279,17 +1279,26 @@ fn idempotent_method(method: &str) -> bool {
     )
 }
 
-/// Whether the upstream has anything at all to say on this connection, by a peek that leaves it
-/// untouched for the relay that follows.
+/// Whether the upstream answers at all on this connection: waits for the first of its answer, and
+/// leaves it for the relay that follows.
 ///
 /// Asked of a **reused** connection only, and it answers one question: was the connection still
 /// there when the request went out? An upstream may close a parked connection at any moment, and the
 /// proxy learns of it only after writing — so this is where that shows up, before a byte of response
 /// has reached the client and while the request is still in hand to send again. `false` means the
 /// far side is gone.
-fn upstream_spoke(sock: &TcpStream) -> bool {
-    let mut one = [0u8; 1];
-    matches!(sock.peek(&mut one), Ok(n) if n > 0)
+///
+/// Asked of the TLS session, not of the socket. A server that closes a connection says so first, in
+/// a record of its own, and it may send others that belong to the session: bytes on the socket are
+/// no sign of an answer.
+fn upstream_spoke(upstream: &mut UpstreamTls) -> bool {
+    loop {
+        match upstream.fill_buf() {
+            Ok(answer) => return !answer.is_empty(),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return false,
+        }
+    }
 }
 
 /// Whether these bytes end at the blank line that ends a head.

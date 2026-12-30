@@ -29,9 +29,10 @@
 //! The residual, stated plainly: an upstream may close a parked connection at any moment. The
 //! checkout probe catches that whenever the close has already arrived, which is the overwhelmingly
 //! common case, and that idle bound keeps a connection from waiting long enough to make it likely.
-//! What remains is the window between the probe and the write — microseconds against an idle period
-//! measured in seconds. A request that loses that race gets a `502`, named as such, rather than a
-//! silent empty response.
+//! What remains is a close the server has sent and the network has not delivered yet, or one it
+//! sends between the probe and the write. A request that loses that race is sent once more, on a
+//! fresh connection, where its method allows it ([`super::idempotent_method`]). Any other gets a
+//! `502`, named as such, rather than a silent empty response.
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};

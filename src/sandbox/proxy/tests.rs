@@ -4342,7 +4342,7 @@ impl UpstreamWitness {
         self.bodies.lock().unwrap().clone()
     }
 
-    /// The requests that reached a connection this upstream then reset without answering them.
+    /// The requests that reached a connection this upstream then left without answering them.
     fn dropped(&self) -> usize {
         self.dropped.load(Ordering::SeqCst)
     }
@@ -4594,6 +4594,25 @@ fn a_parked_connection_is_offered_to_its_own_host_and_port_alone() {
 fn spawn_upstream_that_resets_after_one(
     response: &'static [u8],
 ) -> (SocketAddr, CertificateDer<'static>, UpstreamWitness) {
+    spawn_upstream_gone_after_one(response, Goodbye::Reset)
+}
+
+/// How an upstream leaves a connection whose next request it does not answer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Goodbye {
+    /// With a reset.
+    Reset,
+    /// With TLS's own notice that it closes, and the close.
+    Notice,
+    /// The same, behind a record that belongs to the session and holds no answer.
+    KeyUpdateThenNotice,
+}
+
+/// [`spawn_upstream_that_resets_after_one`], whose first connection is left with `goodbye`.
+fn spawn_upstream_gone_after_one(
+    response: &'static [u8],
+    goodbye: Goodbye,
+) -> (SocketAddr, CertificateDer<'static>, UpstreamWitness) {
     use std::os::unix::io::AsRawFd;
     let ca = Arc::new(Ca::ephemeral().unwrap());
     let ca_der = ca.ca_cert_der();
@@ -4641,6 +4660,22 @@ fn spawn_upstream_that_resets_after_one(
                         let mut next = [0u8; 1];
                         if matches!(tls.sock.peek(&mut next), Ok(1)) {
                             seen.dropped.fetch_add(1, Ordering::SeqCst);
+                        }
+                        if goodbye != Goodbye::Reset {
+                            if goodbye == Goodbye::KeyUpdateThenNotice {
+                                tls.conn.refresh_traffic_keys().unwrap();
+                            }
+                            tls.conn.send_close_notify();
+                            while tls.conn.wants_write() {
+                                if tls.conn.write_tls(&mut tls.sock).is_err() {
+                                    return;
+                                }
+                            }
+                            // The request is read, unanswered, because closing over it would send a
+                            // reset instead.
+                            let _ = tls.sock.shutdown(std::net::Shutdown::Write);
+                            let _ = io::copy(&mut tls.sock, &mut io::sink());
+                            return;
                         }
                         let linger = libc::linger {
                             l_onoff: 1,
@@ -4743,6 +4778,43 @@ fn a_post_that_loses_its_reused_connection_is_refused_rather_than_sent_again() {
         1,
         "and it must not have been sent a second time on a fresh connection"
     );
+}
+
+/// A server that closes a kept connection just as a request reaches it says so in TLS before it
+/// does, and may have said something else of the session's: neither is an answer. The request is
+/// sent again where its method allows it and refused where it does not, on both planes that keep
+/// connections.
+#[test]
+fn a_kept_connection_closed_with_tlss_own_notice_is_not_taken_for_an_answer() {
+    for way in [Way::Tunnel, Way::Absolute] {
+        for goodbye in [Goodbye::Notice, Goodbye::KeyUpdateThenNotice] {
+            for (method, sent_again) in [("GET", true), ("POST", false)] {
+                let case = format!("{way:?}, {goodbye:?}, {method}");
+                let (addr, upstream_ca, upstream) = spawn_upstream_gone_after_one(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",
+                    goodbye,
+                );
+                let (ctx, proxy_ca) = reuse_ctx(upstream_ca, true, vec![]);
+                let port = addr.port();
+                let request = format!(
+                    "{method} /x HTTP/1.1\r\nHost: upstream.test:{port}\r\n\
+                     Content-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let got = [(); 2].map(|()| {
+                    let (ctx, proxy_ca) = (Arc::clone(&ctx), proxy_ca.clone());
+                    way.asks(ctx, proxy_ca, "upstream.test", port, request.as_bytes())
+                });
+                assert!(got[0].ends_with("hello"), "{case}: {:?}", got[0]);
+                assert_eq!(upstream.dropped(), 1, "{case}: the connection was taken");
+                let (told, connections) = match sent_again {
+                    true => ("hello", 2),
+                    false => ("not safe to send a second time", 1),
+                };
+                assert!(got[1].contains(told), "{case}: {:?}", got[1]);
+                assert_eq!(upstream.connections(), connections, "{case}");
+            }
+        }
+    }
 }
 
 /// A host whose first address does not answer is reached at its second, with the guard on both.

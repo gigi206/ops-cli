@@ -491,10 +491,11 @@ it up to a few hundred kilobytes and streams anything larger, where the copy wou
 more than the handshake saves. A `chunked` body is already read this way, to be re-framed
 with a length the upstream can trust, so it has always been eligible.
 
-The residual is a server closing a waiting connection in the microseconds between the
-proxy's check and its write. A `GET`, `HEAD`, `PUT`, `DELETE`, `OPTIONS` or `TRACE` that loses that
-race is sent once more, on a fresh connection. Any other method gets a `502 upstream-closed`, never
-a silent empty response, and whether to repeat it is the client's to decide.
+The residual is a server closing a waiting connection just as the next request leaves: the
+close has not arrived yet when the proxy checks, or comes between its check and its write. A
+`GET`, `HEAD`, `PUT`, `DELETE`, `OPTIONS` or `TRACE` that loses that race is sent once more, on
+a fresh connection. Any other method gets a `502 upstream-closed`, never a silent empty
+response, and whether to repeat it is the client's to decide.
 
 #### The client leg
 

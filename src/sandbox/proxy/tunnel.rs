@@ -793,11 +793,11 @@ pub(super) fn serve_tunneled_request(
 
     if let Some((head, body)) = &forwarded {
         // Exactly one retry, and only for a connection that came from the pool: after it, the
-        // connection is fresh and the loop condition ends it. The check is a peek, so an upstream
-        // that is simply slow to answer — a completion that thinks before its first token — is
-        // waited for rather than retried (the read bound is lifted first, or that wait would look
-        // like a dead connection), and a healthy connection reaches the relay untouched. Only the
-        // attempt that survives is counted on the flow.
+        // connection is fresh and the loop condition ends it. The check takes nothing off the
+        // connection, so an upstream that is simply slow to answer — a completion that thinks
+        // before its first token — is waited for rather than retried (the read bound is lifted
+        // first, or that wait would look like a dead connection), and a healthy connection reaches
+        // the relay untouched. Only the attempt that survives is counted on the flow.
         loop {
             // The flush is part of the write: a parked connection that fails it is as gone as one
             // that fails the write, and is retried below like it.
@@ -808,7 +808,7 @@ pub(super) fn serve_tunneled_request(
             {
                 Ok(()) => {
                     begin_response_stream(&upstream.sock);
-                    if !from_pool || upstream_spoke(&upstream.sock) {
+                    if !from_pool || upstream_spoke(&mut upstream) {
                         break;
                     }
                 }
@@ -828,7 +828,7 @@ pub(super) fn serve_tunneled_request(
                 }
                 // A parked one that will not is the same event as one that takes the request and
                 // then answers nothing: the far side is gone. It surfaces here rather than at the
-                // peek when the close arrived as a reset instead of a clean shutdown, and letting
+                // check when the close arrived as a reset instead of a clean shutdown, and letting
                 // it out would drop the client's connection without even the `502` the other shape
                 // produces. Fall through to the retry below — the request is replayable by
                 // construction, which is what let it take a parked connection at all.
