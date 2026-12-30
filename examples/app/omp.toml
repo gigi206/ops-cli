@@ -124,11 +124,13 @@ allow = [
 # The real API key is read on the HOST and injected by the egress proxy — never in the cage.
 # Provide it on the host as $ANTHROPIC_API_KEY (or point `from` at a resolver, e.g.
 # sops://secrets.yaml#anthropic). The in-cage placeholder lets omp start and issue its request;
-# the proxy strips it and substitutes the real key on the wire to api.anthropic.com.
+# the proxy strips it and substitutes the real key on the wire to api.anthropic.com. `header` is the
+# one omp sends an API key in: the proxy replaces that header alone, so a placeholder in another one
+# would reach the API beside the real key.
 [env]
 #ANTHROPIC_API_KEY = "sk-ant-sbx-placeholder-replaced-by-the-egress-proxy"
 
 #[secret."api.anthropic.com"]
 #from = "env://ANTHROPIC_API_KEY"
-#header = "Authorization"
-#type = "bearer"
+#header = "x-api-key"
+#type = "raw"
