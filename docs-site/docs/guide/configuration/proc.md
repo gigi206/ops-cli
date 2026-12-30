@@ -316,12 +316,17 @@ real signal.
 ## Example
 
 ```toml
-# A trusted project: let the agent build and use its toolchain, but never reach the network by
-# shelling out, and prompt for anything unexpected.
+# A trusted project: let the agent build with its toolchain, refuse the usual network clients by
+# name, and ask about any other program.
 [proc]
 mode  = "ask"
-allow = ["git", "rg", "cargo", "rustc", "node", "sh", "bash", "/nix/store/*"]
+allow = ["git", "rg", "cargo", "rustc", "node", "sh", "bash"]
 deny  = ["ssh", "scp", "sudo", "curl", "wget"]
 ```
+
+What the session may reach is still for [`[network]`](network) to decide: `git` and `node` open
+connections of their own, and so does a script they or a shell run. A rule such as `/nix/store/*`
+would take most of the questions away: every program that comes from Nix sits there, and only those
+`deny` names would still be refused.
 
 See also: [`sbx proc`](../cli/proc) · [`network`](network) · [Enforcement stack](../concepts/enforcement).
