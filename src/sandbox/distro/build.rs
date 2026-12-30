@@ -23,12 +23,12 @@
 //! **not the project**: a build is not a launch, and a command that could read the project could
 //! carry it into an image other projects then share.
 //!
-//! The launch's egress posture applies unchanged, on the rule the bundles' install step already
-//! follows: a command that downloads needs its host in the project's own allowlist, visible rather
-//! than implied. Under an allowlist that means a proxy of this build's own, because the userland
-//! has to exist before the launch's proxy does. It runs on its own control plane
-//! ([`crate::sandbox::control::Plane::Build`]) so a build's refusal can never widen the agent's
-//! allowlist through `--net-learn`.
+//! The launch's egress posture applies, on the rule the bundles' install step already follows: a
+//! command that downloads needs its host in the project's own allowlist, visible rather than
+//! implied. What it leaves to a person is refused instead ([`without_asking`]). Under an allowlist
+//! that means a proxy of this build's own, because the userland has to exist before the launch's
+//! proxy does. It runs on its own control plane ([`crate::sandbox::control::Plane::Build`]) so a
+//! build's refusal can never widen the agent's allowlist through `--net-learn`.
 //!
 //! Two things the cage deliberately lacks, and both are consequences rather than omissions: no
 //! `[secret]` injection reaches it (a build is not the agent, and an image is shared), and no
@@ -44,8 +44,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use crate::allowlist::{DefaultAction, EgressPolicy};
 use crate::sandbox::binds::{self, CAGE_CA_BUNDLE, DISTRO_BIN_DIRS, DISTRO_MOUNTPOINTS};
 use crate::sandbox::cagedir;
+use crate::sandbox::control::LogEvent;
 use crate::sandbox::spec::{Mount, NetPolicy, SandboxSpec};
 
 /// The wall-clock ceiling on one command. Generous, because installing a toolchain legitimately
@@ -84,7 +86,7 @@ pub(crate) struct Context<'a> {
     /// its own ([`give_ca_roots`]), so a command that fetches over TLS has some to check against.
     /// Under an allowlist it is also what the proxy's own certificate is paired with.
     pub(crate) ca_bundle: &'a Path,
-    /// The egress the launch declared, applied unchanged.
+    /// The egress the launch declared.
     pub(crate) network: &'a crate::config::NetworkPolicy,
     /// Where sbx keeps its data, for a proxy that needs sockets under it.
     pub(crate) layout: &'a crate::store::Layout,
@@ -138,7 +140,7 @@ pub(crate) fn run(rootfs: &Path, ctx: &Context<'_>) -> io::Result<()> {
     let egress = match ctx.network {
         crate::config::NetworkPolicy::Allowlist(policy) => Some(crate::sandbox::egress::start(
             ctx.layout,
-            (**policy).clone(),
+            without_asking(policy),
             // No `[secret]` injection: a build is not the agent, and what it produces is shared by
             // every project on the same image.
             &[],
@@ -167,9 +169,67 @@ pub(crate) fn run(rootfs: &Path, ctx: &Context<'_>) -> io::Result<()> {
     let wiring = egress.as_ref().map(|(_, w)| w);
 
     for command in ctx.commands {
-        one(rootfs, command, ctx, wiring)?;
+        let before = egress.as_ref().map(|(proxy, _)| proxy.observed_events());
+        let before = before.and_then(|events| events.iter().map(|e| e.seq).max());
+        one(rootfs, command, ctx, wiring).map_err(|e| {
+            let events = egress.as_ref().map(|(proxy, _)| proxy.observed_events());
+            let events = events.unwrap_or_default();
+            let of_this_one = events.iter().filter(|e| Some(e.seq) > before);
+            match unnamed_hosts(of_this_one).as_slice() {
+                [] => e,
+                hosts => io::Error::new(
+                    e.kind(),
+                    format!(
+                        "{e}. The network policy refused it {}: a host it needs goes in `allow`{}",
+                        crate::diag::first_named(hosts, 5),
+                        if asks(ctx.network) {
+                            ", for no request waits for an answer while an image is built"
+                        } else {
+                            ""
+                        }
+                    ),
+                ),
+            }
+        })?;
     }
     Ok(())
+}
+
+/// Whether the launch declared that a person is asked about what no rule names.
+fn asks(network: &crate::config::NetworkPolicy) -> bool {
+    matches!(network, crate::config::NetworkPolicy::Allowlist(policy)
+        if policy.default_action() == DefaultAction::Ask)
+}
+
+/// The policy a build is held to: the launch's own, except that it never asks. What the launch would
+/// leave to a person is refused, as a policy that denies by default refuses it.
+///
+/// A parked request is answered through the control socket of the proxy that parked it, which
+/// `sbx net pending` finds by the pid its name carries. A build's name carries more than a pid, so
+/// the request would be listed nowhere and wait, without end by default, until the command met its
+/// ceiling ([`BUILD_TIMEOUT`]). Naming that socket like the session's would be worse: the session's
+/// own requests are numbered from the start again under the same pid, so an answer meant for the
+/// one could reach the other.
+fn without_asking(policy: &EgressPolicy) -> EgressPolicy {
+    let policy = policy.clone();
+    match policy.default_action() {
+        DefaultAction::Ask => policy.with_default(DefaultAction::Deny),
+        DefaultAction::Allow | DefaultAction::Deny => policy,
+    }
+}
+
+/// The destinations `events` say were refused because no rule names them, each once, spelled as the
+/// rule that would admit it and quoted for a message.
+fn unnamed_hosts<'a>(events: impl Iterator<Item = &'a LogEvent>) -> Vec<String> {
+    let mut hosts = Vec::new();
+    for e in events.filter(|e| e.reason == crate::sandbox::proxy::NO_RULE) {
+        let rule = crate::sandbox::proxy::rule_destination(e.proto, &e.host, e.port);
+        let quoted = format!("`{}`", crate::diag::visible(&rule));
+        if !hosts.contains(&quoted) {
+            hosts.push(quoted);
+        }
+    }
+    hosts
 }
 
 /// Write sbx's certificate roots into an image that carries none at [`CA_ROOTS`], for a command that
@@ -335,9 +395,9 @@ fn one(
 
     let mounts = give_mountpoints(rootfs, mounts, command)?;
 
-    // The posture the project declared, applied unchanged. Under an allowlist the cage is
-    // *isolated* and reaches the world only through the Unix socket the wiring binds — the same
-    // shape a launch gets, and the reason a build cannot route around the policy by knowing an IP.
+    // The posture the project declared. Under an allowlist the cage is *isolated* and reaches the
+    // world only through the Unix socket the wiring binds — the same shape a launch gets, and the
+    // reason a build cannot route around the policy by knowing an IP.
     let net = match ctx.network {
         crate::config::NetworkPolicy::Shared => NetPolicy::Shared,
         crate::config::NetworkPolicy::Isolated | crate::config::NetworkPolicy::Allowlist(_) => {

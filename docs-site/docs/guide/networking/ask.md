@@ -26,6 +26,11 @@ matching a `deny` rule auto-fails: exactly as under `deny`/`allow` mode. Any
 [built-in self-equip host](modes#the-built-in-self-equip-set)) **parks**: it
 blocks inside the cage while it waits for your live decision.
 
+Only the session's own requests park. A [task](../configuration/task) reaches what its
+declaration names and nothing else, and the commands that
+[build an image](../configuration/distro) are refused what no rule names: put the hosts they
+need in `allow`.
+
 ---
 
 ## The workflow

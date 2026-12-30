@@ -704,6 +704,128 @@ fn a_link_one_command_leaves_does_not_reach_the_cage_of_the_next() {
     assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
 }
 
+/// A build is held to the launch's policy whole, except for what that policy would ask a person.
+#[test]
+fn a_build_refuses_what_the_launch_would_ask_about_and_changes_nothing_else() {
+    let rule = |of: &str| vec![crate::allowlist::classify(of).unwrap()];
+    let of = |default| {
+        EgressPolicy::new(rule("open.test"), rule("shut.test"))
+            .with_ask_timeout(Some(Duration::from_secs(9)))
+            .with_default(default)
+    };
+    for default in [DefaultAction::Allow, DefaultAction::Deny] {
+        assert_eq!(without_asking(&of(default)), of(default));
+    }
+    assert_eq!(
+        without_asking(&of(DefaultAction::Ask)),
+        of(DefaultAction::Deny)
+    );
+}
+
+/// A request that no rule covers is answered at once, under `ask` as under `deny`, and the command
+/// that failed for want of it names the host to allow: its own, once, and neither one an earlier
+/// command did without nor one a rule shuts. A stand-in for `bwrap` waits while the requests are
+/// made through the proxy it was given.
+#[test]
+fn a_command_refused_a_host_says_which_one_to_allow_and_waits_for_no_answer() {
+    for default in [DefaultAction::Ask, DefaultAction::Deny] {
+        let tmp = crate::testutil::TmpDir::new();
+        let rootfs = tmp.join("rootfs");
+        std::fs::create_dir_all(rootfs.join("bin")).unwrap();
+        std::fs::write(rootfs.join("bin/sh"), b"").unwrap();
+        let fake = stand_in(
+            tmp.path(),
+            &format!(
+                "cd {} || exit 99\n\
+                 case \" $* \" in *first-command*) at=first rc=0;; *) at=second rc=7;; esac\n\
+                 printf '%s\\n' \"$@\" > $at.new && mv $at.new $at\n\
+                 n=0; while [ ! -e $at.go ] && [ $n -lt 600 ]; do sleep 0.1; n=$((n+1)); done\n\
+                 exit $rc",
+                crate::testutil::sh_word(tmp.path()),
+            ),
+        );
+        let ca = tmp.join("ca.crt");
+        std::fs::write(&ca, b"").unwrap();
+        let layout = crate::store::Layout::under(tmp.path());
+        let shut = vec![crate::allowlist::classify("shut.test").unwrap()];
+        let policy = EgressPolicy::new(Vec::new(), shut).with_default(default);
+        let network = crate::config::NetworkPolicy::Allowlist(Box::new(policy));
+        let commands = ["first-command".to_string(), "second-command".to_string()];
+        let (answers, ran) = std::thread::scope(|threads| {
+            let built = threads.spawn(|| {
+                run(
+                    &rootfs,
+                    &inert(&commands, &fake, &ca, &layout, tmp.path(), &network),
+                )
+            });
+            let asked = [
+                ("first", vec!["earlier.test"]),
+                ("second", vec!["absent.test", "shut.test", "absent.test"]),
+            ];
+            let answers = asked.map(|(at, hosts)| {
+                let proxy = proxy_given_in(&tmp.join(at));
+                let answers = hosts
+                    .into_iter()
+                    .map(|host| (host, refusal_of(&proxy, host)));
+                let answers: Vec<_> = answers.collect();
+                // Let go whatever the answers were, so that the build ends.
+                std::fs::write(tmp.join(&format!("{at}.go")), b"").unwrap();
+                answers
+            });
+            (answers, built.join().unwrap())
+        });
+        for (host, answer) in answers.into_iter().flatten() {
+            let why = match host {
+                "shut.test" => "denied-by-rule",
+                _ => "denied-default",
+            };
+            assert!(
+                answer.starts_with("HTTP/1.1 403") && answer.contains(why),
+                "{default:?}: {host}: {answer:?}"
+            );
+        }
+        let said = ran.expect_err("the second command fails").to_string();
+        for part in [
+            "`second-command` exited 7",
+            " it `absent.test`: ",
+            "`allow`",
+        ] {
+            assert!(said.contains(part), "{default:?}: {part}: {said}");
+        }
+        let explained = said.contains("no request waits for an answer");
+        assert_eq!(explained, default == DefaultAction::Ask, "{said}");
+    }
+}
+
+/// The socket of the proxy a stand-in was given, once it runs: its arguments, one to a line, are
+/// then at `args`, and the socket is among them.
+fn proxy_given_in(args: &Path) -> PathBuf {
+    use std::os::unix::fs::FileTypeExt as _;
+    let by = Instant::now() + Duration::from_secs(60);
+    let given = loop {
+        match std::fs::read_to_string(args) {
+            Ok(given) => break given,
+            Err(e) => assert!(Instant::now() < by, "the command never ran: {e}"),
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let is_socket = |at: &&str| std::fs::metadata(at).is_ok_and(|m| m.file_type().is_socket());
+    PathBuf::from(given.lines().find(is_socket).expect("a proxy's socket"))
+}
+
+/// What the proxy at `proxy` answers to a request for `host`: nothing, when it has not answered in
+/// ten seconds.
+fn refusal_of(proxy: &Path, host: &str) -> String {
+    use std::io::{Read as _, Write as _};
+    let mut to = std::os::unix::net::UnixStream::connect(proxy).unwrap();
+    to.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let head = format!("GET https://{host}/ HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+    to.write_all(head.as_bytes()).unwrap();
+    let mut answer = Vec::new();
+    let _ = to.read_to_end(&mut answer);
+    String::from_utf8_lossy(&answer).into_owned()
+}
+
 /// Under an allowlist a build cage mounts more, the store and the certificate of the build's proxy,
 /// and the same holds for those. A stand-in for `bwrap` says what the tree holds as it is handed it,
 /// so no cage is needed: `/nix` and `/opt` are where a finished tree has a mountpoint, and a link

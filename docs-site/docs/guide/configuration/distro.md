@@ -165,10 +165,13 @@ runs inside the same [resource scope](limits) a session does. Both matter more h
 the consuming path rather than less: what runs is the distribution's own package tooling,
 mapped to uid 0 inside its namespace, on a root it may write.
 
-The egress is the one the project declared, applied unchanged, on the rule the
+The egress is the one the project declared, on the rule the
 [bundles' install step](bundles#the-install-step) already follows: a command that downloads
 needs its host in the project's own [allowlist](../networking/rules), visible rather than
-implied. Under an allowlist the build gets a proxy of its own, because the userland has to
+implied. Under [`ask`](../networking/ask) a host that no rule names is refused rather than
+asked about, since no `sbx net pending` lists what a build waits for. When a command fails
+after such a refusal, in either mode, the error names the hosts to add to `allow`. Under an
+allowlist the build gets a proxy of its own, because the userland has to
 exist before the launch's proxy does, and it runs on its own control plane so a build's
 refusal can never widen the agent's allowlist through `--net-learn`. One consequence worth
 knowing: a `tcp://` rule does not apply to a build, since those are served by an in-cage

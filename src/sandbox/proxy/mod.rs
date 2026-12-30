@@ -793,6 +793,10 @@ enum AskPosture<'a> {
     RefuseUnsupported,
 }
 
+/// The reason token of [`PolicyRefusal::DeniedDefault`], for a reader of the log that says what to
+/// allow.
+pub(crate) const NO_RULE: &str = "denied-default";
+
 impl PolicyRefusal {
     /// The status line the HTTP/1.1 paths write. Every policy refusal is a `403`: the request was
     /// understood and reached a verdict, which is what separates these from the `502`s a connect
@@ -811,7 +815,7 @@ impl PolicyRefusal {
         match self {
             Self::DeniedByRule => "denied-by-rule",
             Self::DeniedMethod => "denied-method",
-            Self::DeniedDefault => "denied-default",
+            Self::DeniedDefault => NO_RULE,
             Self::AskedDenied => "asked-denied",
             Self::AskedAbandoned => "asked-abandoned",
             Self::Reserved => BY_MISMATCH,
@@ -874,7 +878,7 @@ impl PolicyRefusal {
 /// the notification is the channel that exists precisely because the agent may never surface the
 /// `403` body, and the two must not tell the user to run different commands about the same refusal.
 /// The rule saved with the answer to a parked request, by `sbx net pending` or from `sbx web`, is
-/// spelled here as well. Same shape as the `host_token` net-learn
+/// spelled here as well, and so are the hosts an image's build is told to allow. Same shape as the `host_token` net-learn
 /// synthesizes its candidate rules with, which learns from these very refusals — the three must not
 /// drift.
 ///
