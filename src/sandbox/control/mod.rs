@@ -1665,9 +1665,9 @@ impl LogRing {
     }
 
     /// The events past `after`, plus the eviction gap and the newest sequences. `after = None` is a
-    /// tail read (the whole retained window; never reports a gap — a first read has nothing to miss);
-    /// `after = Some(cursor)` is a follow read (events with `seq > cursor`, reporting how many between
-    /// the cursor and the retained window were evicted unseen).
+    /// first read (the whole retained window, reporting how many of the events it asks for are gone
+    /// already); `after = Some(cursor)` is a follow read (events with `seq > cursor`, reporting how
+    /// many between the cursor and the retained window were evicted unseen).
     ///
     /// `after_amend` additionally RE-EMITS an already-seen event (`seq <= after`) amended since the
     /// cursor it holds, for the amendments it asks for ([`Amended`]) — so a `--follow` reader sees
@@ -1691,8 +1691,9 @@ impl LogRing {
             .cloned()
             .collect();
         // `--all` folds the separate muted ring into the view, re-sorted into one `seq` order. The
-        // default view omits it entirely (muted refusals are suppressed). `dropped`/amend stay keyed
-        // on the main ring — a muted eviction never reports a gap (it is suppressed by design).
+        // default view omits it entirely (muted refusals are suppressed). Past a cursor, `dropped`
+        // and the amendments stay keyed on the main ring: what a follow lost of the muted one is
+        // not separable from what it was given (see below).
         if include_muted {
             events.extend(g.muted.iter().filter(|e| e.seq > cursor).cloned());
             events.sort_by_key(|e| e.seq);
@@ -1724,6 +1725,10 @@ impl LogRing {
         // — but never below the one event `evicted_high` has already proved lost, because a
         // reported gap is what a reader acts on and a silent loss is what it cannot.
         let dropped = match after {
+            // A first read was given nothing, so whatever its view would show and is gone is
+            // missing from it.
+            None if include_muted => g.evicted + g.muted_evicted,
+            None => g.evicted,
             Some(a) if g.evicted_high > a => {
                 let muted_seen = g.muted.iter().filter(|e| e.seq <= a).count() as u64
                     + if g.muted_evicted_high <= a {
@@ -5130,7 +5135,7 @@ mod tests {
         let seqs: Vec<u64> = snap.events.iter().map(|e| e.seq).collect();
         assert_eq!(seqs, vec![3, 4, 5], "the oldest two were evicted");
         assert_eq!(snap.events[0].host, "h2.test");
-        assert_eq!(snap.dropped, 0, "a tail read never reports a gap");
+        assert_eq!(snap.dropped, 2, "and a first read is told so");
     }
 
     /// Every free-form field of a log event is chosen by the cage, and the two fail-closed refusals
@@ -5351,7 +5356,7 @@ mod tests {
                 Plane::Agent,
             );
         };
-        // Seqs 1-3 go to the muted ring; the main ring is still empty, so a tail read seeds the
+        // Seqs 1-3 go to the muted ring; the main ring is still empty, so a first read seeds the
         // follower's cursor from the head alone.
         for i in 0..3 {
             mute(&format!("muted{i}.test"));
@@ -5408,6 +5413,44 @@ mod tests {
             vec![5, 6]
         );
         assert_eq!(snap.dropped, 1, "the one real event the cap evicted");
+    }
+
+    /// A first read is told what its own view would have shown and the caps took: the refusals a
+    /// rule mutes are counted for a reader that asks for them, and for no other.
+    #[test]
+    fn a_first_read_counts_the_evictions_of_the_view_it_asks_for() {
+        let ring = LogRing::new(2);
+        let push = |muted: bool, host: &str| {
+            ring.push(
+                muted,
+                host,
+                443,
+                None,
+                None,
+                LogVerdict::Deny,
+                "denied-default",
+                Proto::Https,
+                HttpVer::Unknown,
+                RpcKind::None,
+                Plane::Agent,
+            );
+        };
+        let dropped = || [false, true].map(|all| ring.snapshot(None, None, all).dropped);
+        for i in 0..2 {
+            push(true, &format!("muted{i}.test"));
+            push(false, &format!("real{i}.test"));
+        }
+        assert_eq!(
+            dropped(),
+            [0, 0],
+            "both rings are full, and nothing is gone"
+        );
+        for i in 2..5 {
+            push(true, &format!("muted{i}.test"));
+        }
+        assert_eq!(dropped(), [0, 3], "three muted refusals gone");
+        push(false, "real2.test");
+        assert_eq!(dropped(), [1, 4], "and one other");
     }
 
     /// The counterpart: a muted flood that overflows the muted ring *past* the follower's cursor

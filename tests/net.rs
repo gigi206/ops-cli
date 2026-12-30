@@ -4677,6 +4677,73 @@ fn traffic_the_capture_budget_let_go_of_is_said_missing() {
     }
 }
 
+/// A follow says how many events a session let go of before its first read of it, whatever the
+/// filters keep of the others: for a session the opening listing read, and for one a later round
+/// found. Between two reads it says that the log overflowed.
+#[test]
+fn a_follow_says_what_was_let_go_of_before_its_first_read() {
+    use std::time::{Duration, Instant};
+    let reply = |dropped: u32, seq: u32| {
+        format!(
+            "dropped={dropped}\nhead={seq}\namended=0\n\
+             event seq={seq} at=1700000000000 port=443 verdict=allow proto=https reason=allowed \
+             method=GET host=api.test path=/\nok\n"
+        )
+    };
+    for json in [false, true] {
+        let fx = Project::new("net");
+        let listed = StandIn::serve(&fx, 46_024, &[&reply(5, 6), &reply(2, 9)]);
+        let said = fx.data_home.path().join("said");
+        let file = std::fs::File::create(&said).expect("the output file");
+        let mut args = vec!["net", "logs", "--follow", "--host", "absent.test"];
+        if json {
+            args.push("--json");
+        }
+        let follow = common::pty::Reaped(
+            fx.cmd(&args)
+                .stdin(std::process::Stdio::null())
+                .stdout(file.try_clone().expect("one file for both streams"))
+                .stderr(file)
+                .spawn()
+                .expect("spawn sbx net logs --follow"),
+        );
+        let read = || std::fs::read_to_string(&said).unwrap_or_default();
+        let until = |what: &str| {
+            let end = Instant::now() + Duration::from_secs(20);
+            assert!(
+                common::procs::wait_until(end, || read().contains(what)),
+                "--json {json}, `{what}`: {}",
+                read()
+            );
+        };
+        until("following egress");
+        let found = StandIn::serve(&fx, 46_025, &[&reply(7, 8)]);
+        let expected = match json {
+            true => [
+                r#"{"dropped":5,"pid":46024}"#,
+                r#"{"dropped":2,"pid":46024}"#,
+                r#"{"dropped":7,"pid":46025}"#,
+            ],
+            false => [
+                "(5 earlier event(s) evicted from the ring)",
+                "[46024] 2 event(s) dropped — the ring overflowed between polls",
+                "[46025] 7 event(s) evicted from the ring before this read",
+            ],
+        };
+        for line in expected {
+            until(line);
+        }
+        drop(follow);
+        for line in expected {
+            assert_eq!(read().matches(line).count(), 1, "{}", read());
+        }
+        assert!(!read().contains("nothing to show"), "{}", read());
+        assert!(!read().contains("api.test"), "{}", read());
+        listed.asked();
+        found.asked();
+    }
+}
+
 /// `sbx net logs --follow` marks an event the session sends again as the same exchange, in the line
 /// view and in the NDJSON stream alike.
 ///
@@ -4820,9 +4887,7 @@ fn a_followed_event_sent_again_with_its_status_is_marked_as_an_update() {
 /// view shows: all of them (`amended=0`) with a flag that shows a status, and with none only what
 /// every view shows (`noted=0`).
 ///
-/// The listing asks for the refusals a rule mutes whatever the view shows, since they are numbered
-/// with the others and one left out would count as evicted. A poll asks for them under `--all` alone:
-/// it prints what it is handed.
+/// Every read asks for the refusals a rule mutes under `--all` alone.
 #[test]
 fn a_follow_names_itself_on_every_read_of_a_session() {
     use std::io::{BufRead, BufReader, Write};
@@ -4922,9 +4987,8 @@ fn a_follow_names_itself_on_every_read_of_a_session() {
         }
         assert!(seeded_asked[1].contains("after=0"), "{seeded_asked:?}");
         let muted = |command: &str| command.split(' ').any(|word| word == "all");
-        assert!(muted(&seeded_asked[0]), "the listing: {seeded_asked:?}");
-        for poll in [&seeded_asked[1], &polled_asked[0]] {
-            assert_eq!(muted(poll), all, "a poll: {poll:?}");
+        for read in seeded_asked.iter().chain(&polled_asked) {
+            assert_eq!(muted(read), all, "{read:?}");
         }
     }
 }

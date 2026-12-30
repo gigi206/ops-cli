@@ -40,14 +40,18 @@ fn an_app_filter_the_registry_cannot_resolve_is_refused_by_net_logs() {
     use crate::testutil::TmpDir;
     let data = TmpDir::new();
     std::fs::write(data.join("sessions"), b"not a directory").unwrap();
-    let why = collect_logs(data.path(), Some("demo"), false, None)
+    let demo = LogView {
+        app: Some("demo".into()),
+        ..LogView::default()
+    };
+    let why = collect_logs(data.path(), &demo, None)
         .err()
         .expect("the app's sessions are not known");
     assert!(
         why.contains("cannot read the session registry") && why.contains("`demo`"),
         "{why}"
     );
-    assert!(collect_logs(data.path(), None, false, None).is_ok());
+    assert!(collect_logs(data.path(), &LogView::default(), None).is_ok());
 }
 
 /// A secret seen crossing a tunnel is shown on a PLAIN `sbx net logs`, with no flag asked for,
@@ -1086,222 +1090,121 @@ fn render_logs_groups_events_by_session_with_verdict_and_reason() {
     );
 }
 
+/// A session whose log let events go is listed with their number: over the events the view keeps,
+/// and with none kept, where "nothing to show" alone would read as a host never reached.
 #[test]
-fn render_logs_surfaces_ring_eviction_rather_than_truncating_silently() {
+fn a_listing_counts_what_each_session_let_go_of() {
     use sandbox::control::{LogVerdict::*, SessionLog};
     let p = style::Palette::plain();
-
-    // A session whose ring already evicted its oldest events: the retained window starts at
-    // seq 4001, so 4000 older events fell off. `snapshot_evicted` reports the gap…
-    let snapshot = sandbox::control::LogSnapshot {
-        events: vec![
-            log_event(4001, "api.test", Some("GET"), Some("/a"), Allow, "allowed"),
-            log_event(
-                4002,
-                "api.test",
-                Some("GET"),
-                Some("/b"),
-                Deny,
-                "denied-default",
-            ),
-        ],
-        dropped: 0,
-        head: 4002,
-        amend_head: 0,
-        captures: Vec::new(),
-        capture_evicted: 0,
-        incarnation: None,
-    };
-    assert_eq!(snapshot_evicted(&snapshot), 4000);
-    // …a fresh ring (seqs from 1) reports none.
-    let fresh = sandbox::control::LogSnapshot {
-        events: vec![log_event(
-            1,
-            "api.test",
-            Some("GET"),
-            Some("/a"),
-            Allow,
-            "allowed",
-        )],
-        dropped: 0,
-        head: 1,
-        amend_head: 0,
-        captures: Vec::new(),
-        capture_evicted: 0,
-        incarnation: None,
-    };
-    assert_eq!(snapshot_evicted(&fresh), 0);
-
-    // The render says so, rather than silently showing the last 1000 as if they were all.
-    let sessions = [SessionLog { pid: 7, snapshot }];
-    let out = render_logs(&sessions, &[], &LogView::default(), &p, true);
-    assert!(
-        out.contains("4000 earlier event(s) evicted from the ring"),
-        "the ring overflow must be surfaced, not truncated silently:\n{out}"
-    );
-}
-
-/// A `seq` of 0 counts no eviction rather than panicking. The ring numbers from 1, but this reads
-/// the number off the control socket, and `overflow-checks` turns the subtraction into a panic of
-/// `sbx net logs` for whatever sent it.
-#[test]
-fn a_zero_seq_counts_no_eviction() {
-    use sandbox::control::LogVerdict::Allow;
-    let snapshot = sandbox::control::LogSnapshot {
-        events: vec![log_event(0, "api.test", None, None, Allow, "allowed")],
-        dropped: 0,
-        head: 0,
-        amend_head: 0,
-        captures: Vec::new(),
-        capture_evicted: 0,
-        incarnation: None,
-    };
-    assert_eq!(snapshot_evicted(&snapshot), 0);
-}
-
-#[test]
-fn a_muted_event_is_neither_shown_nor_counted_as_an_eviction() {
-    use sandbox::control::{LogVerdict::*, SessionLog};
-    let p = style::Palette::plain();
-
-    // The finding: muted (`dontaudit`) refusals live in a ring of their own but draw their
-    // sequence numbers from the same counter, so the default view's numbering has a hole at each
-    // one — and `snapshot_evicted` read the oldest retained `seq - 1` as "this many events fell
-    // off". A session with one `mute` rule was told it had lost events it still held. The reader
-    // now asks for both rings merged (contiguous again) and suppresses the muted lines here.
-    let mut muted = log_event(1, "telemetry.test", None, None, Deny, "denied-default");
-    muted.muted = true;
-    let snapshot = sandbox::control::LogSnapshot {
-        events: vec![
-            muted,
-            log_event(2, "api.test", Some("GET"), Some("/a"), Allow, "allowed"),
-            log_event(3, "api.test", Some("GET"), Some("/b"), Allow, "allowed"),
-        ],
-        dropped: 0,
-        head: 3,
-        amend_head: 0,
-        captures: Vec::new(),
-        capture_evicted: 0,
-        incarnation: None,
-    };
-    assert_eq!(
-        snapshot_evicted(&snapshot),
-        0,
-        "nothing was evicted — seq 1 is the muted event, still retained"
-    );
-    let sessions = [SessionLog { pid: 7, snapshot }];
-    let out = render_logs(&sessions, &[], &LogView::default(), &p, true);
-    assert!(
-        !out.contains("telemetry.test"),
-        "a muted refusal stays out of the default view:\n{out}"
-    );
-    assert!(
-        !out.contains("evicted from the ring"),
-        "no eviction happened, so none may be reported:\n{out}"
-    );
-    // The suppression is the `--all` gate, not a blanket drop: what `--all` asks for still
-    // arrives, and both real events show either way.
-    assert!(
-        out.contains("/a") && out.contains("/b"),
-        "the unmuted events are shown:\n{out}"
-    );
-    let all = render_logs(
-        &sessions,
-        &[],
-        &LogView {
-            all: true,
-            ..LogView::default()
+    let session = |pid, dropped| SessionLog {
+        pid,
+        snapshot: sandbox::control::LogSnapshot {
+            events: vec![log_event(4001, "api.test", None, None, Allow, "allowed")],
+            dropped,
+            head: 4001,
+            amend_head: 0,
+            captures: Vec::new(),
+            capture_evicted: 0,
+            incarnation: None,
         },
-        &p,
-        true,
-    );
-    assert!(
-        all.contains("telemetry.test"),
-        "`--all` shows the muted refusal:\n{all}"
-    );
+    };
+    let sessions = [session(7, 4000), session(8, 0)];
+    let every = LogView::default();
+    let absent = LogView {
+        host: Some("absent.test".into()),
+        with_body: true,
+        ..LogView::default()
+    };
+    let count = "(4000 earlier event(s) evicted from the ring)";
+    let empty = "nothing to show";
+
+    let out = render_logs(&sessions, &[], &every, &p, true);
+    assert_eq!(out.matches(count).count(), 1, "{out}");
+    assert_eq!(out.matches("evicted from the ring").count(), 1, "{out}");
+    assert!(!out.contains(empty), "{out}");
+
+    // A filter that keeps nothing: the empty answer, and the one session it cannot speak for.
+    let out = render_logs(&sessions, &[], &absent, &p, true);
+    assert!(out.contains(empty), "{out}");
+    assert!(out.contains(count), "{out}");
+    let named = |pid: u32| out.contains(&format!("session {pid}"));
+    assert!(named(7) && !named(8), "{out}");
+    assert!(!out.contains("no captured traffic"), "{out}");
+
+    // What starts a follow says the count and no empty answer, since events may still come.
+    let seed = render_logs(&sessions, &[], &absent, &p, false);
+    assert!(seed.contains(count) && !seed.contains(empty), "{seed}");
+    // And with nothing let go of, the empty answer stands alone.
+    let out = render_logs(&sessions[1..], &[], &absent, &p, true);
+    assert_eq!(out.lines().count(), 1, "{out}");
 }
 
+/// Each view asks a session for the refusals a rule mutes under `--all` alone, and prints the count
+/// that session gives of what it let go of, for the view asked.
 #[test]
-fn the_log_reader_asks_each_session_for_its_muted_ring_so_a_hole_is_not_an_eviction() {
-    use crate::testutil::{EnvVar, TmpDir, env_lock};
+fn the_listing_asks_for_what_its_view_shows() {
+    use crate::testutil::TmpDir;
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixListener;
 
-    // The sibling test above builds the merged snapshot by hand, so it says nothing about the
-    // half of the fix that has to hold for the arithmetic to work: that the *reader* asks for
-    // both rings whatever the view shows. This stand-in session answers like a real one — a
-    // plain `LOG` omits the muted refusal, leaving a hole where seq 1 was, and `LOG all` folds
-    // it back in — so a reader that asks for the default view is told an event was evicted that
-    // the session still holds.
-    let _lock = env_lock();
     let data = TmpDir::new();
-    let _data_var = EnvVar::set("SBX_DATA_DIR", data.path());
-
-    let pid = 424_243u32;
     let egress = data.path().join("egress");
-    std::fs::create_dir_all(&egress).expect("create the control directory");
-    let socket = egress.join(format!("control-{pid}.sock"));
-    let listener = UnixListener::bind(&socket).expect("bind the stand-in control socket");
-
+    std::fs::create_dir_all(&egress).unwrap();
+    let listener = UnixListener::bind(egress.join("control-424243.sock")).unwrap();
     let session = std::thread::spawn(move || {
-        let (stream, _) = listener.accept().expect("accept the log read");
-        let mut cmd = String::new();
-        BufReader::new(&stream)
-            .read_line(&mut cmd)
-            .expect("read the command");
-        let mut out = String::from("head=3\namended=0\n");
-        // Only `LOG all` gets the muted ring — the split the session keeps between the two.
-        if cmd.split_whitespace().any(|t| t == "all") {
-            out.push_str(
-                "event seq=1 at=1000000 port=443 verdict=deny proto=https \
-                 reason=denied-default muted=1 host=telemetry.test\n",
-            );
-        }
-        out.push_str(
-            "event seq=2 at=1000000 port=443 verdict=allow proto=https reason=allowed \
-             method=GET host=api.test path=/a\n\
-             event seq=3 at=1000000 port=443 verdict=allow proto=https reason=allowed \
-             method=GET host=api.test path=/b\n\
-             ok\n",
-        );
-        (&stream)
-            .write_all(out.as_bytes())
-            .expect("write the log reply");
-        cmd.trim_end().to_string()
+        let answer = || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut cmd = String::new();
+            BufReader::new(&stream).read_line(&mut cmd).unwrap();
+            (&stream)
+                .write_all(b"dropped=2\nhead=3\namended=0\nok\n")
+                .unwrap();
+            cmd.split_whitespace().any(|word| word == "all")
+        };
+        [answer(), answer()]
     });
+    for all in [false, true] {
+        let view = LogView {
+            all,
+            ..LogView::default()
+        };
+        let (swept, _) = collect_logs(data.path(), &view, None).unwrap();
+        // Ahead of the join, which would wait for ever on a session nobody reached.
+        assert_eq!(swept.read.len(), 1, "the session must be reachable");
+        assert_eq!(swept.read[0].snapshot.dropped, 2);
+    }
+    assert_eq!(session.join().unwrap(), [false, true]);
+}
 
-    let (swept, context) =
-        collect_logs(data.path(), None, false, None).expect("no app filter, no registry to read");
-    let sessions = swept.read;
-    // Ahead of the join, which would wait for ever on a session nobody reached.
-    assert_eq!(sessions.len(), 1, "the stand-in session must be reachable");
-    let asked = session.join().expect("the stand-in session thread");
-    assert_eq!(
-        snapshot_evicted(&sessions[0].snapshot),
-        0,
-        "nothing was evicted — seq 1 is the muted refusal, still held (the reader asked \
-         `{asked}`)"
-    );
-
-    // And the fold is invisible to the reader: the muted refusal is still suppressed, the two
-    // real events still shown, and no eviction line invented from the hole it left.
-    let out = render_logs(
-        &sessions,
-        &context,
-        &LogView::default(),
-        &style::Palette::plain(),
-        true,
-    );
-    assert!(
-        !out.contains("evicted from the ring"),
-        "no eviction happened, so none may be reported:\n{out}"
-    );
-    assert!(
-        !out.contains("telemetry.test"),
-        "a muted refusal stays out of the default view:\n{out}"
-    );
-    assert!(
-        out.contains("/a") && out.contains("/b"),
-        "the unmuted events are shown:\n{out}"
-    );
+/// A muted refusal a session holds stays out of the default view and shows under `--all`.
+#[test]
+fn a_muted_event_is_shown_under_all_alone() {
+    use sandbox::control::{LogVerdict::*, SessionLog};
+    let p = style::Palette::plain();
+    let mut muted = log_event(1, "telemetry.test", None, None, Deny, "denied-default");
+    muted.muted = true;
+    let sessions = [SessionLog {
+        pid: 7,
+        snapshot: sandbox::control::LogSnapshot {
+            events: vec![
+                muted,
+                log_event(2, "api.test", Some("GET"), Some("/a"), Allow, "allowed"),
+            ],
+            dropped: 0,
+            head: 2,
+            amend_head: 0,
+            captures: Vec::new(),
+            capture_evicted: 0,
+            incarnation: None,
+        },
+    }];
+    for all in [false, true] {
+        let view = LogView {
+            all,
+            ..LogView::default()
+        };
+        let out = render_logs(&sessions, &[], &view, &p, true);
+        assert!(out.contains("/a"), "{out}");
+        assert_eq!(out.contains("telemetry.test"), all, "{out}");
+    }
 }

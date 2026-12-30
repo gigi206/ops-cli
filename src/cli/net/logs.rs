@@ -141,26 +141,20 @@ fn parse_log_args(args: &[OsString]) -> Result<LogView, String> {
 /// step behind `sbx net logs` — the log's analogue of `pending::collect_pending`, private to that
 /// sibling and so named rather than linked. No launch / nix / network.
 ///
-/// The muted (`dontaudit`) ring is always folded in, whatever the view shows: a session keeps its
-/// muted refusals in a *separate* ring that shares one sequence counter with the main one, so the
-/// default view's sequence numbers have a hole at every muted event — and [`snapshot_evicted`] reads
-/// the retained window's first sequence number as the count of what fell off. Asking for the merged
-/// view is what makes that sequence contiguous again. What the reader sees is decided in
-/// [`filtered_log_events`], which drops the muted events unless `--all` asked for them.
-///
 /// `follow` names the `--follow` reader this listing seeds, `None` for the one-shot listing. `Err`
 /// is the line to print when `app` is set and the registry cannot say which sessions run it: an
 /// empty listing would claim the app logged nothing.
 fn collect_logs(
     data_dir: &Path,
-    app: Option<&str>,
-    with_capture: bool,
+    view: &LogView,
     follow: Option<sandbox::control::Follow>,
 ) -> Result<super::Gathered<sandbox::control::SessionLog>, String> {
-    let app_pids = app
+    let app_pids = view
+        .app
+        .as_deref()
         .map(|name| session_pids_for_app(data_dir, name))
         .transpose()?;
-    let mut swept = sandbox::control::log_all(data_dir, true, with_capture, follow);
+    let mut swept = sandbox::control::log_all(data_dir, view.all, view.wants_capture(), follow);
     if let Some(pids) = app_pids {
         swept.read.retain(|s| pids.contains(&s.pid));
         swept.unread.retain(|(pid, _)| pids.contains(pid));
@@ -184,10 +178,9 @@ fn event_passes_filters(e: &sandbox::control::LogEvent, view: &LogView) -> bool 
 /// The events of one session that pass the `--host`/`--verdict` filters, then the `-n` limit (the
 /// most recent N, since the ring is oldest-first). Borrowed, so the render/JSON share one filter.
 ///
-/// This is also where a muted (`dontaudit`) refusal is suppressed. [`collect_logs`] asks every
-/// session for its muted ring as well — the eviction count is only derivable from the two merged —
-/// so the gate that keeps those events out of the default view lives here, on the one path the
-/// listing and the `--follow` seed both render through.
+/// A muted (`dontaudit`) refusal is held to `--all` here too. A session sends none to a view that
+/// does not ask for them, and this is the one path the listing and the `--follow` seed both render
+/// through.
 fn filtered_log_events<'a>(
     events: &'a [sandbox::control::LogEvent],
     view: &LogView,
@@ -215,25 +208,6 @@ fn display_log_path(path: &str, with_query: bool) -> &str {
     }
 }
 
-/// How many of a session's oldest events fell off the ring before the retained window. Sequence
-/// numbers start at 1, so the oldest retained event's `seq - 1` is the evicted count — surfaced (not
-/// silently truncated) even for the one-shot listing, distinct from any `-n`/`--host`/`--verdict` the
-/// user applied. Computed from the **unfiltered** snapshot.
-///
-/// That arithmetic only holds while the window is contiguous, which is why [`collect_logs`] always
-/// asks for the muted ring: muted refusals are numbered from the same counter but kept in a ring of
-/// their own, so on the default view every muted event left a hole that read here as an event
-/// evicted. A session with a single `mute` rule and a chatty muted host was told it had lost
-/// hundreds of events it still had. Counted over the merged rings the number is what it claims to
-/// be: how many events the session recorded before the oldest one it still holds.
-fn snapshot_evicted(snapshot: &sandbox::control::LogSnapshot) -> u64 {
-    snapshot
-        .events
-        .first()
-        .map(|e| e.seq.saturating_sub(1))
-        .unwrap_or(0)
-}
-
 /// `sbx net logs [-a|--app <name>] [--host <h>] [--verdict …] [-n <N>] [--with-query] [--json]`:
 /// the live egress event log — a chronological, per-session record of every egress decision the
 /// proxy made, read from the same control sockets `sbx net pending` uses. Live-only: it shows a
@@ -256,14 +230,13 @@ pub(super) fn net_logs(args: &[OsString]) -> ExitCode {
         return net_logs_follow(&data_dir, &view, &pal);
     }
 
-    let (swept, context) =
-        match collect_logs(&data_dir, view.app.as_deref(), view.wants_capture(), None) {
-            Ok(collected) => collected,
-            Err(message) => {
-                diag::error(&message);
-                return ExitCode::FAILURE;
-            }
-        };
+    let (swept, context) = match collect_logs(&data_dir, &view, None) {
+        Ok(collected) => collected,
+        Err(message) => {
+            diag::error(&message);
+            return ExitCode::FAILURE;
+        }
+    };
     let sessions = swept.read;
     warn_unanswered_logs(&swept.unread);
     let listed = if swept.unread.is_empty() {
@@ -295,7 +268,7 @@ pub(super) fn net_logs(args: &[OsString]) -> ExitCode {
         let evicted: Vec<_> = sessions
             .iter()
             .filter_map(|s| {
-                let n = snapshot_evicted(&s.snapshot);
+                let n = s.snapshot.dropped;
                 (n > 0).then(|| serde_json::json!({ "pid": s.pid, "count": n }))
             })
             .collect();
@@ -365,15 +338,11 @@ fn net_logs_follow(data_dir: &Path, view: &LogView, pal: &style::Palette) -> Exi
             .map(|(_, proj, label)| (proj.display().to_string(), label.clone()))
     };
 
-    // Seed: the current listing (human render, or NDJSON of the retained events), respecting `-n`.
-    // Only actual events are written — the one-shot's "nothing to show" line is skipped, so a follow
-    // that pipes to `head` on an idle session emits no spurious line then spins.
-    let (swept, context) = match collect_logs(
-        data_dir,
-        view.app.as_deref(),
-        view.wants_capture(),
-        Some(follow),
-    ) {
+    // Seed: the current listing (human render, or NDJSON of the retained events), respecting `-n`,
+    // with how many events each session let go of before it, whatever the filters keep. The
+    // one-shot's "nothing to show" line is skipped, so a follow that pipes to `head` on an idle
+    // session emits no spurious line then spins.
+    let (swept, context) = match collect_logs(data_dir, view, Some(follow)) {
         Ok(collected) => collected,
         Err(message) => {
             diag::error(&message);
@@ -398,6 +367,7 @@ fn net_logs_follow(data_dir: &Path, view: &LogView, pal: &style::Palette) -> Exi
     let mut seed = String::new();
     if view.json {
         for s in &sessions {
+            seed.push_str(&evicted_line(s.pid, s.snapshot.dropped, true, view, pal));
             let c = ctx_of(&context, s.pid);
             for e in filtered_log_events(&s.snapshot.events, view) {
                 let cap = capture_of(&s.snapshot, e.seq, view);
@@ -412,7 +382,7 @@ fn net_logs_follow(data_dir: &Path, view: &LogView, pal: &style::Palette) -> Exi
                 ));
             }
         }
-    } else if has_events {
+    } else if has_events || sessions.iter().any(|s| s.snapshot.dropped > 0) {
         // No footer in the seed — events append below it, so the live-only note would land mid-stream.
         seed = render_logs(&sessions, &context, view, pal, false);
     }
@@ -542,22 +512,7 @@ fn net_logs_follow(data_dir: &Path, view: &LogView, pal: &style::Palette) -> Exi
                 }
                 continue;
             }
-            // A gap between polls (the ring overflowed) — surfaced, never silent.
-            if snap.dropped > 0 {
-                if view.json {
-                    let _ = writeln!(
-                        tick,
-                        "{}",
-                        serde_json::json!({ "pid": pid, "dropped": snap.dropped })
-                    );
-                } else {
-                    let _ = writeln!(
-                        tick,
-                        "  {dim}[{pid}] {} event(s) dropped — the ring overflowed between polls{r}",
-                        snap.dropped
-                    );
-                }
-            }
+            tick.push_str(&evicted_line(pid, snap.dropped, entry.is_none(), view, pal));
             let new: Vec<&sandbox::control::LogEvent> = if entry.is_none() && missed.remove(&pid) {
                 // The first read of a session the listing missed: its events as the listing
                 // would have printed them, `-n` included, and its updates from the oldest of them.
@@ -740,12 +695,30 @@ fn status_color(code: u16, pal: &style::Palette) -> &str {
     }
 }
 
+/// The line of a `--follow` for `n` events session `pid` let go of before this stream could show
+/// them, none when there are none: before its `first` read, or between two polls. One object under
+/// `--json`, in the stream itself, where a consumer of events meets it in its place.
+fn evicted_line(pid: u32, n: u64, first: bool, view: &LogView, pal: &style::Palette) -> String {
+    let (dim, r) = (pal.dim, pal.reset);
+    let when = match first {
+        true => "evicted from the ring before this read",
+        false => "dropped — the ring overflowed between polls",
+    };
+    match (n, view.json) {
+        (0, _) => String::new(),
+        (_, true) => format!("{}\n", serde_json::json!({ "pid": pid, "dropped": n })),
+        (_, false) => format!("  {dim}[{pid}] {n} event(s) {when}{r}\n"),
+    }
+}
+
 /// Render the live egress log — a pure presenter (its colored layout is asserted in a test): a
-/// header, then per session a context line and one line per event
-/// (`time · host:port · method path · verdict · reason`), oldest first. The `reason` is dropped for a
-/// plain `allow` or a `resolved` (each would just repeat its own verdict). An empty result explains
-/// the log is live-only. `footer` appends that note — on for the one-shot listing, off for the seed
-/// of a `--follow` (where events append below it, so the note would land mid-stream).
+/// header, then per session a context line and one line per event (`time · host:port · method path
+/// · verdict · reason`), oldest first. The `reason` is dropped for a plain `allow` or a `resolved`
+/// (each would just repeat its own verdict). A session that let events go is listed with their
+/// number even where the view keeps none of the others: what it asks about may be among them. An
+/// empty result explains the log is live-only. `footer` appends that note — on for the one-shot
+/// listing, off for the seed of a `--follow` (where events append below it, so the note would land
+/// mid-stream).
 fn render_logs(
     sessions: &[sandbox::control::SessionLog],
     context: &[(u32, PathBuf, String)],
@@ -760,7 +733,8 @@ fn render_logs(
         .iter()
         .map(|s| filtered_log_events(&s.snapshot.events, view).len())
         .sum();
-    if total == 0 {
+    let evicted = sessions.iter().any(|s| s.snapshot.dropped > 0);
+    if total == 0 && (footer || !evicted) {
         let scope = view
             .app
             .as_deref()
@@ -772,17 +746,21 @@ fn render_logs(
              posture (allowlist/ask) runs; a finished session's is read with `sbx logs <id>` when \
              `[observe] record` kept it){r}"
         );
-        return o;
+        if !evicted {
+            return o;
+        }
+    } else {
+        let _ = writeln!(o, "{h}egress log:{r}");
     }
-    let _ = writeln!(o, "{h}egress log:{r}");
     for session in sessions {
         let events = filtered_log_events(&session.snapshot.events, view);
-        if events.is_empty() {
+        // The ring is bounded; if it evicted older events, say so rather than truncate silently.
+        let evicted = session.snapshot.dropped;
+        let listed = !events.is_empty();
+        if !listed && evicted == 0 {
             continue;
         }
         write_session_header(&mut o, session.pid, context, pal);
-        // The ring is bounded; if it evicted older events, say so rather than truncate silently.
-        let evicted = snapshot_evicted(&session.snapshot);
         if evicted > 0 {
             let _ = writeln!(
                 o,
@@ -810,7 +788,7 @@ fn render_logs(
         // because the reader cannot tell them apart from here: a session that does not capture, and
         // a capturing session none of whose exchanges had traffic to keep (every one refused, or a
         // `tcp://` splice, which never has a head to read).
-        if view.wants_capture() && session.snapshot.captures.is_empty() {
+        if view.wants_capture() && session.snapshot.captures.is_empty() && listed {
             let _ = writeln!(
                 o,
                 "    {dim}(no captured traffic here — either this session is not capturing (set \

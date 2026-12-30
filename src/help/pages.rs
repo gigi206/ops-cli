@@ -3911,12 +3911,13 @@ pub(super) const PAGES: &[Page] = &[
             bound into the cage, gone when the session exits.\n\
             \n\
             `--follow` prints the current listing, then appends new events as they happen (a\n\
-            `tail -f`) until Ctrl-C, polling every `--interval` seconds (default 1). If the ring\n\
-            overflowed between polls the dropped count is announced, never silently skipped; a\n\
-            session that ends is noted. The append shape is pipe-friendly, and `--json` streams one\n\
-            event object per line. An exchange whose traffic is still being captured appears first\n\
-            as a bare line, then once more — complete, with its traffic, and its status under\n\
-            `--with-status` — when it finishes, so a followed exchange is never printed piecemeal.\n\
+            `tail -f`) until Ctrl-C, polling every `--interval` seconds (default 1). What a session\n\
+            let go of before the first read of it, or between two polls, is counted, never silently\n\
+            skipped; a session that ends is noted. The append shape is pipe-friendly, and `--json`\n\
+            streams one event object per line. An exchange whose traffic is still being captured\n\
+            appears first as a bare line, then once more — complete, with its traffic, and its\n\
+            status under `--with-status` — when it finishes, so a followed exchange is never\n\
+            printed piecemeal.\n\
             Host-side and read-only — no launch, no nix, no network.",
     },
     Page {

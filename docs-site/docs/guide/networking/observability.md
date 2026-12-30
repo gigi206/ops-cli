@@ -602,13 +602,17 @@ would with the capture off, streaming included.
 
 `--follow` prints the current listing, then appends new events as they happen (a
 `tail -f`) until Ctrl-C, polling every `--interval` seconds (default 1). The
-in-memory ring keeps the last 1000 events of a session: a plain listing that lost older
-ones says how many (`evicted` under `--json`), and when the ring overflowed between two
-polls the dropped count is announced, never silently skipped; a session that ends is noted, and a new one is picked up. A session
-that stops answering in full is named on standard error, once each time it stops, and
-asked again from where it was when it answers. The
-append shape is pipe-friendly, and `--json` streams one event object per line. An
-exchange whose traffic is being captured appears first as a bare line, then **once**
+in-memory ring keeps the last 1000 events of a session. A listing says how many older ones
+each session let go of (`evicted` under `--json`), even where a filter keeps none of the
+others: what you ask about may be among them. A follow says it too, at its first read of a
+session and whenever the ring overflowed between two polls. The refusals a rule
+[mutes](#muting-noisy-refusals-network-mute-selinux-dontaudit) are counted in the first read
+under `--all`, and nowhere else.
+
+A session that ends is noted, and a new one is picked up. A session that stops answering in
+full is named on standard error, once each time it stops, and asked again from where it was
+when it answers. The append shape is pipe-friendly, and `--json` streams one event object per
+line. An exchange whose traffic is being captured appears first as a bare line, then **once**
 more: complete, with its traffic (and its status under `--with-status`), when it finishes. A followed
 exchange is never printed piecemeal.
 
