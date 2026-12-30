@@ -18,10 +18,12 @@
 //! without the entry that was being added.
 //!
 //! **A lock degrades when what it guards is handed back out for reuse** — a pooled upstream
-//! connection, a cached resolution. There, redoing the work beats reusing something a panic touched
-//! mid-flight, and the caller already has a path for "not available". Those sites take `.ok()`
-//! rather than these helpers, and keep it: `proxy/pool.rs` and the resolution cache in `proxy/dns.rs`. Named rather than
-//! linked because both are private to the proxy, so a doc link from here would resolve to nothing.
+//! connection, a cached resolution, a narrowed rule list, the states a content scan built. There,
+//! redoing the work beats reusing something a panic touched mid-flight, and the caller already has a
+//! path for "not available". Those sites read the poison rather than take these helpers, and keep
+//! it: `proxy/pool.rs`, the resolution cache in `proxy/dns.rs`, `Allowed` in `allowlist/mod.rs` and
+//! `OpenLens` in `proc_enforce/open_lens.rs`. Named rather than linked because each is private to
+//! its module, so a doc link from here would resolve to nothing.
 //!
 //! Nine sites recover on neither argument, and each says so where it lives, because a lock that
 //! guards a decision rather than data owes that argument in full at its own definition and does not

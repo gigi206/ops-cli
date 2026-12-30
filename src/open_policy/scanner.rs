@@ -77,6 +77,7 @@ pub(super) enum End {
 /// The states built so far by the scans of one scanner, for each of its automata. A scan builds on
 /// those of the ones before.
 #[derive(Debug)]
+#[cfg_attr(test, derive(Default))]
 pub(crate) struct Memory(Vec<Cache>);
 
 #[cfg(test)]

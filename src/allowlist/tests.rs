@@ -4140,6 +4140,27 @@ fn rules_held_in_common_are_narrowed_as_each_policy_asks() {
     assert_eq!(std::sync::Arc::strong_count(&named.allow), 1);
 }
 
+/// A narrowed list kept by a thread that panicked holding it is not handed to the next app.
+#[test]
+fn a_narrowed_list_a_panic_touched_is_made_again() {
+    let only = Methods::Only(vec!["GET".to_string()]);
+    let held = EgressPolicy::new(vec![rule("a.test")], vec![]).held_by_apps();
+    let kept = held.allow.narrowed.as_ref().expect("a list held by apps");
+    let panicked = std::thread::scope(|threads| {
+        let narrowing = threads.spawn(|| {
+            let mut kept = kept.lock().expect("nothing panicked yet");
+            *kept = Some((only.clone(), std::sync::Arc::default()));
+            panic!("the thread gives up half-way");
+        });
+        narrowing.join()
+    });
+    assert!(panicked.is_err() && kept.is_poisoned());
+    let mut policy = held.clone();
+    policy.apply_default_methods(&only);
+    assert_eq!(policy.allow_rules().len(), 1);
+    assert_eq!(policy.allow_rules()[0].methods, only);
+}
+
 /// The weight of a policy counts each list a copy of it takes with it, and in a rule everything
 /// whose length is up to its author: a host, a path, a pattern, the ports, the verbs and the group
 /// it comes from. Each is as long here, and nothing else changes from one shape to the next.

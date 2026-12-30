@@ -2007,6 +2007,30 @@ fn a_scan_that_does_not_end_opens_no_file() {
     assert_eq!(opened(), (true, None));
 }
 
+/// What a scan that panicked built is not read by the ones after it: a file to close is closed
+/// still, and one with nothing in it is open.
+#[test]
+fn a_scan_after_one_that_panicked_builds_its_own_states() {
+    let dir = TmpDir::new();
+    let policy = crate::open_policy::OpenPolicy::compile(
+        &["sk-[a-z]{4}".to_string()],
+        crate::open_policy::MAX_SCAN_DEFAULT,
+    );
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let lens = OpenLens::new(
+        ContentScan::new(policy.unwrap().unwrap(), root),
+        Arc::default(),
+    );
+    lens.after_a_panic();
+    for (name, content, refused) in [("secret", "sk-abcd", true), ("plain", "nothing", false)] {
+        let file = dir.path().join(name);
+        std::fs::write(&file, content).unwrap();
+        let name = file.to_str().unwrap();
+        let outcome = open_is_refused(&lens, std::process::id(), libc::AT_FDCWD, name);
+        assert_eq!(outcome.refused, refused, "{name}");
+    }
+}
+
 /// The refusal a person reads is composed from the name the **cage** wrote, and a Linux path may
 /// carry a newline or an escape sequence. Both `diag::warn` sites in the open path put that name
 /// on a line that reaches the operator's terminal and the session log `sbx logs` reads, so an

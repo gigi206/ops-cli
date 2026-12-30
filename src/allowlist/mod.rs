@@ -1702,8 +1702,7 @@ impl Allowed {
         if !self.rules.iter().any(open) {
             return self.clone();
         }
-        let mut kept =
-            (self.narrowed.as_ref()).map(|kept| kept.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut kept = (self.narrowed.as_ref()).and_then(|kept| kept.lock().ok());
         if let Some(Some((of, list))) = kept.as_deref()
             && of == default
         {

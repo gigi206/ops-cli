@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 
 use crate::open_policy::Scanned;
 
@@ -478,6 +478,23 @@ pub(super) struct OpenLens {
     cage: String,
 }
 
+#[cfg(test)]
+impl OpenLens {
+    /// Leave this lens as a scan that panicked would, its states such that a scan reading them finds
+    /// nothing.
+    pub(super) fn after_a_panic(&self) {
+        let panicked = std::thread::scope(|threads| {
+            let scan = threads.spawn(|| {
+                let mut memory = self.memory.lock().expect("no scan panicked yet");
+                *memory = crate::open_policy::Memory::default();
+                panic!("a scan gives up half-way");
+            });
+            scan.join()
+        });
+        assert!(panicked.is_err() && self.memory.is_poisoned());
+    }
+}
+
 impl OpenLens {
     /// The lens of `scan`, whose scans end once `stop` is set.
     pub(super) fn new(scan: ContentScan, stop: Arc<AtomicBool>) -> OpenLens {
@@ -633,9 +650,11 @@ pub(super) fn open_is_refused(
     if let Err(e) = file.by_ref().take(most).read_to_end(&mut buf) {
         return OpenOutcome::unexamined(path, &e);
     }
-    let examined = {
-        let mut memory = lens.memory.lock().unwrap_or_else(PoisonError::into_inner);
-        policy.examine(&buf, &mut memory, &lens.stop)
+    let examined = match lens.memory.lock() {
+        Ok(mut memory) => policy.examine(&buf, &mut memory, &lens.stop),
+        // A scan that panicked leaves states nothing vouches for, and one read from them could miss
+        // what it looks for: this one builds its own.
+        Err(_) => policy.examine(&buf, &mut policy.memory(), &lens.stop),
     };
     // The dangerous truncation is of a file that did *not* match. One that did is refused whatever
     // was left unread, but one that came back clean only because the scan ended early is a false
