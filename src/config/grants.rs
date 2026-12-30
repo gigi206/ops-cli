@@ -676,20 +676,15 @@ fn delta(before: &Resolved, after: &Resolved, folded: Option<&Folded>, out: &mut
     // A package from an untrusted layer is carried with its verdict and never provisioned, so only
     // a trusted one is something the approval grants.
     let provisioned = |p: &&super::Package| p.state == crate::trust::TrustState::Trusted;
-    let had: BTreeMap<&str, &super::Backend> = before
+    let had: BTreeMap<&str, &super::Package> = before
         .packages
         .iter()
         .filter(provisioned)
-        .map(|p| (p.name.as_str(), &p.backend))
+        .map(|p| (p.name.as_str(), p))
         .collect();
     for package in packages.iter().filter(provisioned) {
-        if had.get(package.name.as_str()) != Some(&&package.backend) {
-            push(
-                "packages",
-                package.name.clone(),
-                Risk::Info,
-                "built or fetched for the cage",
-            );
+        if let Some(why) = package_grant(had.get(package.name.as_str()).copied(), package) {
+            push("packages", package.name.clone(), Risk::Info, &why);
         }
     }
     for name in absent_from(accepts_fresh_releases, &before.accepts_fresh_releases) {
@@ -1013,6 +1008,41 @@ fn delta(before: &Resolved, after: &Resolved, folded: Option<&Folded>, out: &mut
             push("task", task.name.clone(), Risk::Notable, &why);
         }
     }
+}
+
+/// How many of the nixpkgs attributes a package is built against its line names before it counts the
+/// rest: its table may list as many as the config holds.
+const LIBS_NAMED: usize = 5;
+
+/// Why `package` is something new to approve over `had`, the one approved under its name, or `None`
+/// where the two are the same. The destructuring is exhaustive for the reason [`delta`] gives.
+fn package_grant(had: Option<&super::Package>, package: &super::Package) -> Option<String> {
+    let super::Package {
+        name: _,
+        backend,
+        state: _,
+        libs,
+        main,
+    } = package;
+    let Some(had) = had.filter(|had| had.backend == *backend) else {
+        return Some("built or fetched for the cage".to_string());
+    };
+    let mut changed = Vec::new();
+    if had.main != *main {
+        changed.push(match main.as_str() {
+            "" => "no longer says which file in the artefact is the program".to_string(),
+            main => format!("`{main}` is now the program inside the artefact"),
+        });
+    }
+    if had.libs != *libs {
+        changed.push(match crate::diag::first_named(libs, LIBS_NAMED) {
+            none if none.is_empty() => {
+                "the build no longer patches against extra nixpkgs attributes".to_string()
+            }
+            named => format!("the build now patches against {named}"),
+        });
+    }
+    (!changed.is_empty()).then(|| changed.join(", "))
 }
 
 /// The tools the project's mise files declare in `after` that `before` did not: a tool new to the
@@ -3109,6 +3139,83 @@ mod tests {
             got[0].why,
             "raw TCP, not inspected, a private address, a port an internal service listens on"
         );
+    }
+
+    /// What a package is built from is granted with it, and is not the whole of it: which file it
+    /// runs and what it is patched against are its table's, so a change to either is named, in the
+    /// project's packages and in an app's.
+    #[test]
+    fn a_change_to_what_a_package_runs_or_is_built_against_is_named() {
+        let text = |under: &str, table: &str| {
+            format!(
+                "[{under}packages]\nx = \"tarball:https://a.test/x.tar.gz\"\n\
+                 [{under}tarball.x]\n{table}\n"
+            )
+        };
+        let base = "main = \"bin/x\"\nlibs = [\"gtk3\"]";
+        let many = "main = \"bin/x\"\nlibs = [\"a\", \"b\", \"c\", \"d\", \"e\", \"f\", \"g\"]";
+        let cases = [
+            ("", "built or fetched for the cage"),
+            (
+                "main = \"bin/y\"\nlibs = [\"gtk3\"]",
+                "`bin/x` is now the program inside the artefact",
+            ),
+            (
+                "libs = [\"gtk3\"]",
+                "`bin/x` is now the program inside the artefact",
+            ),
+            ("main = \"bin/x\"", "the build now patches against gtk3"),
+            (many, "the build now patches against gtk3"),
+            (
+                "main = \"bin/y\"",
+                "`bin/x` is now the program inside the artefact, \
+                 the build now patches against gtk3",
+            ),
+        ];
+        for under in ["", "app.a."] {
+            let app = if under.is_empty() {
+                ""
+            } else {
+                "[app.a]\ncmd = [\"x\"]\n"
+            };
+            let why = |before: &str, after: &str| {
+                let got: Vec<Grant> = over(&format!("{app}{before}"), &format!("{app}{after}"));
+                let named: Vec<_> = (got.iter())
+                    .map(|g| (g.field, g.what.as_str(), g.risk, g.apps.len()))
+                    .collect();
+                let one = ("packages", "x", Risk::Info, usize::from(!app.is_empty()));
+                assert!(named.iter().all(|named| *named == one), "{named:?}");
+                assert!(named.len() < 2, "{named:?}");
+                got.into_iter().next().map(|g| g.why)
+            };
+            let after = text(under, base);
+            for (before, said) in cases {
+                let before = match before {
+                    "" => String::new(),
+                    table => text(under, table),
+                };
+                assert_eq!(why(&before, &after).as_deref(), Some(said), "{before}");
+            }
+            assert_eq!(why(&after, &after), None);
+            let moved = after.replace("x.tar.gz", "y.tar.gz");
+            assert_eq!(why(&after, &moved), why("", &after));
+            for (table, said) in [
+                (
+                    "libs = [\"gtk3\"]",
+                    "no longer says which file in the artefact is the program",
+                ),
+                (
+                    "main = \"bin/x\"",
+                    "the build no longer patches against extra nixpkgs attributes",
+                ),
+                (
+                    many,
+                    "the build now patches against a, b, c, d, e and 2 more",
+                ),
+            ] {
+                assert_eq!(why(&after, &text(under, table)).as_deref(), Some(said));
+            }
+        }
     }
 
     fn inputs(files: &[(&str, &str)]) -> crate::trust::TrustInputs {

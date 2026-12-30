@@ -106,7 +106,9 @@ a raw `tcp://` splice, cleartext `http://`, a private address, a port a database
 listens on, a lifted `deny`, a content scan that reads less of each file, a changed or removed
 limit, a display, a device, an app whose home every project now shares, or an `env` name
 [reserved](../configuration/env#the-reserved-names) for what it can load or run. Any other
-`env` name is listed unmarked, and the value of either is left to the diff. A `[network]`
+`env` name is listed unmarked, and the value of either is left to the diff. A package that was
+approved is listed again when its table names another program (`main`) or other libraries to build
+against (`libs`), and its line says which. A `[network]`
 setting is marked `!` when it lets a credential travel further (a `shared_credential` group, a
 `websocket_secret` back to `warn`) or the cage hold more of your machine (a raised
 `max_connections` or `body_max_mb`), and listed unmarked when it keeps, silences or trusts more
