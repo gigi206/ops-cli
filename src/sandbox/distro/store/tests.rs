@@ -268,6 +268,21 @@ fn a_provisioned_image_lands_with_its_lock_and_its_mountpoints() {
     // so no bubblewrap is started and this one is never looked up.
     let bwrap = Path::new("bwrap");
 
+    // What a removal cut short left at the name the image's tree takes: markers and no root.
+    let image = reference::parse(locator).expect("a usable locator");
+    let mut fetch_left = registry::FETCH_TIME_PER_IMAGE;
+    let digest = match registry::resolve(&image, None, &mut fetch_left) {
+        Ok(manifest) => manifest.digest,
+        Err(e) if super::super::registry::tests::transient(&e) => {
+            skip_unreachable!("skipping the provision: no verdict came back: {e}");
+            return;
+        }
+        Err(e) => panic!("the tag does not resolve, and not on the network: {e}"),
+    };
+    let stale = image_dir(&layout, &digest).join(ROOTS_DIR).join("proj0000");
+    std::fs::create_dir_all(stale.parent().unwrap()).unwrap();
+    std::fs::write(&stale, b"").unwrap();
+
     // Only the network's failures are skipped: a registry that answered, or a step of `provision`
     // that failed here, is what this test exists to catch.
     let rootfs = match provision(
@@ -344,6 +359,10 @@ fn a_provisioned_image_lands_with_its_lock_and_its_mountpoints() {
     for holder in ["proj0001", "proj0002"] {
         assert!(roots.join(holder).is_file(), "`{holder}` holds the tree");
     }
+    assert!(
+        !stale.exists(),
+        "what was at the tree's name joined the tree"
+    );
 }
 
 /// A launch reads the lock, provisions (up to an hour unpacking), then pins what it provisioned. An
@@ -794,6 +813,165 @@ fn a_launch_holds_the_tree_it_provisioned_or_says_it_is_gone() {
     let gone = hold(&rootfs, "proj0001").unwrap_err();
     assert!(gone.to_string().contains("was removed"), "{gone}");
     assert!(!tree.join(ROOTS_DIR).join("proj0001").exists());
+}
+
+/// The first marker of a tree makes the directory it goes in, and that one alone: a tree a sweep
+/// took since the launch found it is not made again around it.
+#[test]
+fn the_first_marker_makes_its_directory_and_never_the_tree() {
+    let tmp = crate::testutil::TmpDir::new();
+    let tree = tmp.path().join("sha256-aa");
+    let rootfs = tree.join("rootfs");
+    std::fs::create_dir_all(&rootfs).unwrap();
+    for holder in ["proj0001", "proj0002"] {
+        hold_first(&rootfs, holder).unwrap();
+        assert!(tree.join(ROOTS_DIR).join(holder).is_file(), "{holder}");
+    }
+
+    std::fs::remove_dir_all(&tree).unwrap();
+    let gone = hold_first(&rootfs, "proj0001").unwrap_err();
+    assert!(gone.to_string().contains("was removed"), "{gone}");
+    assert!(!tree.exists(), "the tree was made again");
+
+    // What keeps the directory from being made is told as it is.
+    std::fs::write(&tree, b"").unwrap();
+    let refused = hold_first(&rootfs, "proj0001").unwrap_err();
+    assert_eq!(refused.kind(), io::ErrorKind::NotADirectory, "{refused}");
+}
+
+/// A directory of the name an assembled tree takes, holding what `with` writes in it, and the
+/// assembled tree beside it.
+fn assembled_beside(data: &Path, with: impl Fn(&Path)) -> (PathBuf, PathBuf) {
+    let dir = data
+        .join("distro")
+        .join(format!("sha256-{}", "a".repeat(64)));
+    std::fs::create_dir_all(&dir).unwrap();
+    with(&dir);
+    let partial = staging_beside(&dir);
+    std::fs::create_dir_all(partial.join("rootfs/bin")).unwrap();
+    std::fs::write(partial.join("rootfs/bin/sh"), b"assembled").unwrap();
+    (dir, partial)
+}
+
+/// What a removal cut short left at a tree's name, its root gone, gives way to the tree a launch
+/// assembled. It refused every launch its name before, each after it had fetched the image again. A
+/// tree with its root is another launch's, and is kept.
+#[test]
+fn an_assembled_tree_takes_its_name_from_what_is_no_tree() {
+    let marker = |dir: &Path| {
+        std::fs::create_dir(dir.join(ROOTS_DIR)).unwrap();
+        std::fs::write(dir.join(ROOTS_DIR).join("proj0001"), b"").unwrap();
+    };
+    let base = |dir: &Path| std::fs::write(dir.join(BASE_FILE), b"sha256:x").unwrap();
+    type Fill<'a> = &'a dyn Fn(&Path);
+    let rootless: [(&str, Fill<'_>); 4] = [
+        ("empty", &|_| {}),
+        ("markers", &marker),
+        ("base", &base),
+        ("a file as root", &|dir| {
+            std::fs::write(dir.join("rootfs"), b"").unwrap();
+        }),
+    ];
+    for (what, with) in rootless {
+        let tmp = crate::testutil::TmpDir::new();
+        let (dir, partial) = assembled_beside(tmp.path(), with);
+        place(&partial, &dir).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(
+            std::fs::read(dir.join("rootfs/bin/sh")).unwrap(),
+            b"assembled",
+            "{what}"
+        );
+        let mut left: Vec<_> = std::fs::read_dir(dir.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            [MOUNTPOINTS_LOCK.into(), dir.file_name().unwrap().to_owned()],
+            "{what}"
+        );
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "{what}");
+    }
+
+    let tmp = crate::testutil::TmpDir::new();
+    let (dir, partial) = assembled_beside(tmp.path(), |dir| {
+        std::fs::create_dir(dir.join("rootfs")).unwrap();
+        std::fs::write(dir.join("rootfs/first"), b"").unwrap();
+        marker(dir);
+    });
+    place(&partial, &dir).unwrap();
+    assert!(dir.join("rootfs/first").is_file(), "the first tree is kept");
+    assert!(dir.join(ROOTS_DIR).join("proj0001").is_file());
+    assert!(!partial.exists(), "the loser drops what it assembled");
+}
+
+/// A tree is placed under the lock the sweep takes one from its name under, and a launch adds
+/// mountpoints to one under.
+#[test]
+fn an_assembled_tree_waits_for_the_lock_of_the_names() {
+    let tmp = crate::testutil::TmpDir::new();
+    let (dir, partial) = assembled_beside(tmp.path(), |_| {});
+    let lock = dir.with_file_name(MOUNTPOINTS_LOCK);
+    let held = crate::sandbox::projectstore::flock_at(&lock, true, None).unwrap();
+    let (done, placed) = std::sync::mpsc::channel();
+    let target = dir.clone();
+    let placing = std::thread::spawn(move || {
+        done.send(place(&partial, &target).is_ok()).unwrap();
+    });
+    assert!(
+        placed
+            .recv_timeout(std::time::Duration::from_millis(400))
+            .is_err()
+            && !dir.join("rootfs").exists(),
+        "the tree is placed beside whoever holds the lock"
+    );
+    drop(held);
+    assert_eq!(
+        placed.recv_timeout(std::time::Duration::from_secs(20)),
+        Ok(true)
+    );
+    assert!(dir.join("rootfs").is_dir());
+    placing.join().unwrap();
+}
+
+/// A tree leaves its name whole, for the first staging name nothing is at: what a process that had
+/// this pid left is neither replaced nor joined. When every name tried is taken, the tree stays
+/// whole where it is.
+#[test]
+fn a_tree_set_aside_passes_over_the_names_that_are_taken() {
+    use crate::sandbox::atomicfile::{TEMP_ATTEMPTS, unique};
+    let planted = |count: u64| {
+        let tmp = crate::testutil::TmpDir::new();
+        let (dir, _) = assembled_beside(tmp.path(), |dir| {
+            std::fs::create_dir(dir.join("rootfs")).unwrap();
+        });
+        let name = dir.file_name().unwrap().to_str().unwrap();
+        let next = unique() + 1;
+        let taken: Vec<PathBuf> = (next..next + count)
+            .map(|n| dir.with_file_name(partial_staging_name(name, std::process::id(), n)))
+            .collect();
+        for at in &taken {
+            std::fs::create_dir(at).unwrap();
+            std::fs::write(at.join("theirs"), b"").unwrap();
+        }
+        (tmp, dir, taken)
+    };
+    let untouched = |taken: &[PathBuf]| {
+        taken
+            .iter()
+            .all(|at| at.join("theirs").is_file() && std::fs::read_dir(at).unwrap().count() == 1)
+    };
+
+    let (_tmp, dir, taken) = planted(TEMP_ATTEMPTS - 1);
+    let aside = set_aside(&dir).expect("one of the names tried is free");
+    assert!(!dir.exists() && aside.join("rootfs").is_dir());
+    assert!(!taken.contains(&aside) && untouched(&taken));
+
+    // More of them than are tried, since a test beside this one takes numbers too.
+    let (_tmp, dir, taken) = planted(TEMP_ATTEMPTS + 256);
+    assert!(is_taken(&set_aside(&dir).unwrap_err()));
+    assert!(dir.join("rootfs").is_dir() && untouched(&taken));
 }
 
 /// The launch records its marker again once it holds its project's store lock, not before: a

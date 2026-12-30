@@ -87,7 +87,7 @@ way: while a profile is there and could not be loaded, the profiles directory ca
 or an app's bundle cannot be resolved, `--prune` drops the root of no package or inline
 flake that would read as removed. A distribution lock is read the same
 way: while one cannot be read, `--all` frees no unpacked distribution tree, and still sweeps
-the stagings an interrupted unpack left, which no lock names.
+what an unpack or a removal that did not finish left, which no lock names.
 
 ## A launch and `sbx gc` at the same time
 
@@ -228,7 +228,9 @@ a long session never puts that session at risk. The tree it moved past is freed 
 first reclaim after the session ends.
 
 A directory left by an interrupted unpack is swept by the pid its name carries, on the same
-rule the runtime files use.
+rule the runtime files use. A tree being freed is first renamed to such a directory: a reclaim
+stopped part-way leaves no half-emptied tree a launch could start on, and the next
+`sbx gc --all --prune` removes the rest.
 
 ## Examples
 

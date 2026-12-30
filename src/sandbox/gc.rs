@@ -3368,7 +3368,7 @@ fn runtime_entry_pid(name: &str, prefixes: &[&str]) -> Option<u32> {
 /// what keeps the markers from accumulating without a teardown hook: they are read against
 /// liveness rather than maintained.
 ///
-/// A staging directory left by an interrupted unpack
+/// A staging directory left by an unpack or a removal that did not finish
 /// ([`distro_store::partial_staging_name`]) is swept on the same rule the runtime directories use,
 /// by the pid its name carries — no lock or marker will ever name one, and nothing else reaps them.
 /// One whose name this version cannot read is not put through the published-tree rule, which makes
@@ -3389,6 +3389,29 @@ pub(crate) fn sweep_distro_trees(
     data_dir: &Path,
     live_projects: &std::collections::BTreeSet<String>,
     prune: bool,
+) -> Vec<(String, u64)> {
+    sweep_distro_trees_with(data_dir, live_projects, prune, &force_remove_dir_all)
+}
+
+/// Remove the published tree `path` through `remove`, once it is taken from its name
+/// ([`distro_store::set_aside`]) under the lock a launch adds mountpoints to a tree and places one
+/// under: a launch finds the tree whole or gone, and never waits for the removal. What a removal
+/// that failed, or was cut short, leaves has the name of a staging, and is swept as one.
+fn remove_published(path: &Path, remove: &dyn Fn(&Path) -> io::Result<()>) -> io::Result<()> {
+    let lock = path.with_file_name(distro_store::MOUNTPOINTS_LOCK);
+    let alone = crate::sandbox::projectstore::flock_at(&lock, true, None)?;
+    let aside = distro_store::set_aside(path)?;
+    drop(alone);
+    remove(&aside)
+}
+
+/// [`sweep_distro_trees`], with `remove` taking each entry it frees: where a test stops a removal
+/// part-way.
+fn sweep_distro_trees_with(
+    data_dir: &Path,
+    live_projects: &std::collections::BTreeSet<String>,
+    prune: bool,
+    remove: &dyn Fn(&Path) -> io::Result<()>,
 ) -> Vec<(String, u64)> {
     let dir = data_dir.join("distro");
     let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -3411,11 +3434,11 @@ pub(crate) fn sweep_distro_trees(
         let name = entry.file_name().to_string_lossy().into_owned();
         let path = entry.path();
         if let Some(pid) = partial_unpack_pid(&name) {
-            // An interrupted unpack. Its own process would have removed it; that it is here means
-            // that process is gone, so the only thing to check is that the pid has not come back.
+            // An unpack or a removal that did not finish. Its own process would have removed it; that
+            // it is here means that process is gone, or is still at it, which its pid tells.
             if !crate::session::pid_is_live(pid) {
                 let usage = crate::sandbox::tree_usage(&path);
-                if prune && force_remove_dir_all(&path).is_err() {
+                if prune && remove(&path).is_err() {
                     continue;
                 }
                 freed.push((name, usage.bytes));
@@ -3436,7 +3459,7 @@ pub(crate) fn sweep_distro_trees(
                 continue;
             }
             let usage = crate::sandbox::tree_usage(&path);
-            if prune && force_remove_dir_all(&path).is_err() {
+            if prune && remove(&path).is_err() {
                 continue;
             }
             freed.push((name, usage.bytes));
@@ -3468,16 +3491,9 @@ pub(crate) fn sweep_distro_trees(
         }
         let usage = crate::sandbox::tree_usage(&path);
         // Only what actually went is reported: a tree the removal left on the disk would otherwise
-        // be announced as freed on this run and on every run after it. A launch adds mountpoints to
-        // a tree under the lock this waits for, and finds the tree whole or gone.
-        if prune {
-            let adding = dir.join(distro_store::MOUNTPOINTS_LOCK);
-            let Ok(_none) = crate::sandbox::projectstore::flock_at(&adding, true, None) else {
-                continue;
-            };
-            if force_remove_dir_all(&path).is_err() {
-                continue;
-            }
+        // be announced as freed on this run and on every run after it.
+        if prune && remove_published(&path, remove).is_err() {
+            continue;
         }
         freed.push((name, usage.bytes));
     }
@@ -3697,8 +3713,8 @@ fn partial_unpack_pid(name: &str) -> Option<u32> {
 ///
 /// The pid a staging's name carries is what says whether anything still owns it, and a spelling
 /// this version cannot parse leaves only the clock. Seven days is orders of magnitude past the
-/// longest unpack — a large image over a slow link is minutes — so a directory this old is not one
-/// being filled. The alternative it replaces is a leak with no reader: nothing else reaps these,
+/// longest unpack or removal — a large image over a slow link is minutes — so a directory this old
+/// is not one being filled or emptied. The alternative it replaces is a leak with no reader: nothing else reaps these,
 /// and a name written by a later sbx would otherwise sit in the data directory for ever, since that
 /// later sbx writes its own spelling rather than coming back for this one.
 const UNREADABLE_STAGING_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
@@ -8932,13 +8948,62 @@ done"#,
             return;
         }
         let tree = distro_tree(data.path(), "a", &[]);
+        // There already, as a launch leaves it: the refusal met is the rename's.
+        std::fs::write(parent.join(distro_store::MOUNTPOINTS_LOCK), b"").unwrap();
         std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o500)).unwrap();
 
         let freed = sweep_distro_trees(data.path(), &BTreeSet::new(), true);
 
         std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert!(freed.is_empty(), "{freed:?}");
-        assert!(tree.is_dir(), "the tree is still on the disk");
+        assert!(
+            tree.join("rootfs/bin/sh").is_file(),
+            "the tree is still whole at its name"
+        );
+    }
+
+    /// A tree leaves its name before the first of its files goes, and the lock launches take to add
+    /// to a tree is free by then. A removal that stops part-way so leaves nothing a launch would
+    /// take for the tree, and what it leaves has the name of a staging of this process, which the
+    /// sweep reclaims once the process is gone.
+    #[test]
+    fn a_distribution_tree_leaves_its_name_before_it_is_removed() {
+        let data = TmpDir::new();
+        let tree = distro_tree(data.path(), "a", &["dead0001"]);
+        let lock = tree.with_file_name(distro_store::MOUNTPOINTS_LOCK);
+        let stopped = std::cell::RefCell::new(Vec::new());
+        let stops = |at: &Path| {
+            assert!(!tree.exists(), "the tree is still at its name");
+            let mut free = false;
+            crate::testutil::once_forks_let_go(|| {
+                let taken = crate::sandbox::projectstore::try_flock_at(&lock, true);
+                free = taken.unwrap().is_some();
+                free
+            });
+            assert!(free, "a launch would wait for the removal");
+            std::fs::remove_file(at.join("rootfs/bin/sh"))?;
+            stopped.borrow_mut().push(at.to_path_buf());
+            Err(io::Error::from_raw_os_error(libc::EIO))
+        };
+        let freed = sweep_distro_trees_with(data.path(), &BTreeSet::new(), true, &stops);
+        assert!(freed.is_empty(), "{freed:?}");
+        let stopped = stopped.into_inner();
+        let [left] = &stopped[..] else {
+            panic!("one removal is tried: {stopped:?}");
+        };
+        assert!(!tree.exists() && left.join("rootfs/bin").is_dir());
+        let name = left.file_name().unwrap().to_str().unwrap();
+        assert_eq!(partial_unpack_pid(name), Some(std::process::id()));
+        assert!(name.starts_with(tree.file_name().unwrap().to_str().unwrap()));
+
+        // A dry run takes nothing from its name.
+        let tree = distro_tree(data.path(), "b", &[]);
+        let none = |_: &Path| panic!("a dry run removes");
+        assert_eq!(
+            sweep_distro_trees_with(data.path(), &BTreeSet::new(), false, &none).len(),
+            1
+        );
+        assert!(tree.join("rootfs/bin/sh").is_file());
     }
 
     #[test]

@@ -90,10 +90,10 @@ fn image_dir(layout: &Layout, key: &str) -> PathBuf {
 /// it. See [`provision`] for why they exist and [`crate::sandbox::gc::sweep_distro_trees`] for what reads them.
 pub(crate) const ROOTS_DIR: &str = "roots";
 
-/// The lock, beside the trees, a launch holds while it gives one the mountpoints it lacks, and
-/// [`crate::sandbox::gc::sweep_distro_trees`] while it removes one. A mountpoint made under a
-/// removal would leave part of the tree at its name, which every later launch would take for the
-/// whole.
+/// The lock, beside the trees, that whoever changes what is at a tree's name holds: a launch while
+/// it gives a tree the mountpoints it lacks and while it puts a new one in place ([`place`]), and
+/// [`crate::sandbox::gc::sweep_distro_trees`] while it takes one from its name ([`set_aside`]). A
+/// tree is then whole at its name, or not there.
 pub(crate) const MOUNTPOINTS_LOCK: &str = "mountpoints.lock";
 
 /// Whether a tree is there at `rootfs`, given the mountpoints it lacks when it is.
@@ -198,11 +198,21 @@ pub(crate) fn provision(
     // Checked on every launch rather than once at unpack: the list of paths a distribution has to
     // supply is sbx's, so a tree unpacked by an earlier version is held to the current one.
     check_supplied(&rootfs, locator)?;
-    let roots = dir.join(ROOTS_DIR);
-    std::fs::create_dir_all(&roots)?;
-    std::fs::File::create(roots.join(holder))?;
+    hold_first(&rootfs, holder)?;
     pin_unless_moved(layout, lock_path, locator, &key, &read)?;
     Ok(rootfs)
+}
+
+/// Record `holder` under the tree `rootfs` belongs to, which may hold no marker yet. The markers'
+/// directory is made alone, never the tree above it: a sweep may have taken the tree since the
+/// launch found it, and one made again would hold a marker and no root, at a name the lock is about
+/// to record. That tree is gone, which is [`hold`]'s error.
+fn hold_first(rootfs: &Path, holder: &str) -> io::Result<()> {
+    use io::ErrorKind::{AlreadyExists, NotFound};
+    match std::fs::create_dir(rootfs.with_file_name(ROOTS_DIR)) {
+        Err(e) if !matches!(e.kind(), AlreadyExists | NotFound) => Err(e),
+        _ => hold(rootfs, holder),
+    }
 }
 
 /// Record `holder` under the tree `rootfs` belongs to once more, as [`provision`] did, once the
@@ -214,23 +224,26 @@ pub(crate) fn provision(
 /// mount nothing. The marker's directory is not made again, so a tree removed meanwhile is not
 /// brought back empty.
 pub(crate) fn hold(rootfs: &Path, holder: &str) -> io::Result<()> {
-    let gone = || {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            format!(
-                "{} was removed while this launch prepared",
-                crate::diag::visible_path(rootfs)
-            ),
-        )
-    };
     let Some(tree) = rootfs.parent().filter(|_| rootfs.is_dir()) else {
-        return Err(gone());
+        return Err(removed_meanwhile(rootfs));
     };
     match std::fs::File::create(tree.join(ROOTS_DIR).join(holder)) {
         Ok(_) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Err(gone()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Err(removed_meanwhile(rootfs)),
         Err(e) => Err(e),
     }
+}
+
+/// The failure of a launch whose tree went, with the root `rootfs` it provisioned, before the
+/// launch could hold it.
+fn removed_meanwhile(rootfs: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::NotFound,
+        format!(
+            "{} was removed while this launch prepared",
+            crate::diag::visible_path(rootfs)
+        ),
+    )
 }
 
 /// What a lock read as before a provision: its source line and its key line, as
@@ -463,12 +476,13 @@ fn locked_base(layout: &Layout, lock_path: &Path, locator: &str) -> io::Result<O
 
 /// What separates a staging directory's name from the pid that owns it.
 ///
-/// Named because two modules spell it: the unpack that builds the name, and the sweep that reads
+/// Named because two modules spell it: this one, which builds the name, and the sweep, which reads
 /// it back.
 pub(crate) const PARTIAL_INFIX: &str = ".partial.";
 
-/// The name an unpack assembles a tree under before renaming it into place:
-/// `<final name>.partial.<pid>.<seq>`.
+/// The name of a tree no launch may start on: `<final name>.partial.<pid>.<seq>`. An unpack
+/// assembles one under it before renaming it into place, and a removal takes one from its name to it
+/// ([`set_aside`]).
 ///
 /// One definition because two parties depend on the shape. This side writes it; the sweep in
 /// [`mod@crate::sandbox::gc`] recognises a staging by it and reclaims one only when the pid it
@@ -480,6 +494,88 @@ pub(crate) const PARTIAL_INFIX: &str = ".partial.";
 /// not this process's — the sweep's own test — derives the name instead of rewriting it.
 pub(crate) fn partial_staging_name(final_name: &str, pid: u32, seq: u64) -> String {
     format!("{final_name}{PARTIAL_INFIX}{pid}.{seq}")
+}
+
+/// The name, beside the tree `dir`, of a staging this process owns and no other of its has.
+fn staging_beside(dir: &Path) -> PathBuf {
+    dir.with_file_name(partial_staging_name(
+        &dir.file_name().unwrap_or_default().to_string_lossy(),
+        std::process::id(),
+        crate::sandbox::atomicfile::unique(),
+    ))
+}
+
+/// Take the directory `dir` from its name in one step, by a rename to a staging name beside it
+/// ([`partial_staging_name`]), which is returned for the caller to remove what is there. The caller
+/// holds [`MOUNTPOINTS_LOCK`].
+///
+/// A removal is tens of thousands of steps, and one cut short leaves part of what it was removing:
+/// under a tree's own name, every later launch would take that part for the whole. Under a staging
+/// name nothing launches on it, and the sweep reclaims it once this process is gone. The rename is
+/// flushed before the caller removes anything, so a power cut cannot keep a removal and lose the
+/// rename it followed.
+///
+/// A name some process with this pid left a tree at refuses the rename, and the next one is tried.
+/// An error leaves the tree whole at its name.
+pub(crate) fn set_aside(dir: &Path) -> io::Result<PathBuf> {
+    let mut attempts = 1;
+    loop {
+        let aside = staging_beside(dir);
+        match std::fs::rename(dir, &aside) {
+            Ok(()) => {
+                if let Some(parent) = dir.parent() {
+                    crate::sandbox::atomicfile::sync_dir(parent);
+                }
+                return Ok(aside);
+            }
+            Err(e) if is_taken(&e) && attempts < crate::sandbox::atomicfile::TEMP_ATTEMPTS => {
+                attempts += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Whether a rename of a directory was refused for what is at its destination, which only an empty
+/// directory leaves free.
+fn is_taken(e: &io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(libc::ENOTEMPTY | libc::EEXIST | libc::ENOTDIR)
+    )
+}
+
+/// Give the assembled tree `partial` its name, `dir`, unless another launch gave that name to a
+/// tree of the same digest first. Its tree is then this one's tree, the digest says so, so the
+/// loser drops what it built rather than overwriting a directory a running cage may be reading.
+///
+/// What is at that name with no root in it is no tree: nothing launches on it, and it would refuse
+/// this one its name on every launch, after the whole image was fetched and unpacked again. It is
+/// set aside and removed. All of it under [`MOUNTPOINTS_LOCK`], so that two launches do not each set
+/// aside what the other put there.
+fn place(partial: &Path, dir: &Path) -> io::Result<()> {
+    let parent = dir.parent().unwrap_or(Path::new(""));
+    let alone = crate::sandbox::projectstore::flock_at(&parent.join(MOUNTPOINTS_LOCK), true, None)?;
+    let unused = if dir.join("rootfs").is_dir() {
+        Some(partial.to_path_buf())
+    } else {
+        let leftover = match std::fs::rename(partial, dir) {
+            Err(e) if is_taken(&e) => {
+                let leftover = set_aside(dir)?;
+                std::fs::rename(partial, dir)?;
+                Some(leftover)
+            }
+            placed => placed.map(|()| None)?,
+        };
+        crate::sandbox::atomicfile::sync_dir(parent);
+        leftover
+    };
+    // Removed once the names are settled: nobody waits for it.
+    drop(alone);
+    if let Some(unused) = unused {
+        let _ = crate::sandbox::gc::force_remove_dir_all(&unused);
+    }
+    Ok(())
 }
 
 /// Fetch every layer of `image` and apply it, then move the result into place.
@@ -512,11 +608,7 @@ fn unpack_into(
         .parent()
         .ok_or_else(|| io::Error::other(format!("`{}` has no parent directory", dir.display())))?;
     std::fs::create_dir_all(parent)?;
-    let partial = parent.join(partial_staging_name(
-        &dir.file_name().unwrap_or_default().to_string_lossy(),
-        std::process::id(),
-        crate::sandbox::atomicfile::unique(),
-    ));
+    let partial = staging_beside(dir);
     let _ = crate::sandbox::gc::force_remove_dir_all(&partial);
 
     let outcome = (|| -> io::Result<()> {
@@ -576,25 +668,12 @@ fn unpack_into(
             "cannot flush the unpacked root filesystem for {digest}: {e}"
         )));
     }
-    match std::fs::rename(&partial, dir) {
-        Ok(()) => {
-            crate::sandbox::atomicfile::sync_dir(parent);
-            Ok(())
-        }
-        // Another launch provisioned the same digest first. Its tree is this one's tree — the
-        // digest says so — so the loser drops what it built rather than overwriting a directory a
-        // running cage may already be reading.
-        Err(_) if dir.join("rootfs").is_dir() => {
-            let _ = crate::sandbox::gc::force_remove_dir_all(&partial);
-            Ok(())
-        }
-        Err(e) => {
-            let _ = crate::sandbox::gc::force_remove_dir_all(&partial);
-            Err(io::Error::other(format!(
-                "cannot place the unpacked root filesystem for {digest}: {e}"
-            )))
-        }
-    }
+    place(&partial, dir).map_err(|e| {
+        let _ = crate::sandbox::gc::force_remove_dir_all(&partial);
+        io::Error::other(format!(
+            "cannot place the unpacked root filesystem for {digest}: {e}"
+        ))
+    })
 }
 
 /// Whether the image whose root is `root` carries `path`, an absolute path in it, and `image` how
