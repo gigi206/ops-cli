@@ -14,8 +14,10 @@
 #  - **the country domain.** Google serves the consent and the cross-domain `/accounts/SetSID`
 #    cookie step from YOUR ccTLD (`accounts.google.fr`, `.de`, `.co.uk`, …), not always `.com`.
 #    Deny SetSID and the OAuth chain never completes — the browser hangs on a blank page, which is
-#    the single most common symptom this group fixes. The regex is bounded and ANCHORED, so a
-#    look-alike (`accounts.google.com.evil.com`) is REFUSED.
+#    the single most common symptom this group fixes. The regex names the shapes Google's own
+#    domains have (`.com`, `.cat`, a country's two letters alone or behind `co.` or `com.`) and is
+#    ANCHORED, so a look-alike (`accounts.google.com.evil.com`, `accounts.google.evil.co`) is
+#    REFUSED. What it cannot tell apart is a name of one of those shapes Google does not hold.
 #  - **the consent page's assets**, which a real browser fetches and an API client never does:
 #    fonts and the static hosts, plus the account avatar the profile step reads.
 #  - **`apis.google.com`**, the JS client the sign-in page loads.
@@ -37,7 +39,7 @@
 
 entries = [
     # The sign-in and SetSID pages, in any locale.
-    '{*} re:^https://accounts\.google\.[a-z.]{2,7}(/|$)',
+    '{*} re:^https://accounts\.google\.(com|cat|[a-z]{2}|co\.[a-z]{2}|com\.[a-z]{2})(/|$)',
     # The token endpoint and the JS client the page loads.
     "{*} https://oauth2.googleapis.com",
     "{*} https://apis.google.com",

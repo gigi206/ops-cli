@@ -2953,6 +2953,35 @@ fn the_claude_desktop_policy_lets_the_login_pages_captcha_complete() {
     }
 }
 
+/// A shipped app that signs in with Google in the cage reaches the sign-in page in the locale
+/// Google serves it from, and no page of a name that only begins like it.
+#[test]
+fn the_google_sign_in_group_opens_googles_own_domains_and_no_look_alike() {
+    let policies = shipped_egress_policies();
+    let (_, policy) = policies
+        .iter()
+        .find(|(name, _)| name == "antigravity")
+        .expect("antigravity is a shipped app");
+    for (domain, opened) in [
+        ("com", true),
+        ("fr", true),
+        ("cat", true),
+        ("co.uk", true),
+        ("com.br", true),
+        ("org", false),
+        ("wiki", false),
+        ("evil.co", false),
+        ("ab.cd", false),
+        ("co.evil", false),
+        ("com.evil.com", false),
+    ] {
+        let host = format!("accounts.google.{domain}");
+        let decided = policy.explain(&host, 443, "/", "POST");
+        let allowed = matches!(decided, crate::allowlist::Decision::AllowedBy(_));
+        assert_eq!(allowed, opened, "{host}");
+    }
+}
+
 /// Freebuff's login page runs Cloudflare Turnstile and Google reCAPTCHA before it accepts a
 /// sign-in. Refused, the check never completes, the page stops short of the device-code approval
 /// the app polls for, and the app stays signed out. Turnstile serves its interactive widget from a
