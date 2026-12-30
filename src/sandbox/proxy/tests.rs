@@ -11400,11 +11400,12 @@ fn run_with_injections_and_redactions(
     (resp, head)
 }
 
-/// Drive one request through the proxy against an upstream that answers `status_line`, with a
-/// refresher wired, and report the credential state afterwards, once that answer has crossed the
-/// proxy. The refresher counts its calls, so a test can tell "was not consulted" from "was
+/// Drive one request, sent `way`, through the proxy against an upstream that answers `response`,
+/// with a refresher wired, and report the credential state afterwards, once that answer has crossed
+/// the proxy. The refresher counts its calls, so a test can tell "was not consulted" from "was
 /// consulted and changed nothing".
 fn run_with_refresh(
+    way: Way,
     response: &'static [u8],
     injections: Vec<HeaderInjection>,
     request: &[u8],
@@ -11447,15 +11448,7 @@ fn run_with_refresh(
             .with_shared_credentials(credentials.clone())
             .with_refresh(refresh),
     );
-    let resp = through_proxy(
-        ctx,
-        proxy_ca_der,
-        "host.test",
-        "host.test",
-        addr.port(),
-        request,
-    )
-    .unwrap();
+    let resp = way.asks(ctx, proxy_ca_der, "host.test", addr.port(), request);
     // The status is what the refresher would act on, so a refusal of the proxy's own in its place
     // would leave every count at zero.
     let status = response.split(|b| *b == b'\r').next().unwrap();
@@ -11841,51 +11834,60 @@ fn an_observed_credential_is_refused_toward_another_host_and_allowed_back_to_its
 /// response.
 #[test]
 fn a_401_from_an_injection_target_re_resolves_the_credential() {
-    let (credentials, calls) = run_with_refresh(
-        b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-        vec![injection("host.test:*", "Authorization", "Bearer stale")],
-        b"GET / HTTP/1.1\r\nHost: host.test\r\n\r\n",
-    );
-    assert_eq!(
-        calls.load(std::sync::atomic::Ordering::SeqCst),
-        1,
-        "the refusal must consult the source exactly once"
-    );
-    assert_eq!(
-        credentials.snapshot().injections[0].value(),
-        "Bearer refreshed",
-        "the next request carries the re-resolved value"
-    );
+    for way in [Way::Tunnel, Way::Absolute] {
+        let (credentials, calls) = run_with_refresh(
+            way,
+            b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            vec![injection("host.test:*", "Authorization", "Bearer stale")],
+            b"GET / HTTP/1.1\r\nHost: host.test\r\n\r\n",
+        );
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the refusal must consult the source exactly once"
+        );
+        assert_eq!(
+            credentials.snapshot().injections[0].value(),
+            "Bearer refreshed",
+            "the next request carries the re-resolved value"
+        );
+    }
 }
 
 /// A `200` is not a signal about the credential. Re-resolving on anything but a refusal would spend
 /// a resolver run — a bwrap spawn for a plugin source — on every successful request.
 #[test]
 fn a_successful_response_never_re_resolves() {
-    let (credentials, calls) = run_with_refresh(
-        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-        vec![injection("host.test:*", "Authorization", "Bearer stale")],
-        b"GET / HTTP/1.1\r\nHost: host.test\r\n\r\n",
-    );
-    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
-    assert_eq!(credentials.snapshot().injections[0].value(), "Bearer stale");
+    for way in [Way::Tunnel, Way::Absolute] {
+        let (credentials, calls) = run_with_refresh(
+            way,
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            vec![injection("host.test:*", "Authorization", "Bearer stale")],
+            b"GET / HTTP/1.1\r\nHost: host.test\r\n\r\n",
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(credentials.snapshot().injections[0].value(), "Bearer stale");
+    }
 }
 
 /// A `401` from a host carrying no injection says nothing about our credentials. Acting on it would
 /// let any allowed host — one the agent chose — drive sbx's resolver at will.
 #[test]
 fn a_401_from_a_host_we_inject_nothing_into_is_not_a_refresh_signal() {
-    let (credentials, calls) = run_with_refresh(
-        b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-        vec![injection("other.test:*", "Authorization", "Bearer stale")],
-        b"GET / HTTP/1.1\r\nHost: host.test\r\n\r\n",
-    );
-    assert_eq!(
-        calls.load(std::sync::atomic::Ordering::SeqCst),
-        0,
-        "an unrelated refusal must not reach the resolver"
-    );
-    assert_eq!(credentials.snapshot().injections[0].value(), "Bearer stale");
+    for way in [Way::Tunnel, Way::Absolute] {
+        let (credentials, calls) = run_with_refresh(
+            way,
+            b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            vec![injection("other.test:*", "Authorization", "Bearer stale")],
+            b"GET / HTTP/1.1\r\nHost: host.test\r\n\r\n",
+        );
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "an unrelated refusal must not reach the resolver"
+        );
+        assert_eq!(credentials.snapshot().injections[0].value(), "Bearer stale");
+    }
 }
 
 /// The scan is on the pre-injection client head, so sbx's own injected credential — whose value
@@ -12221,6 +12223,121 @@ fn a_reflected_injected_secret_is_masked_in_a_response_header() {
         resp.ends_with("ok"),
         "the declared length still frames the body after masking: {resp:?}"
     );
+}
+
+/// The cage picks the plane its request takes and the shape of its body, so the backstop has to
+/// hold for all of them: each plane masks for itself the interim heads, the final one and the body,
+/// and writes the request by a different path for each way a body can travel, every one of which
+/// asks for an uncompressed answer. In the clear the value sbx holds does not even leave: the
+/// upstream there repeats what it was told on a TLS plane.
+#[test]
+fn a_repeated_credential_is_masked_however_the_request_is_sent() {
+    let sized = |len: usize| format!("Content-Length: {len}\r\n\r\n{}", "b".repeat(len));
+    let shapes = [
+        ("GET", "\r\n".to_string()),
+        ("POST", sized(4)),
+        ("POST", sized(POOL_HOLD_MAX as usize + 1)),
+        (
+            "POST",
+            "Transfer-Encoding: chunked\r\n\r\n4\r\nbbbb\r\n0\r\n\r\n".to_string(),
+        ),
+    ];
+    for way in [Way::Tunnel, Way::Absolute, Way::Clear] {
+        for (method, rest) in &shapes {
+            if way == Way::Clear && rest.starts_with("Transfer-Encoding") {
+                continue; // refused on that plane, which forwards no chunked body
+            }
+            let case = format!("{way:?}, {method} {}", rest.lines().next().unwrap());
+            let (addr, upstream_ca, sent) = spawn_recording_upstream(
+                way != Way::Clear,
+                b"HTTP/1.1 103 Early Hints\r\nX-Interim: Bearer sbx-secret-value\r\n\r\n\
+                  HTTP/1.1 200 OK\r\nX-Final: Bearer sbx-secret-value\r\nContent-Length: 23\r\n\
+                  Connection: close\r\n\r\nBearer sbx-secret-value",
+            );
+            let port = addr.port();
+            let clear = format!("http://host.test:{port}");
+            let entries = ["host.test:*", &clear];
+            let (ctx, proxy_ca_der) = repeating_ctx(upstream_ca, &entries, "host.test:*");
+            let request = format!(
+                "{method} /p HTTP/1.1\r\nHost: host.test\r\nAccept-Encoding: gzip\r\n{rest}"
+            );
+            let resp = way.asks(ctx, proxy_ca_der, "host.test", port, request.as_bytes());
+            for masked in ["X-Interim: ", "X-Final: ", "\r\n\r\n"] {
+                let masked = format!("{masked}Bearer {}", "*".repeat("sbx-secret-value".len()));
+                assert!(resp.contains(&masked), "{case}: {masked:?} in {resp:?}");
+            }
+            assert!(!resp.contains("sbx-secret-value"), "{case}: {resp:?}");
+
+            let sent = sent.recv_timeout(UPSTREAM_WAIT).expect("a connection");
+            let sent = String::from_utf8(sent).unwrap().to_ascii_lowercase();
+            let (head, _) = sent.split_once("\r\n\r\n").expect("a whole head");
+            let lines: Vec<&str> = head.lines().collect();
+            assert!(
+                lines.contains(&"accept-encoding: identity"),
+                "{case}: {lines:?}"
+            );
+            assert!(
+                lines.contains(&"grpc-accept-encoding: identity"),
+                "{case}: {lines:?}"
+            );
+            assert!(!head.contains("gzip"), "{case}: {lines:?}");
+            let given = sent.contains("sbx-secret-value");
+            assert_eq!(given, way != Way::Clear, "{case}: {lines:?}");
+        }
+    }
+}
+
+/// The same on a WebSocket handshake, declined or accepted: a credential held for another path of
+/// the host does not refuse the upgrade, and the host can repeat it in any head it answers with, or
+/// in the body of its refusal.
+#[test]
+fn a_repeated_credential_is_masked_in_the_answer_to_a_websocket_handshake() {
+    let declined = b"HTTP/1.1 103 Early Hints\r\nX-Interim: Bearer sbx-secret-value\r\n\r\n\
+        HTTP/1.1 200 OK\r\nX-Final: Bearer sbx-secret-value\r\nContent-Length: 23\r\n\r\n\
+        Bearer sbx-secret-value";
+    let accepted = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
+        Connection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\
+        X-Final: Bearer sbx-secret-value\r\n\r\n";
+    let answers: [(&'static [u8], &[&str]); 2] = [
+        (declined, &["X-Interim: ", "X-Final: ", "\r\n\r\n"]),
+        (accepted, &["X-Final: "]),
+    ];
+    for (answer, repeated) in answers {
+        let (addr, upstream_ca, _up) = spawn_upstream("host.test", answer);
+        let entries = ["{GET,WS} host.test:*"];
+        let (ctx, proxy_ca_der) = repeating_ctx(upstream_ca, &entries, "host.test/v1/*");
+        let request = b"GET /chat HTTP/1.1\r\nHost: host.test\r\nUpgrade: websocket\r\n\
+            Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+            Sec-WebSocket-Version: 13\r\n\r\n";
+        let resp = Way::Tunnel.asks(ctx, proxy_ca_der, "host.test", addr.port(), request);
+        for masked in repeated {
+            let masked = format!("{masked}Bearer {}", "*".repeat("sbx-secret-value".len()));
+            assert!(resp.contains(&masked), "{masked:?} in {resp:?}");
+        }
+        assert!(!resp.contains("sbx-secret-value"), "{resp:?}");
+    }
+}
+
+/// A proxy that allows `entries`, reuses its connections, and gives `Bearer sbx-secret-value` to
+/// `target`, the value being one it masks.
+fn repeating_ctx(
+    upstream_ca: CertificateDer<'static>,
+    entries: &[&str],
+    target: &str,
+) -> (Arc<ProxyCtx>, CertificateDer<'static>) {
+    let mut roots = RootCertStore::empty();
+    roots.add(upstream_ca).unwrap();
+    let proxy_ca = Arc::new(Ca::ephemeral().unwrap());
+    let proxy_ca_der = proxy_ca.ca_cert_der();
+    let given = injection(target, "Authorization", "Bearer sbx-secret-value");
+    let held = SecretNeedle::named("test-secret", b"sbx-secret-value".to_vec());
+    let ctx = ProxyCtx::new(proxy_ca, policy(entries).with_pool(true))
+        .unwrap()
+        .with_upstream(Arc::new(client_tls(roots)))
+        .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([127, 0, 0, 1])])))
+        .with_injections(vec![given])
+        .with_redactions(vec![held]);
+    (Arc::new(ctx), proxy_ca_der)
 }
 
 /// A reader that yields its data in fixed-size chunks, so a test can force a needle to straddle
