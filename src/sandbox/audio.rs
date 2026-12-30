@@ -91,11 +91,9 @@ pub(crate) const PYSHIM_INCAGE: &str = "/opt/sbx/audio-pyshim";
 /// is set) and generic (any ctypes / any certifi consumer benefits). Fixed and sbx-controlled (no
 /// interpolation), so it is safe to stage verbatim.
 ///
-/// A `sitecustomize` on `PYTHONPATH` shadows one an app might ship (Python imports only the first on
-/// `sys.path`). This is an accepted, documented trade-off: it is staged only under the opt-in,
-/// trusted `audio = true`, and shipping a `sitecustomize.py` inside an installed package is rare; the
-/// alternative (a language-agnostic `/sbin/ldconfig` + generated `ld.so.cache`) costs more moving
-/// parts for a case this narrow.
+/// Python imports only the first `sitecustomize` on `sys.path`, so this one runs the next one there
+/// itself: every Python of nixpkgs ships one, which makes the packages of a `withPackages`
+/// environment visible to its commands, and a project may have its own.
 const SITECUSTOMIZE: &str = include_str!("audio_sitecustomize.py");
 
 /// The fixed cage path the host PulseAudio socket is bound at (parity with the portal and dbus
@@ -651,22 +649,6 @@ mod tests {
         assert!(ASOUND_CONF.contains("type pulse"));
     }
 
-    #[test]
-    fn sitecustomize_patches_find_library_to_scan_ld_library_path() {
-        // The load-bearing pieces: it wraps `ctypes.util.find_library`, only extends it (calls the
-        // original first), and scans `LD_LIBRARY_PATH` for the library, so PortAudio is found in a
-        // toolchain-less cage. It is valid, executable Python (parsed by an interpreter at startup).
-        assert!(SITECUSTOMIZE.contains("import ctypes.util"));
-        assert!(SITECUSTOMIZE.contains("_sbx_orig_find_library = ctypes.util.find_library"));
-        assert!(SITECUSTOMIZE.contains("os.environ.get(\"LD_LIBRARY_PATH\""));
-        assert!(SITECUSTOMIZE.contains("ctypes.util.find_library = _sbx_find_library"));
-        // Part 2: certifi.where() is redirected to SSL_CERT_FILE (sbx's MITM CA), conditionally — so a
-        // certifi-pinned voice TTS client (edge-tts) trusts the same CA as every other client under the
-        // allowlist, and is untouched when SSL_CERT_FILE is unset (no MITM).
-        assert!(SITECUSTOMIZE.contains("os.environ.get(\"SSL_CERT_FILE\")"));
-        assert!(SITECUSTOMIZE.contains("certifi.where = lambda: _sbx_ca"));
-    }
-
     /// An `alsa-lib` output that does not carry the configuration directory fails the shim, which
     /// the caller then warns about, rather than handing ALSA a directory that is not there; one
     /// that carries it gives the shim. The two calls differ in nothing but that directory.
@@ -725,6 +707,155 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    /// What the host's Python prints for `script` with the staged shim first on `PYTHONPATH`, ahead
+    /// of the directory `then`, and `env` set; or `None`, said, on a host that has no Python.
+    fn under_the_shim(
+        tmp: &Path,
+        then: &Path,
+        env: &[(&str, &Path)],
+        script: &str,
+    ) -> Option<(String, String)> {
+        let Some(python) = crate::pathfind::find_on_path("python3") else {
+            skip_incapable!("skipping the audio shim: no python3 on this host");
+            return None;
+        };
+        let shim = tmp.join("shim");
+        std::fs::create_dir_all(&shim).unwrap();
+        std::fs::write(shim.join("sitecustomize.py"), SITECUSTOMIZE).unwrap();
+        let _lock = crate::testutil::env_lock();
+        let out = std::process::Command::new(python)
+            .args(["-c", script])
+            .env(
+                "PYTHONPATH",
+                std::env::join_paths([shim.as_path(), then]).unwrap(),
+            )
+            .env_remove("SSL_CERT_FILE")
+            .envs(env.iter().copied())
+            .output()
+            .unwrap();
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim().to_string();
+        Some((text(&out.stdout), text(&out.stderr)))
+    }
+
+    /// The `sitecustomize` the shim stands ahead of runs all the same, in its own name, before the
+    /// shim looks for certifi, which that one may be what makes visible.
+    #[test]
+    fn the_shim_runs_the_sitecustomize_it_stands_ahead_of() {
+        let tmp = crate::testutil::TmpDir::new();
+        let (then, packages) = (tmp.path().join("then"), tmp.path().join("packages"));
+        std::fs::create_dir_all(&then).unwrap();
+        std::fs::create_dir_all(packages.join("certifi")).unwrap();
+        std::fs::write(
+            then.join("sitecustomize.py"),
+            "import os, sys\nsys.path.insert(0, os.environ['PACKAGES'])\nMARK = __name__\n",
+        )
+        .unwrap();
+        std::fs::write(
+            packages.join("certifi/__init__.py"),
+            "MINE, where = 'mine', None\n",
+        )
+        .unwrap();
+        std::fs::write(packages.join("certifi/core.py"), "where = None\n").unwrap();
+        let ca = tmp.path().join("ca.crt");
+        std::fs::write(&ca, b"").unwrap();
+        let ran = under_the_shim(
+            tmp.path(),
+            &then,
+            &[("PACKAGES", &packages), ("SSL_CERT_FILE", &ca)],
+            "import sitecustomize, certifi.core; \
+             print(sitecustomize.MARK, certifi.MINE, certifi.where(), certifi.core.where())",
+        );
+        let Some((said, errors)) = ran else { return };
+        let ca = ca.display();
+        assert_eq!(said, format!("sitecustomize mine {ca} {ca}"), "{errors}");
+    }
+
+    /// An error of the `sitecustomize` that follows is the one Python prints of it, and costs the
+    /// shim nothing of its own.
+    #[test]
+    fn an_error_of_the_next_sitecustomize_is_pythons_to_print() {
+        let tmp = crate::testutil::TmpDir::new();
+        let then = tmp.path().join("then");
+        std::fs::create_dir_all(&then).unwrap();
+        std::fs::write(
+            then.join("sitecustomize.py"),
+            "raise ValueError('its own fault')\n",
+        )
+        .unwrap();
+        std::fs::write(then.join("certifi.py"), "where = None\n").unwrap();
+        let ca = tmp.path().join("ca.crt");
+        std::fs::write(&ca, b"").unwrap();
+        let env = [("SSL_CERT_FILE", ca.as_path())];
+        let script = "import certifi; print(certifi.where())";
+        let ran = under_the_shim(tmp.path(), &then, &env, script);
+        let Some((said, errors)) = ran else { return };
+        assert_eq!(said, ca.display().to_string(), "{errors}");
+        assert!(
+            errors.contains("Error in sitecustomize") && errors.contains("its own fault"),
+            "{errors}"
+        );
+    }
+
+    /// A Python with no ctypes loses the library lookup alone, without a word.
+    #[test]
+    fn the_shim_does_without_ctypes() {
+        let tmp = crate::testutil::TmpDir::new();
+        let then = tmp.path().join("then");
+        std::fs::create_dir_all(&then).unwrap();
+        std::fs::write(then.join("certifi.py"), "where = None\n").unwrap();
+        std::fs::write(then.join("ctypes.py"), "raise ImportError('_ctypes')\n").unwrap();
+        let ca = tmp.path().join("ca.crt");
+        std::fs::write(&ca, b"").unwrap();
+        let env = [("SSL_CERT_FILE", ca.as_path())];
+        let script = "import certifi; print(certifi.where())";
+        let ran = under_the_shim(tmp.path(), &then, &env, script);
+        let Some((said, errors)) = ran else { return };
+        assert_eq!((said, errors), (ca.display().to_string(), String::new()));
+    }
+
+    /// The shim only adds: a library the stock lookup finds is the stock lookup's answer, and
+    /// certifi keeps its own bundle where no `SSL_CERT_FILE` names another.
+    #[test]
+    fn the_shim_leaves_what_already_answers_alone() {
+        let tmp = crate::testutil::TmpDir::new();
+        let (then, libs) = (tmp.path().join("then"), tmp.path().join("libs"));
+        std::fs::create_dir_all(&then).unwrap();
+        std::fs::create_dir_all(&libs).unwrap();
+        std::fs::write(then.join("certifi.py"), "where = lambda: 'own'\n").unwrap();
+        std::fs::write(libs.join("libsbxprobe.so.1"), b"").unwrap();
+        let ran = under_the_shim(
+            tmp.path(),
+            &then,
+            &[("LD_LIBRARY_PATH", &libs)],
+            "import certifi, ctypes.util; lookup = ctypes.util.find_library; \
+             lookup.__globals__['_sbx_orig_find_library'] = lambda name: 'stock'; \
+             print(lookup('sbxprobe'), certifi.where())",
+        );
+        let Some((said, errors)) = ran else { return };
+        assert_eq!(said, "stock own", "{errors}");
+    }
+
+    /// Of several versions of a library, the lookup takes the highest number, not the last in the
+    /// order of the letters.
+    #[test]
+    fn the_shim_takes_the_highest_version_of_a_library() {
+        let tmp = crate::testutil::TmpDir::new();
+        let libs = tmp.path().join("libs");
+        std::fs::create_dir_all(&libs).unwrap();
+        for version in ["9", "10", "10.2", "1.99"] {
+            std::fs::write(libs.join(format!("libsbxprobe.so.{version}")), b"").unwrap();
+        }
+        let ran = under_the_shim(
+            tmp.path(),
+            tmp.path(),
+            &[("LD_LIBRARY_PATH", &libs)],
+            "import ctypes.util; print(ctypes.util.find_library('sbxprobe'))",
+        );
+        let Some((said, errors)) = ran else { return };
+        let highest = libs.join("libsbxprobe.so.10.2");
+        assert_eq!(said, highest.to_string_lossy(), "{errors}");
     }
 
     #[test]

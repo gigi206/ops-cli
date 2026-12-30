@@ -4719,8 +4719,8 @@ enum SbxSide {
 /// [`crate::sandbox::audio`]). A project that sets its own, `PYTHONPATH = "src"` in its mise `[env]`
 /// or its `.sbx.toml` `[env]`, would otherwise drop the shim without a word, and with it PortAudio's
 /// library lookup and a `certifi`-pinned client's trust in the proxy's CA. sbx's directory goes
-/// first because the `sitecustomize` it holds must be the one Python imports; one that a project
-/// directory carries is shadowed, as one an app ships already is.
+/// first because the `sitecustomize` it holds must be the one Python imports: it runs the next one
+/// on the path itself, a project directory's or the one the Python ships.
 ///
 /// `LD_LIBRARY_PATH` carries the audio client libraries and a GPU bridge's (see
 /// [`merge_loader_path`]). A project that sets its own would otherwise lose sound and the GPU
