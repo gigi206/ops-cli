@@ -1905,6 +1905,88 @@ SHA256: 3333333333333333333333333333333333333333333333333333333333333333
         );
     }
 
+    /// A signature that holds attests what the `Release` lists and nothing else: an index changed
+    /// since, or one the `Release` does not name, resolves to no `.deb`, whether the key was pinned
+    /// before or is met here, and a key that has attested nothing is not pinned.
+    #[test]
+    fn an_index_the_signed_release_does_not_attest_resolves_to_nothing() {
+        let tmp = TmpDir::new();
+        let dir = tmp.join("served");
+        let nix = serving(&tmp, &dir);
+        // Of the same length, so that the size the `Release` gives is not what tells them apart.
+        let changed = SERVED_INDEX.replacen("1.2.3_all", "9.9.9_all", 1);
+        assert_eq!(changed.len(), SERVED_INDEX.len());
+        assert_ne!(changed, SERVED_INDEX);
+        let elsewhere = SERVED_FROM.replacen("/main/", "/other/", 1);
+        for (n, files) in FORMS.into_iter().enumerate() {
+            serve_signed(&dir, files);
+            for (from, index, said) in [
+                (SERVED_FROM, &changed[..], "is not the one its signed"),
+                (&elsewhere, SERVED_INDEX, "attests no SHA-256 or SHA-512"),
+            ] {
+                std::fs::write(dir.join("Packages"), index).expect("the index is served");
+                for pinned in [true, false] {
+                    let layout = Layout::under(&tmp.join(&format!("{n}-{}-{pinned}", from.len())));
+                    let pin = pinned_key_path(&layout, &inrelease_url(from).unwrap());
+                    if pinned {
+                        write_pinned_key(&pin, include_str!("openpgp/release_key.asc")).unwrap();
+                    }
+                    let mode = RollMode::Apply;
+                    match resolve_apt_deb_url(&nix, &layout, from, true, false, mode) {
+                        Err(e) => assert!(e.to_string().contains(said), "{e}"),
+                        Ok((url, _)) => panic!("{from}, pinned: {pinned}, resolved to {url}"),
+                    }
+                    assert_eq!(pin.exists(), pinned, "nothing is pinned by {from}");
+                }
+            }
+        }
+    }
+
+    /// An attested index that names a `.deb` without its digest is refused: the signature reaches
+    /// the index, and nothing would carry it to the file.
+    #[test]
+    fn an_attested_index_that_publishes_no_digest_resolves_to_nothing() {
+        let tmp = TmpDir::new();
+        let dir = tmp.join("served");
+        let nix = serving(&tmp, &dir);
+        std::fs::write(dir.join("Packages"), ATTESTED_INDEX).expect("the index is served");
+        let key = include_str!("openpgp/key.asc");
+        std::fs::write(dir.join("key.asc"), key).expect("the key is served");
+        let signed = include_str!("openpgp/clearsigned.txt");
+        serve_signed(&dir, &[("InRelease", signed)]);
+        let layout = Layout::under(&tmp.join("data"));
+        match resolve_apt_deb_url(&nix, &layout, SERVED_FROM, true, false, RollMode::Apply) {
+            Err(e) => assert!(e.to_string().contains("publishes no `SHA256:`"), "{e}"),
+            Ok((url, _)) => panic!("an index with no digest resolved to {url}"),
+        }
+    }
+
+    /// The file an index names is a remote server's to spell, and the URL built from it goes into a
+    /// generated expression: one with a character no release URL uses, or that is not a `.deb`, is
+    /// refused.
+    #[test]
+    fn a_file_name_an_index_makes_up_never_becomes_a_url() {
+        let pick = |file: &str| {
+            let index = format!("Package: demo-app\nVersion: 1.2.3\nFilename: {file}\n");
+            select_apt_url(SERVED_FROM, &index, false).map(|pick| pick.url)
+        };
+        for file in [
+            "pool/a b.deb",
+            "pool/a\".deb",
+            "pool/${a}.deb",
+            "pool/a`b`.deb",
+            "pool/a\\.deb",
+            "pool/a.rpm",
+            "pool/a.deb;b",
+        ] {
+            let why = pick(file).expect_err(file);
+            assert!(why.contains("not a valid `.deb` URL"), "{file}: {why}");
+        }
+        let url = pick("pool/main/d/demo-app/demo-app_1.2.3+b1_all.deb");
+        let whole = "https://vendor.test/apt/pool/main/d/demo-app/demo-app_1.2.3+b1_all.deb";
+        assert_eq!(url.as_deref(), Ok(whole));
+    }
+
     /// A dry run holds a repository to its signature as a roll does and records no key: a first pin
     /// is a decision about every later upgrade, and it belongs to the roll. The repository
     /// resolves, one whose signature does not hold is refused, and so is one a pinned key no longer
