@@ -2174,6 +2174,62 @@ mod tests {
         let _ = hangs_up.join();
     }
 
+    /// The confirmation a launch asks for reaches the signatures of the connections it serves: over
+    /// the broker a launch stands up, one the user declines is answered with a refusal and never
+    /// put to the host agent, and one they accept is signed.
+    #[test]
+    fn a_broker_stood_up_with_a_helper_asks_before_each_signature() {
+        for (exit, signs) in [(1, false), (0, true)] {
+            let dir = crate::testutil::TmpDir::new();
+            let host_sock = dir.join("host.sock");
+            let listener = UnixListener::bind(&host_sock).expect("bind the host agent");
+            let (told, asked) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let (mut conn, _) = listener.accept().expect("the broker connects");
+                while let Ok(request) = read_message(&mut conn) {
+                    let reply = if request.first() == Some(&REQUEST_IDENTITIES) {
+                        answer(&[id(b"blob-one", "work-key")])
+                    } else {
+                        vec![SIGN_RESPONSE, 1, 2, 3]
+                    };
+                    let _ = told.send(request[0]);
+                    write_message(&mut conn, &reply).expect("the broker reads the answer");
+                }
+            });
+            let (_guard, wiring) = start(
+                &Layout::under(&dir.join("data")),
+                &["work-key".to_string()],
+                &host_sock,
+                Some(fake_askpass(dir.path(), "askpass", exit)),
+                Arc::new(crate::sandbox::notify_sink::Notifier::disabled()),
+                None,
+            )
+            .expect("the broker stands up");
+
+            let mut cage = UnixStream::connect(&wiring.binds[0].src).expect("the cage connects");
+            write_message(&mut cage, &sign_request(b"blob-one")).expect("ask for a signature");
+            let reply = read_message(&mut cage).expect("the cage is answered");
+            drop(cage);
+            // What the host agent was asked is all there once its connection has ended.
+            let mut requests = Vec::new();
+            loop {
+                match asked.recv_timeout(std::time::Duration::from_secs(20)) {
+                    Ok(request) => requests.push(request),
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(e) => panic!("the broker keeps its connection to the agent: {e}"),
+                }
+            }
+            assert_eq!(
+                requests.contains(&SIGN_REQUEST),
+                signs,
+                "{exit}: {requests:?}"
+            );
+            assert_eq!(reply[0], if signs { SIGN_RESPONSE } else { FAILURE });
+            let seen = std::fs::read_to_string(dir.join("askpass.seen")).expect("it ran");
+            assert!(seen.contains("work-key"), "{seen}");
+        }
+    }
+
     /// A refusal is recorded in words a human can act on, and never in words the cage chose: an
     /// extension is reported as one, never by the name it sent.
     #[test]
