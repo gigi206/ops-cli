@@ -636,14 +636,7 @@ fn delta(before: &Resolved, after: &Resolved, folded: Option<&Folded>, out: &mut
 
     // The value is left to the diff, since a proxy's may carry a password.
     for (name, _) in absent_from(env, &before.env) {
-        let (risk, why) = if super::is_reserved_env_key(name) {
-            (
-                Risk::Notable,
-                "can change what the cage's programs load, run or reach",
-            )
-        } else {
-            (Risk::Info, "set in the cage's environment")
-        };
+        let (risk, why) = env_risk(super::is_reserved_env_key(name));
         push("env", name.clone(), risk, why);
     }
 
@@ -1072,11 +1065,142 @@ fn package_grant(had: Option<&super::Package>, package: &super::Package) -> Opti
     (!changed.is_empty()).then(|| changed.join(", "))
 }
 
-/// The tools the project's mise files declare in `after` that `before` did not: a tool new to the
-/// files, or one whose requested version changed, each something the cage will install. `None` is
-/// the first approval, over a project whose mise files no launch honors yet.
+/// A thing a project's mise files declare, as a review names it.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum MisePart {
+    /// A tool of `[tools]`, by its token.
+    Tool(String),
+    /// A variable of `[env]`.
+    Env(String),
+    /// A directive of `[env]`, by its dotted name: `env._.source`.
+    Directive(String),
+    /// Any other key of the file.
+    Section(String),
+}
+
+/// The keys of a mise file that have nothing loaded or run until someone in the cage asks mise to
+/// run a task. Any other is marked, one this list does not know included.
+const MISE_ON_REQUEST: [&str; 5] = [
+    "min_version",
+    "redactions",
+    "task_config",
+    "task_templates",
+    "tasks",
+];
+
+/// How many of the things a project's mise files declare are named under one explanation before the
+/// rest is counted: the files may hold as many as their size allows.
+const MISE_NAMED: usize = 50;
+
+/// Why a declaration that holds a command is marked ([`runs_a_command`]).
+const BY_A_COMMAND: &str = "worked out by a command the project's mise file has run";
+
+/// How many options of a tool its line names before it counts the rest.
+const OPTIONS_NAMED: usize = 5;
+
+/// What the mise files among `inputs` declare, each part with every declaration of it, as written,
+/// in the order mise ranks the files ([`crate::trust::by_precedence`]). A file that does not parse
+/// declares nothing here.
+fn mise_parts(inputs: &crate::trust::TrustInputs) -> BTreeMap<MisePart, Vec<toml::Value>> {
+    let mut parts: BTreeMap<MisePart, Vec<toml::Value>> = BTreeMap::new();
+    let mut declare = |part, value| parts.entry(part).or_default().push(value);
+    for (name, bytes) in crate::trust::by_precedence(inputs) {
+        let Ok(text) = std::str::from_utf8(bytes) else {
+            continue;
+        };
+        if name == crate::trust::TOOL_VERSIONS_NAME {
+            for line in text.lines() {
+                let mut words = line
+                    .split('#')
+                    .next()
+                    .unwrap_or_default()
+                    .split_whitespace();
+                if let Some(tool) = words.next() {
+                    let versions = words.map(|word| toml::Value::String(word.to_string()));
+                    declare(
+                        MisePart::Tool(tool.to_string()),
+                        toml::Value::Array(versions.collect()),
+                    );
+                }
+            }
+            continue;
+        }
+        for (key, value) in text.parse::<toml::Table>().unwrap_or_default() {
+            match (key.as_str(), value) {
+                ("tools", toml::Value::Table(tools)) => {
+                    for (tool, spec) in tools {
+                        declare(MisePart::Tool(tool), spec);
+                    }
+                }
+                ("env", toml::Value::Table(env)) => declare_env(env, &mut declare),
+                ("env", toml::Value::Array(tables)) if tables.iter().all(toml::Value::is_table) => {
+                    for table in tables {
+                        if let toml::Value::Table(env) = table {
+                            declare_env(env, &mut declare);
+                        }
+                    }
+                }
+                (_, value) => declare(MisePart::Section(key), value),
+            }
+        }
+    }
+    parts
+}
+
+/// The variables and the directives of one `[env]` table. mise reads its directives under `_`, and
+/// under `mise` as well.
+fn declare_env(env: toml::Table, declare: &mut impl FnMut(MisePart, toml::Value)) {
+    for (name, value) in env {
+        match (name.as_str(), value) {
+            ("_" | "mise", toml::Value::Table(directives)) => {
+                for (directive, value) in directives {
+                    declare(
+                        MisePart::Directive(format!("env.{name}.{directive}")),
+                        value,
+                    );
+                }
+            }
+            (_, value) => declare(MisePart::Env(name), value),
+        }
+    }
+}
+
+/// The options of a tool's `spec`: the keys of its table beside the version, those of each version
+/// where it asks for several.
+fn tool_options(spec: &toml::Value) -> BTreeSet<&str> {
+    match spec {
+        toml::Value::Table(spec) => {
+            let options = spec.keys().map(String::as_str);
+            options.filter(|key| *key != "version").collect()
+        }
+        toml::Value::Array(specs) => specs.iter().flat_map(tool_options).collect(),
+        _ => BTreeSet::new(),
+    }
+}
+
+/// Whether a declaration holds a template that runs a command: mise evaluates one wherever it reads
+/// the file, for a variable another declaration covers as well.
+fn runs_a_command(value: &toml::Value) -> bool {
+    match value {
+        toml::Value::String(text) => {
+            ["{{", "{%"].iter().any(|open| text.contains(open)) && text.contains("exec")
+        }
+        toml::Value::Array(values) => values.iter().any(runs_a_command),
+        toml::Value::Table(values) => values.values().any(runs_a_command),
+        _ => false,
+    }
+}
+
+/// What the project's mise files declare in `after` that `before` did not, or declared otherwise: a
+/// tool, a variable or a directive of `[env]`, any other section. `None` is the first approval, over
+/// a project whose mise files no launch honors yet.
 ///
-/// Only the `[tools]` of each file are read, through the parser provisioning uses
+/// Nothing here runs mise, whose templates run commands, over contents nobody approved. So what is
+/// compared is every declaration of a name as the files write it, and not the value mise makes of
+/// them: a declaration a file of a higher rank covers is named too when it changes, and one that
+/// stops being covered is. A name declared nowhere any more is nothing to approve.
+///
+/// The tools are read through the parser provisioning uses
 /// ([`parse_nix_tools`](crate::sandbox::nixhub::parse_nix_tools)); the sops files the inputs also
 /// carry are skipped. A file that does not parse is a grant of its own, since what it declares is
 /// unknown rather than nothing.
@@ -1084,40 +1208,116 @@ pub(crate) fn mise_grants(
     before: Option<&crate::trust::TrustInputs>,
     after: &crate::trust::TrustInputs,
 ) -> Vec<Grant> {
-    let tools = |inputs: &crate::trust::TrustInputs| {
-        let mise: Vec<(String, Vec<u8>)> = inputs
-            .iter()
+    let mise = |inputs: &crate::trust::TrustInputs| -> crate::trust::TrustInputs {
+        let files = inputs.iter();
+        files
             .filter(|(name, _)| !name.starts_with(crate::trust::SOPS_TAG_PREFIX))
             .cloned()
-            .collect();
-        let declared = crate::sandbox::nixhub::parse_nix_tools(&mise);
-        let named = declared
-            .nix
-            .iter()
-            .map(|t| format!("nix:{}@{}", t.pkg, t.version))
-            .chain(
-                declared
-                    .non_nix
-                    .iter()
-                    .map(|t| format!("{}@{}", t.token, t.version)),
-            );
-        (named.collect::<BTreeSet<String>>(), declared.unparsed)
+            .collect()
     };
-    let (had, _) = before.map(tools).unwrap_or_default();
-    let (now, unparsed) = tools(after);
-    let mut out: Vec<Grant> = now
-        .difference(&had)
-        .map(|tool| grant("mise", tool.clone(), Risk::Info, "installed for the cage"))
-        .collect();
-    out.extend(unparsed.into_iter().map(|file| {
-        grant(
-            "mise",
-            file,
-            Risk::Notable,
-            "what this file declares is unknown",
-        )
-    }));
+    let had = before
+        .map(|before| mise_parts(&mise(before)))
+        .unwrap_or_default();
+    let after = mise(after);
+    let now = mise_parts(&after);
+    let changed = |part: &MisePart| now.get(part).filter(|specs| had.get(part) != Some(specs));
+
+    let declared = crate::sandbox::nixhub::parse_nix_tools(&after);
+    let nix = (declared.nix.iter()).map(|t| (format!("nix:{}", t.pkg), &t.version));
+    let others = (declared.non_nix.iter()).map(|t| (t.token.clone(), &t.version));
+    let mut told = Vec::new();
+    for (token, version) in nix.chain(others) {
+        let tool = format!("{token}@{version}");
+        let Some(specs) = changed(&MisePart::Tool(token)) else {
+            continue;
+        };
+        let options: Vec<&str> = specs
+            .first()
+            .map(tool_options)
+            .into_iter()
+            .flatten()
+            .collect();
+        told.push(if !options.is_empty() {
+            let options = crate::diag::first_named(&options, OPTIONS_NAMED);
+            (
+                format!("{tool} ({options})"),
+                Risk::Notable,
+                "installed for the cage, with options that say what its install fetches and runs",
+            )
+        } else if specs.iter().any(runs_a_command) {
+            (tool, Risk::Notable, BY_A_COMMAND)
+        } else {
+            (tool, Risk::Info, "installed for the cage")
+        });
+    }
+    for token in declared.malformed {
+        if changed(&MisePart::Tool(token.clone())).is_some() {
+            told.push((token, Risk::Notable, "a tool sbx cannot resolve"));
+        }
+    }
+    for part in now.keys().filter(|part| changed(part).is_some()) {
+        told.push(match part {
+            MisePart::Tool(_) => continue,
+            MisePart::Env(name) => {
+                let (risk, why) = match env_risk(super::is_reserved_env_key(name)) {
+                    (Risk::Info, _) if now[part].iter().any(runs_a_command) => {
+                        (Risk::Notable, BY_A_COMMAND)
+                    }
+                    weighed => weighed,
+                };
+                (format!("env.{name}"), risk, why)
+            }
+            MisePart::Directive(name) => (
+                name.clone(),
+                Risk::Notable,
+                "has mise read a file, run a script or search a directory for the environment",
+            ),
+            MisePart::Section(name) if MISE_ON_REQUEST.contains(&name.as_str()) => (
+                name.clone(),
+                Risk::Info,
+                "read by the cage's mise, which runs nothing of it unasked",
+            ),
+            MisePart::Section(name) => (
+                name.clone(),
+                Risk::Notable,
+                "can change what the cage's mise loads, runs or sets",
+            ),
+        });
+    }
+    let unknown = "what this file declares is unknown";
+    let unparsed = declared.unparsed.into_iter();
+    told.extend(unparsed.map(|file| (file, Risk::Notable, unknown)));
+
+    let mut of_why: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut out = Vec::new();
+    for (what, risk, why) in &told {
+        let count = of_why.entry(why).or_default();
+        *count += 1;
+        if *count <= MISE_NAMED {
+            out.push(grant("mise", what.clone(), *risk, why));
+        }
+    }
+    for (why, count) in of_why {
+        if let Some(more @ 1..) = count.checked_sub(MISE_NAMED) {
+            let risk =
+                (told.iter().find(|told| told.2 == why)).map_or(Risk::Notable, |told| told.1);
+            out.push(grant("mise", format!("… and {more} more"), risk, why));
+        }
+    }
     out
+}
+
+/// How a variable the cage is given is weighed, and why: `steers` for one that chooses what a
+/// program loads or runs.
+fn env_risk(steers: bool) -> (Risk, &'static str) {
+    if steers {
+        (
+            Risk::Notable,
+            "can change what the cage's programs load, run or reach",
+        )
+    } else {
+        (Risk::Info, "set in the cage's environment")
+    }
 }
 
 /// Order grants most serious first, then baseline before apps, then by field and what, and drop
@@ -3324,6 +3524,265 @@ mod tests {
             ]
         );
         assert_eq!(mise_grants(Some(&was), &was), vec![]);
+    }
+
+    /// Every section of the mise files is approved with them, so each declaration that is new or
+    /// written otherwise is named: a variable by its name alone, marked when it steers what programs
+    /// load or when a command works it out; a directive, a hook or a setting, marked; a tool whose
+    /// options changed under the same version. What is declared nowhere any more is not.
+    #[test]
+    fn what_a_mise_file_declares_beside_its_tools_is_named() {
+        use Risk::{Info, Notable};
+        type Files = &'static [(&'static str, &'static str)];
+        type Named = &'static [(&'static str, Risk)];
+        let (low, high) = ("mise.toml", "mise.local.toml");
+        let cases: [(&str, Files, Files, Named); 25] = [
+            (
+                "a variable",
+                &[],
+                &[("mise.toml", "[env]\nA = \"1\"")],
+                &[("env.A", Info)],
+            ),
+            (
+                "names that steer",
+                &[],
+                &[(
+                    "mise.toml",
+                    "[env]\nLD_PRELOAD = \"x\"\nPATH = \"x\"\nMISE_ENV = \"x\"",
+                )],
+                &[
+                    ("env.LD_PRELOAD", Notable),
+                    ("env.MISE_ENV", Notable),
+                    ("env.PATH", Notable),
+                ],
+            ),
+            (
+                "another value",
+                &[("mise.toml", "[env]\nA = \"1\"\nB = \"1\"")],
+                &[("mise.toml", "[env]\nA = \"2\"\nB = \"1\"")],
+                &[("env.A", Info)],
+            ),
+            (
+                "a variable gone",
+                &[("mise.toml", "[env]\nA = \"1\"\nB = \"1\"")],
+                &[("mise.toml", "[env]\nB = \"1\"")],
+                &[],
+            ),
+            (
+                "a list of tables",
+                &[("mise.toml", "[env]\nA = \"1\"")],
+                &[(
+                    "mise.toml",
+                    "[[env]]\nA = \"1\"\n[[env]]\nB = 3\n_.path = \"b\"",
+                )],
+                &[("env.B", Info), ("env._.path", Notable)],
+            ),
+            (
+                "the file above lets go of a name",
+                &[
+                    ("mise.toml", "[env]\nA = \"1\""),
+                    ("mise.local.toml", "[env]\nA = \"2\""),
+                ],
+                &[("mise.toml", "[env]\nA = \"1\""), ("mise.local.toml", "")],
+                &[("env.A", Info)],
+            ),
+            (
+                "a declaration the file above covers",
+                &[
+                    ("mise.toml", "[env]\nA = \"1\""),
+                    ("mise.local.toml", "[env]\nA = \"2\""),
+                ],
+                &[
+                    ("mise.toml", "[env]\nA = \"{{ exec(command='x') }}\""),
+                    ("mise.local.toml", "[env]\nA = \"2\""),
+                ],
+                &[("env.A", Notable)],
+            ),
+            (
+                "a name moves to another file",
+                &[("mise.toml", "[env]\nA = \"1\"")],
+                &[("mise.local.toml", "[env]\nA = \"1\"")],
+                &[],
+            ),
+            (
+                "a command",
+                &[],
+                &[(
+                    "mise.toml",
+                    "[env]\nA = \"{{ exec(command='x') }}\"\nB = \"executor\"\nC = \"{{ cwd }}\"\n\
+                     D = { value = \"{% set v = exec(command='x') %}\" }",
+                )],
+                &[
+                    ("env.A", Notable),
+                    ("env.B", Info),
+                    ("env.C", Info),
+                    ("env.D", Notable),
+                ],
+            ),
+            (
+                "directives",
+                &[],
+                &[(
+                    "mise.toml",
+                    "[env]\n_.file = \"f\"\n_.source = \"s\"\nmise.path = [\"b\"]",
+                )],
+                &[
+                    ("env._.file", Notable),
+                    ("env._.source", Notable),
+                    ("env.mise.path", Notable),
+                ],
+            ),
+            (
+                "a directive written otherwise",
+                &[("mise.toml", "[env]\n_.source = \"s\"\n_.file = \"f\"")],
+                &[("mise.toml", "[env]\n_.source = \"t\"\n_.file = \"f\"")],
+                &[("env._.source", Notable)],
+            ),
+            (
+                "an [env] of another shape",
+                &[],
+                &[("mise.toml", "env = [\"x\"]")],
+                &[("env", Notable)],
+            ),
+            (
+                "sections",
+                &[],
+                &[(
+                    "mise.toml",
+                    "env_file = \"f\"\nmin_version = \"1\"\nunheard_of = 1\n[hooks]\nenter = \"x\"\n\
+                     [tasks.t]\nrun = \"x\"\n[settings]\nexperimental = true",
+                )],
+                &[
+                    ("env_file", Notable),
+                    ("hooks", Notable),
+                    ("min_version", Info),
+                    ("settings", Notable),
+                    ("tasks", Info),
+                    ("unheard_of", Notable),
+                ],
+            ),
+            (
+                "a hook beside one that was there",
+                &[("mise.toml", "[hooks]\nenter = \"x\"")],
+                &[("mise.toml", "[hooks]\nenter = \"x\"\nleave = \"y\"")],
+                &[("hooks", Notable)],
+            ),
+            (
+                "a hook gone",
+                &[("mise.toml", "[hooks]\nenter = \"x\"")],
+                &[("mise.toml", "")],
+                &[],
+            ),
+            (
+                "options under the same version",
+                &[("mise.toml", "[tools]\nnode = \"20\"")],
+                &[(
+                    "mise.toml",
+                    "[tools]\nnode = { version = \"20\", postinstall = \"x\" }",
+                )],
+                &[("node@20 (postinstall)", Notable)],
+            ),
+            (
+                "options of one version of several",
+                &[],
+                &[(
+                    "mise.toml",
+                    "[tools]\nnode = [\"20\", { version = \"22\", postinstall = \"x\" }]",
+                )],
+                &[("node@20 (postinstall)", Notable)],
+            ),
+            (
+                "more options than a line names",
+                &[],
+                &[(
+                    "mise.toml",
+                    "[tools]\nnode = { version = \"20\", a = 1, b = 1, c = 1, d = 1, e = 1, f = 1 }",
+                )],
+                &[("node@20 (a, b, c, d, e and 1 more)", Notable)],
+            ),
+            (
+                "a second version",
+                &[("mise.toml", "[tools]\nnode = [\"20\"]")],
+                &[("mise.toml", "[tools]\nnode = [\"20\", \"22\"]")],
+                &[("node@20", Info)],
+            ),
+            (
+                "a version a command gives",
+                &[],
+                &[("mise.toml", "[tools]\nnode = \"{{ exec(command='x') }}\"")],
+                &[("node@{{ exec(command='x') }}", Notable)],
+            ),
+            (
+                "a tool sbx cannot resolve",
+                &[],
+                &[("mise.toml", "[tools]\n\"nix:a b\" = \"1\"")],
+                &[("nix:a b", Notable)],
+            ),
+            (
+                "another version among those of a plain list",
+                &[(".tool-versions", "ruby 3.3 3.2 # one")],
+                &[(".tool-versions", "ruby 3.3 3.1 # two")],
+                &[("ruby@3.3", Info)],
+            ),
+            (
+                "a comment of a plain list",
+                &[(".tool-versions", "ruby 3.3 # one")],
+                &[(".tool-versions", "# two\n\nruby  3.3")],
+                &[],
+            ),
+            (
+                "a sops file",
+                &[],
+                &[("sops:s.yaml", "[env]\nA = \"1\"")],
+                &[],
+            ),
+            (
+                "a file that no longer parses",
+                &[("mise.toml", "[env]\nA = \"1\"")],
+                &[("mise.toml", "[env\nA = \"1\"")],
+                &[("mise.toml", Notable)],
+            ),
+        ];
+        for (what, before, after, said) in cases {
+            let ranked = |files: Files| {
+                let mut files = files.to_vec();
+                files.sort_by_key(|(name, _)| (*name != high, *name != low));
+                inputs(&files)
+            };
+            let got = mise_grants(Some(&ranked(before)), &ranked(after));
+            let mut got: Vec<(&str, Risk)> = seen(&got)
+                .into_iter()
+                .map(|(field, what, risk)| {
+                    assert_eq!(field, "mise");
+                    (what, risk)
+                })
+                .collect();
+            got.sort();
+            let mut said = said.to_vec();
+            said.sort();
+            assert_eq!(got, said, "{what}");
+        }
+    }
+
+    /// A mise file may declare thousands of names: those of one explanation are named up to a number
+    /// and counted past it, so none of another explanation is pushed out of sight.
+    #[test]
+    fn the_names_a_mise_file_declares_are_named_up_to_a_number() {
+        let lines = |count: usize| -> Vec<(String, Risk)> {
+            let names: String = (0..count).map(|n| format!("N{n:03} = \"1\"\n")).collect();
+            let text = format!("[env]\n{names}LD_PRELOAD = \"x\"\n");
+            let got = mise_grants(None, &inputs(&[("mise.toml", &text)]));
+            got.into_iter().map(|g| (g.what, g.risk)).collect()
+        };
+        let steers = ("env.LD_PRELOAD".to_string(), Risk::Notable);
+        let all = lines(MISE_NAMED);
+        assert_eq!(all.len(), MISE_NAMED + 1);
+        assert!(all.contains(&steers), "{all:?}");
+        let cut = lines(MISE_NAMED + 7);
+        assert_eq!(cut.len(), MISE_NAMED + 2);
+        assert!(cut.contains(&steers), "{cut:?}");
+        let more = ("… and 7 more".to_string(), Risk::Info);
+        assert!(cut.contains(&more), "{cut:?}");
     }
 
     #[test]

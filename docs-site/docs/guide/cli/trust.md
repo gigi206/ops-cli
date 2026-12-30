@@ -145,10 +145,24 @@ afterwards.
 
 A bind is named as declared, even when its path does not exist yet: a launch skips a path
 it cannot find, but the first launch after it appears mounts it, so the approval is what
-grants it. The tools a mise file declares are listed too, each new tool or new version as
-`mise: <tool>@<version>`, and a mise file that does not parse is flagged, since what it
-declares is unknown. The other sections of a mise file (`[env]`, `[tasks]`, hooks) appear
-in the diff only.
+grants it.
+
+What the project's mise files declare is listed too, whenever a declaration is new or written
+otherwise:
+
+- a tool, as `mise: <tool>@<version>`, marked when it carries options such as `postinstall`,
+  which are named;
+- a variable of `[env]`, as `mise: env.<NAME>` and without its value, marked when the name is
+  [reserved](../configuration/env#the-reserved-names) or when a template runs a command to work
+  the value out;
+- a directive of `[env]`, as `mise: env._.source`, and any other section by its name, such as
+  `hooks` or `settings`, both marked. The tasks are listed without a mark, since mise runs one
+  only when it is asked to.
+
+The files are compared as they are written, and mise is not run: a declaration that a file of a
+higher rank covers is listed as well. Past fifty lines with one explanation the rest is counted,
+and the diff shows them all. A mise file that does not parse is flagged, since what it declares is
+unknown.
 
 `sbx trust --show` prints the same list under the verdict whenever the config is not
 trusted, and records nothing: it is the way to read what an approval would grant before

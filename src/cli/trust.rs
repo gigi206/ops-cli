@@ -332,7 +332,7 @@ pub(crate) const UNLISTED: &str = "what it grants cannot be listed whole, since 
 
 /// What approving a config brings, as [`render_approval`] shows it.
 pub(crate) struct Approval {
-    /// What it grants ([`config::grants`]), and the tools the mise files it covers declare
+    /// What it grants ([`config::grants`]), and what the mise files it covers declare
     /// ([`config::mise_grants`]).
     pub(crate) grants: Vec<config::Grant>,
     /// What a launch stops on once it is given, and does not without it

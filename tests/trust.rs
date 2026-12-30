@@ -353,6 +353,45 @@ fn a_tool_a_mise_file_gains_is_named_among_the_grants() {
     );
 }
 
+/// A mise file that gains a variable and a hook is not a change that touches nothing: both are named
+/// in the review, the value left to the diff.
+#[test]
+fn what_a_mise_file_gains_beside_its_tools_is_named_among_the_grants() {
+    let state = TmpDir::new("trust");
+    let proj = TmpDir::new("trust");
+    let cfg = proj.path().join(".sbx.toml");
+    let mise = proj.path().join("mise.toml");
+    let tools = "[tools]\nnode = \"20\"\n";
+    std::fs::write(&cfg, b"network = \"none\"\n").unwrap();
+    std::fs::write(&mise, tools).unwrap();
+    let trust = |how: &str| {
+        let out = sbx()
+            .args(["trust", how])
+            .arg(&cfg)
+            .env("XDG_STATE_HOME", state.path())
+            .output()
+            .expect("spawn sbx trust");
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr)
+    };
+    trust("--yes");
+
+    let more = "[env]\nLD_PRELOAD = \"x\"\nPLAIN = \"y\"\n[hooks]\nenter = \"true\"\n";
+    std::fs::write(&mise, format!("{tools}{more}")).unwrap();
+    for how in ["--show", "--yes"] {
+        let said = trust(how);
+        for line in [
+            "!  mise: env.LD_PRELOAD — can change what the cage's programs load, run or reach",
+            "!  mise: hooks — can change what the cage's mise loads, runs or sets",
+            "   mise: env.PLAIN — set in the cage's environment",
+        ] {
+            assert!(said.contains(line), "{how}: {line}\n{said}");
+        }
+        assert!(!said.contains("no security field changes"), "{how}: {said}");
+        assert!(!said.contains("mise: node@20"), "{how}: {said}");
+    }
+}
+
 #[test]
 fn trust_covers_a_sibling_mise_file_and_editing_it_re_arms() {
     let state = TmpDir::new("trust");
