@@ -802,9 +802,9 @@ pub(crate) fn response_framing(head: &[u8], request_method: &str) -> BodyFraming
     let Ok(parsed) = parse_head(head) else {
         return BodyFraming::ToEof;
     };
-    // The head crosses to the cage as it arrived, and a bare CR or a NUL inside it is where the
-    // cage's client and this reader may part ways on which fields it holds: the bytes an inspected
-    // request is refused for ([`inspect_framing`]). Undecidable, so delimited by the close.
+    // A bare CR or a NUL is where two readers may part ways on which fields a head holds: the bytes
+    // an inspected request is refused for ([`inspect_framing`]). What the upstream meant by them is
+    // undecidable, so the body is delimited by the close.
     if head_carries_control_byte(&parsed) {
         return BodyFraming::ToEof;
     }
@@ -953,11 +953,12 @@ pub(super) fn offer_reuse_in_head(head: &[u8], idle: Duration) -> Vec<u8> {
 /// rebuild already dropped it (`forbidden_response_header`), and this was the one header where the
 /// two versions of "strip what is hop-by-hop" disagreed.
 fn rewrite_client_connection(head: &[u8], replacement: &[u8]) -> Vec<u8> {
-    drop_headers(head, replacement, |name| {
+    let (rewritten, terminated) = drop_headers(head, replacement, |name| {
         [&b"connection"[..], b"keep-alive", b"proxy-connection"]
             .iter()
             .any(|hop| name.eq_ignore_ascii_case(hop))
-    })
+    });
+    if terminated { rewritten } else { head.to_vec() }
 }
 
 /// The header sbx names its own refusals by, in the spelling a comparison without case needs.
@@ -966,26 +967,47 @@ pub(super) const REFUSAL_REASON: &str = "x-sbx-egress-reason";
 /// Drop [`REFUSAL_REASON`] from a response head an upstream sent. The header tells the agent that
 /// the answer is sbx's own, so an upstream that sets it would have its answer read as a refusal of
 /// the policy, and an agent told of one asks for the policy to be widened.
+///
+/// It is dropped wherever a client may read it: from a head the upstream never finished, which some
+/// take for whole when the connection closes, and from behind a carriage return that ends no line,
+/// where some start another. Such a return is written as a space, as RFC 9112 §2.2 has a recipient
+/// do before it forwards one, so no client reads a header there that this proxy read as the rest of
+/// a value.
 pub(super) fn without_refusal_reason(head: &[u8]) -> Vec<u8> {
-    drop_headers(head, b"", |name| {
+    let mut head = head.to_vec();
+    for at in 0..head.len() {
+        if head[at] == b'\r' && head.get(at + 1) != Some(&b'\n') {
+            head[at] = b' ';
+        }
+    }
+    let (kept, _) = drop_headers(&head, b"", |name| {
         name.eq_ignore_ascii_case(REFUSAL_REASON.as_bytes())
-    })
+    });
+    kept
 }
 
 /// `head` without the headers whose name `dropped` picks, their continuation lines included, and
-/// with `replacement` written before the blank line that ends it. A head no blank line ends is
-/// returned as it came.
-fn drop_headers(head: &[u8], replacement: &[u8], dropped: impl Fn(&[u8]) -> bool) -> Vec<u8> {
+/// with `replacement` written before the blank line that ends it, and whether there is one: without
+/// it, nothing says where the head ends, and `replacement` is not written.
+///
+/// A line that opens with a blank continues the header before it. Right after the status line there
+/// is none, and some clients read such a line as a header of its own: it is one here too.
+fn drop_headers(
+    head: &[u8],
+    replacement: &[u8],
+    dropped: impl Fn(&[u8]) -> bool,
+) -> (Vec<u8>, bool) {
     let mut out = Vec::with_capacity(head.len() + replacement.len());
     let mut lines = head.split_inclusive(|&b| b == b'\n');
     match lines.next() {
         // The status line is not a header; it is copied through verbatim.
         Some(status) => out.extend_from_slice(status),
-        None => return head.to_vec(),
+        None => return (Vec::new(), false),
     }
     // Dropping a header written over several lines (the obsolete line folding) means dropping its
     // continuations too, or the fold would silently re-attach to whichever header now precedes it.
     let mut dropping = false;
+    let mut follows_a_header = false;
     let mut terminated = false;
     for line in lines {
         let bare = strip_eol(line);
@@ -995,11 +1017,12 @@ fn drop_headers(head: &[u8], replacement: &[u8], dropped: impl Fn(&[u8]) -> bool
             terminated = true;
             break;
         }
-        if matches!(bare.first(), Some(b' ' | b'\t')) {
+        if follows_a_header && matches!(bare.first(), Some(b' ' | b'\t')) {
             if dropping {
                 continue;
             }
         } else {
+            follows_a_header = true;
             let name = bare
                 .split(|&b| b == b':')
                 .next()
@@ -1012,7 +1035,7 @@ fn drop_headers(head: &[u8], replacement: &[u8], dropped: impl Fn(&[u8]) -> bool
         }
         out.extend_from_slice(line);
     }
-    if terminated { out } else { head.to_vec() }
+    (out, terminated)
 }
 
 /// The framing state machine's position inside a response body.
@@ -1375,7 +1398,9 @@ mod tests {
     }
 
     /// The header sbx names its own refusals by is dropped from a head an upstream sent, in any
-    /// case and folded over several lines too, and nothing else of the head changes.
+    /// case, folded over several lines, or in a head cut short, and nothing else of the head
+    /// changes. Behind a carriage return that ends no line, or on a line that continues another
+    /// header, it is part of the value it is written in, and that is how it crosses.
     #[test]
     fn an_upstreams_own_refusal_reason_is_dropped_from_its_head() {
         for (sent, kept) in [
@@ -1391,6 +1416,36 @@ mod tests {
             (
                 "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n\r\n",
                 "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n\r\n",
+            ),
+            (
+                "HTTP/1.1 403 Forbidden\r\nX-Sbx-Egress-Reason: denied-default\r\nA: b\r\n",
+                "HTTP/1.1 403 Forbidden\r\nA: b\r\n",
+            ),
+            (
+                "HTTP/1.1 403 Forbidden\r\nX-Sbx-Egress-Reason: denied",
+                "HTTP/1.1 403 Forbidden\r\n",
+            ),
+            ("HTTP/1.1 403 Forb", "HTTP/1.1 403 Forb"),
+            (
+                "HTTP/1.1 403 Forbidden\r\n X-Sbx-Egress-Reason: denied\r\n more\r\nA: b\r\n\r\n",
+                "HTTP/1.1 403 Forbidden\r\nA: b\r\n\r\n",
+            ),
+            (
+                "HTTP/1.1 403 Forbidden\r\n\rX-Sbx-Egress-Reason: denied\r\nA: b\r\n\r\n",
+                "HTTP/1.1 403 Forbidden\r\nA: b\r\n\r\n",
+            ),
+            (
+                "HTTP/1.1 403 Forbidden\r\nA: b\r\n X-Sbx-Egress-Reason: denied\r\n\r\n",
+                "HTTP/1.1 403 Forbidden\r\nA: b\r\n X-Sbx-Egress-Reason: denied\r\n\r\n",
+            ),
+            ("", ""),
+            (
+                "HTTP/1.1 403 No\rway\r\nA: b\rX-Sbx-Egress-Reason: denied-default\r\n\r\n",
+                "HTTP/1.1 403 No way\r\nA: b X-Sbx-Egress-Reason: denied-default\r\n\r\n",
+            ),
+            (
+                "HTTP/1.1 403 Forbidden\r\nA: b\r",
+                "HTTP/1.1 403 Forbidden\r\nA: b ",
             ),
         ] {
             assert_eq!(
