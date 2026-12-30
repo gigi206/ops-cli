@@ -1865,6 +1865,51 @@ pub(super) fn remove_child(dir: &OwnedFd, name: &std::ffi::OsStr) -> io::Result<
     unlink_at(dir, &c, is_dir)
 }
 
+/// [`remove_child`] for what a program finds by its name: a directory leaves its own name for one
+/// beside it ([`move_up`]) before it is emptied, and the rename is flushed first. A removal that
+/// fails or is cut short part-way then leaves no tool that mise takes for installed because its
+/// directory is there, and no directory an app would go on using with half of what it held.
+///
+/// The error says under which name the rest is. A directory that cannot leave its name keeps it, with
+/// all it holds.
+fn remove_whole(dir: &OwnedFd, name: &std::ffi::OsStr) -> io::Result<()> {
+    let aside = leave_name(dir, name)?;
+    flush_names(dir);
+    remove_left(dir, name, &aside)
+}
+
+/// The first step of [`remove_whole`]: `name` leaves its name in `dir` when it is a directory. The
+/// name it has from then on, its own for anything else, whose removal is one step.
+fn leave_name(dir: &OwnedFd, name: &std::ffi::OsStr) -> io::Result<OsString> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let c = std::ffi::CString::new(name.as_bytes()).map_err(io::Error::other)?;
+    if is_dir_at(dir, &c)? {
+        move_up(dir, &c, dir)
+    } else {
+        Ok(name.to_owned())
+    }
+}
+
+/// The second step of [`remove_whole`]: the names of `dir` reach the disk as they are now.
+fn flush_names(dir: &OwnedFd) {
+    super::atomicfile::sync_dir(Path::new(&format!("/proc/self/fd/{}", dir.as_raw_fd())));
+}
+
+/// The last step of [`remove_whole`]: remove from `dir` what `name` was, now at `aside`.
+fn remove_left(dir: &OwnedFd, name: &std::ffi::OsStr, aside: &std::ffi::OsStr) -> io::Result<()> {
+    remove_child(dir, aside).map_err(|e| {
+        if name == aside {
+            return e;
+        }
+        let left = aside.to_string_lossy();
+        io::Error::new(
+            e.kind(),
+            format!("{e}; what is left of it is `{left}`, beside it"),
+        )
+    })
+}
+
 /// Whether `name` in the directory `dir` refers to is itself a directory, read with `fstatat`
 /// without following it.
 fn is_dir_at(dir: &OwnedFd, name: &std::ffi::CStr) -> io::Result<bool> {
@@ -2026,11 +2071,13 @@ pub(crate) fn prune_app_tools(
         // since it is named as gone on every run. With `apply` off this is a plan, and every
         // candidate belongs in it.
         if apply {
-            if let Err(e) = remove_child(&root, std::ffi::OsStr::new(&tool.dir_name)) {
+            let removed = remove_whole(&root, &tool.dir_name);
+            // One that left its name is no longer installed, whatever is left of it.
+            removed_any |= removed.is_ok() || !listing.join(&tool.dir_name).exists();
+            if let Err(e) = removed {
                 taken.failed.push(unremoved(tool.label(), e));
                 continue;
             }
-            removed_any = true;
         }
         swept.0.push(rel.join(&tool.dir_name));
         taken.gone.push(PrunedTool {
@@ -2309,12 +2356,14 @@ pub(crate) fn prune_stale_versions(
             let already = swept.inside(&version_rel, &version_dir);
             let bytes = tree_usage_without(&version_dir, &already).bytes;
             if apply {
-                if let Err(e) = remove_child(&tool_fd, &version) {
+                let removed = remove_whole(&tool_fd, &version);
+                // After a removal that failed too: the version may have left its name all the same.
+                drop_dangling_aliases(&tool_fd);
+                if let Err(e) = removed {
                     let version = format!("{}@{name}", tool.label());
                     taken.failed.push(unremoved(&version, e));
                     continue;
                 }
-                drop_dangling_aliases(&tool_fd);
             }
             taken.gone.push(PrunedVersion {
                 token: tool.label().to_string(),
@@ -2378,6 +2427,9 @@ pub(crate) struct DroppedEntry {
 /// one walk and a part inside a part would be counted by neither correctly. The outer one removes
 /// it anyway. So is one inside what `swept` holds, and what `swept` holds inside a named entry is
 /// left out of its size: an earlier step reported both. What went, or would, is added to it.
+///
+/// What an earlier removal set aside and did not finish with ([`remove_whole`]) is taken too, in the
+/// directories the names are in: the name it went by is gone, so asking again would find nothing.
 pub(crate) fn drop_home_entries(
     home: &Path,
     rels: &[String],
@@ -2405,6 +2457,7 @@ pub(crate) fn drop_home_entries(
         };
     };
     let mut admitted = Vec::new();
+    let mut parents = BTreeSet::new();
     for rel in rels {
         let (Some(parent), Some(name)) = (Path::new(rel).parent(), Path::new(rel).file_name())
         else {
@@ -2418,7 +2471,11 @@ pub(crate) fn drop_home_entries(
         let leads_out = path
             .canonicalize()
             .is_ok_and(|to| !to.starts_with(&real_home));
-        if !at.starts_with(&real_home) || leads_out {
+        if !at.starts_with(&real_home) {
+            continue;
+        }
+        parents.insert((parent, at));
+        if leads_out {
             continue;
         }
         if path
@@ -2443,6 +2500,19 @@ pub(crate) fn drop_home_entries(
             dir: std::rc::Rc::new(dir),
             name: name.to_owned(),
         });
+    }
+    for (parent, at) in parents {
+        let Ok(dir) = open_beneath(home, parent).map(std::rc::Rc::new) else {
+            continue;
+        };
+        let held = directories_in(Path::new(&format!("/proc/self/fd/{}", dir.as_raw_fd())));
+        let names = held.iter().filter_map(|path| path.file_name());
+        named.extend(names.filter(|name| is_set_aside(name)).map(|name| Named {
+            rel: parent.join(name).to_string_lossy().into_owned(),
+            path: at.join(name),
+            dir: std::rc::Rc::clone(&dir),
+            name: name.to_owned(),
+        }));
     }
     // Shallowest first, so the nested-inside check below keeps the outer entry.
     named.sort_by(|a, b| a.path.cmp(&b.path));
@@ -2537,6 +2607,10 @@ struct Named {
 /// walk is also the window this is written around — it is why each entry arrives holding a
 /// descriptor rather than a name to be resolved again once the walk is done.
 ///
+/// The steps of [`remove_whole`] are each taken for the whole set before the next, so that the names
+/// of a directory are flushed once: a flush waits for the disk, and a cage may have made a home of
+/// many thousand entries.
+///
 /// What `swept` holds is left out of the sizes, and what went, or would, is added to it.
 fn remove_named(
     root: &Path,
@@ -2548,9 +2622,28 @@ fn remove_named(
     let paths: Vec<PathBuf> = named.iter().map(|entry| entry.path.clone()).collect();
     let already = swept.inside(Path::new(""), root);
     let (_, sizes) = tree_usage_parts_without(root, &paths, &already);
+    let mut left = Vec::new();
+    if apply {
+        left.extend(
+            named
+                .iter()
+                .map(|entry| leave_name(&entry.dir, &entry.name)),
+        );
+        let mut flushed = BTreeSet::new();
+        for entry in &named {
+            if flushed.insert(entry.dir.as_raw_fd()) {
+                flush_names(&entry.dir);
+            }
+        }
+    }
+    let mut left = left.into_iter();
     let mut gone = Vec::new();
     for (entry, size) in named.into_iter().zip(sizes) {
-        if apply && let Err(e) = remove_child(&entry.dir, &entry.name) {
+        let removed = match left.next() {
+            Some(aside) => aside.and_then(|aside| remove_left(&entry.dir, &entry.name, &aside)),
+            None => Ok(()),
+        };
+        if let Err(e) = removed {
             failed.push(unremoved(&entry.rel, e));
             continue;
         }
@@ -2834,7 +2927,7 @@ fn set_entries_aside(dir: &OwnedFd) -> io::Result<()> {
 const SET_ASIDE: &str = ".sbx-removing-";
 
 /// Whether `name` is one [`move_up`] gives.
-fn is_set_aside(name: &std::ffi::OsStr) -> bool {
+pub(super) fn is_set_aside(name: &std::ffi::OsStr) -> bool {
     name.to_str()
         .and_then(|name| name.strip_prefix(SET_ASIDE))
         .is_some_and(|drawn| drawn.len() == 32 && drawn.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -6877,7 +6970,11 @@ done"#,
     /// where the test puts it.
     #[test]
     fn a_removal_stopped_part_way_leaves_nothing_half_emptied_at_its_name() {
-        for entry in ["a_mount_deep_in_the_tree", "a_mount_at_the_top_of_the_tree"] {
+        for entry in [
+            "a_mount_deep_in_the_tree",
+            "a_mount_at_the_top_of_the_tree",
+            "mounts_deep_in_a_home",
+        ] {
             let dir = TmpDir::new();
             let ran = crate::testutil::alone_with_mounts(
                 &format!("{}::{entry}", module_path!()),
@@ -7027,6 +7124,128 @@ done"#,
             );
             Ok(())
         });
+    }
+
+    /// Run by [`a_removal_stopped_part_way_leaves_nothing_half_emptied_at_its_name`]; anywhere else
+    /// it does nothing. Each way a prune takes from a home: a tool, a version of one, a named entry
+    /// and the whole home. What could not be taken says where it is, answers for no tool, and goes
+    /// with the same prune once nothing hangs in it.
+    #[test]
+    #[ignore = "run alone, as root of namespaces of its own"]
+    fn mounts_deep_in_a_home() {
+        crate::testutil::when_run_alone(|base| {
+            let base = Path::new(base);
+            let rel = Path::new(".local/share/mise/installs");
+            let takes = |home: &Path, way: &str| -> (usize, Vec<String>) {
+                let mut swept = Swept::default();
+                let (gone, failed) = match way {
+                    "tool" => {
+                        let taken = prune_app_tools(home, &[], true, &mut swept);
+                        (taken.gone.len(), taken.failed)
+                    }
+                    "version" => {
+                        let wanted = asking("jq", &["2.0"]);
+                        let taken = prune_stale_versions(home, rel, &wanted, true, &swept);
+                        (taken.gone.len(), taken.failed)
+                    }
+                    "entry" => {
+                        let rels = [".local/share/mise".to_string()];
+                        let taken = drop_home_entries(home, &rels, true, &mut swept);
+                        (taken.gone.len(), taken.failed)
+                    }
+                    _ => {
+                        let taken = reset_home(home, true);
+                        (taken.gone.len(), taken.failed)
+                    }
+                };
+                (gone, failed.iter().map(ToString::to_string).collect())
+            };
+            for (way, at, from) in [
+                ("tool", ".local/share/mise/installs", "jq"),
+                ("version", ".local/share/mise/installs/jq", "1.0"),
+                ("entry", ".local/share", "mise"),
+                ("home", "", ".local"),
+            ] {
+                let home = base.join(way);
+                let bin = home.join(rel).join("jq/1.0/bin");
+                std::fs::create_dir_all(&bin)?;
+                std::fs::write(bin.with_file_name("a"), b"x")?;
+                std::fs::write(bin.with_file_name("z"), b"x")?;
+                std::os::unix::fs::symlink("./1.0", home.join(rel).join("jq/latest"))?;
+                let config = home.join(".config/mise/config.toml");
+                std::fs::create_dir_all(config.parent().unwrap())?;
+                std::fs::write(&config, "[tools]\njq = \"1.0\"\n")?;
+                mount_at(&bin)?;
+
+                let (gone, failed) = takes(&home, way);
+                // What else the home held goes all the same.
+                let others = usize::from(way == "home");
+                assert_eq!((gone, failed.len()), (others, 1), "{way}: {failed:?}");
+                if way == "tool" {
+                    let config = std::fs::read_to_string(&config)?;
+                    assert!(!config.contains("jq"), "installed again: {config}");
+                }
+                let at = home.join(at);
+                assert!(!at.join(from).exists(), "{way}: in part at its name");
+                let aside = directories_in(&at)
+                    .into_iter()
+                    .find(|path| path.file_name().is_some_and(is_set_aside))
+                    .expect("the rest is beside it");
+                let named = aside.file_name().unwrap().to_string_lossy().into_owned();
+                assert!(
+                    failed[0].contains(&format!("`{named}`")),
+                    "{way}: {failed:?}"
+                );
+                assert!(at.join("latest").symlink_metadata().is_err(), "{way}");
+                let tools = super::super::inspect::mise_installed(&home);
+                assert!(
+                    tools
+                        .iter()
+                        .all(|tool| tool.versions.is_empty() && tool.token.is_none()),
+                    "{way}: what is left answers for a tool"
+                );
+
+                let hung = Command::new("find")
+                    .arg(&aside)
+                    .args(["-name", "bin"])
+                    .output()?
+                    .stdout;
+                let hung = String::from_utf8(hung).expect("a path of the test's");
+                assert!(Command::new("umount").arg(hung.trim()).status()?.success());
+                assert_eq!(takes(&home, way), (1, Vec::new()), "{way}, asked again");
+                assert!(!aside.exists(), "{way}");
+            }
+            Ok(())
+        });
+    }
+
+    /// `--drop` takes what an earlier removal left of a neighbour of the entry it names, in the same
+    /// directory, whether or not the entry is still there, and shows it first in a preview. A name
+    /// close to one stays, and so does one in a directory nothing was named in.
+    #[test]
+    fn drop_takes_what_an_earlier_removal_left_beside_the_entry() {
+        let tmp = TmpDir::new();
+        let aside = format!("{SET_ASIDE}{}", "a".repeat(32));
+        let [top, nested, elsewhere, close] = [
+            aside.clone(),
+            format!(".cache/{aside}"),
+            format!(".config/{aside}"),
+            format!("{SET_ASIDE}{}", "a".repeat(31)),
+        ];
+        let all = [&top, &nested, &elsewhere, &close].map(|rel| (rel.as_str(), 64));
+        let home = home_with(tmp.path(), &all);
+        let drop = |apply| {
+            let rels = [".rustup", ".cache/pnpm", ".cache/uv"].map(str::to_string);
+            let taken = drop_home_entries(&home, &rels, apply, &mut Swept::default());
+            assert!(taken.failed.is_empty());
+            taken.gone.into_iter().map(|entry| entry.rel).collect()
+        };
+        let named: Vec<String> = drop(false);
+        assert_eq!(named, [nested.clone(), top.clone()]);
+        assert!(home.join(&top).is_dir());
+        assert_eq!(drop(true), named);
+        assert!(!home.join(&top).exists() && !home.join(&nested).exists());
+        assert!(home.join(&elsewhere).is_dir() && home.join(&close).is_dir());
     }
 
     /// What a removal cut short set aside is swept wherever such a tree is, and nothing else: a name

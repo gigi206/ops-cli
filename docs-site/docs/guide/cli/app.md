@@ -668,8 +668,10 @@ link, and what it points at stays. A name that is not there reports nothing. It 
 default, like every other form of `prune`.
 
 Whichever form it takes, a prune names on stderr each entry it could not remove and each directory
-it could not look into, and exits 1. An entry named that way may be left in part, since a removal
-can be refused half-way through a tree.
+it could not look into, and exits 1. A directory is renamed to `.sbx-removing-<number>`, beside
+where it was, before it is emptied. So a removal refused or cut short half-way leaves no tool or
+directory in part at its own name: the message says under which name the rest is, and the same
+command run again takes it.
 
 ### Resetting an app
 

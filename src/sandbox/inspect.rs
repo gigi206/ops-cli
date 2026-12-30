@@ -104,6 +104,11 @@ pub(crate) fn mise_installed(home: &Path) -> Vec<InstalledTool> {
 /// for a home's mise dir (via [`mise_installed`]) and for a global app's per-project pool, whose
 /// `installs/` sits directly under the pool dir (the pool *is* mise's data dir).
 ///
+/// What a removal set aside and did not finish with ([`super::gc::is_set_aside`]) is a tool of no
+/// version, under the name it was given: it is listed, so that a prune takes it for the undeclared
+/// directory it is, and answers for no tool, whatever the metadata left in it says. One among a
+/// tool's versions is none of them.
+///
 /// Every name it returns is run through [`crate::sandbox::sanitize`] first. The `installs/` tree is
 /// inside the cage's own writable home, so a hostile payload chooses these directory names — and
 /// `sbx app show` prints them to a terminal. Filtering at this entry point (rather than in the
@@ -124,12 +129,23 @@ pub(crate) fn mise_installed_in(installs: &Path) -> Vec<InstalledTool> {
         // carrying `\r` or an ANSI escape cannot forge a line of `sbx app show`.
         let dir_name = entry.file_name();
         let name = crate::sandbox::sanitize(&dir_name.to_string_lossy());
+        if super::gc::is_set_aside(&dir_name) {
+            tools.push(InstalledTool {
+                name,
+                dir_name,
+                token: None,
+                versions: Vec::new(),
+            });
+            continue;
+        }
         let token = backend_token(&entry.path());
         let mut versions: Vec<String> = match std::fs::read_dir(entry.path()) {
             Ok(vs) => vs
                 .flatten()
                 .filter(|v| v.file_type().map(|t| t.is_dir()).unwrap_or(false))
-                .map(|v| crate::sandbox::sanitize(&v.file_name().to_string_lossy()))
+                .map(|v| v.file_name())
+                .filter(|v| !super::gc::is_set_aside(v))
+                .map(|v| crate::sandbox::sanitize(&v.to_string_lossy()))
                 .collect(),
             Err(_) => Vec::new(),
         };
@@ -1227,6 +1243,45 @@ mod tests {
             bare.is("bare-tool"),
             "pairing with a declared token survives"
         );
+    }
+
+    /// What a prune set aside and did not finish with is no installed tool, whatever metadata is
+    /// left in it, and no version of the tool it is in. It is listed all the same, for the next
+    /// prune to take.
+    #[test]
+    fn what_a_removal_set_aside_is_neither_a_tool_nor_a_version() {
+        let tmp = crate::testutil::TmpDir::new();
+        let installs = tmp.path().join("installs");
+        let aside = format!(".sbx-removing-{}", "0a".repeat(16));
+        for at in [
+            &format!("{aside}/1.7.1"),
+            &format!("jq/{aside}"),
+            &format!("node/{aside}"),
+        ] {
+            std::fs::create_dir_all(installs.join(at)).unwrap();
+        }
+        std::fs::create_dir_all(installs.join("node/22.1.0")).unwrap();
+        for tool in [aside.as_str(), "jq"] {
+            std::fs::write(
+                installs.join(tool).join(".mise.backend.toml"),
+                "short = \"jq\"\n",
+            )
+            .unwrap();
+        }
+        let tools = mise_installed_in(&installs);
+        let seen: Vec<(&str, &[String])> = tools
+            .iter()
+            .map(|tool| (tool.label(), tool.versions.as_slice()))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                (aside.as_str(), &[][..]),
+                ("jq", &[][..]),
+                ("node", &["22.1.0".to_string()][..]),
+            ]
+        );
+        assert!(!tools[0].is("jq") && tools[1].is("jq"));
     }
 
     /// A caller that deletes on what a cage-written file says has to tell "nothing there" from
