@@ -117,7 +117,8 @@ gate: an untrusted project's policy is dropped, as a launch drops it.
 `{GET} host` only matches that verb. For a `tcp://host:port` target it instead
 reports **SPLICED / NOT SPLICED**: whether a `tcp://` rule would tunnel it raw
 (uninspected) or it would take the inspected L7 path (`-X` is ignored: a raw stream
-has no method).
+has no method). Where a `deny` suppresses the splice, the verdict of that path for a `GET`
+follows, since a deny that names another plane refuses nothing there.
 
 `sbx test net` asks the *same* matcher the proxy does, so a rule cannot read differently in the
 two. It answers for the destination, not for the program, and three things can still decide

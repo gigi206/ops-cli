@@ -295,8 +295,23 @@ fn net_test(args: &[OsString]) -> ExitCode {
                     return ExitCode::SUCCESS;
                 }
                 let mut verdict = render_l4_decision(target, &l4, &pal);
-                if matches!(l4, allowlist::L4Decision::Splice(_)) {
-                    verdict.push_str(&render_reservations(&effective, &host, port, &pal));
+                match l4 {
+                    allowlist::L4Decision::Splice(_) => {
+                        verdict.push_str(&render_reservations(&effective, &host, port, &pal));
+                    }
+                    // Where the connection goes instead has rules of its own, so it is asked rather
+                    // than told from the deny that suppressed the splice.
+                    allowlist::L4Decision::Suppressed(_) => {
+                        let secrets = &resolved.secrets;
+                        match render_inspected(&host, port, &effective, policy, secrets, &pal) {
+                            Ok(inspected) => verdict.push_str(&inspected),
+                            Err(e) => {
+                                diag::error(&format!("sbx: {}", diag::visible(&e)));
+                                return ExitCode::from(2);
+                            }
+                        }
+                    }
+                    allowlist::L4Decision::NoMatch => {}
                 }
                 crate::cli::print_document(&verdict);
                 return ExitCode::SUCCESS;
@@ -316,6 +331,29 @@ fn net_test(args: &[OsString]) -> ExitCode {
             }
         }
     }
+}
+
+/// The verdict of the inspected path for a `GET` of the root of `host` and `port`, the plane a
+/// connection takes once a deny suppressed its splice, set under the answer about the splice.
+fn render_inspected(
+    host: &str,
+    port: u16,
+    effective: &allowlist::EgressPolicy,
+    user: &allowlist::EgressPolicy,
+    secrets: &[config::HeaderSecret],
+    pal: &style::Palette,
+) -> Result<String, String> {
+    let host = allowlist::display_host(host);
+    let url = match port {
+        443 => format!("https://{host}/"),
+        port => format!("https://{host}:{port}/"),
+    };
+    let verdict = render_sent_url_verdict(&url, effective, user, "GET", secrets, pal)?;
+    let (dim, r) = (pal.dim, pal.reset);
+    Ok(format!(
+        "  {dim}over HTTPS, a GET:{r} {}\n",
+        verdict.trim_end().replace('\n', "\n  ")
+    ))
 }
 
 /// [`render_sent_url_verdict`] for the URL a client would send: one carrying a `#fragment` is
@@ -438,7 +476,10 @@ fn render_sent_url_verdict(
         o.push_str(&render_addr_refusal(&shown, &by, &refusal, pal));
         return Ok(o);
     }
-    o.push_str(&render_net_decision(&shown, &decision, builtin, pal));
+    let unmatched = unmatched(clear, method);
+    o.push_str(&render_net_decision(
+        &shown, &decision, unmatched, builtin, pal,
+    ));
     // The proxy asks who holds the connection once the request is let through, by a rule or by the
     // answer to a prompt.
     if allowed || matches!(decision, allowlist::Decision::Ask) {
@@ -497,13 +538,29 @@ fn injected_for<'a>(
     received.into_iter().map(|i| &secrets[i]).collect()
 }
 
+/// Why a `method` request no rule matches is refused, on the cleartext plane when `clear` holds.
+///
+/// The mode of the policy answers for a request over HTTPS. Two kinds of request are opened by a
+/// rule that names them and by nothing else, so they are refused under every mode.
+fn unmatched(clear: bool, method: &str) -> &'static str {
+    if clear {
+        "no allow rule matches: cleartext opens only on an `http://` rule, whatever the mode"
+    } else if method.eq_ignore_ascii_case("WS") {
+        "no allow rule matches: a WebSocket opens only on a rule that names `WS`, whatever the mode"
+    } else {
+        "no allow rule matches (deny-by-default)"
+    }
+}
+
 /// Render an egress allowlist decision — a pure presenter (so its colored layout is asserted in a
 /// test): the verdict (`ALLOWED` green / `DENIED` red), the URL and the deciding rule as
 /// identifiers (cyan, matching how `sbx config` renders allow/deny rules), and the reason as
-/// de-emphasized prose. Every span is empty under a non-terminal, so a capture is plain text.
+/// de-emphasized prose, `unmatched` being the one for a refusal no rule took ([`unmatched`]). Every
+/// span is empty under a non-terminal, so a capture is plain text.
 fn render_net_decision(
     url: &str,
     decision: &allowlist::Decision,
+    unmatched: &str,
     builtin: bool,
     pal: &style::Palette,
 ) -> String {
@@ -545,7 +602,7 @@ fn render_net_decision(
         }
         allowlist::Decision::DeniedDefault => {
             let _ = writeln!(o, "{err}DENIED{r}   {n}{url}{r}");
-            let _ = writeln!(o, "  {dim}no allow rule matches (deny-by-default){r}");
+            let _ = writeln!(o, "  {}", style::dim_prose(unmatched, pal));
         }
         allowlist::Decision::AllowedDefault => {
             let _ = writeln!(o, "{ok}ALLOWED{r}  {n}{url}{r}");
@@ -607,8 +664,9 @@ fn render_reservations(
 /// (its color is asserted in a test). A raw splice is strictly opt-in, so the verdict is binary:
 /// SPLICED (a `tcp://` allow rule covers this host:port and no host-level deny suppresses it — the
 /// proxy tunnels it uninspected) or NOT SPLICED (the connection would instead take the inspected L7
-/// path, which a non-HTTP protocol cannot satisfy). Every span is empty under a non-terminal, so a
-/// capture is plain text.
+/// path, which a non-HTTP protocol cannot satisfy). What that path answers is
+/// [`render_inspected`]'s to say. Every span is empty under a non-terminal, so a capture is plain
+/// text.
 fn render_l4_decision(target: &str, l4: &allowlist::L4Decision, pal: &style::Palette) -> String {
     use std::fmt::Write as _;
     let (n, ok, err, dim, r) = (pal.name, pal.ok, pal.err, pal.dim, pal.reset);
@@ -626,8 +684,8 @@ fn render_l4_decision(target: &str, l4: &allowlist::L4Decision, pal: &style::Pal
             let _ = writeln!(
                 o,
                 "  {dim}a deny rule suppressed the raw splice (deny wins): the connection takes the \
-                 inspected L7 path, where it is denied (or, for a non-TLS protocol, the handshake \
-                 fails closed). To allow raw access, drop or narrow the deny.{r}"
+                 inspected L7 path, which decides each request (and where the handshake of a \
+                 non-TLS protocol fails closed). To allow raw access, drop or narrow the deny.{r}"
             );
             let _ = writeln!(o, "  {dim}by deny rule:{r} {n}{}{r}", shown_rule(rule));
         }
@@ -1492,6 +1550,7 @@ mod tests {
         let allowed = render_net_decision(
             "https://x/y",
             &allowlist::Decision::DeniedDefault,
+            unmatched(false, "GET"),
             false,
             &p,
         );
@@ -1499,6 +1558,118 @@ mod tests {
             allowed,
             "DENIED   https://x/y\n  no allow rule matches (deny-by-default)\n"
         );
+    }
+
+    /// A request no rule matches is told what would open it. The mode answers for one over HTTPS; a
+    /// WebSocket and a cleartext request are refused under every mode, so a reason that names the
+    /// default would contradict the mode printed above it.
+    #[test]
+    fn a_request_no_mode_opens_is_told_the_rule_that_does() {
+        use allowlist::DefaultAction::{Allow, Ask, Deny};
+        let p = style::Palette::plain();
+        for (mode, url, method, says) in [
+            (Deny, "https://h.test/", "GET", "(deny-by-default)"),
+            (Allow, "https://h.test/", "WS", "names `WS`, whatever"),
+            (Ask, "https://h.test/", "ws", "names `WS`, whatever"),
+            (
+                Allow,
+                "http://h.test/",
+                "GET",
+                "an `http://` rule, whatever",
+            ),
+            (Ask, "http://h.test/", "WS", "an `http://` rule, whatever"),
+        ] {
+            let policy = allowlist::EgressPolicy::new(vec![], vec![]).with_default(mode);
+            let said = render_url_verdict(url, &policy, &policy, method, &[], &p).unwrap();
+            assert!(
+                said.starts_with("DENIED"),
+                "{mode:?} {method} {url}: {said}"
+            );
+            assert!(said.contains(says), "{mode:?} {method} {url}: {said}");
+            let default = said.contains("deny-by-default");
+            assert_eq!(default, mode == Deny, "{mode:?} {method} {url}: {said}");
+        }
+    }
+
+    /// Where a deny suppresses a splice, what the connection meets instead is the verdict of the
+    /// inspected path itself, and not one read off the deny: a deny that names another plane
+    /// refuses nothing there, and an address is refused there whatever a rule says.
+    #[test]
+    fn a_suppressed_splice_is_told_with_the_verdict_of_the_path_it_takes() {
+        use allowlist::DefaultAction::{Allow, Ask, Deny};
+        let p = style::Palette::plain();
+        let rule = |text: &str| allowlist::classify(text).unwrap();
+        for (mode, host, port, more, deny, says) in [
+            (
+                Allow,
+                "h.test",
+                443,
+                None,
+                "tcp://h.test:443",
+                "ALLOWED  https://h.test/\n",
+            ),
+            (
+                Ask,
+                "h.test",
+                443,
+                None,
+                "http://h.test:443",
+                "WOULD ASK https://h.test/\n",
+            ),
+            (
+                Deny,
+                "h.test",
+                443,
+                Some("h.test"),
+                "http://h.test:443",
+                "ALLOWED  https://h.test/\n",
+            ),
+            (
+                Deny,
+                "h.test",
+                8443,
+                None,
+                "tcp://h.test:*",
+                "DENIED   https://h.test:8443/\n",
+            ),
+            (
+                Allow,
+                "h.test",
+                8443,
+                None,
+                "h.test:*",
+                "DENIED   https://h.test:8443/\n",
+            ),
+            (
+                Allow,
+                "2001:db8::1",
+                443,
+                None,
+                "tcp://[2001:db8::1]:443",
+                "DENIED   https://[2001:db8::1]/\n",
+            ),
+        ] {
+            let shown = allowlist::display_host(host);
+            let allow = [
+                Some(format!("tcp://{shown}:{port}")),
+                more.map(str::to_string),
+            ];
+            let allow = allow.iter().flatten().map(|text| rule(text)).collect();
+            let policy = allowlist::EgressPolicy::new(allow, vec![rule(deny)]).with_default(mode);
+            let l4 = policy.l4_decision(host, port);
+            assert!(matches!(l4, allowlist::L4Decision::Suppressed(_)), "{deny}");
+            let splice = render_l4_decision("tcp://t", &l4, &p);
+            assert!(!splice.contains("is denied"), "{splice}");
+            let said = render_inspected(host, port, &policy, &policy, &[], &p).unwrap();
+            let expected = format!("  over HTTPS, a GET: {says}    ");
+            assert!(said.starts_with(&expected), "{deny}: {said}");
+            assert!(
+                said.lines().skip(1).all(|l| l.starts_with("    ")),
+                "{said}"
+            );
+            // An address is refused ahead of the policy, whatever the mode would have said.
+            assert_eq!(said.contains("ip-literal"), host.contains("::"), "{said}");
+        }
     }
 
     /// The rule a verdict names and the credential it would inject are the config's: a rule's URL
@@ -1513,12 +1684,14 @@ mod tests {
         let allowed = render_net_decision(
             "https://api.test/T01",
             &allowlist::Decision::AllowedBy(&rule),
+            unmatched(false, "GET"),
             false,
             &p,
         );
         let denied = render_net_decision(
             "https://api.test/T01",
             &allowlist::Decision::DeniedBy(&rule),
+            unmatched(false, "GET"),
             false,
             &p,
         );
@@ -1620,6 +1793,7 @@ mod tests {
         let out = render_net_decision(
             "https://anything.example.test/x",
             &allowlist::Decision::AllowedBy(&wide),
+            unmatched(false, "GET"),
             false,
             &p,
         );
@@ -1633,6 +1807,7 @@ mod tests {
         let out = render_net_decision(
             "https://github.com/x",
             &allowlist::Decision::AllowedBy(&exact),
+            unmatched(false, "GET"),
             false,
             &p,
         );
@@ -1650,6 +1825,7 @@ mod tests {
         let denied = render_net_decision(
             "https://x/y",
             &allowlist::Decision::DeniedDefault,
+            unmatched(false, "GET"),
             false,
             &p,
         );
@@ -2033,12 +2209,12 @@ mod tests {
         let p = style::Palette::plain();
         let rule = allowlist::classify("cache.nixos.org").unwrap();
         let d = allowlist::Decision::AllowedBy(&rule);
-        let tagged = render_net_decision("https://cache.nixos.org/x", &d, true, &p);
+        let tagged = render_net_decision("https://cache.nixos.org/x", &d, "", true, &p);
         assert!(
             tagged.contains("ALLOWED") && tagged.contains("(built-in)"),
             "a built-in allow must be named:\n{tagged}"
         );
-        let plain = render_net_decision("https://cache.nixos.org/x", &d, false, &p);
+        let plain = render_net_decision("https://cache.nixos.org/x", &d, "", false, &p);
         assert!(
             plain.contains("ALLOWED") && !plain.contains("built-in"),
             "a user-rule allow must not claim the built-in source:\n{plain}"

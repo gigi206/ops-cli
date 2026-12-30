@@ -4283,6 +4283,21 @@ fn test_net_reports_a_deny_suppressed_splice() {
         o.contains("NOT SPLICED") && o.contains("deny rule suppressed"),
         "a deny must suppress the splice and the tester must explain it:\n{o}"
     );
+    // What the connection meets instead: here the same deny, which another plane's would not be.
+    assert!(
+        o.contains("  over HTTPS, a GET: DENIED   https://evil.com/\n"),
+        "{o}"
+    );
+    let spliced = "[network]\nmode = \"allow\"\nallow = [\"tcp://evil.com:443\"]\n\
+                   deny = [\"tcp://evil.com:443\"]\n";
+    fx.write_project(spliced);
+    assert!(fx.run(&["trust", "--yes", ".sbx.toml"]).status.success());
+    let out = fx.run_ok(&["test", "net", "tcp://evil.com:443"]);
+    let o = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        o.contains("  over HTTPS, a GET: ALLOWED  https://evil.com/\n"),
+        "{o}"
+    );
 }
 
 #[test]
