@@ -1942,6 +1942,82 @@ mod tests {
         assert!(argv.iter().any(|a| a == socket.as_os_str()), "{argv:?}");
     }
 
+    /// A path a variable names is held to the rules of one the manifest writes: a regular file for
+    /// a broker and a signer, and nothing of sbx's own control plane for any type, a link into it
+    /// included. The manifest's loader cannot judge it, its value being known only at the launch,
+    /// from sbx's environment or from the plugin's table.
+    #[test]
+    fn a_grant_path_a_variable_names_is_held_to_the_rules_of_a_written_one() {
+        use crate::plugins::PluginKind::{Broker, Resolver, Signer};
+        const VAR: &str = "SBX_TEST_RESOLVER_GRANT_PATH";
+        let tmp = TmpDir::new();
+        let at = |name: &str| tmp.path().join(name);
+        for dir in ["plugin", "config/sbx", "notes"] {
+            std::fs::create_dir_all(at(dir)).unwrap();
+        }
+        for file in ["config/sbx/sbx.toml", "notes/plain"] {
+            std::fs::write(at(file), b"").unwrap();
+        }
+        let _listener = std::os::unix::net::UnixListener::bind(at("socket")).unwrap();
+        let fifo = std::ffi::CString::new(at("fifo").as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: the path is NUL-terminated and outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        std::os::unix::fs::symlink(at("config/sbx"), at("link")).unwrap();
+        let exec = at("plugin/resolve");
+        std::fs::write(&exec, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&exec, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let _lock = env_lock();
+        let _config = EnvVar::set("XDG_CONFIG_HOME", at("config"));
+        let _data = EnvVar::set("SBX_DATA_DIR", at("data"));
+        let _share = EnvVar::set("XDG_DATA_HOME", at("share"));
+        let _state = EnvVar::set("XDG_STATE_HOME", at("state"));
+        let (every, fences) = ([Resolver, Broker, Signer], [Broker, Signer]);
+        for (named, kinds, refused) in [
+            ("notes/plain", &every[..], None),
+            ("config/sbx/sbx.toml", &every, Some("own control plane")),
+            ("link/sbx.toml", &every, Some("own control plane")),
+            ("socket", &fences, Some("is a socket")),
+            ("fifo", &fences, Some("is a FIFO")),
+            ("notes", &fences, Some("is a directory")),
+            ("notes", &[Resolver], None),
+        ] {
+            let value = at(named).to_str().unwrap().to_string();
+            for (kind, configured) in kinds.iter().flat_map(|k| [(*k, true), (*k, false)]) {
+                let grant = SandboxGrant {
+                    allow_env_paths: vec![VAR.to_string()],
+                    ..Default::default()
+                };
+                let mut p = plugin_in(&at("plugin"), grant);
+                let _var = if configured {
+                    p.host.env = vec![(VAR.to_string(), value.clone())];
+                    EnvVar::unset(VAR)
+                } else {
+                    EnvVar::set(VAR, &value)
+                };
+                let plan = CagePlan {
+                    kind,
+                    ..plan_for(&p, "test://x")
+                };
+                let case = format!("{named} for a {}, configured: {configured}", kind.token());
+                match (cage_spec_for(&plan), refused) {
+                    (Ok(spec), None) => {
+                        let argv = super::super::argv::to_argv(&spec);
+                        assert!(argv.iter().any(|a| *a == *value), "{case}: {argv:?}");
+                    }
+                    (Err(why), Some(said)) => {
+                        assert_eq!(why.kind(), io::ErrorKind::PermissionDenied, "{case}");
+                        let why = why.to_string();
+                        assert!(why.contains("`allow_env_paths`"), "{case}: {why}");
+                        assert!(why.contains(said), "{case}: {why}");
+                    }
+                    (Ok(_), Some(_)) => panic!("{case}: the cage was given it"),
+                    (Err(why), None) => panic!("{case}: {why}"),
+                }
+            }
+        }
+    }
+
     /// The ordering that makes this grant a *replacement*: a manifest which also binds the raw
     /// resource — the shape every such plugin has today — must not shadow the fence with it.
     #[test]
