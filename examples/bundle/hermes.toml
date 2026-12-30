@@ -46,6 +46,14 @@ mute = [
     "@npm-jsr",
 ]
 
+# The account login gives one token, which the agent sends to the inference host for the model and to
+# the portal for the account and its billing. sbx refuses a credential the cage obtained for itself
+# toward a host other than the one it was seen on: this says that the two are one service.
+#
+# Read in the program, not measured in a signed-in session. Only that pair is named, since every host
+# here is one the token may travel to.
+shared_credential = [["portal.nousresearch.com", "inference-api.nousresearch.com"]]
+
 [packages]
 hermes = "flake:github:NousResearch/hermes-agent#default"
 nodejs = "nix:nodejs"  # mise's npm backend needs a node runtime inside the cage

@@ -2529,6 +2529,64 @@ fn no_shipped_package_is_frozen_at_the_version_it_names() {
     );
 }
 
+/// The account token of these apps goes to two hosts of their service. One whose policy does not
+/// group them has the second refused by the tripwire.
+#[test]
+fn a_shipped_app_groups_the_hosts_its_account_token_goes_to() {
+    use crate::allowlist::shared_credential_covers;
+    let nous = ["portal.nousresearch.com", "inference-api.nousresearch.com"];
+    let policies = shipped_egress_policies();
+    for (name, hosts) in [
+        (
+            "claude-code",
+            ["api.anthropic.com", "mcp-proxy.anthropic.com"],
+        ),
+        ("claude-desktop", ["api.anthropic.com", "claude.ai"]),
+        ("hermes", nous),
+        ("hermes-desktop", nous),
+        ("hermes-web", nous),
+        ("hermes-webui", nous),
+    ] {
+        let of = policies.iter().find(|(app, _)| app == name);
+        let (_, policy) = of.unwrap_or_else(|| panic!("`{name}` has no egress policy"));
+        let holds =
+            |group: &[String], host| group.iter().any(|e| shared_credential_covers(e, host));
+        let mut groups = policy.shared_credential().iter();
+        assert!(
+            groups.any(|group| hosts.iter().all(|host| holds(group, host))),
+            "`{name}` does not group {hosts:?}"
+        );
+    }
+}
+
+/// A host a shipped group names is one the app opens. One it does not open is a host the token may
+/// travel to the day somebody allows it for another reason.
+#[test]
+fn a_shipped_credential_group_names_only_hosts_its_app_opens() {
+    let mut read = 0;
+    for (name, policy) in shipped_egress_policies() {
+        let host = |rule: &crate::allowlist::Rule| {
+            let rule = rule.to_string();
+            let to = rule.split_once("} ").map_or(&*rule, |(_, to)| to);
+            let to = to.split_once("://").map_or(to, |(_, to)| to);
+            to.split(['/', ':']).next().unwrap_or(to).to_string()
+        };
+        let open: Vec<String> = policy.allow_rules().iter().map(host).collect();
+        for entry in policy.shared_credential().iter().flatten() {
+            read += 1;
+            let covers = |host: &String| {
+                let host = host.trim_start_matches("*.");
+                crate::allowlist::shared_credential_covers(entry, host)
+            };
+            assert!(
+                open.iter().any(covers),
+                "`{name}` groups `{entry}`, which it does not open"
+            );
+        }
+    }
+    assert!(read > 20, "the scan read {read} host(s)");
+}
+
 /// The variable a shipped `[secret]` block reads on the host, commented out or not, is sent to the
 /// hosts of one domain. One that two providers' blocks read hands the key of the first to the second, for a person
 /// who has it in their shell and uncomments the other.
