@@ -409,7 +409,7 @@ fn send<S: Read + Write>(
 /// `headers` are sent on the first request, and [`past_a_redirect`] says which follow a redirect.
 /// `by` is when the request has to have ended, every redirect included ([`Bounded`]).
 pub(super) fn get(url: &str, headers: &[(&str, &str)], by: Instant) -> io::Result<Response> {
-    request(url, headers, "GET", by)
+    request(url, headers, "GET", |at| connect(at, by))
 }
 
 /// The same request without its body: the status and headers only.
@@ -421,7 +421,7 @@ pub(super) fn get(url: &str, headers: &[(&str, &str)], by: Instant) -> io::Resul
 /// megabytes was refused for being too large to hold: the probe read the thing it was only meant
 /// to ask about. A body a `HEAD` carries no framing for is not read at all.
 pub(super) fn head(url: &str, headers: &[(&str, &str)], by: Instant) -> io::Result<Response> {
-    request(url, headers, "HEAD", by)
+    request(url, headers, "HEAD", |at| connect(at, by))
 }
 
 /// The headers a request still carries once a redirect has sent it to a host the registry chose.
@@ -438,44 +438,78 @@ fn past_a_redirect<'a>(headers: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)
         .collect()
 }
 
-/// The shared body of [`get`] and [`head`], parameterised by the method, so the redirect walk and
-/// the header handling are written once and the two cannot answer differently about a URL.
-fn request(url: &str, headers: &[(&str, &str)], method: &str, by: Instant) -> io::Result<Response> {
-    let mut current = url.to_string();
+/// The answer a request's redirects end on.
+struct Answer<S> {
+    /// The URL that gave it: the one asked for, or where the last redirect led.
+    from: String,
+    status: u16,
+    headers: Vec<(String, String)>,
+    head: Vec<u8>,
+    /// Positioned at the body.
+    reader: BufReader<S>,
+    /// Whether a redirect was followed to it ([`Response::redirected`]).
+    redirected: bool,
+}
+
+/// Send `method` to `url` and follow its redirects to the answer that is none, each request over
+/// the connection `connect` opens for it. Past the first the request goes to somewhere the registry
+/// chose, so the caller's credential stays behind for good, wherever a later one leads.
+fn follow<S: Read + Write>(
+    url: &str,
+    headers: &[(&str, &str)],
+    method: &str,
+    mut connect: impl FnMut(&Url) -> io::Result<S>,
+) -> io::Result<Answer<S>> {
+    let mut from = url.to_string();
     let onward = past_a_redirect(headers);
     let mut carry = headers;
     let mut redirected = false;
     for _ in 0..=MAX_REDIRECTS {
-        let parsed = parse_url(&current)?;
+        let parsed = parse_url(&from)?;
         check_request(&parsed, carry)?;
-        let stream = connect(&parsed, by)?;
-        let (status, headers, head, mut reader) = send(stream, &parsed, carry, method)?;
-        if let Some(location) = redirect_target(status, &headers, &current)? {
-            current = location;
-            // Past the first hop the request is to somewhere the registry chose, so the caller's
-            // credential does not travel with it, and the answer is marked as having come from
-            // there rather than from the registry.
-            carry = &onward;
-            redirected = true;
-            continue;
-        }
-        // A `HEAD` response describes a body it does not carry, so its `Content-Length` is the
-        // entity's and reading anything would block on bytes the server never sends.
-        let body = if method == "HEAD" {
-            Vec::new()
-        } else {
-            read_body(&mut reader, &head, MAX_DOCUMENT)?
+        let stream = connect(&parsed)?;
+        let (status, headers, head, reader) = send(stream, &parsed, carry, method)?;
+        let Some(location) = redirect_target(status, &headers, &from)? else {
+            return Ok(Answer {
+                from,
+                status,
+                headers,
+                head,
+                reader,
+                redirected,
+            });
         };
-        return Ok(Response {
-            status,
-            headers,
-            body,
-            redirected,
-        });
+        from = location;
+        carry = &onward;
+        redirected = true;
     }
     Err(io::Error::other(format!(
         "more than {MAX_REDIRECTS} redirects starting at {url}"
     )))
+}
+
+/// The shared body of [`get`] and [`head`], parameterised by the method, so the header handling is
+/// written once and the two cannot answer differently about a URL. `connect` is [`follow`]'s.
+fn request<S: Read + Write>(
+    url: &str,
+    headers: &[(&str, &str)],
+    method: &str,
+    connect: impl FnMut(&Url) -> io::Result<S>,
+) -> io::Result<Response> {
+    let mut answer = follow(url, headers, method, connect)?;
+    // A `HEAD` response describes a body it does not carry, so its `Content-Length` is the
+    // entity's and reading anything would block on bytes the server never sends.
+    let body = if method == "HEAD" {
+        Vec::new()
+    } else {
+        read_body(&mut answer.reader, &answer.head, MAX_DOCUMENT)?
+    };
+    Ok(Response {
+        status: answer.status,
+        headers: answer.headers,
+        body,
+        redirected: answer.redirected,
+    })
 }
 
 /// Fetch `url` and stream the body into `sink`, returning how many bytes were written.
@@ -492,27 +526,23 @@ pub(super) fn get_to_writer<W: Write>(
     cap: u64,
     by: Instant,
 ) -> io::Result<u64> {
-    let mut current = url.to_string();
-    let onward = past_a_redirect(headers);
-    let mut carry = headers;
-    for _ in 0..=MAX_REDIRECTS {
-        let parsed = parse_url(&current)?;
-        check_request(&parsed, carry)?;
-        let stream = connect(&parsed, by)?;
-        let (status, headers, head, mut reader) = send(stream, &parsed, carry, "GET")?;
-        if let Some(location) = redirect_target(status, &headers, &current)? {
-            current = location;
-            carry = &onward;
-            continue;
-        }
-        if status != 200 {
-            return Err(io::Error::other(format!("{current} answered {status}")));
-        }
-        return stream_body(&mut reader, &head, sink, cap);
+    get_into(url, headers, sink, cap, |at| connect(at, by))
+}
+
+/// [`get_to_writer`], over the connections `connect` opens, as [`follow`] takes them.
+fn get_into<S: Read + Write, W: Write>(
+    url: &str,
+    headers: &[(&str, &str)],
+    sink: &mut W,
+    cap: u64,
+    connect: impl FnMut(&Url) -> io::Result<S>,
+) -> io::Result<u64> {
+    let mut answer = follow(url, headers, "GET", connect)?;
+    if answer.status != 200 {
+        let Answer { from, status, .. } = answer;
+        return Err(io::Error::other(format!("{from} answered {status}")));
     }
-    Err(io::Error::other(format!(
-        "more than {MAX_REDIRECTS} redirects starting at {url}"
-    )))
+    stream_body(&mut answer.reader, &answer.head, sink, cap)
 }
 
 /// Where a redirect points, absolute and checked, or `None` when the status is not one.

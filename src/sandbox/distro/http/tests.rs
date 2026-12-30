@@ -250,6 +250,134 @@ fn a_redirect_keeps_what_sbx_accepts_and_drops_the_credential() {
     assert_eq!(past_a_redirect(&sent), sent[..1]);
 }
 
+/// What each host was asked, in the order they were dialed.
+type Asked = std::cell::RefCell<Vec<(String, std::rc::Rc<std::cell::RefCell<Vec<u8>>>)>>;
+
+/// A connection for each host [`follow`] dials, which answers from `answers` in order; what it was
+/// asked is left in `asked`.
+fn answering<'a>(
+    answers: &'a [&'a str],
+    asked: &'a Asked,
+) -> impl FnMut(&Url) -> io::Result<Wire> + 'a {
+    let mut answers = answers.iter();
+    move |at| {
+        let answer = answers.next().expect("no more than the answers there are");
+        let written = std::rc::Rc::default();
+        asked
+            .borrow_mut()
+            .push((at.authority.clone(), std::rc::Rc::clone(&written)));
+        let response = std::io::Cursor::new(answer.as_bytes().to_vec());
+        Ok(Wire { written, response })
+    }
+}
+
+/// The credential goes to the registry and to nobody it redirects to, itself included once it has
+/// sent the request elsewhere, while what sbx reads is asked of each. The answer says where it came
+/// from and that a redirect led there, which is what keeps a caller from taking its challenge for
+/// the registry's.
+#[test]
+fn a_followed_redirect_carries_no_credential() {
+    let sent = [("Accept", "text/x"), ("Authorization", "Bearer the-secret")];
+    let to = |at: &str| {
+        format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: {at}\r\nContent-Length: 0\r\n\r\n")
+    };
+    let away = to("https://storage.test/blob");
+    let back = to("https://registry.test/other");
+    let ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    let refused = "HTTP/1.1 401 Unauthorized\r\n\
+                   WWW-Authenticate: Bearer realm=\"https://a.test\"\r\n\
+                   Content-Length: 0\r\n\r\n";
+    for (answers, hosts, from, status) in [
+        (
+            vec![ok],
+            vec!["registry.test"],
+            "https://registry.test/v2/x",
+            200,
+        ),
+        (
+            vec![&away, ok],
+            vec!["registry.test", "storage.test"],
+            "https://storage.test/blob",
+            200,
+        ),
+        (
+            vec![&away, refused],
+            vec!["registry.test", "storage.test"],
+            "https://storage.test/blob",
+            401,
+        ),
+        (
+            vec![&away, &back, ok],
+            vec!["registry.test", "storage.test", "registry.test"],
+            "https://registry.test/other",
+            200,
+        ),
+    ] {
+        // A document, what describes it, and a blob streamed to a file.
+        for (method, streamed) in [("GET", false), ("HEAD", false), ("GET", true)] {
+            let url = "https://registry.test/v2/x";
+            let asked = std::cell::RefCell::default();
+            let connect = answering(&answers, &asked);
+            if streamed {
+                let mut sink = Vec::new();
+                let read = get_into(url, &sent, &mut sink, 64, connect);
+                let read = read.map_err(|e| e.to_string());
+                let want = match status {
+                    200 => Ok(2),
+                    _ => Err(format!("{from} answered {status}")),
+                };
+                assert_eq!(read, want, "{hosts:?}");
+                let held: &[u8] = if status == 200 { b"ok" } else { b"" };
+                assert_eq!(sink, held, "{hosts:?}");
+            } else {
+                let answer = request(url, &sent, method, connect)
+                    .unwrap_or_else(|e| panic!("{hosts:?}: {e}"));
+                assert_eq!(answer.status, status, "{hosts:?}");
+                assert_eq!(answer.redirected, hosts.len() > 1, "{hosts:?}");
+                let whole = method == "GET" && status == 200;
+                let held: &[u8] = if whole { b"ok" } else { b"" };
+                assert_eq!(answer.body, held, "{method}, {hosts:?}");
+            }
+            let asked = asked.into_inner();
+            let dialed: Vec<_> = asked.iter().map(|(host, _)| host.as_str()).collect();
+            assert_eq!(dialed, hosts);
+            for (hop, (host, written)) in asked.iter().enumerate() {
+                let request = String::from_utf8(written.borrow().clone()).unwrap();
+                assert!(request.starts_with(&format!("{method} /")), "{request}");
+                assert!(request.contains("\r\nAccept: text/x\r\n"), "{request}");
+                let given = request.contains("the-secret");
+                assert_eq!(given, hop == 0, "request {hop}, to {host}: {request}");
+            }
+        }
+    }
+}
+
+/// A redirect into plaintext is refused before anything is dialed there, and a chain that does not
+/// end is given up at [`MAX_REDIRECTS`], the last of which may still be the one that answers.
+#[test]
+fn redirects_stay_on_https_and_come_to_an_end() {
+    let plain = "HTTP/1.1 302 Found\r\nLocation: http://registry.test/blob\r\n\r\n";
+    let again = "HTTP/1.1 302 Found\r\nLocation: /again\r\nContent-Length: 0\r\n\r\n";
+    let ok = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+    let walk = |answers: &[&str]| {
+        let asked = std::cell::RefCell::default();
+        let connect = answering(answers, &asked);
+        let ended = follow("https://registry.test/v2/x", &[], "GET", connect);
+        let ended = ended.map(|a| a.status).map_err(|e| e.to_string());
+        (ended, asked.into_inner().len())
+    };
+    let (ended, dialed) = walk(&[plain, ok]);
+    assert!(ended.unwrap_err().contains("only https is followed"));
+    assert_eq!(dialed, 1, "nothing is asked in the clear");
+
+    let mut chain = vec![again; MAX_REDIRECTS];
+    chain.push(ok);
+    assert_eq!(walk(&chain), (Ok(200), MAX_REDIRECTS + 1));
+    let (ended, dialed) = walk(&[again; MAX_REDIRECTS + 2]);
+    assert!(ended.unwrap_err().contains("more than 5 redirects"));
+    assert_eq!(dialed, MAX_REDIRECTS + 1);
+}
+
 #[test]
 fn a_redirect_that_names_nowhere_is_an_error_not_a_body() {
     let err = redirect_target(302, &headers(&[]), "https://registry.example.com/v2/")
