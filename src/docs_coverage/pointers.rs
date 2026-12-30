@@ -60,7 +60,10 @@ fn every_recipe_tells_the_refusal_of_sbx_from_the_services() {
         };
         read += 1;
         let words = verifying.split_whitespace().collect::<Vec<_>>().join(" ");
-        let told = words.contains("`sbx egress refused this request` is sbx's own")
+        // Read without its code marks (U+0060): written here with them, the sentence would be one
+        // more command for the guard on the commands this crate names.
+        let plain = words.replace('\u{60}', "");
+        let told = plain.contains("sbx egress refused this request is sbx's own")
             && (words.contains("%{http_code}") || !status.is_match(&words));
         if !told || words.contains("and that the allowlist") {
             offenders.push(page.display().to_string());
