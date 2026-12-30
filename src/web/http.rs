@@ -11,6 +11,10 @@ use crate::sandbox::{ServedRequest, served_request};
 /// it saw at the address, whatever their port, and keeps up to a few hundred of 4 KiB for one.
 const HEAD_MAX: usize = 1024 * 1024;
 
+/// The most lines a request's head may hold. A browser sends some twenty, all its cookies on one,
+/// and a line read costs far more memory than the few bytes one can be made of.
+const LINES_MAX: usize = 128;
+
 /// The most bytes the body of a call may hold: a whole config file, sent as text.
 pub(super) const BODY_MAX: u64 = 4 * 1024 * 1024;
 
@@ -139,6 +143,13 @@ pub(super) fn read_head(stream: &TcpStream) -> Result<Option<Arriving>, Response
             Err(slow) => return Err(slow),
         }
     };
+    // Ended by a line feed alone, a line is one to the parser as well.
+    if memchr::memchr_iter(b'\n', &held[..head_end]).count() > LINES_MAX {
+        return Err(Response::refusal(
+            413,
+            "the request head has too many lines",
+        ));
+    }
     let head = served_request(&held[..head_end]).map_err(|why| Response::refusal(400, why))?;
     let begun = held.split_off(head_end);
     Ok(Some(Arriving { head, begun, by }))
@@ -151,10 +162,13 @@ pub(super) fn read_body(
     most: u64,
 ) -> Result<Vec<u8>, Response> {
     let Arriving { head, begun, by } = arriving;
-    if head.body_len > most {
+    let len = head.body_len;
+    // Not held while the body is waited for.
+    drop(head);
+    if len > most {
         return Err(Response::refusal(413, "the request body is too large"));
     }
-    let len = head.body_len as usize;
+    let len = len as usize;
     let mut body = begun;
     let mut chunk = [0u8; 4096];
     while body.len() < len {
@@ -271,6 +285,26 @@ mod tests {
             "{:?}",
             refused.why()
         );
+    }
+
+    /// Each header a parser keeps costs many times the bytes of a short one, and a head is read
+    /// before the console knows who sent it.
+    #[test]
+    fn a_head_of_many_short_lines_is_refused() {
+        for ends in ["\r\n", "\n"] {
+            // The request line and the empty one are lines too.
+            let read = |headers| {
+                let short = format!("a:{ends}").repeat(headers);
+                read(format!("GET / HTTP/1.1{ends}{short}b:\r\n\r\n").into_bytes())
+            };
+            let head = read(LINES_MAX - 3).ok().flatten().expect("a request").head;
+            assert_eq!(head.headers.len(), LINES_MAX - 2, "{ends:?}");
+            for headers in [LINES_MAX - 2, HEAD_MAX / 8] {
+                let refused = read(headers).err().expect("a refusal");
+                assert_eq!(refused.status(), 413, "{ends:?}");
+                assert!(refused.why().unwrap().contains("lines"), "{ends:?}");
+            }
+        }
     }
 
     /// The end of the head may come in two pieces, cut anywhere.
