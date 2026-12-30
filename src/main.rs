@@ -1862,12 +1862,20 @@ fn persist_egress_rule(
     let (mut said, failed) = persist_egress_rules(list, &[rule.to_string()], scope, app, base);
     match failed {
         Some(failed) => Err(failed),
-        None => Ok(said.pop().unwrap_or_default()),
+        None => Ok(said.pop().map(|saved| saved.line).unwrap_or_default()),
     }
 }
 
-/// [`persist_egress_rule`] for each of `rules` in turn, up to the first that fails: the success
-/// line of each one written, and why it stopped. What each write introduced is noted here, as
+/// One egress rule its file holds once [`persist_egress_rules`] has been through it.
+struct SavedRule {
+    /// The success line of its write.
+    line: String,
+    /// What the write did, a rule the file held already having changed nothing.
+    outcome: config::manage::AddOutcome,
+}
+
+/// [`persist_egress_rule`] for each of `rules` in turn, up to the first that fails: what became of
+/// each one the file now holds, and why it stopped. What each write introduced is noted here, as
 /// `sbx config set` notes it, and so is what the table the rules land in means for the layers around
 /// it, once for all of them ([`config::LayersBelow::replaced`]), and each `allow` a `deny` keeps
 /// closed ([`config::LayersBelow::closed`]).
@@ -1877,13 +1885,13 @@ fn persist_egress_rules(
     scope: &config::manage::Scope,
     app: Option<&str>,
     base: &Path,
-) -> (Vec<String>, Option<RuleWriteFailure>) {
+) -> (Vec<SavedRule>, Option<RuleWriteFailure>) {
     let (mut said, mut failed) = (Vec::new(), None);
     let (mut below, mut text) = (None, None);
     for rule in rules {
         match write_egress_rule(list, rule, scope, app, base, &mut below) {
-            Ok((line, written, notes)) => {
-                said.push(line);
+            Ok((saved, written, notes)) => {
+                said.push(saved);
                 text = Some(written);
                 for note in &notes {
                     diag::note(note);
@@ -1913,7 +1921,7 @@ fn persist_egress_rules(
     (said, failed)
 }
 
-/// The write of one rule for [`persist_egress_rules`]: its success line, what the file then holds
+/// The write of one rule for [`persist_egress_rules`]: what became of it, what the file then holds
 /// and the notes the write earned ([`config::manage::Written::notes`]). `below` is given the file
 /// as it stood before the first write, read once that write is admitted.
 fn write_egress_rule(
@@ -1923,7 +1931,7 @@ fn write_egress_rule(
     app: Option<&str>,
     base: &Path,
     below: &mut Option<config::LayersBelow>,
-) -> Result<(String, String, Vec<String>), RuleWriteFailure> {
+) -> Result<(SavedRule, String, Vec<String>), RuleWriteFailure> {
     use config::manage::{self, AddOutcome};
     let verb = list.key();
     // Admitted before anything is opened, so a refused rule touches no file, no trust marker and no
@@ -1980,7 +1988,7 @@ fn write_egress_rule(
     // Shown escaped: a `re:` pattern may carry a character that reorders a line, which the grammar
     // admits and a terminal would act on. The rule is written and compared as given.
     let shown = diag::visible(rule);
-    let line = match written.outcome {
+    let line = match &written.outcome {
         AddOutcome::AlreadyPresent => {
             format!("{verb} {shown} is already present in {target} — no change")
         }
@@ -1997,7 +2005,11 @@ fn write_egress_rule(
             msg
         }
     };
-    Ok((line, written.text, written.notes))
+    let saved = SavedRule {
+        line,
+        outcome: written.outcome,
+    };
+    Ok((saved, written.text, written.notes))
 }
 
 /// The `[proc]` policy in force below the file `scope` names, which a `[proc]` written there

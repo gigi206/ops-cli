@@ -244,11 +244,12 @@ fn write_learned_egress(
     cwd: &Path,
 ) -> Written {
     let list = config::manage::EgressList::Allow;
-    let (lines, failed) = persist_egress_rules(list, rules, scope, Some(name), cwd);
+    let (saved, failed) = persist_egress_rules(list, rules, scope, Some(name), cwd);
     let failure = failed.map(|failed| {
-        let left = &rules[lines.len() + usize::from(failed.written)..];
+        let left = &rules[saved.len() + usize::from(failed.written)..];
         rules_left(&failed.message, list, left, scope, Some(name), Some(cwd))
     });
+    let lines = saved.into_iter().map(|saved| saved.line).collect();
     Written { lines, failure }
 }
 

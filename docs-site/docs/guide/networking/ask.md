@@ -161,17 +161,20 @@ with `--save`, which keeps a rule. A session on an older sbx remembers nothing f
 that one request, and the command says so.
 
 `--session` and `--save` combine. With `--session`, the destination is remembered
-**before** the request is freed, so a client that retries at once is decided by the
-rule rather than asked again. If the session's proxy does not confirm the rule,
-nothing is answered (exit code 2) and the request stays parked; run the command again.
-If the request times out while its rule is being confirmed, the rule is still
-remembered, and the command says the request was no longer waiting. The unblock
-**sticks even if a save fails** (the network decision is not held hostage to a config
-write). A `--save` to the project config **re-trusts** it (a save must find the file
-absent or already trusted first); the global config is trusted by location. A project
-whose path is not UTF-8 text can record no trust, so its `--save --local` is refused with
-exit code 1, and `--all --save --local` refuses before it answers anything. A saved
-rule is scoped to a host and port; the id addresses one request of one live session.
+**before** the request is freed, so a client that retries at once is decided by the rule
+rather than asked again. If the session's proxy does not confirm the rule, nothing is
+answered (exit code 2) and the request stays parked; run the command again. If the
+request times out while its rule is being confirmed, the rule is still remembered, and
+the command says the request was no longer waiting. The unblock **sticks even if a save
+fails** (the network decision is not held hostage to a config write). A `--save` to the
+project config **re-trusts** it (a save must find the file absent or already trusted
+first); the global config is trusted by location. A project that has no `[network]` of
+its own is given one in `deny` mode, which the save says, and which replaces the global
+one: where that one asks, the next launches of the project refuse what no rule names. A
+project whose path is not UTF-8 text can record no trust, so its `--save --local` is
+refused with exit code 1, and `--all --save --local` refuses before it answers anything.
+A saved rule is scoped to a host and port; the id addresses one request of one live
+session.
 
 The project config is the one of the session you answer, as the session registry records it, and
 not that of the directory you run the command in. When the two differ, the line that reports the

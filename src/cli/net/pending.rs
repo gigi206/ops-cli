@@ -12,12 +12,13 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use crate::{
-    already_held, asked_sessions, config_cwd, egress_dir_or_fail, egress_write_target, in_scope,
-    interval_seconds, pending_session_context, persist_egress_rule, persist_egress_rules,
+    SavedRule, already_held, asked_sessions, config_cwd, egress_dir_or_fail, egress_write_target,
+    in_scope, interval_seconds, pending_session_context, persist_egress_rule, persist_egress_rules,
     precheck_local_save, rules_left, say_unread_registry, session, session_app_of,
     session_pids_for_app, session_pids_for_project, split_for_flag, split_scope_without_trust,
 };
 use crate::{config, diag, help, sandbox, style};
+use config::manage::AddOutcome;
 use sandbox::control::DrainedRequest;
 use sandbox::given::Held;
 
@@ -1416,7 +1417,6 @@ fn net_pending_drain_and_save(
     let mut code = None;
     let mut undecided = std::collections::BTreeSet::new();
     for (save, (said, failed)) in saves.iter().zip(&written) {
-        let saved = said.len();
         let Some(failed) = failed else {
             // Name the real write target, by the resolution the write itself used, so a global app's
             // save is reported as its profile file, where the rule landed. The target already carries
@@ -1431,10 +1431,7 @@ fn net_pending_drain_and_save(
                         "the global config".to_string()
                     }
                 });
-            outln!(
-                "  saved {saved} {verb} rule(s) to {target}{}",
-                if local { " (re-trusted)" } else { "" }
-            );
+            outln!("  {}", saved_line(verb, said, &target, local));
             for (pid, requests) in &save.answered {
                 let requests: Vec<_> = requests.iter().map(|request| (request, "/")).collect();
                 undecided.extend(launches_of(*pid).undecided(verdict, &requests));
@@ -1443,11 +1440,18 @@ fn net_pending_drain_and_save(
         };
         // The persister's own code, for the reason the by-id save states. What it stopped on and what
         // follows is what the drain leaves to write, less a rule written but not yet trusted.
-        let left = &save.rules[saved + usize::from(failed.written)..];
+        let left = &save.rules[said.len() + usize::from(failed.written)..];
         let why = rules_left(&failed.message, list, left, scope, save.table, Some(&cwd));
         let answered: usize = save.answered.iter().map(|(_, r)| r.len()).sum();
+        let (saved, held) = saved_and_held(said);
+        let held = match held {
+            0 => String::new(),
+            held => format!(", {held} already there"),
+        };
         diag::warn(&format!(
-            "answered {answered} request(s) and saved {saved} of {} rule(s), then stopped: {why}",
+            "answered {answered} request(s), {}saved {saved} of {} rule(s){held}, then stopped: \
+             {why}",
+            mode_set(said),
             save.rules.len()
         ));
         code.get_or_insert(failed.code);
@@ -1539,6 +1543,44 @@ impl<'a> Save<'a> {
         saves
     }
 }
+
+/// How many of `rules` a save wrote, and how many its file held already.
+fn saved_and_held(rules: &[SavedRule]) -> (usize, usize) {
+    let wrote = |rule: &&SavedRule| rule.outcome.wrote_anything();
+    let saved = rules.iter().filter(wrote).count();
+    (saved, rules.len() - saved)
+}
+
+/// The mode of the `[network]` a save wrote where its file had none of its own, said before what it
+/// saved. Empty when it wrote none.
+fn mode_set(rules: &[SavedRule]) -> String {
+    let mode = rules.iter().find_map(|rule| match &rule.outcome {
+        AddOutcome::Added { created_mode } => created_mode.as_deref(),
+        AddOutcome::AlreadyPresent => None,
+    });
+    mode.map_or_else(String::new, |mode| {
+        format!("set network mode `{mode}` and ")
+    })
+}
+
+/// The report of a drain's save of `rules` to `target`, a file whose approval is renewed by a write
+/// when it is `gated`.
+fn saved_line(verb: &str, rules: &[SavedRule], target: &str, gated: bool) -> String {
+    let (saved, held) = saved_and_held(rules);
+    if saved == 0 && held > 0 {
+        return format!("{held} {verb} rule(s) already in {target}, nothing written");
+    }
+    let mode = mode_set(rules);
+    let mut line = format!("{mode}saved {saved} {verb} rule(s) to {target}");
+    if gated {
+        line.push_str(" (re-trusted)");
+    }
+    if held > 0 {
+        line.push_str(&format!("; {held} already there"));
+    }
+    line
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

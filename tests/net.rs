@@ -2506,7 +2506,9 @@ fn net_pending_all_save_global_drains_and_persists_each_host() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
         stdout.contains("blocked.example")
-            && stdout.contains("saved 1 allow rule(s) to the global config"),
+            && stdout.contains(
+                "  set network mode `deny` and saved 1 allow rule(s) to the global config\n"
+            ),
         "the drain and the save must both be reported:\n{stdout}"
     );
 
@@ -2517,6 +2519,59 @@ fn net_pending_all_save_global_drains_and_persists_each_host() {
         global.contains("blocked.example"),
         "the rule must be persisted to the global config:\n{global}"
     );
+}
+
+/// The report of a drain's save is what its writes did. The `[network]` a project had none of is
+/// written in `deny` mode, where its sessions were asking, and that is said. A rule the file held
+/// already is not one it saved, and a file left as it was is not said to be trusted again.
+#[test]
+fn a_drain_says_what_its_save_did_to_the_file() {
+    let asking = || {
+        let fx = Project::new("net");
+        fx.write_global("network = \"ask\"\n");
+        fx
+    };
+    let fx = asking();
+    let drain = |fx: &Project, hosts: &[&str]| {
+        let root = fx.proj.path().canonicalize().unwrap();
+        let answered = hosts.iter().map(|host| format!("answered host={host}\n"));
+        let reply = answered.collect::<String>() + "ok\n";
+        let (session, _process) = live_session(fx, "project", &root, &reply);
+        let out = fx.run(&["net", "pending", "allow", "--all", "--save"]);
+        session.asked();
+        let said = String::from_utf8_lossy(&out.stdout).into_owned();
+        said + &String::from_utf8_lossy(&out.stderr)
+    };
+    let verdict = |host: &str| {
+        let out = fx.run(&["test", "net", &format!("https://{host}/")]);
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    assert!(verdict("z.test").contains("WOULD ASK"));
+
+    let said = drain(&fx, &["a.test"]);
+    let saved = "saved 1 allow rule(s) to the project config (re-trusted)";
+    let mode = "set network mode `deny` and";
+    assert!(said.contains(&format!("  {mode} {saved}\n")), "{said}");
+    assert!(verdict("z.test").contains("DENIED"));
+
+    let said = drain(&fx, &["a.test"]);
+    let held = "1 allow rule(s) already in the project config, nothing written\n";
+    assert!(said.contains(held), "{said}");
+    assert!(!said.contains("re-trusted"), "{said}");
+
+    let said = drain(&fx, &["a.test", "b.test"]);
+    assert!(
+        said.contains(&format!("  {saved}; 1 already there\n")),
+        "{said}"
+    );
+
+    // One that stops on a rule the file cannot take counts as much.
+    let said = drain(&fx, &["a.test", "c.test", "*"]);
+    let stopped = "saved 1 of 3 rule(s), 1 already there, then stopped";
+    assert!(said.contains(stopped), "{said}");
+    let said = drain(&asking(), &["a.test", "*"]);
+    let stopped = "set network mode `deny` and saved 1 of 2 rule(s), then stopped";
+    assert!(said.contains(stopped), "{said}");
 }
 
 /// A save that stops names each rule it leaves to write, by the command that writes it: the one it
@@ -6821,7 +6876,7 @@ fn a_drain_saves_the_rules_of_the_others_when_one_app_takes_none() {
         let err = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(2), "{at}: {err}");
         assert!(
-            err.contains("answered 3 request(s) and saved 1 of 3 rule(s), then stopped"),
+            err.contains("answered 3 request(s), saved 1 of 3 rule(s), then stopped"),
             "{at}: {err}"
         );
         let said = String::from_utf8_lossy(&out.stdout);
