@@ -635,4 +635,136 @@ mod tests {
             .count();
         assert_eq!(app, QUEUE_CAP);
     }
+
+    /// The script of the template's provisioning step that installs sbx, for a guest created with
+    /// this `release` and this pinned `sha256`.
+    fn installing(release: &str, sha256: &str) -> String {
+        let template = include_str!("../../dist/macos/sbx.yaml");
+        let at = template
+            .find("marker=\"/usr/local/lib/sbx/installed.sha256\"")
+            .unwrap();
+        let head = "    script: |\n";
+        let from = template[..at].rfind(head).unwrap() + head.len();
+        let step = &template[from..];
+        let step = &step[..step.find("\n  - mode:").unwrap()];
+        let lines = step.lines().map(|l| l.strip_prefix("      ").unwrap_or(l));
+        lines
+            .collect::<Vec<_>>()
+            .join("\n")
+            .replace("{{.Param.release}}", release)
+            .replace("{{.Param.sha256}}", sha256)
+    }
+
+    /// The body [`a_mac_is_told_when_its_guest_has_not_looked_for_a_newer_build`] runs alone, with
+    /// a `/usr/local` of its own; anywhere else it does nothing.
+    #[test]
+    #[ignore = "run alone, in a user and mount namespace of the test that runs it"]
+    fn a_guest_installs_and_is_asked() {
+        crate::testutil::when_run_alone(|dir| {
+            use std::os::unix::fs::PermissionsExt as _;
+            use std::process::Command;
+            let dir = Path::new(dir);
+            // SAFETY: each pointer is to a NUL-terminated string that outlives the call.
+            let rc = unsafe {
+                let (kind, at) = (c"tmpfs".as_ptr(), c"/usr/local".as_ptr());
+                libc::mount(kind, at, kind, 0, std::ptr::null())
+            };
+            if rc != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let program = |name: &str, body: &str| {
+                let at = dir.join("bin").join(name);
+                std::fs::create_dir_all(at.parent().unwrap())?;
+                std::fs::write(&at, format!("#!/bin/sh\n{body}\n"))?;
+                std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o755))
+            };
+            // The release's assets come from a directory, and the guest is this process's own root.
+            program(
+                "curl",
+                "for a; do case $a in http*) url=$a ;; esac; [ \"$was\" = -o ] && out=$a; was=$a; \
+                 done; exec cp \"$SERVED/${url##*/}\" \"$out\"",
+            )?;
+            program("findmnt", "echo virtiofs")?;
+            program("limactl", "shift 3; exec \"$@\"")?;
+            let served = dir.join("served");
+            std::fs::create_dir_all(&served)?;
+            let sbx = "#!/bin/sh\necho ran\n";
+            let digest = crate::trust::hash_bytes(sbx.as_bytes());
+            for arch in ["x86_64", "aarch64"] {
+                let asset = served.join(format!("sbx-linux-{arch}"));
+                std::fs::write(&asset, sbx)?;
+                std::fs::write(asset.with_extension("sha256"), &digest)?;
+            }
+            let path = std::env::var("PATH").unwrap_or_default();
+            let path = format!("{}:/usr/local/bin:{path}", dir.join("bin").display());
+            let run = |command: &mut Command| {
+                let ran = command
+                    .env("PATH", &path)
+                    .env("HOME", dir)
+                    .env("SERVED", &served)
+                    .current_dir(dir)
+                    .output()
+                    .unwrap();
+                let said = String::from_utf8_lossy(&ran.stderr).into_owned();
+                assert!(ran.status.success(), "{command:?}: {said}");
+                (String::from_utf8_lossy(&ran.stdout).into_owned(), said)
+            };
+            let provision = |release: &str, sha256: &str| {
+                run(Command::new("bash").args(["-c", &installing(release, sha256)]))
+            };
+            let kept = Path::new("/usr/local/lib/sbx");
+            let old = "2020-01-01";
+            let dated = |day: &str| std::fs::write(kept.join("installed.date"), day);
+            let date = || std::fs::read_to_string(kept.join("installed.date")).unwrap();
+            let asked = || {
+                let wrapper = include_str!("../../dist/macos/sbx");
+                let (ran, said) = run(Command::new("sh").args(["-c", wrapper]));
+                assert_eq!(ran, "ran\n", "{said}");
+                said
+            };
+
+            provision("latest", "");
+            assert_eq!(asked(), "", "a guest that has just looked is told nothing");
+            dated(old)?;
+            let said = asked();
+            assert!(
+                said.contains(&format!("last looked for a newer sbx on {old}")),
+                "{said}"
+            );
+            // The build has not moved: nothing is installed, and the guest has looked all the same.
+            provision("latest", "");
+            assert_ne!(date(), old);
+            assert_eq!(asked(), "");
+
+            for (release, sha256) in [("v1.2.3", ""), ("latest", digest.as_str())] {
+                provision(release, sha256);
+                dated(old)?;
+                assert_eq!(asked(), "", "{release} {sha256}: held at its build");
+            }
+
+            // A template that records no release says neither which it follows nor when it looked.
+            std::fs::remove_file(kept.join("release"))?;
+            let said = asked();
+            assert!(
+                said.contains(&format!("installed sbx on {old}"))
+                    && said.contains("if it follows a rolling release"),
+                "{said}"
+            );
+            Ok(())
+        });
+    }
+
+    /// The wrapper's note on a guest's age is about a guest that follows a rolling release and has
+    /// not compared its build with it for long: not one that has just looked and found the same
+    /// build, nor one held at a fixed release or a pinned digest.
+    #[test]
+    fn a_mac_is_told_when_its_guest_has_not_looked_for_a_newer_build() {
+        let tmp = crate::testutil::TmpDir::new();
+        let entry = concat!(module_path!(), "::a_guest_installs_and_is_asked");
+        if let Err(why) =
+            crate::testutil::alone_with_mounts(entry, tmp.path(), "a guest provisioned")
+        {
+            skip_incapable!("skipping: {why}");
+        }
+    }
 }

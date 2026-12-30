@@ -364,13 +364,15 @@ configuration:
   `sbx` binds it on the guest's loopback. Lima forwards the guest's loopback listeners to
   the Mac, so `localhost:<port>` in a Mac browser then reaches the server.
 
-**The guest and the release drift apart, and a restart is what closes it.** The binary is
-installed by provisioning, from the published release, verified against the checksum
-published beside it. Lima re-runs provisioning on restart, so `limactl stop sbx && limactl
-start sbx` converges the guest on the current build. A guest left running falls behind
-instead, and the wrapper says so on stderr once it has been up long enough to matter. If
-`limactl stop` does not return, `limactl stop --force sbx` ends the instance, and the next
-`sbx` command starts the guest again.
+**A guest follows the release it was created from.** The binary is installed by provisioning,
+from that release, verified against the checksum published beside it, and Lima re-runs
+provisioning on restart. A guest created from a rolling release, `latest` or `nightly`,
+therefore converges on its newest build with `limactl stop sbx && limactl start sbx`. Left
+running it falls behind, and the wrapper says on stderr when it has not looked for a newer
+build for two weeks. A guest created from a fixed release keeps that build, restarted or not:
+`limactl delete sbx`, then the installation script again, moves it to another, and starts a
+guest with an empty store and no app signed in. If `limactl stop` does not return, `limactl
+stop --force sbx` ends the instance, and the next `sbx` command starts the guest again.
 
 Three smaller things follow from the command crossing an SSH connection rather than being
 run locally. Exit codes come back: the wrapper exits with what the caged program exited

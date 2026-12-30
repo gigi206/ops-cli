@@ -13,9 +13,9 @@ set -eu
 : "${SBX_LIMA_INSTANCE:=sbx}"
 : "${LIMACTL:=limactl}"
 
-# How old a guest's sbx may get before the staleness note is printed. The release this guest
-# installs from is rolling, and Lima re-runs provisioning on restart, so a restart is what
-# converges the two; this only says when that is worth doing.
+# How many days a guest on a rolling release may go without looking for a newer sbx before a note
+# says so. Lima re-runs provisioning on restart, so a restart is what converges the two; this only
+# says when that is worth doing.
 : "${SBX_LIMA_STALE_DAYS:=14}"
 
 if ! command -v "$LIMACTL" >/dev/null 2>&1; then
@@ -74,16 +74,29 @@ exec "$LIMACTL" shell --start "$SBX_LIMA_INSTANCE" sh -c '
     exit 1
   fi
 
-  # The guest and the release it came from drift apart while the guest keeps running, because
-  # the release is rewritten on every push and provisioning only re-runs on restart. Said here,
-  # once, on stderr: it is a note about the guest, never a reason to refuse a command.
+  # A guest on a rolling release falls behind it while it keeps running, because the release is
+  # rewritten on every push and provisioning only looks again on a restart. One on a fixed release
+  # is at the build it was asked for, and is told nothing. A guest whose template records no release
+  # may follow either, and its date is the day sbx was installed there. Said here, once, on stderr:
+  # it is a note about the guest, never a reason to refuse a command.
   stamp=/usr/local/lib/sbx/installed.date
-  if [ -r "$stamp" ]; then
+  said="" again=""
+  case "$(cat /usr/local/lib/sbx/release 2>/dev/null)" in
+    latest | nightly)
+      said="last looked for a newer sbx on"
+      again="restarting looks again"
+      ;;
+    "")
+      said="installed sbx on"
+      again="if it follows a rolling release, restarting looks for a newer build"
+      ;;
+  esac
+  if [ -n "$said" ] && [ -r "$stamp" ]; then
     then_s=$(date -d "$(cat "$stamp")" +%s 2>/dev/null || echo "")
     now_s=$(date +%s)
     if [ -n "$then_s" ] && [ $(( (now_s - then_s) / 86400 )) -ge "$stale_days" ]; then
-      printf "sbx: this guest installed sbx on %s, and the published build has moved since\n" "$(cat "$stamp")" >&2
-      printf "     restarting converges it: limactl stop %s && limactl start %s\n" "$inst" "$inst" >&2
+      printf "sbx: this guest %s %s\n" "$said" "$(cat "$stamp")" >&2
+      printf "     %s: limactl stop %s && limactl start %s\n" "$again" "$inst" "$inst" >&2
     fi
   fi
 

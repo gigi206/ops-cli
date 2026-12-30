@@ -1166,7 +1166,10 @@ pub(crate) fn when_run_alone(body: impl FnOnce(&OsStr) -> std::io::Result<()>) {
     let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(&with)));
     let code = match ran.map(|ran| ran.and_then(|()| written(&format!("\n{ENDED_WELL}\n")))) {
         Ok(Ok(())) => 0,
-        Ok(Err(_)) => 2,
+        Ok(Err(e)) => {
+            eprintln!("sbx-alone: {e}");
+            2
+        }
         Err(_) => 3,
     };
     // SAFETY: `_exit` ends the process without running anything more of it.

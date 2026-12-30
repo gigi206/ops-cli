@@ -192,7 +192,18 @@ provision:
         curl -fsSL --retry 3 --retry-all-errors --retry-delay 2 -o "$tmp/want" "$base/$asset.sha256"
         want="$(tr -d '[:space:]' < "$tmp/want")"
       fi
+      # Read by the wrapper, which says when a guest has not looked for a newer build for long: the
+      # release it follows, and the day this step last compared the two. A pinned digest holds the
+      # guest at one build whatever the release does, so the name says that it follows nothing.
+      looked() {
+        put /usr/local/lib/sbx/release <<EOF
+      {{.Param.release}}${pinned:+, held at a pinned digest}
+      EOF
+        date -I > /usr/local/lib/sbx/installed.date
+      }
+
       if [ -x /usr/local/bin/sbx ] && [ "$(cat "$marker" 2>/dev/null)" = "$want" ]; then
+        looked
         exit 0
       fi
 
@@ -227,8 +238,7 @@ provision:
       put "$marker" <<EOF
       $got
       EOF
-      # Read by the wrapper to say when a long-running guest has fallen behind the release.
-      date -I > /usr/local/lib/sbx/installed.date
+      looked
 
   - mode: system
     script: |
