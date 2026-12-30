@@ -29,7 +29,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::allowlist::Rule;
@@ -1238,6 +1238,8 @@ pub(crate) struct LogRing {
     /// Where every decision is also written, when the launch asked for a session record. `None` is
     /// the default and the shape this ring always had. See [`LogRing::with_record`].
     record: Option<super::lens::Recorder>,
+    /// What a `--net-learn` run keeps of the refusals logged here ([`LogRing::learn`]).
+    learning: OnceLock<super::netlearn::Refusals>,
     /// The `--follow` readers of this ring, each as its last read left it
     /// ([`LogRing::followed`]), for [`LogRing::linger`] to wait on.
     followers: Mutex<Vec<FollowRead>>,
@@ -1352,6 +1354,7 @@ impl LogRing {
             }),
             cap: cap.max(1),
             record: None,
+            learning: OnceLock::new(),
             followers: Mutex::new(Vec::new()),
             follow_read: Condvar::new(),
         }
@@ -1370,6 +1373,17 @@ impl LogRing {
     pub(crate) fn with_record(mut self, record: Option<super::lens::Recorder>) -> Self {
         self.record = record;
         self
+    }
+
+    /// Have `refusals` take every refusal logged from here on, however soon the cap evicts it. Set
+    /// once, before the cage starts: a decision logged earlier is not given to it.
+    pub(crate) fn learn(&self, refusals: super::netlearn::Refusals) {
+        let _ = self.learning.set(refusals);
+    }
+
+    /// What [`learn`](LogRing::learn) was given, with what it took since.
+    pub(crate) fn learning(&self) -> Option<&super::netlearn::Refusals> {
+        self.learning.get()
     }
 
     /// Append one decision, assigning it the next sequence number and evicting the oldest if the ring
@@ -1430,12 +1444,9 @@ impl LogRing {
         // A constant when the proxy is honest, but it arrives from the proxy's process, which is
         // held to what it reports ([`crate::sandbox::proxy::events`]) like the three above.
         let reason = super::sanitize(reason);
-        let mut guard = locked(&self.inner);
-        let g = &mut *guard;
-        let seq = g.next_seq;
-        g.next_seq += 1;
-        let event = LogEvent {
-            seq,
+        let mut event = LogEvent {
+            // Given under the lock, where the next one is known.
+            seq: 0,
             at_epoch_ms,
             host,
             port,
@@ -1455,6 +1466,16 @@ impl LogRing {
             secrets_seen: Vec::new(),
             caller: None,
         };
+        // Before the lock too: it asks the launch's policy about each refusal. A muted one is taken
+        // like any other, since what `mute` leaves out is a view.
+        if let Some(learning) = self.learning() {
+            learning.take(&event);
+        }
+        let mut guard = locked(&self.inner);
+        let g = &mut *guard;
+        let seq = g.next_seq;
+        g.next_seq += 1;
+        event.seq = seq;
         // Cloned only when there is a record to write, and only for an event the record keeps. A
         // muted refusal is not one: `mute` is `dontaudit`, and on disk a muted flood does not evict
         // real events the way the separate ring stops it doing in memory — it fills the file's cap

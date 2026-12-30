@@ -742,9 +742,15 @@ pub(crate) fn app(
     if net_learn.is_some() || proc_learn.is_some() {
         // `--net-learn` needs a filtering posture: a `shared` or `none` app has no proxy logging
         // egress, so there is nothing to learn.
-        let policy = match (net_learn, &prep.cfg.network) {
+        let refusals = match (net_learn, &prep.cfg.network) {
             (None, _) => None,
-            (Some(_), crate::config::NetworkPolicy::Allowlist(p)) => Some(p.clone()),
+            // Subsumed against the SAME effective policy the proxy enforces — the config allowlist
+            // unioned with the always-on built-in allow-set — so a built-in-allowed host is never
+            // re-proposed.
+            (Some(gran), crate::config::NetworkPolicy::Allowlist(p)) => {
+                let effective = super::union_with_builtin((**p).clone());
+                Some(super::netlearn::Refusals::new(gran, effective))
+            }
             (Some(_), other) => {
                 crate::diag::error(&format!(
                     "sbx: --net-learn needs a filtering network posture (mode allow/deny/ask); \
@@ -775,16 +781,12 @@ pub(crate) fn app(
         // never enters the write path. Only a cage that actually ran yields events to learn from —
         // an empty log from a real run (the app was refused nothing) is a genuine "no new rules".
         let (code, run) =
-            match launch_foreground_learning(&prep, runtime, Kind::Run, cmd, interactive) {
+            match launch_foreground_learning(&prep, runtime, Kind::Run, cmd, interactive, refusals)
+            {
                 Ok(v) => v,
                 Err(code) => return AppOutcome::plain(code),
             };
-        // Subsume against the SAME effective policy the proxy enforced — the config allowlist unioned
-        // with the always-on built-in allow-set — so a built-in-allowed host is never re-proposed.
-        let net = net_learn.zip(policy).map(|(gran, policy)| {
-            let effective = super::union_with_builtin((*policy).clone());
-            super::netlearn::synthesize(&run.egress, &effective, gran)
-        });
+        let net = run.egress.as_ref().map(super::netlearn::synthesize);
         // Subsumed against the project's own `[proc]` rules, read as rules rather than as a posture:
         // what a learned rule has to add to is the list, whatever mode the run happened to be in.
         let proc = proc_learn
@@ -819,18 +821,20 @@ fn network_posture_name(network: &crate::config::NetworkPolicy) -> &'static str 
     }
 }
 
-/// Run an `sbx app` launch in the foreground and return the egress it logged, for `--net-learn`.
-/// Interactive launches use the pty supervisor (a private controlling terminal, like an interactive `sbx run`);
-/// a non-tty one supervises directly. Either way the egress guard is held for the whole run, then
-/// its log is snapshotted before the guard is dropped — so the returned events are the run's full
-/// record. A `build()` failure is `Err(code)`, distinct from a clean run with no denials (`Ok` with
-/// an empty log): the caller must not treat a failed build as "nothing to learn".
+/// Run an `sbx app` launch in the foreground and return what a learning run reads of it, `refusals`
+/// being where `--net-learn` keeps what the run is refused. Interactive launches use the pty
+/// supervisor (a private controlling terminal, like an interactive `sbx run`); a non-tty one
+/// supervises directly. Either way the egress guard is held for the whole run, and what was kept is
+/// read before the guard is dropped. A `build()` failure is `Err(code)`, distinct from a clean run
+/// with no denials (`Ok` with an empty record): the caller must not treat a failed build as
+/// "nothing to learn".
 fn launch_foreground_learning(
     prep: &Prepared,
     runtime: binds::Runtime,
     kind: Kind,
     cmd: Vec<OsString>,
     interactive: bool,
+    refusals: Option<super::netlearn::Refusals>,
 ) -> Result<(ExitCode, LearningRun), ExitCode> {
     // The learning path starts no observation lens of its own, so the session record `build`
     // resolved has no ring to attach to here; every feed `build` stood up already holds it.
@@ -839,6 +843,9 @@ fn launch_foreground_learning(
         Ok(v) => v,
         Err(code) => return Err(code),
     };
+    if let Some((guard, refusals)) = guard.as_ref().zip(refusals) {
+        guard.keep_refusals(refusals);
+    }
 
     // A pty session unlinks its record on exit (RecordGuard); a supervised one persists it
     // (liveness-pruned), matching `launch_pty_supervised` and `launch_foreground` respectively.
@@ -889,10 +896,7 @@ fn launch_foreground_learning(
     let setup = report.as_ref().and_then(SetupReport::finished_setup);
 
     let run = LearningRun {
-        egress: guard
-            .as_ref()
-            .map(LaunchGuard::learned_egress)
-            .unwrap_or_default(),
+        egress: guard.as_ref().and_then(LaunchGuard::learned_egress),
         execs: guard.as_ref().and_then(LaunchGuard::learned_execs),
     };
     drop(guard);
@@ -944,7 +948,7 @@ fn reached_its_command(
 /// asked for the run — an absent lens simply yields nothing — so the two flags compose in one launch
 /// instead of forcing the app to be run twice.
 struct LearningRun {
-    egress: super::netlearn::Record,
+    egress: Option<super::netlearn::Record>,
     execs: Option<super::proclearn::Record>,
 }
 

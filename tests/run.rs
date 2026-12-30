@@ -5460,12 +5460,13 @@ fn net_learn_synthesizes_a_rule_for_a_refused_host_and_writes_it() {
         String::from_utf8_lossy(&trusted.stderr)
     );
 
-    // DRY RUN: the refused host is synthesized into a domain rule and only printed — nothing written.
+    // DRY RUN: the refused request is synthesized into a rule at the level asked for, which is not
+    // the default one, and only printed — nothing written.
     let dry = sbx_in(
         project.path(),
         data.path(),
         state.path(),
-        &["app", "run", "probe", "--net-learn=domain", "--dry-run"],
+        &["app", "run", "probe", "--net-learn=exact", "--dry-run"],
     );
     let dry_out = format!(
         "{}{}",
@@ -5477,8 +5478,8 @@ fn net_learn_synthesizes_a_rule_for_a_refused_host_and_writes_it() {
         "net-learn --dry-run should succeed regardless of the agent's exit: {dry_out}"
     );
     assert!(
-        dry_out.contains("{*} https://example.com"),
-        "net-learn --dry-run must synthesize the refused host's rule: {dry_out}"
+        dry_out.contains("{GET} https://example.com/"),
+        "net-learn --dry-run must synthesize the refused request's rule: {dry_out}"
     );
     // A dry run writes nothing: the config is byte-identical to what we wrote (the app's `cmd`
     // already names the host, so a substring check would be a false positive — compare the whole).
@@ -5488,9 +5489,9 @@ fn net_learn_synthesizes_a_rule_for_a_refused_host_and_writes_it() {
         "a dry run must not modify the config"
     );
 
-    // REAL WRITE (local scope): the same rule is persisted to the project config for app `probe` and
-    // the project is re-trusted. The write path is `sbx net allow`'s, so this proves net-learn wires
-    // into it correctly (the file gains the rule under the app's table).
+    // REAL WRITE (local scope): the host's rule is persisted to the project config for app `probe`
+    // and the project is re-trusted. The write path is `sbx net allow`'s, so this proves net-learn
+    // wires into it correctly (the file gains the rule under the app's table).
     let write = sbx_in(
         project.path(),
         data.path(),
@@ -5514,7 +5515,7 @@ fn net_learn_synthesizes_a_rule_for_a_refused_host_and_writes_it() {
     // The rule lands in the app's network allow list — an `allow`/rule line naming the host, beyond
     // the app's `cmd` that already mentioned it.
     assert!(
-        cfg_after.matches("example.com").count() >= 2,
+        cfg_after.contains("{*} https://example.com\""),
         "the learned allow rule must be written alongside the app's cmd: {cfg_after}"
     );
 }

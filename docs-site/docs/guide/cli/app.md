@@ -80,6 +80,12 @@ says which refusal it was, and a narrower level learns what the refusal leaves o
 names cannot be read off its text, so while one is in force nothing is learned for the verbs it
 refuses.
 
+A run keeps the first 1,000 distinct destinations it was refused, whatever else it asked for. What
+counts as one is what the level tells apart: a host at `domain`, an endpoint at `exact`. Past that,
+a note says that the rules do not cover the whole run. A run in which your `--session` rules refused
+more than 1,000 learns nothing, since a rule could let in one it no longer knows of, and a note says
+so.
+
 The level sets how wide each rule is:
 
 | Level | Rule written |

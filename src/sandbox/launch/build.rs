@@ -470,14 +470,20 @@ pub(super) struct LaunchGuard {
 }
 
 impl LaunchGuard {
-    /// What `--net-learn` reads of the run ([`Egress::learned`](crate::sandbox::egress::Egress::learned)),
-    /// or empty when there is no filtering proxy (a `shared`/`none` posture, or a forward-only
-    /// guard). Snapshotted after the run.
-    pub(super) fn learned_egress(&self) -> crate::sandbox::netlearn::Record {
-        self.egress
-            .as_ref()
-            .map(|e| e.learned())
-            .unwrap_or_default()
+    /// Keep what the run is refused for `--net-learn`
+    /// ([`Egress::keep_refusals`](crate::sandbox::egress::Egress::keep_refusals)). Nothing to do
+    /// when there is no filtering proxy (a `shared`/`none` posture, or a forward-only guard).
+    pub(super) fn keep_refusals(&self, refusals: crate::sandbox::netlearn::Refusals) {
+        if let Some(egress) = &self.egress {
+            egress.keep_refusals(refusals);
+        }
+    }
+
+    /// What `--net-learn` reads of the run
+    /// ([`Egress::learned`](crate::sandbox::egress::Egress::learned)), `None` unless
+    /// [`keep_refusals`](LaunchGuard::keep_refusals) was called. Snapshotted after the run.
+    pub(super) fn learned_egress(&self) -> Option<crate::sandbox::netlearn::Record> {
+        self.egress.as_ref().and_then(|e| e.learned())
     }
 
     /// The distinct exec targets this launch decided against, and whether that record was cut short

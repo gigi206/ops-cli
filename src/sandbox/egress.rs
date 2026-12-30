@@ -118,8 +118,9 @@ pub(crate) struct Egress {
     /// persists for `sbx net stats` to aggregate after the session ends (cleared by `--reset`).
     stats: Option<Arc<super::egress_stats::EgressStats>>,
     /// The live egress event ring, shared with the proxy and control threads. Held here so a
-    /// supervised launch can snapshot the run's decisions after the cage exits — the source
-    /// `sbx app <name> --net-learn` synthesizes rules from. The proxy appends to it; this is a
+    /// supervised launch can read what the run was refused after the cage exits — the source
+    /// `sbx app <name> --net-learn` synthesizes rules from ([`Self::keep_refusals`]) — and a distro
+    /// build what its commands were ([`Self::observed_events`]). The proxy appends to it; this is a
     /// read handle.
     log: Arc<super::control::LogRing>,
     /// The live `--session` rules, shared with the control thread. Held here for the same reader as
@@ -144,30 +145,35 @@ pub(crate) struct Egress {
 }
 
 impl Egress {
-    /// A snapshot of every egress decision **this ring** holds, newest last. Taken after the cage
-    /// exits (no more requests can arrive), it is the run's record for `--net-learn`.
+    /// A snapshot of every egress decision **this ring** holds, newest last: the last ones the
+    /// proxy made, up to the ring's cap.
     ///
     /// It is the session's record, not the agent proxy's alone: a declared operation's
     /// per-invocation proxy appends to this same ring ([`Self::event_log`] says why), under a policy
     /// of its own that is deliberately narrower. Each event names the proxy it came from
-    /// ([`super::control::LogEvent::plane`]), so a consumer that turns refusals into *policy* can
-    /// keep to the agent's — [`super::netlearn`] is the one that does.
+    /// ([`super::control::LogEvent::plane`]).
     pub(crate) fn observed_events(&self) -> Vec<super::control::LogEvent> {
         // Every decision the proxy reported before this call, applied: the proxy logs through a
-        // queue, and the run's record is what it decided, not what had been applied so far.
+        // queue, and what is read is what it decided, not what had been applied so far.
         self.supervisor.flush();
-        // The run's full record includes muted refusals (`--all`) — a `mute` rule only suppresses a
-        // live log *view*, it never removes a decision from what `--net-learn` observed.
+        // Muted refusals included (`--all`): a `mute` rule only suppresses a live log *view*.
         self.log.snapshot(None, None, true).events
     }
 
-    /// What `--net-learn` reads of the run, taken after the cage exits: its decisions
-    /// ([`Self::observed_events`]) and the `--session` deny rules in force as it ended.
-    pub(crate) fn learned(&self) -> super::netlearn::Record {
-        super::netlearn::Record {
-            events: self.observed_events(),
-            session_deny: self.manual.snapshot().deny.in_force().cloned().collect(),
-        }
+    /// Keep what the run is refused for `--net-learn`, whatever else it asks for: the ring holds
+    /// the last decisions alone. Called once, before the cage starts.
+    pub(crate) fn keep_refusals(&self, refusals: super::netlearn::Refusals) {
+        self.log.learn(refusals);
+    }
+
+    /// What `--net-learn` reads of the run, taken after the cage exits: what it was refused
+    /// ([`Self::keep_refusals`]) and the `--session` deny rules in force as it ended. `None` for a
+    /// run nothing was kept of.
+    pub(crate) fn learned(&self) -> Option<super::netlearn::Record> {
+        // As in `observed_events`: every refusal reported before this call, applied.
+        self.supervisor.flush();
+        let in_force = self.manual.snapshot().deny.in_force().cloned().collect();
+        Some(self.log.learning()?.record(in_force))
     }
 
     /// A handle on this proxy's event ring, for another proxy in the same session to append to
@@ -183,7 +189,7 @@ impl Egress {
     ///
     /// What it costs: the merged ring is the *display* record of a session, and the two planes it
     /// merges do not share a policy. Everything that reads it for display is right to; a reader that
-    /// writes policy from it — `--net-learn`, through [`Self::observed_events`] — must separate the
+    /// writes policy from it — `--net-learn`, through [`Self::keep_refusals`] — must separate the
     /// two, which is why every event carries the plane it came from
     /// ([`super::control::LogEvent::plane`]), and what the per-invocation proxy taking this handle
     /// reports is recorded under [`super::control::Plane::Task`].
@@ -3145,9 +3151,12 @@ mod tests {
     /// owner's socket, as they stand when it is read: not an allow rule, nor one taken back since.
     #[test]
     fn a_learning_record_carries_the_session_deny_rules_in_force() {
+        use crate::sandbox::netlearn::{Granularity, Refusals};
         let data = TmpDir::new();
         let (guard, control) = learning_proxy(&Layout::under(data.path()));
-        assert!(guard.learned().session_deny.is_empty());
+        assert!(guard.learned().is_none(), "nothing was asked to be kept");
+        guard.keep_refusals(Refusals::new(Granularity::Domain, EgressPolicy::default()));
+        assert!(guard.learned().unwrap().session_deny.is_empty());
         for given in [
             "REMEMBER DENY kept.test",
             "REMEMBER DENY gone.test",
@@ -3158,6 +3167,7 @@ mod tests {
         }
         let denied: Vec<String> = guard
             .learned()
+            .unwrap()
             .session_deny
             .iter()
             .map(ToString::to_string)
@@ -3171,7 +3181,7 @@ mod tests {
     /// after is not learned, and one the rule never named is.
     #[test]
     fn a_request_a_session_deny_refused_is_not_learned_once_the_rule_is_gone() {
-        use crate::sandbox::netlearn::{Granularity, synthesize};
+        use crate::sandbox::netlearn::{Granularity, Refusals, synthesize};
         use rustls::pki_types::{CertificateDer, pem::PemObject};
         let data = TmpDir::new();
         let (guard, control) = learning_proxy(&Layout::under(data.path()));
@@ -3188,13 +3198,8 @@ mod tests {
             .unwrap();
             assert!(answered.contains(reason), "{host}: {answered}");
         };
-        let learned = || {
-            synthesize(
-                &guard.learned(),
-                &EgressPolicy::default(),
-                Granularity::Domain,
-            )
-        };
+        guard.keep_refusals(Refusals::new(Granularity::Domain, EgressPolicy::default()));
+        let learned = || synthesize(&guard.learned().unwrap());
         refused("api.test", "denied-default");
         refused("other.test", "denied-default");
         assert_eq!(
