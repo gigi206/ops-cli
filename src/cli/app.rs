@@ -205,7 +205,7 @@ fn finish_learning(name: &str, learned: &sandbox::Learned, learn: &Learning) -> 
 struct LearnWrite<'a> {
     /// The flag's own name, which prefixes every line this prints.
     label: &'a str,
-    /// How a run that learned nothing is described, after "app `x` ".
+    /// How a run that learned nothing and left nothing out is described, after "app `x` ".
     refused: &'a str,
     /// What the rules are about, for the count line.
     noun: &'a str,
@@ -278,6 +278,17 @@ fn write_learned_execs(
     }
 }
 
+/// The closing line of a learning run that writes no rule. One that left something out has said
+/// what in its notes, so it is not told as a run that lacked nothing.
+fn nothing_learned(name: &str, synth: &sandbox::Synthesis, w: &LearnWrite) -> String {
+    let why = if synth.notes.is_empty() {
+        format!("app `{name}` {}", w.refused)
+    } else {
+        format!("the notes above say what was left out for app `{name}`")
+    };
+    format!("sbx {}: no new {} rules — {why}.", w.label, w.noun)
+}
+
 /// Surface the notes (nothing is dropped silently), then either preview the diff (`--dry-run`) or
 /// write the rules.
 fn finish_learn(name: &str, synth: &sandbox::Synthesis, w: &LearnWrite) -> ExitCode {
@@ -286,16 +297,7 @@ fn finish_learn(name: &str, synth: &sandbox::Synthesis, w: &LearnWrite) -> ExitC
     }
     let pal = style::Palette::for_stream(std::io::stdout().is_terminal());
     if synth.rules.is_empty() {
-        outln!(
-            "{}",
-            style::prose(
-                &format!(
-                    "sbx {}: no new {} rules — app `{name}` {}.",
-                    w.label, w.noun, w.refused
-                ),
-                &pal
-            )
-        );
+        outln!("{}", style::prose(&nothing_learned(name, synth, w), &pal));
         return ExitCode::SUCCESS;
     }
     if w.dry_run {
@@ -4190,6 +4192,39 @@ mod tests {
         );
         assert_eq!(format!("{code:?}"), format!("{:?}", ExitCode::SUCCESS));
         assert!(seen.borrow().is_empty(), "a dry run must not write");
+    }
+
+    /// A run that writes no rule is told as one that lacked nothing only when it left nothing out:
+    /// one whose notes name a refusal it skipped is closed on those notes.
+    #[test]
+    fn a_run_that_left_something_out_is_not_told_as_one_that_lacked_nothing() {
+        let persist = |_: &[String]| Written {
+            lines: Vec::new(),
+            failure: None,
+        };
+        let write = LearnWrite {
+            label: "net-learn",
+            refused: "was refused nothing",
+            noun: "egress",
+            gran: "domain",
+            dry_run: false,
+            target: String::new(),
+            also: None,
+            persist: &persist,
+        };
+        let told = |notes: &[&str]| {
+            let notes = notes.iter().map(|n| n.to_string()).collect();
+            nothing_learned("demo", &sandbox::Synthesis::new(Vec::new(), notes), &write)
+        };
+        assert_eq!(
+            told(&[]),
+            "sbx net-learn: no new egress rules — app `demo` was refused nothing."
+        );
+        assert_eq!(
+            told(&["skipped `a.test`"]),
+            "sbx net-learn: no new egress rules — the notes above say what was left out for app \
+             `demo`."
+        );
     }
 
     /// What a learning run could not write is named with the commands that write it, since the run
