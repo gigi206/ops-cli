@@ -106,8 +106,9 @@ A detached session writes this to its log. A session whose `sbx` is killed first
 its terminal, cannot write it at all. [`sbx session stop`](../cli/session#stop) leaves it the time to.
 
 A `readonly` path you replace with a symbolic link is not protected again, and is named with the
-reason. A [task](../tasks)'s own cage keeps the masks it started with: a denied file you
-replace while a task runs is open to that task until it ends.
+reason. A [task](../tasks)'s own cage has the masks of the denied paths there are as it starts, and
+keeps those until it ends: a denied file you replace while a task runs is open to that task, and so
+is one that comes back after the task started without it.
 
 This takes Linux 5.12 or later, and a bubblewrap that is not setuid. Without them a file you replace
 is open to the cage from then on, and the end of every session with a mask says so, unless it ended

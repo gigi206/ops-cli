@@ -1806,8 +1806,12 @@ fn a_task_cage_closes_the_control_plane_the_project_contains() {
     );
     assert_eq!(
         closed(&masked, &[".local/state"]).unwrap(),
-        [config, trusted]
+        [config.clone(), trusted]
     );
+
+    // A masked directory removed since the launch leaves nothing to close, beneath it either.
+    std::fs::remove_dir_all(&state).expect("the masked directory goes");
+    assert_eq!(closed(&masked, &[]).unwrap(), [config]);
 
     // One with nothing of the project to land on is not left open: the task does not run.
     let stray = engine.with_control_plane_pins(vec![pin(root.path().join("elsewhere"))]);

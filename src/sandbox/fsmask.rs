@@ -5862,14 +5862,7 @@ fn resolve_list(
                 // A directory that is not there covers nothing, and neither does a pattern under a
                 // path that is a file: both are entries their author can read and correct, and the
                 // "matches nothing" warning below is what says so.
-                Err(Unmatched::Unread(e))
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                    ) =>
-                {
-                    Matched::default()
-                }
+                Err(Unmatched::Unread(e)) if names_nothing(&e) => Matched::default(),
                 Err(Unmatched::Unread(e)) => {
                     refused.get_or_insert_with(|| {
                         format!(
@@ -7206,6 +7199,12 @@ pub(crate) fn kept(binds: &[ExtraBind]) -> Vec<super::maskkeeper::KeptMask> {
 /// entry is redundant there — re-emitting it would cost a mount to restate what the cage's shape
 /// says.
 ///
+/// The expansion is the launch's, and the project goes on changing on the host. A path that is not
+/// there any more gets no mount: there is nothing to close, and nowhere to mount in a project that
+/// is read-only, so the whole cage would be refused for it. One that changed between a file and a
+/// directory is covered as what it is now. Whatever else its path answers, a symbolic link in its
+/// place included, the mount is asked for: a mount that cannot be laid refuses the cage.
+///
 /// Returns the mounts and the entries of `unmask` that lifted nothing: an entry naming a path no
 /// mask covers is a warning and no more, because it grants nothing — the path it names is either
 /// already open or does not exist. Making it fatal would let an untrusted project's edit to the
@@ -7216,18 +7215,21 @@ pub(crate) fn task_mounts(
     project: &Path,
     unmask: &[String],
 ) -> (Vec<Mount>, Vec<String>) {
-    let lifted = lift_paths(expanded, project, unmask);
-    let mounts = expanded
-        .denied
-        .iter()
-        .filter(|m| !lifted.contains(&m.path))
-        .map(|m| Mount::RoBind {
-            src: if m.is_dir {
-                decoys.dir.clone()
-            } else {
-                decoys.file.clone()
-            },
-            dest: m.path.clone(),
+    let mounts = closed_to_task(expanded, project, unmask)
+        .into_iter()
+        .filter_map(|m| {
+            let is_dir = match std::fs::symlink_metadata(&m.path) {
+                Ok(now) => now.is_dir(),
+                Err(e) if names_nothing(&e) => return None,
+                Err(_) => m.is_dir,
+            };
+            Some(Mount::RoBind {
+                src: match is_dir {
+                    true => decoys.dir.clone(),
+                    false => decoys.file.clone(),
+                },
+                dest: m.path.clone(),
+            })
         })
         .collect();
     let unused = unmask
@@ -7241,6 +7243,27 @@ pub(crate) fn task_mounts(
         })
         .collect();
     (mounts, unused)
+}
+
+/// Whether `e`, from looking a path up, says that nothing is there: its last name is missing, or a
+/// name on the way is, or is a file.
+fn names_nothing(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    matches!(e.kind(), NotFound | NotADirectory)
+}
+
+/// The masks a task keeps: those its `unmask` lifts nothing of.
+pub(crate) fn closed_to_task<'a>(
+    expanded: &'a Expanded,
+    project: &Path,
+    unmask: &[String],
+) -> Vec<&'a Masked> {
+    let lifted = lift_paths(expanded, project, unmask);
+    expanded
+        .denied
+        .iter()
+        .filter(|m| !lifted.contains(&m.path))
+        .collect()
 }
 
 /// The masked paths a task's `unmask` list lifts: the intersection of what the entries name with
@@ -16081,6 +16104,93 @@ mod tests {
         assert!(dests.contains(&root.join("certs/server.pem").as_path()));
         assert!(dests.contains(&root.join("prod.key").as_path()));
         assert!(unused.is_empty());
+    }
+
+    /// The masks were read at launch, and the project goes on changing on the host: a path that is
+    /// gone has nothing to close and nowhere to mount, and one that changed between a file and a
+    /// directory takes the decoy of what it is now. Everything else keeps its mount.
+    #[test]
+    fn a_task_masks_a_path_as_it_is_when_the_task_starts() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = TmpDir::new();
+        let root = project(&tmp);
+        for dir in ["gone/below", "became-a-file", "shut", "was-a-dir"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        for file in [
+            "removed",
+            "became-a-dir",
+            "became-a-link",
+            "shut/key",
+            "was-a-dir/key",
+            "kept",
+        ] {
+            std::fs::write(root.join(file), "x").unwrap();
+        }
+        let entries = [
+            "gone/",
+            "became-a-file/",
+            "removed",
+            "became-a-dir",
+            "became-a-link",
+            "shut/key",
+            "was-a-dir/key",
+            "kept",
+        ];
+        let decoys = stage_decoys(&tmp.path().join("mask-1")).unwrap();
+        let e = expand(&root, &policy(&entries, &[]), &[], None);
+        let mounted = || -> Vec<(PathBuf, PathBuf)> {
+            let (mounts, unused) = task_mounts(&e, &decoys, &root, &[]);
+            assert!(unused.is_empty(), "{unused:?}");
+            let within = |at: &Path| at.strip_prefix(&root).unwrap().to_path_buf();
+            let mut mounted: Vec<_> = mounts
+                .iter()
+                .map(|m| match m {
+                    Mount::RoBind { src, dest } => (within(dest), src.clone()),
+                    other => unreachable!("only ro-binds are emitted: {other:?}"),
+                })
+                .collect();
+            mounted.sort();
+            mounted
+        };
+        let over = |file: &[&str], dir: &[&str]| {
+            let file = file
+                .iter()
+                .map(|at| (PathBuf::from(at), decoys.file.clone()));
+            let dir = dir.iter().map(|at| (PathBuf::from(at), decoys.dir.clone()));
+            let mut over: Vec<_> = file.chain(dir).collect();
+            over.sort();
+            over
+        };
+        let files = [
+            "removed",
+            "became-a-dir",
+            "became-a-link",
+            "shut/key",
+            "was-a-dir/key",
+            "kept",
+        ];
+        assert_eq!(mounted(), over(&files, &["gone", "became-a-file"]));
+
+        std::fs::remove_dir_all(root.join("gone")).unwrap();
+        std::fs::remove_file(root.join("removed")).unwrap();
+        std::fs::remove_file(root.join("became-a-dir")).unwrap();
+        std::fs::create_dir(root.join("became-a-dir")).unwrap();
+        std::fs::remove_dir(root.join("became-a-file")).unwrap();
+        std::fs::write(root.join("became-a-file"), "x").unwrap();
+        std::fs::remove_dir_all(root.join("was-a-dir")).unwrap();
+        std::fs::write(root.join("was-a-dir"), "x").unwrap();
+        std::fs::remove_file(root.join("became-a-link")).unwrap();
+        std::os::unix::fs::symlink("nowhere", root.join("became-a-link")).unwrap();
+        let shut = |mode| {
+            let mode = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(root.join("shut"), mode).unwrap();
+        };
+        shut(0o000);
+        let now = mounted();
+        shut(0o700);
+        let files = ["became-a-file", "became-a-link", "shut/key", "kept"];
+        assert_eq!(now, over(&files, &["became-a-dir"]));
     }
 
     #[test]

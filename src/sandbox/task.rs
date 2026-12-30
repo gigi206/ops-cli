@@ -1325,8 +1325,10 @@ impl TaskEngine {
                 crate::diag::warn_config(&format!("task `{}`: {warning}", task.name));
             }
             // A mask this task keeps closes what lies beneath it already, and a pin has nothing to
-            // land on there. One its `unmask` lifts leaves the pin to do it.
-            pins.retain(|pin| !mask_mounts.iter().any(|m| pin.dest.starts_with(m.dest())));
+            // land on there, nor under a masked directory that is gone. One its `unmask` lifts
+            // leaves the pin to do it.
+            let kept = super::fsmask::closed_to_task(masks, &self.project, &task.unmask);
+            pins.retain(|pin| !kept.iter().any(|m| pin.dest.starts_with(&m.path)));
             mounts.extend(mask_mounts);
         }
         // The host's sockets behind the session's brokers, each under a device nothing connects to.
