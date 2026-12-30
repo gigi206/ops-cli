@@ -321,7 +321,7 @@ run_task() {{
     plane=$!
     trap 'kill "$plane" 2>/dev/null' EXIT
 
-    local line heard=0 complete=0 code=0 redacted=0 truncated=0 timed_out=0 stopped=0 elapsed=0 nonce='' refused='' output=''
+    local line heard=0 complete=0 code=0 redacted=0 truncated=0 timed_out=0 stopped=0 elapsed=0 nonce='' refused='' more=0 output=''
     while IFS= read -r -u 3 line; do
         heard=1
         case $line in
@@ -341,6 +341,7 @@ run_task() {{
             'nonce '*) nonce=${{line#nonce }} ;;
             'refused-exec '*) refused="$refused${{line#refused-exec }}
 " ;;
+            'refused-more '*) more=${{line#refused-more }} ;;
             'output '*) output=${{line#output }} ;;
             'stdout '*) copy_stream "${{line#stdout }}" 1 ;;
             'stderr '*) copy_stream "${{line#stderr }}" 2 ;;
@@ -386,6 +387,9 @@ run_task() {{
         printf '%s' "$refused" | while IFS= read -r refusal; do
             [ -n "$refusal" ] && printf '  %s  ->  %s\n' "${{refusal%% *}}" "${{refusal#* }}" >&2
         done
+        if [ "$more" = 1 ]; then
+            printf '  %s\n' '{refused_more}' >&2
+        fi
         printf 'sbx: note: this operation declares `spawn`; list the target there when the caller is the command itself, and under `[task.<name>.exec.<caller>]` otherwise.\n' >&2
     fi
     if [ "$redacted" != 0 ]; then
@@ -459,6 +463,7 @@ esac
         socat = quote(socat),
         head = quote(head),
         wait_for_answer = longest.saturating_add(ANSWER_MARGIN).as_secs(),
+        refused_more = super::task_control::refused_more(),
     )
 }
 

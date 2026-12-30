@@ -66,6 +66,26 @@ fn a_supervisor_without_its_thread_fails_the_start_and_leaves_no_socket() {
     assert!(left.is_empty(), "{left:?}");
 }
 
+/// The report of a task names what its supervisor refused however much it ran since. A session's
+/// supervisor keeps no such list: its refusals are read in its log, and nothing reports them.
+#[test]
+fn the_supervisor_of_a_task_keeps_its_refusals_for_the_report() {
+    let data = TmpDir::new();
+    let shim = Path::new("/nonexistent/shim");
+    let policy = || ProcPolicy::new(ProcMode::Enforce, &[], &[]);
+    let quiet = || Arc::new(crate::sandbox::notify_sink::Notifier::disabled());
+    let task = start_for_task(data.path(), shim, policy(), None, 1, quiet());
+    let session = start(data.path(), shim, policy(), None, quiet(), false, None);
+    for (started, kept) in [(task, 1), (session, 0)] {
+        let (supervisor, _) = started.expect("a supervisor with its socket");
+        supervisor.ring.push_verdict(7, "", "/bin/sh", "deny");
+        for _ in 0..=crate::sandbox::proc_control::EXEC_RING_CAP {
+            supervisor.ring.push_verdict(7, "", "/bin/cat", "allow");
+        }
+        assert_eq!(supervisor.refusals().named.len(), kept);
+    }
+}
+
 #[test]
 fn ioctl_codes_match_the_kernel_abi() {
     // Computed once against the struct sizes; pin the well-known x86_64/aarch64 values so a wrong

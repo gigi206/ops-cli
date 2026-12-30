@@ -1024,17 +1024,20 @@ fn render_result(
     // What `spawn` refused. Reported for the same reason as truncation: the refusal leaves no trace
     // in the result — the program that was refused decides whether to mention it, and many do not,
     // so an empty output would otherwise read as a command that simply found nothing.
-    if !result.refused.is_empty() {
+    if !result.refused.named.is_empty() {
         diag::warn("the operation was not allowed to run:");
         // Caller first, then what it reached for. Under a policy where what may run depends on who
         // is running it, the target alone misleads: a program can be declared and still refused —
         // to whoever reached for it — and a reader told only the target goes to add an entry that
         // is already there.
-        for refusal in &result.refused {
+        for refusal in &result.refused.named {
             match refusal.caller.is_empty() {
                 true => errln!("  {}", refusal.target),
                 false => errln!("  {}  →  {}", refusal.caller, refusal.target),
             }
+        }
+        if result.refused.more {
+            errln!("  {}", sandbox::task_control::refused_more());
         }
         diag::note(
             "this operation declares `spawn`; list the target there when the caller is the command \
@@ -1100,6 +1103,8 @@ pub(crate) struct RunView<'a> {
     /// What `spawn` refused, each as the program that reached and the one it reached for. Empty
     /// unless the operation confines exec.
     refused: Vec<RunRefusalView<'a>>,
+    /// Whether `spawn` refused others, past the ones `refused` names.
+    refused_more: bool,
     /// Where the invocation left its artifacts, when the operation declares `output`.
     output: Option<RunOutputView<'a>>,
     /// Why there is no result, or `null`. From `task run`, nothing was executed. From `task result`,
@@ -1157,12 +1162,14 @@ pub(crate) fn run_view<'a>(name: Option<&'a str>, result: &'a client::RunResult)
         nonce: result.nonce.as_deref(),
         refused: result
             .refused
+            .named
             .iter()
             .map(|r| RunRefusalView {
                 caller: (!r.caller.is_empty()).then_some(r.caller.as_str()),
                 target: &r.target,
             })
             .collect(),
+        refused_more: result.refused.more,
         output: result.output.as_ref().map(|(path, bytes)| RunOutputView {
             path,
             bytes: *bytes,
@@ -2595,6 +2602,44 @@ mod tests {
         assert_eq!(mixed.rows[2], vec!["c", "-", "30s", "app:agent"]);
     }
 
+    /// What `spawn` refused is told on the terminal by name, each caller beside its target, and a
+    /// report that leaves some out says that there were others.
+    #[test]
+    fn a_result_told_on_the_terminal_names_what_was_refused() {
+        let ran = crate::testutil::run_alone(concat!(module_path!(), "::two_results_are_told"));
+        assert!(ran.ended_well(), "{}{}", ran.stdout, ran.stderr);
+        let told: Vec<&str> = ran.stderr.lines().map(str::trim).collect();
+        let said = |line: &str| told.iter().filter(|told| **told == line).count();
+        assert_eq!(said("/bin/psql  →  /bin/sh"), 2, "{}", ran.stderr);
+        assert_eq!(said("/bin/base64"), 2, "{}", ran.stderr);
+        let others = sandbox::task_control::refused_more();
+        assert_eq!(said(&others), 1, "by one of the two: {}", ran.stderr);
+    }
+
+    /// The body of [`a_result_told_on_the_terminal_names_what_was_refused`]: a report writes on the
+    /// standard error of the process.
+    #[test]
+    #[ignore = "run alone by `a_result_told_on_the_terminal_names_what_was_refused`"]
+    fn two_results_are_told() {
+        crate::testutil::when_run_alone(|_| {
+            let refusal = |caller: &str, target: &str| crate::sandbox::proc_enforce::Refusal {
+                caller: caller.to_string(),
+                target: target.to_string(),
+            };
+            for more in [false, true] {
+                let result = client::RunResult {
+                    refused: crate::sandbox::proc_enforce::Refused {
+                        named: vec![refusal("/bin/psql", "/bin/sh"), refusal("", "/bin/base64")],
+                        more,
+                    },
+                    ..Default::default()
+                };
+                let _ = render_result("run", Some("dump"), &result, false);
+            }
+            Ok(())
+        });
+    }
+
     /// A ran invocation as a document: the streams inside it, and everything the prose path would
     /// have said on stderr as a field beside them.
     #[test]
@@ -2611,10 +2656,13 @@ mod tests {
             elapsed_ms: 412,
             nonce: Some("a91f3c".to_string()),
             error: None,
-            refused: vec![crate::sandbox::proc_enforce::Refusal {
-                caller: "/nix/store/x/bin/bash".to_string(),
-                target: "/nix/store/x/bin/curl".to_string(),
-            }],
+            refused: crate::sandbox::proc_enforce::Refused {
+                named: vec![crate::sandbox::proc_enforce::Refusal {
+                    caller: "/nix/store/x/bin/bash".to_string(),
+                    target: "/nix/store/x/bin/curl".to_string(),
+                }],
+                more: true,
+            },
             output: Some(("/opt/sbx/task-out/dump".to_string(), 4096)),
         };
         let doc: serde_json::Value = serde_json::from_str(
@@ -2639,6 +2687,7 @@ mod tests {
         // target belongs under, and that is what `caller` answers.
         assert_eq!(doc["refused"][0]["target"], "/nix/store/x/bin/curl");
         assert_eq!(doc["refused"][0]["caller"], "/nix/store/x/bin/bash");
+        assert_eq!(doc["refused_more"], true);
         assert_eq!(doc["output"]["path"], "/opt/sbx/task-out/dump");
         assert_eq!(doc["output"]["bytes"], 4096);
         assert!(doc["error"].is_null());

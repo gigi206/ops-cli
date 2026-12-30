@@ -351,13 +351,13 @@ pub(crate) struct TaskOutcome {
     /// before its command started: what is there is an earlier one's.
     pub(crate) output: Option<(String, u64)>,
     /// The `execve`s `spawn` refused during this invocation, if any — each as the program that
-    /// reached and the program it reached for.
+    /// reached and the program it reached for, and whether there were more than a report names.
     ///
     /// Reported for the same reason as `truncated`: the refusal is invisible in the result. The
     /// `execve` returns an error to a process that decides for itself whether to mention it, and
     /// several say nothing at all — leaving a caller an empty output and a success code with no
     /// account of either. A refusal a caller cannot see is one they would debug as a broken command.
-    pub(crate) refused: Vec<super::proc_enforce::Refusal>,
+    pub(crate) refused: super::proc_enforce::Refused,
 }
 
 /// Draw this invocation's substitution nonce: 6 hex characters from the system CSPRNG (already in the
@@ -1129,19 +1129,17 @@ impl TaskEngine {
     /// left before that cut stays as it is ([`super::redact::redact_cut_string`] would name it): this
     /// text goes back into a cage, where naming a beginning would confirm a guessed one.
     fn substituted_refusals(
-        refusals: Vec<super::proc_enforce::Refusal>,
+        mut refused: super::proc_enforce::Refused,
         needles: &[super::proxy::SecretNeedle],
         placeholder: &Placeholder,
-    ) -> Vec<super::proc_enforce::Refusal> {
+    ) -> super::proc_enforce::Refused {
         let needles = super::redact::as_lines_spell(needles);
         let shown = |path: &str| super::redact::redact_string(path, &needles, placeholder).0;
-        refusals
-            .into_iter()
-            .map(|r| super::proc_enforce::Refusal {
-                caller: shown(&r.caller),
-                target: shown(&r.target),
-            })
-            .collect()
+        for refusal in &mut refused.named {
+            refusal.caller = shown(&refusal.caller);
+            refusal.target = shown(&refusal.target);
+        }
+        refused
     }
 
     /// The argv the cage actually runs: the task's own command, preceded by the egress forwarder

@@ -2,6 +2,7 @@ use super::*;
 // Production reads every line through `read_request_line`, which brings its own; a test client
 // speaks the protocol from the other side and reads replies straight off the socket.
 use crate::config::{OutputDisposition, ParamBound, TaskParam, TaskSpec};
+use crate::sandbox::proc_enforce::Refused;
 use crate::testutil::TmpDir;
 use std::io::BufRead;
 use std::process::Command;
@@ -2568,7 +2569,7 @@ fn the_client_parses_what_write_outcome_produces() {
         stopped: false,
         elapsed_ms: 12,
         nonce: Some("a91f3c".to_string()),
-        refused: Vec::new(),
+        refused: Refused::default(),
         output: None,
     };
     std::thread::spawn(move || {
@@ -2644,20 +2645,28 @@ fn a_refused_exec_is_reported_to_the_caller_by_name() {
         stopped: false,
         elapsed_ms: 4,
         nonce: None,
-        refused: vec![
-            crate::sandbox::proc_enforce::Refusal {
-                caller: "/nix/store/demo/bin/psql".to_string(),
-                target: "/nix/store/demo/bin/sh".to_string(),
-            },
-            crate::sandbox::proc_enforce::Refusal {
-                caller: String::new(),
-                target: "/nix/store/demo/bin/base64".to_string(),
-            },
-        ],
+        refused: Refused {
+            named: vec![
+                crate::sandbox::proc_enforce::Refusal {
+                    caller: "/nix/store/demo/bin/psql".to_string(),
+                    target: "/nix/store/demo/bin/sh".to_string(),
+                },
+                crate::sandbox::proc_enforce::Refusal {
+                    caller: String::new(),
+                    target: "/nix/store/demo/bin/base64".to_string(),
+                },
+            ],
+            more: false,
+        },
         output: None,
     };
+    // Answered twice: as a report that names every refusal, then as one that leaves some out.
     std::thread::spawn(move || {
-        if let Ok((stream, _)) = listener.accept() {
+        let mut outcome = outcome;
+        for more in [false, true] {
+            let Ok((stream, _)) = listener.accept() else {
+                return;
+            };
             let mut reader = BufReader::new(stream.try_clone().expect("clone"));
             let mut line = String::new();
             while reader.read_line(&mut line).unwrap_or(0) > 0 {
@@ -2666,6 +2675,7 @@ fn a_refused_exec_is_reported_to_the_caller_by_name() {
                 }
                 line.clear();
             }
+            outcome.refused.more = more;
             let mut writer = stream;
             let _ = write_outcome(&mut writer, 7, &outcome);
         }
@@ -2681,26 +2691,75 @@ fn a_refused_exec_is_reported_to_the_caller_by_name() {
         Duration::from_secs(30),
     )
     .expect("write the client");
-    let out = run_client(&script, &["task", "run", "probe"]);
+    for more in [false, true] {
+        let out = run_client(&script, &["task", "run", "probe"]);
 
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        err.contains("not allowed to run"),
-        "the refusal must be said at all: {err}"
-    );
-    assert!(
-        err.contains("/nix/store/demo/bin/sh") && err.contains("/nix/store/demo/bin/base64"),
-        "and must name every target, since which one is the whole content: {err}"
-    );
-    assert!(
-        err.contains("/nix/store/demo/bin/psql  ->  /nix/store/demo/bin/sh"),
-        "with the caller beside it — the target alone would send a reader to add an entry that \
-         is already there: {err}"
-    );
-    assert!(
-        err.contains("`spawn`"),
-        "and point at the declaration that decides it: {err}"
-    );
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("not allowed to run"),
+            "the refusal must be said at all: {err}"
+        );
+        assert!(
+            err.contains("/nix/store/demo/bin/sh") && err.contains("/nix/store/demo/bin/base64"),
+            "and must name every target, since which one is the whole content: {err}"
+        );
+        assert!(
+            err.contains("/nix/store/demo/bin/psql  ->  /nix/store/demo/bin/sh"),
+            "with the caller beside it — the target alone would send a reader to add an entry that \
+             is already there: {err}"
+        );
+        assert!(
+            err.contains("`spawn`"),
+            "and point at the declaration that decides it: {err}"
+        );
+        assert_eq!(
+            err.contains(&format!("  {}\n", refused_more())),
+            more,
+            "a report that leaves refusals out says so, and no other does: {err}"
+        );
+        assert_eq!(out.status.code(), Some(0), "the command's own code: {err}");
+    }
+}
+
+/// Whether there were more refusals than an answer names crosses the wire to the host's client, and
+/// an answer that says nothing of it, an older session's among them, had none.
+#[test]
+fn an_answer_that_leaves_refusals_out_is_read_as_one_that_does() {
+    let refused = Refused {
+        named: vec![crate::sandbox::proc_enforce::Refusal {
+            caller: String::new(),
+            target: "/bin/sh".to_string(),
+        }],
+        more: true,
+    };
+    for more in [true, false] {
+        let outcome = super::super::task::TaskOutcome {
+            exit: 0,
+            stdout: Some(Vec::new()),
+            stderr: Some(Vec::new()),
+            truncated: false,
+            redacted: 0,
+            redacted_withheld: 0,
+            timed_out: false,
+            stopped: false,
+            elapsed_ms: 4,
+            nonce: None,
+            refused: Refused {
+                more,
+                ..refused.clone()
+            },
+            output: None,
+        };
+        let (mut plane, mut caller) = UnixStream::pair().expect("socketpair");
+        write_outcome(&mut plane, 7, &outcome).expect("an answer the socket holds");
+        drop(plane);
+        let mut answer = Vec::new();
+        caller.read_to_end(&mut answer).expect("the whole answer");
+        let read = client::parse_run(&answer).expect("a whole answer");
+        assert_eq!(read.refused, outcome.refused);
+        let said = String::from_utf8_lossy(&answer);
+        assert_eq!(said.contains("refused-more"), more, "{said}");
+    }
 }
 
 // A stream the declaration hides carries no payload at all — not an empty one. The client must
@@ -2731,7 +2790,7 @@ fn a_hidden_stream_and_an_empty_one_stay_distinguishable() {
         stopped: false,
         elapsed_ms: 1,
         nonce: None,
-        refused: Vec::new(),
+        refused: Refused::default(),
         output: None,
     };
     std::thread::spawn(move || {
@@ -3110,7 +3169,7 @@ fn the_log_counts_a_withheld_streams_substitutions_and_the_caller_does_not() {
         stopped: false,
         elapsed_ms: 4,
         nonce: None,
-        refused: vec![],
+        refused: Refused::default(),
         output: None,
     };
     let entry = finished(7, "print-both", &outcome, false);

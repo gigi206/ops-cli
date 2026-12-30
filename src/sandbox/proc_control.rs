@@ -21,19 +21,26 @@
 //! by the reader; the observer sanitises it of control characters, so it can never inject a second
 //! line.
 
+use std::collections::HashSet;
 use std::io::{self, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::given::{self, FORGET, Held, KEPT, LEFT, LetGo, NOT_HELD};
 use super::lens::head_field;
-use super::proc_enforce::ProcOverlay;
+use super::locks::locked;
+use super::proc_enforce::{ProcOverlay, Refusal, Refused};
 use crate::proc_policy::{self, ProcMode, Verdict};
 
 /// The default number of recent exec events a session retains for the live feed.
 pub(crate) const EXEC_RING_CAP: usize = 1000;
+
+/// How many distinct refusals the report of a task names ([`ExecRing::keeping_refusals`]). More
+/// than a reader goes through, and few enough that a command reaching for a fresh path in a loop,
+/// which chooses them, takes little of the supervisor's memory.
+pub(crate) const REFUSALS_NAMED: usize = 100;
 
 /// One observed exec event: a process the agent spawned in the cage, as the supervisor's `/proc` poll
 /// first saw it. `command` is the process's argv joined — already sanitised of control characters and
@@ -111,20 +118,66 @@ impl super::lens::Event for ExecEvent {
 pub(crate) type ExecSnapshot = super::lens::Snapshot<ExecEvent>;
 
 /// A bounded ring of recent exec events. Shared (via `Arc`) between the observer thread (which
-/// [`push`](ExecRing::push)es) and the control serve thread (which [`snapshot`](ExecRing::snapshot)s
-/// for `sbx proc logs`). The sequencing and eviction are [`super::lens::Ring`]'s; what this adds is
-/// the shape of an exec event, and the two ways one arrives.
-pub(crate) struct ExecRing(super::lens::Ring<ExecEvent>);
+/// [`push`](ExecRing::push)es) and the control serve thread (which reads it for `sbx proc logs`).
+/// The sequencing and eviction are [`super::lens::Ring`]'s; what this adds is the shape of an exec
+/// event, and the two ways one arrives.
+pub(crate) struct ExecRing {
+    /// Private to this module. Its [`push_with`](super::lens::Ring::push_with) takes an event as
+    /// given, so a ring reachable from outside would be a second door, one where no caller or
+    /// command is sanitised, and nothing would say a new producer had used it.
+    ring: super::lens::Ring<ExecEvent>,
+    /// The refusals of the run, where something reports them ([`Self::keeping_refusals`]).
+    refused: Option<Mutex<Kept>>,
+}
+
+/// The distinct refusals of a run in the order they came, held apart from the ring: a run executes
+/// more programs than the ring holds, and the first of them would take the refusals before it
+/// along.
+#[derive(Default)]
+struct Kept {
+    known: HashSet<Refusal>,
+    refused: Refused,
+}
+
+impl Kept {
+    fn keep(&mut self, refusal: Refusal) {
+        if self.known.contains(&refusal) {
+            return;
+        }
+        if self.known.len() >= REFUSALS_NAMED {
+            self.refused.more = true;
+            return;
+        }
+        self.known.insert(refusal.clone());
+        self.refused.named.push(refusal);
+    }
+}
 
 impl ExecRing {
     pub(crate) fn new(cap: usize) -> Self {
-        ExecRing(super::lens::Ring::new(cap))
+        ExecRing {
+            ring: super::lens::Ring::new(cap),
+            refused: None,
+        }
+    }
+
+    /// Keep each distinct refusal of the run as well, up to [`REFUSALS_NAMED`], for
+    /// [`refusals`](Self::refusals) to give once it is over.
+    pub(crate) fn keeping_refusals(mut self) -> Self {
+        self.refused = Some(Mutex::default());
+        self
+    }
+
+    /// The refusals kept, none for a ring that keeps none ([`Self::keeping_refusals`]).
+    pub(crate) fn refusals(&self) -> Refused {
+        let kept = self.refused.as_ref().map(|kept| locked(kept));
+        kept.map(|kept| kept.refused.clone()).unwrap_or_default()
     }
 
     /// Attach this session's record, so the events also reach a file that outlives the session.
     /// Relayed to [`super::lens::Ring::with_record`]; `None` leaves the ring memory-only.
     pub(crate) fn with_record(mut self, record: Option<super::lens::Recorder>) -> Self {
-        self.0 = self.0.with_record(record);
+        self.ring = self.ring.with_record(record);
         self
     }
 
@@ -158,9 +211,15 @@ impl ExecRing {
         let caller = head_field(&super::observe_feed::sanitize(caller));
         let command = super::observe_feed::sanitize(command);
         let verdict = head_field(&super::observe_feed::sanitize(verdict));
+        if let Some(kept) = self.refused.as_ref().filter(|_| verdict == "deny") {
+            locked(kept).keep(Refusal {
+                caller: caller.clone(),
+                target: command.clone(),
+            });
+        }
         // Sanitised above rather than in here: `push_with` runs its closure under the ring's lock,
         // which is for building the event and nothing else.
-        self.0.push_with(move |seq, at_epoch_ms| ExecEvent {
+        self.ring.push_with(move |seq, at_epoch_ms| ExecEvent {
             seq,
             at_epoch_ms,
             pid,
@@ -170,14 +229,11 @@ impl ExecRing {
         })
     }
 
-    /// The events past `after` — [`super::lens::Ring::snapshot`], and the only part of the ring
-    /// this lens hands out.
-    ///
-    /// The ring itself stays private to this module. Its [`push_with`](super::lens::Ring::push_with)
-    /// takes an event as given, so a ring reachable from outside would be a second door, one where
-    /// no caller or command is sanitised, and nothing would say a new producer had used it.
+    /// The events past `after` ([`super::lens::Ring::snapshot`]), as a reader of the socket is
+    /// answered them.
+    #[cfg(test)]
     pub(crate) fn snapshot(&self, after: Option<u64>) -> ExecSnapshot {
-        self.0.snapshot(after)
+        self.ring.snapshot(after)
     }
 }
 
@@ -200,7 +256,7 @@ fn dispatch_observing(cmd: &str, ring: &ExecRing) -> String {
     match cmd {
         _ if cmd.starts_with("REMEMBER ") => format!("{NOT_ENFORCING}\n"),
         _ if cmd.starts_with(FORGET) => format!("{NOT_HELD}\n"),
-        _ => super::lens::dispatch_log(cmd, &ring.0),
+        _ => super::lens::dispatch_log(cmd, &ring.ring),
     }
 }
 
@@ -276,7 +332,7 @@ pub(super) fn dispatch_enforced(
     }
     let mut parts = cmd.split_whitespace();
     match parts.next() {
-        Some("LOG") => super::lens::dispatch_log(cmd, &ring.0),
+        Some("LOG") => super::lens::dispatch_log(cmd, &ring.ring),
         Some("LIST") => {
             let mut out = String::new();
             for (id, pid, path, waited) in pending.list() {
@@ -760,6 +816,89 @@ mod tests {
             );
             assert_eq!(read.command, "/usr/bin/git");
         }
+    }
+
+    /// What a run was refused is reported once it is over, whatever ran since: the programs it did
+    /// run fill the ring, and the first of them take the refusals before it along.
+    #[test]
+    fn a_refusal_is_kept_whatever_runs_after_it() {
+        let refusal = |caller: &str, target: &str| Refusal {
+            caller: caller.to_string(),
+            target: target.to_string(),
+        };
+        let ring = ExecRing::new(4).keeping_refusals();
+        ring.push_verdict(7, "/bin/psql", "/bin/sh", "deny");
+        ring.push_verdict(7, "", "/bin/a\nb", "deny");
+        // Named once however often it is refused, and once more for another caller.
+        ring.push_verdict(8, "/bin/psql", "/bin/sh", "deny");
+        ring.push_verdict(8, "/bin/env", "/bin/sh", "deny");
+        // Neither of them a refusal of a program that was there.
+        ring.push_verdict(9, "/bin/psql", "/bin/nowhere", "absent");
+        ring.push_verdict(9, "/bin/psql", "/bin/asked", "ask");
+        for _ in 0..8 {
+            ring.push_verdict(9, "/bin/psql", "/bin/cat", "allow");
+        }
+        assert!(
+            ring.snapshot(None)
+                .events
+                .iter()
+                .all(|e| e.verdict == "allow"),
+            "the ring must have let the refusals go for this to say anything"
+        );
+        assert_eq!(
+            ring.refusals(),
+            Refused {
+                named: vec![
+                    refusal("/bin/psql", "/bin/sh"),
+                    refusal("", "/bin/a b"),
+                    refusal("/bin/env", "/bin/sh"),
+                ],
+                more: false,
+            }
+        );
+
+        let ring = ExecRing::new(4);
+        ring.push_verdict(7, "/bin/psql", "/bin/sh", "deny");
+        assert_eq!(ring.refusals(), Refused::default(), "one that keeps none");
+    }
+
+    /// A refusal is told in the strings its event holds: a caller goes on one line with its target
+    /// and is read up to the first blank, so one that holds a blank is kept without it.
+    #[test]
+    fn a_refusal_is_kept_in_the_words_of_its_event() {
+        let ring = ExecRing::new(4).keeping_refusals();
+        ring.push_verdict(7, "/opt/my tool\u{1b}", "/bin/a b\u{7}", "deny");
+        let event = ring.snapshot(None).events.remove(0);
+        assert!(!event.caller.contains(' '), "{}", event.caller);
+        assert_eq!(
+            ring.refusals().named,
+            [Refusal {
+                caller: event.caller,
+                target: event.command,
+            }]
+        );
+    }
+
+    /// The cage chooses what it reaches for, so what is kept of it is bounded, and a report that
+    /// leaves some out says that there were others.
+    #[test]
+    fn refusals_past_the_ones_a_report_names_are_said_to_be_there() {
+        let ring = ExecRing::new(4).keeping_refusals();
+        let reach = |n: usize| ring.push_verdict(7, "/bin/sh", &format!("/bin/{n}"), "deny");
+        for n in 0..REFUSALS_NAMED {
+            reach(n);
+        }
+        reach(0);
+        let kept = ring.refusals();
+        assert_eq!(
+            (kept.named.len(), kept.more),
+            (REFUSALS_NAMED, false),
+            "one named already is not another"
+        );
+        reach(REFUSALS_NAMED);
+        let kept = ring.refusals();
+        assert_eq!((kept.named.len(), kept.more), (REFUSALS_NAMED, true));
+        assert_eq!(kept.named[0].target, "/bin/0", "the first ones are named");
     }
 
     /// The ring's own sequencing and eviction are [`super::super::lens`]'s and tested there. What is

@@ -3489,9 +3489,21 @@ fn a_task_of_a_session_is_run_followed_and_stopped_from_the_page() {
 
     // What the session refuses is said beside the form, which keeps what is in it. The field left
     // as it was is not sent: the task takes its default by itself.
+    // What a run left is told as that of one whose own programs were refused, more of them than it
+    // names once `more` is set.
     browser.tells(
-        "{ const was = fetch; window.sent = []; window.fetch = (at, asked) => { if (at.endsWith('invoke')) sent.push(JSON.parse(asked.body)); return was(at, asked); }; true }",
+        "{ const was = fetch; window.sent = []; window.more = false; window.fetch = async (at, asked) => {
+             if (at.endsWith('invoke')) sent.push(JSON.parse(asked.body));
+             const said = await was(at, asked);
+             if (!at.endsWith('result')) return said;
+             const refused = [{ caller: '/bin/psql', target: '/bin/sh' }, { caller: null, target: '/bin/base64' }];
+             const left = { ...(await said.json()), refused, refused_more: more };
+             return new Response(JSON.stringify(left), { status: said.status, headers: said.headers });
+           }; true }",
     );
+    let kept =
+        |run: &str| format!("{run}.querySelector('.notice')?.innerText.replace(/\\s+/g, ' ')");
+    let named = "It was kept from starting: /bin/sh, asked for by /bin/psql /bin/base64";
     browser.fills("table", "USERS");
     browser.press("Enter");
     browser.until(
@@ -3521,6 +3533,9 @@ fn a_task_of_a_session_is_run_followed_and_stopped_from_the_page() {
     );
     assert_eq!(browser.wrong(), Vec::<String>::new());
 
+    assert_eq!(browser.tells(&kept(&first)), named);
+    browser.tells("window.more = true");
+
     // The field holds lines, and a run that failed says so.
     browser.clicks("sbx.field('table')");
     browser.press("Shift+Enter");
@@ -3531,6 +3546,10 @@ fn a_task_of_a_session_is_run_followed_and_stopped_from_the_page() {
     browser.until(&format!(
         "{second}.innerText.includes('Its errors') && {second}.innerText.includes('broken')"
     ));
+    assert_eq!(
+        browser.tells(&kept(&second)),
+        format!("{named} And others, past the first 2.")
+    );
 
     // One that would wait for ever is stopped where it is.
     browser.fills("table", "nowhere");

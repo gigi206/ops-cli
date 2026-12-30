@@ -266,7 +266,8 @@ impl ProcEnforce {
         })
     }
 
-    /// The exec targets this supervisor refused, in order, deduplicated.
+    /// The exec targets the supervisor of a task refused, in order, deduplicated. A session's keeps
+    /// none ([`ExecRing::keeping_refusals`]).
     ///
     /// A refusal is invisible from the outside: the `execve` returns an error to a process that
     /// decides for itself whether to mention it, and several do not — a caller then sees an empty
@@ -277,21 +278,8 @@ impl ProcEnforce {
     /// passes through, and reporting those would announce a handful of refusals every time a program
     /// is found somewhere other than the first entry — while the run succeeded and nothing was kept
     /// from it.
-    pub(crate) fn refusals(&self) -> Vec<Refusal> {
-        let mut seen: Vec<Refusal> = Vec::new();
-        for event in self.ring.snapshot(None).events {
-            if event.verdict != "deny" {
-                continue;
-            }
-            let refusal = Refusal {
-                caller: event.caller,
-                target: event.command,
-            };
-            if !seen.contains(&refusal) {
-                seen.push(refusal);
-            }
-        }
-        seen
+    pub(crate) fn refusals(&self) -> Refused {
+        self.ring.refusals()
     }
 }
 
@@ -300,11 +288,21 @@ impl ProcEnforce {
 /// Both halves, because under a per-caller policy the target alone misleads. A program can be
 /// declared and still refused — to whoever reached for it — and a report naming only the target
 /// sends its reader to add an entry that is already there.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Refusal {
     /// The caller's own executable, or empty where the policy decided by target alone.
     pub(crate) caller: String,
     pub(crate) target: String,
+}
+
+/// What a run was refused, as its report gives it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Refused {
+    /// Each distinct refusal, in the order they came.
+    pub(crate) named: Vec<Refusal>,
+    /// Whether there were others, past the [`REFUSALS_NAMED`](super::proc_control::REFUSALS_NAMED)
+    /// a report names.
+    pub(crate) more: bool,
 }
 
 impl Drop for ProcEnforce {
@@ -424,10 +422,14 @@ fn start_inner(
     // runs on, not only the reader's — so a failure here is the launch's, not a lens going quiet.
     super::lens::ensure_control_dir(&dir)?;
 
-    let ring = Arc::new(
-        ExecRing::new(super::proc_control::EXEC_RING_CAP)
-            .with_record(super::lens::open_record(record, &dir)),
-    );
+    let ring = ExecRing::new(super::proc_control::EXEC_RING_CAP)
+        .with_record(super::lens::open_record(record, &dir));
+    // A session's refusals are read in its log. A task has none to consult, so they are kept for
+    // the report of the run.
+    let ring = Arc::new(match control {
+        true => ring,
+        false => ring.keeping_refusals(),
+    });
     let pending = Arc::new(PendingExec::new());
     // The live `--session` rule overlay, shared between the control server (which writes it) and the
     // supervisor (which folds it into every decision). The mode is captured here (Copy) because the

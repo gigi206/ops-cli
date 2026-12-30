@@ -86,7 +86,8 @@ sbx: note: this operation declares `spawn`; list the target there when the calle
 ```
 
 That is how a missing entry reads as a missing entry rather than as a command that mysteriously
-returned nothing.
+returned nothing. Each refusal is named once, whatever the operation went on to run, and past the
+first hundred the report says only that there were others.
 
 **It governs the whole tree, at any depth.** The filter is inherited across `fork` and `exec`, so a
 program run by a program run by the command traps the same supervisor. What decides is then *who is

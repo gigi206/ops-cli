@@ -32,9 +32,9 @@
 //! → SECRETS                       ← secret <name>\t<where>\t<description>… then `ok`
 //! → RUN <name>                    ← id <n>, exit <code>, redacted <n>, truncated <0|1>,
 //!   param <key> <len>\n<bytes>       timed-out <0|1>, stopped <0|1>, elapsed-ms <n>,
-//!   env <key> <len>\n<bytes>         [nonce <hex>], [refused-exec <path>…],
-//!   run                              [output <bytes> <path>], stdout <len>\n<bytes>,
-//!                                    stderr <len>\n<bytes>, then `ok`
+//!   env <key> <len>\n<bytes>         [nonce <hex>], [refused-exec <caller> <path>…],
+//!   run                              [refused-more 1], [output <bytes> <path>],
+//!                                    stdout <len>\n<bytes>, stderr <len>\n<bytes>, then `ok`
 //!                                  — or `id <n>` then `err <reason>`, which ends the answer. An
 //!                                    `id` there means the request was admitted and the refusal is
 //!                                    in the log under that number; no `id` means it never was.
@@ -88,6 +88,7 @@ use super::task::{TaskEngine, TaskOutcome};
 use crate::config::TaskParam;
 use crate::sandbox::lens::head_field;
 use crate::sandbox::locks::locked;
+use crate::sandbox::proc_control::REFUSALS_NAMED;
 
 /// Where the crossing socket is bound **inside** the cage. Under `/tmp`, beside the egress socket,
 /// colliding with no structural mount. Bound as the socket *file* (never its directory), so a caller
@@ -1416,6 +1417,11 @@ fn refusal(id: u64, task: &str, reason: &str) -> LogEntry {
     }
 }
 
+/// What follows the refusals a report names when the run had others. In the words of both clients.
+pub(crate) fn refused_more() -> String {
+    format!("and others, past the first {REFUSALS_NAMED}")
+}
+
 /// Write one outcome in the response shape. A withheld stream is `-1`, distinct from an empty one
 /// (`0`), so a caller can tell "the declaration hides this" from "the command printed nothing".
 fn write_outcome(writer: &mut UnixStream, id: u64, outcome: &TaskOutcome) -> io::Result<()> {
@@ -1443,12 +1449,15 @@ fn write_outcome(writer: &mut UnixStream, id: u64, outcome: &TaskOutcome) -> io:
     // target. A path may hold a space, so that is this report's limit rather than a property of the
     // values, and what it costs is a misattributed line in a diagnostic — nothing reads these back
     // to decide anything.
-    for refusal in &outcome.refused {
+    for refusal in &outcome.refused.named {
         let caller = match refusal.caller.is_empty() {
             true => "-",
             false => &refusal.caller,
         };
         writeln!(writer, "refused-exec {caller} {}", refusal.target)?;
+    }
+    if outcome.refused.more {
+        writeln!(writer, "refused-more 1")?;
     }
     // Where the invocation left its artifacts, as the caller's own cage sees the path, with the size
     // so "it produced something" is visible without going to look.
@@ -2248,7 +2257,7 @@ pub(crate) mod client {
         /// The `execve`s `spawn` refused during the invocation, each as the program that reached and
         /// the program it reached for. Carried because the refusal is invisible in the result
         /// otherwise — the refused program decides whether to mention it.
-        pub(crate) refused: Vec<crate::sandbox::proc_enforce::Refusal>,
+        pub(crate) refused: crate::sandbox::proc_enforce::Refused,
         /// Where the invocation left its artifacts, and how many bytes.
         pub(crate) output: Option<(String, u64)>,
     }
@@ -2290,14 +2299,17 @@ pub(crate) mod client {
                 "nonce" => out.nonce = Some(value.to_string()),
                 "refused-exec" => {
                     let (caller, target) = value.split_once(' ').unwrap_or(("-", value));
-                    out.refused.push(crate::sandbox::proc_enforce::Refusal {
-                        caller: match caller {
-                            "-" => String::new(),
-                            named => named.to_string(),
-                        },
-                        target: target.to_string(),
-                    });
+                    out.refused
+                        .named
+                        .push(crate::sandbox::proc_enforce::Refusal {
+                            caller: match caller {
+                                "-" => String::new(),
+                                named => named.to_string(),
+                            },
+                            target: target.to_string(),
+                        });
                 }
+                "refused-more" => out.refused.more = flag(key, value)?,
                 "output" => {
                     let (bytes, path) = value.split_once(' ').ok_or_else(|| malformed(key))?;
                     out.output = Some((path.to_string(), number(key, bytes)?));

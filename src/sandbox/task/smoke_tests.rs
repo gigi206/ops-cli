@@ -380,7 +380,7 @@ fn a_credential_in_a_refused_exec_path_is_substituted_by_the_real_supervisor() {
         .run("reach-for-it", &BTreeMap::new(), &BTreeMap::new(), 1)
         .expect("the task runs");
 
-    let refused = &outcome.refused;
+    let refused = &outcome.refused.named;
     assert!(
         !refused.is_empty(),
         "the supervisor must have refused the exec: {outcome:?}"

@@ -282,6 +282,7 @@ $ sbx task run db-query --param sql="SELECT id FROM users" --json
   "redacted": 0,
   "nonce": null,
   "refused": [],
+  "refused_more": false,
   "output": null,
   "error": null
 }
@@ -299,7 +300,8 @@ invocation's own part of the [placeholders](../tasks/output) under `nonce = true
 `refused` lists what [`spawn`](../configuration/task) blocked, one `{"caller": …, "target": …}`
 each, with `caller` at `null` when the target alone decided: its paths are substituted exactly as
 the output is, so a credential a command spelled into a program name comes back named rather than in
-the clear, and `output` is `{"path": …, "bytes": …}` when the operation declares one. A refusal is a
+the clear. It names a hundred of them at most, and `refused_more` is `true` when there were others.
+`output` is `{"path": …, "bytes": …}` when the operation declares one. A refusal is a
 document too: `error` says why and `exit` is `null`, because nothing ran; the exit code is still
 125. `id` is `null` only when the plane declined before admitting the request (an exhausted quota,
 or an operation the session does not declare), where no invocation exists to name. From

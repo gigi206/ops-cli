@@ -324,7 +324,7 @@ fn a_credential_spelled_into_an_exec_path_comes_back_substituted() {
         "DEMO_API_KEY",
         b"s3cr3t-value".to_vec(),
     )];
-    let refusals = vec![
+    let named = vec![
         crate::sandbox::proc_enforce::Refusal {
             caller: "/nix/store/demo/bin/sh".to_string(),
             target: "/nix/store/demo/bin/s3cr3t-value".to_string(),
@@ -337,8 +337,11 @@ fn a_credential_spelled_into_an_exec_path_comes_back_substituted() {
         },
     ];
 
-    let out = TaskEngine::substituted_refusals(refusals, &needles, &Placeholder::Plain);
+    let refused = crate::sandbox::proc_enforce::Refused { named, more: true };
+    let refused = TaskEngine::substituted_refusals(refused, &needles, &Placeholder::Plain);
 
+    assert!(refused.more, "what a report leaves out stays said");
+    let out = refused.named;
     assert_eq!(
         out[0].target, "/nix/store/demo/bin/${DEMO_API_KEY}",
         "the credential must not reach the caller in the program name"
@@ -369,14 +372,12 @@ fn a_credential_the_feed_respelled_is_substituted_out_of_a_refusal_and_a_guess_i
         "/{}s3cr3t value==",
         "x".repeat(crate::sandbox::SANITIZED_CHARS - 8)
     );
-    let out = TaskEngine::substituted_refusals(
-        vec![crate::sandbox::proc_enforce::Refusal {
-            caller: head_field("/tmp/s3cr3t value=="),
-            target: crate::sandbox::sanitize(&long),
-        }],
-        &needles,
-        &Placeholder::Plain,
-    );
+    let named = vec![crate::sandbox::proc_enforce::Refusal {
+        caller: head_field("/tmp/s3cr3t value=="),
+        target: crate::sandbox::sanitize(&long),
+    }];
+    let refused = crate::sandbox::proc_enforce::Refused { named, more: false };
+    let out = TaskEngine::substituted_refusals(refused, &needles, &Placeholder::Plain).named;
     assert_eq!(out[0].caller, "/tmp/${DEMO_API_KEY}");
     assert!(out[0].target.ends_with("xs3cr3t…"), "{:?}", out[0].target);
 }
@@ -389,14 +390,12 @@ fn a_refusal_with_no_caller_keeps_its_empty_caller() {
         "DEMO_API_KEY",
         b"s3cr3t-value".to_vec(),
     )];
-    let out = TaskEngine::substituted_refusals(
-        vec![crate::sandbox::proc_enforce::Refusal {
-            caller: String::new(),
-            target: "/nix/store/demo/bin/base64".to_string(),
-        }],
-        &needles,
-        &Placeholder::Plain,
-    );
+    let named = vec![crate::sandbox::proc_enforce::Refusal {
+        caller: String::new(),
+        target: "/nix/store/demo/bin/base64".to_string(),
+    }];
+    let refused = crate::sandbox::proc_enforce::Refused { named, more: false };
+    let out = TaskEngine::substituted_refusals(refused, &needles, &Placeholder::Plain).named;
     assert!(out[0].caller.is_empty(), "an empty caller stays empty");
 }
 
@@ -1845,7 +1844,7 @@ fn a_session_scan_supervises_a_task_that_declares_no_spawn() {
         let outcome = engine
             .run(&bare.name, &nothing, &nothing, next_invocation())
             .expect("the stand-in runs");
-        assert!(outcome.refused.is_empty(), "{:?}", outcome.refused);
+        assert!(outcome.refused.named.is_empty(), "{:?}", outcome.refused);
         let args = String::from_utf8(outcome.stdout.expect("a shown stream")).unwrap();
         let args: Vec<String> = args.split_whitespace().map(str::to_string).collect();
         assert_eq!(args.last().map(String::as_str), Some("psql"), "{args:?}");

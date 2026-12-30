@@ -1312,8 +1312,9 @@ pub(super) const PAGES: &[Page] = &[
             With `--json` everything above becomes fields of one document on stdout — the two streams\n\
             among them, so nothing interleaves with it, and the warnings printed as prose otherwise\n\
             (`timed_out`, `stopped`, `truncated`, `redacted`, `refused`, `output`) are values rather\n\
-            than text to match. A withheld stream is `null` and an empty one is `\"\"`. A refusal is a\n\
-            document too, with `error` set and `exit` null: nothing ran.\n\
+            than text to match. `refused` names a hundred programs at most, and `refused_more` says\n\
+            whether there were others. A withheld stream is `null` and an empty one is `\"\"`. A\n\
+            refusal is a document too, with `error` set and `exit` null: nothing ran.\n\
             \n\
             `--detach` starts the operation and returns straight away, printing the invocation id on\n\
             stdout and nothing else — so `id=$(sbx task run --detach <name>)` is the whole of it.\n\

@@ -3712,7 +3712,7 @@ function drawTasks() {
         left.truncated && h("p", { class: "help" }, "It printed more than its task keeps, and the rest is lost."),
         left.redacted > 0 && h("p", { class: "help" }, `${count(left.redacted, "secret value was", "secret values were")} taken out of it.`),
         left.output && h("p", { class: "help" }, `It left ${size(left.output.bytes)} in `, h("code", {}, left.output.path), ", as its session sees it."),
-        left.refused.length > 0 && h("div", { class: "notice" }, h("p", {}, "It was kept from starting:"), h("ul", {}, left.refused.map(({ caller, target }) => h("li", {}, h("code", {}, target), caller && [", asked for by ", h("code", {}, caller)])))),
+        left.refused.length > 0 && h("div", { class: "notice" }, h("p", {}, "It was kept from starting:"), h("ul", {}, left.refused.map(({ caller, target }) => h("li", {}, h("code", {}, target), caller && [", asked for by ", h("code", {}, caller)]))), left.refused_more && h("p", {}, `And others, past the first ${left.refused.length}.`)),
       ].flat(Infinity).filter(Boolean));
     } catch (e) {
       inside.replaceChildren(unread(e.message), h("div", { class: "row end" }, h("button", { class: "button", type: "button", onclick: () => row.draw() }, "Read again")));
