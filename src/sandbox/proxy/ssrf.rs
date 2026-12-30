@@ -823,6 +823,12 @@ mod tests {
             "fec0::1",            // the deprecated v6 site-local prefix
             "feff:ffff::1",       // ...and its top
             "::ffff:203.0.113.9", // and a set-aside v4 wearing a v6 spelling
+            "100.64.0.0",         // the carrier-grade NAT range, which overlay networks also use
+            "100.127.255.255",    // ...and its top
+            "::ffff:100.64.0.1",  // ...in a v6 spelling
+            "64:ff9b::6440:1",    // ...and behind NAT64
+            "fc00::1",            // the v6 unique-local range
+            "fdff:ffff::1",       // ...and its top
         ] {
             assert!(
                 matches!(c(set_aside), IpClass::Private),
@@ -853,6 +859,11 @@ mod tests {
             // The two anycast addresses IANA marks globally reachable inside 192.0.0.0/24.
             "192.0.0.9",
             "192.0.0.10",
+            // The addresses either side of 100.64.0.0/10, then of fc00::/7.
+            "100.63.255.255",
+            "100.128.0.0",
+            "fbff:ffff::1",
+            "fe00::1",
         ] {
             assert!(
                 matches!(c(public), IpClass::Public),
