@@ -1051,6 +1051,101 @@ mod tests {
         assert_eq!(said["rules"].as_array().unwrap().len(), SORTED_MAX);
     }
 
+    /// A policy with a `deny` rule for some addresses and one for some programs.
+    const DENIES_NEVER: &str = "[network]\nmode = \"deny\"\ndeny = [\"*.never.test\"]\n\
+                                [proc]\nmode = \"ask\"\ndeny = [\"never-*\"]\n";
+
+    /// The configuration is read whole each time it is resolved, and a page asks about a hundred
+    /// addresses at once: each costs the rule that is tried for it, and nothing where a `deny`
+    /// already says that none is of use.
+    #[test]
+    fn an_address_costs_one_look_at_the_configuration_and_a_denied_one_none() {
+        use crate::config::LOADS;
+        let desk = Desk::new();
+        desk.write_global("apps/demo.toml", "cmd = \"demo\"\n");
+        desk.approved(DENIES_NEVER);
+        for app in [None, Some("demo")] {
+            let cost = |call: &str, of: Vec<Json>| {
+                LOADS.set(0);
+                let said = desk.several(call, app, &of);
+                (LOADS.get(), said)
+            };
+            for (one, denied_ones) in [
+                (
+                    (|n| denied(&format!("h{n}.test"), 443, "GET", "/", "denied-default"))
+                        as fn(usize) -> Json,
+                    (|n| denied(&format!("h{n}.never.test"), 443, "GET", "/", BY_RULE))
+                        as fn(usize) -> Json,
+                ),
+                (
+                    |n| started(&format!("/usr/bin/p{n}")),
+                    |n| started(&format!("/usr/bin/never-{n}")),
+                ),
+            ] {
+                let (few, _) = cost("sort", (0..2).map(one).collect());
+                let (many, said) = cost("sort", (0..9).map(one).collect());
+                assert!(said["items"][8]["rule"]["rule"].is_string(), "{said}");
+                assert_eq!(many - few, 7, "{app:?}: {said}");
+                let (few, _) = cost("lay", (0..2).map(one).collect());
+                let (many, said) = cost("lay", (0..9).map(one).collect());
+                assert_eq!(said["rules"].as_array().map(Vec::len), Some(9), "{said}");
+                assert_eq!(many - few, 7, "{app:?}: {said}");
+                let (few, _) = cost("sort", (0..2).map(denied_ones).collect());
+                let (many, said) = cost("sort", (0..9).map(denied_ones).collect());
+                assert!(said["items"][8]["rule"]["by"].is_string(), "{said}");
+                assert_eq!(many, few, "{app:?}: {said}");
+            }
+        }
+    }
+
+    /// Where the `deny` rule stands decides of nothing but where the page leads.
+    #[test]
+    fn a_deny_rule_is_named_wherever_it_stands() {
+        for (global, project, scope) in [
+            ("", DENIES_NEVER, json!({ "kind": "project" })),
+            (
+                DENIES_NEVER,
+                "[env]\nKEPT = \"1\"\n",
+                json!({ "kind": "global" }),
+            ),
+        ] {
+            let desk = Desk::new();
+            desk.write_global("apps/demo.toml", "cmd = \"demo\"\n");
+            desk.write_global("sbx.toml", global);
+            desk.approved(project);
+            for app in [None, Some("demo")] {
+                for (of, by) in [
+                    (
+                        denied("h.never.test", 443, "GET", "/", BY_RULE),
+                        "*.never.test",
+                    ),
+                    (started("/usr/bin/never-1"), "never-*"),
+                ] {
+                    let rule = &desk.refused(app, &of)["rule"];
+                    assert!(rule["by"].as_str().unwrap().contains(by), "{app:?}: {rule}");
+                    assert_eq!(rule["at"]["scope"], scope, "{app:?}: {rule}");
+                }
+            }
+        }
+    }
+
+    /// A `deny` rule for a part of what was asked leaves no rule that lets all of it through, and
+    /// is the one that is named.
+    #[test]
+    fn a_deny_rule_for_one_of_several_paths_is_the_one_named() {
+        let desk = Desk::new();
+        desk.approved("[network]\nmode = \"deny\"\ndeny = [\"https://api.test/admin/*\"]\n");
+        let of = [
+            denied("api.test", 443, "GET", "/v1", "denied-default"),
+            denied("api.test", 443, "GET", "/admin/x", BY_RULE),
+        ];
+        let said = desk.several("sort", None, &of);
+        let item = &said["items"][0];
+        assert_eq!(item["of"], json!([0, 1]), "{said}");
+        assert_eq!(item["rule"]["by"], "https://api.test/admin/*", "{said}");
+        assert!(item["rule"]["rule"].is_null(), "{said}");
+    }
+
     /// Nothing is written to a config nobody approved, and the session can still be given its rules.
     #[test]
     fn refusals_of_a_project_nobody_approved_are_for_its_session_alone() {

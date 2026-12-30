@@ -47,6 +47,8 @@ pub(crate) use grants::{
     CredentialHosts, Grant, Introduced, Risk, covers_the_same, grants, mise_grants,
     refusals_introduced, reservation_of, rule_traits, sops_grants, sort_grants,
 };
+#[cfg(test)]
+pub(crate) use load::LOADS;
 pub(crate) use load::{
     BindSource, FILE_NAME_RULE, Repointable, SetAside, Source, TrustBy, apps_using_bundle, bundles,
     bundles_dir, config_file_names, control_plane_pins, control_plane_root_of, export_profile,

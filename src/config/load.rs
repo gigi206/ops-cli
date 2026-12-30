@@ -156,8 +156,17 @@ enum ProjectLayer<'a> {
     Given(Box<RawConfig>, TrustState),
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times a configuration was resolved on this thread, for the tests of what asks for
+    /// one: each reads every file of every layer.
+    pub(crate) static LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// [`load_scoped`], with the project layer taken from where `layer` says.
 fn load_layers(cwd: &Path, source: Source, layer: ProjectLayer<'_>) -> Resolved {
+    #[cfg(test)]
+    LOADS.set(LOADS.get() + 1);
     let mut warnings = Vec::new();
     // Imported app profiles live beside the global config and are trusted by location, so they
     // join the global app layer before resolution — `resolve_app`/`resolve_apps` then gate and

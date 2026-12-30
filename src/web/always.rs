@@ -11,6 +11,7 @@
 //! replaces the one the global config gives it, so the rule of a project that takes its policy from
 //! there would have it stop asking, or lose its other rules, for one answer.
 
+use std::cell::OnceCell;
 use std::collections::HashSet;
 use std::path::Path;
 
@@ -19,7 +20,7 @@ use toml_edit::DocumentMut;
 
 use super::api::{self, Target, shown};
 use crate::allowlist::{Decision, EgressPolicy, Slot};
-use crate::config::manage::{self, EgressList, ProcList, Scope};
+use crate::config::manage::{self, EgressList, Inherited, ProcList, Scope};
 use crate::config::{self, LayersBelow, NetworkPolicy, Provenance, Resolved, launched};
 use crate::diag;
 use crate::proc_policy::{ProcMode, ProcPolicy, ProcRule, Verdict};
@@ -197,6 +198,38 @@ struct Ground<'a> {
     named: &'a str,
     found: api::Found,
     now: Under,
+    below: Below<'a>,
+}
+
+/// What stands under the tables of a project, the one of the launches' app and its own, in that
+/// order. Each costs a load of the whole configuration, and none depends on the rule that is tried:
+/// they are read once, when the first rule asks.
+struct Below<'a> {
+    project: &'a Path,
+    network: [OnceCell<Inherited>; 2],
+    programs: [OnceCell<ProcPolicy>; 2],
+}
+
+impl<'a> Below<'a> {
+    fn of(project: &'a Path) -> Self {
+        Below {
+            project,
+            network: Default::default(),
+            programs: Default::default(),
+        }
+    }
+
+    /// Under the table of `app`, the one of the launches, or the project's own for `None`.
+    fn network(&self, app: Option<&str>) -> Inherited {
+        let read = || crate::inherited_posture(&Scope::Local, app, self.project);
+        *self.network[usize::from(app.is_none())].get_or_init(read)
+    }
+
+    /// [`Self::network`], for the rules of the programs.
+    fn programs(&self, app: Option<&str>) -> &ProcPolicy {
+        let read = || crate::proc_below(&Scope::Local, app, self.project);
+        self.programs[usize::from(app.is_none())].get_or_init(read)
+    }
 }
 
 /// What the launches run under with `text` in the config of their project.
@@ -250,12 +283,13 @@ impl<'a> Ground<'a> {
             named,
             found,
             now,
+            below: Below::of(project),
         })
     }
 
     /// The first rule that, written over `at`, has the launches answer `asked` with `allow`.
     fn laid(&self, at: &Under, allow: bool, asked: &Asked) -> Result<Laid, Unsaved> {
-        let Launches { project, app, .. } = *self.launches;
+        let app = self.launches.app;
         let file = self.found.place.file.as_path();
         if allow && asked.never_reached() {
             return Err(Unsaved::because(
@@ -266,13 +300,17 @@ impl<'a> Ground<'a> {
         if asked.decided(&at.policy, allow) {
             return Ok(Laid::Already(asked.allowed_by(&at.policy)));
         }
+        // No `allow` wins over a `deny` rule, wherever it is written: none is tried.
+        if allow && asked.denied_by(&at.policy).is_some() {
+            return Err(asked.unsaved(&at.layers, &at.policy, app, allow, None));
+        }
         // The app's own table first, which reaches the fewest launches.
         let tables = app.map(Some).into_iter().chain([None]);
         let mut refused = None;
         for (table, rule) in
             tables.flat_map(|table| asked.rules(allow).map(move |rule| (table, rule)))
         {
-            let text = match asked.laid(file, &at.text, table, allow, &rule, project) {
+            let text = match asked.laid(file, &at.text, table, allow, &rule, &self.below) {
                 Ok(text) => text,
                 Err(why) => {
                     refused.get_or_insert(why);
@@ -383,7 +421,8 @@ impl Asked {
         })
     }
 
-    /// `text`, what `file` holds, with `rule` laid onto the table of `app` or the project's own.
+    /// `text`, what `file` holds, with `rule` laid onto the table of `app` or the project's own,
+    /// over what stands `below` it.
     fn laid(
         &self,
         file: &Path,
@@ -391,7 +430,7 @@ impl Asked {
         app: Option<&str>,
         allow: bool,
         rule: &str,
-        project: &Path,
+        below: &Below,
     ) -> Result<String, String> {
         let mut doc: DocumentMut = text.parse().map_err(|e| format!("{}: {e}", shown(file)))?;
         match self {
@@ -401,16 +440,14 @@ impl Asked {
                     false => (EgressList::Deny, Slot::Deny),
                 };
                 manage::admit_egress_rule(rule, slot)?;
-                let inherited = crate::inherited_posture(&Scope::Local, app, project);
-                manage::lay_egress_rule(file, &mut doc, app, list, rule, inherited)
+                manage::lay_egress_rule(file, &mut doc, app, list, rule, below.network(app))
             }
             Asked::Program { .. } => {
                 let list = match allow {
                     true => ProcList::Allow,
                     false => ProcList::Deny,
                 };
-                let below = crate::proc_below(&Scope::Local, app, project);
-                manage::lay_proc_rule(file, &mut doc, app, list, rule, &below)
+                manage::lay_proc_rule(file, &mut doc, app, list, rule, below.programs(app))
             }
         }
         .map_err(|e| e.to_string())?;
@@ -693,6 +730,28 @@ mod tests {
             std::fs::write(self.config(), text).unwrap();
             let shown = self.get("review", json!({}));
             self.get("approve", json!({ "digest": shown["digest"] }));
+        }
+    }
+
+    /// Under the table of an app is all that the files give it, the project's own table included,
+    /// and under that one the global config alone.
+    #[test]
+    fn each_table_of_a_project_has_its_own_below_it() {
+        let desk = Desk::new();
+        desk.write_global("apps/demo.toml", "cmd = \"demo\"\n");
+        desk.write_global("sbx.toml", "[proc]\nmode = \"ask\"\n");
+        desk.approved("network = \"deny\"\n[proc]\nmode = \"enforce\"\n");
+        let project = desk.project();
+        for order in [[Some("demo"), None], [None, Some("demo")]] {
+            let below = Below::of(&project);
+            for app in order {
+                let (network, mode) = match app {
+                    Some(_) => (Inherited::FilteringPosture, ProcMode::Enforce),
+                    None => (Inherited::Nothing, ProcMode::Ask),
+                };
+                assert_eq!(below.network(app), network, "{app:?}");
+                assert_eq!(below.programs(app).mode, mode, "{app:?}");
+            }
         }
     }
 
