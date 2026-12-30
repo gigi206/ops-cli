@@ -858,6 +858,11 @@ against it.
 The connection has to be made on this machine and by your user. A relay that opens it as another
 user, root included, is refused.
 
+Under WSL2, open the link in a browser installed in the distribution, whose window WSLg shows on
+the Windows desktop. A browser of Windows itself does not get there: WSL's relay carries what is
+asked of the Windows `localhost` to `127.0.0.1` in the distribution, and the console listens at an
+address of its own, drawn at each run.
+
 Run in an ssh session, the console answers at `127.0.0.1`, where the browser of the other machine
 reaches it through a tunnel to the same port, such as `ssh -L 4711:127.0.0.1:4711` for
 `sbx web --port 4711`. The address is then the same at each run: give the console a port that

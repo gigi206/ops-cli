@@ -247,6 +247,9 @@ A few further differences are worth knowing before they surprise you:
   only at startup still opens in whatever it was given, so relaunching is what changes
   such an app. On any other host nothing changes, and nothing is run: the branch is
   reached only by a WSL kernel.
+- **The console opens in a browser of the distribution.** The link [`sbx web`](../cli/web) prints is
+  not one a browser of Windows reaches. One installed in the distribution does, and WSLg shows its
+  window on the desktop.
 - **No encapsulated storage volume.** A distribution's filesystem is an ordinary
   one, so the store is a plain directory rather than a compressed volume.
   `$SBX_DATA_DIR` can still point `sbx` at a volume that is mounted.
