@@ -667,6 +667,12 @@ pub(crate) struct Resolved {
     /// cage wall. Discovered in [`load()`] (it is I/O), so the pure [`resolve`] always leaves it
     /// empty.
     pub(crate) mise_ignored: Vec<std::path::PathBuf>,
+    /// The mise files an approved project adds to those trust covers by name
+    /// ([`crate::trust::usable_mise_files`]), in the order it lists them; none for any other project.
+    /// What the config says and not what is there: [`Self::mise`] holds the files read. A review
+    /// compares two contents of one project by it, and a write tells by it that it changed something
+    /// a launch reads.
+    pub(crate) mise_files: Vec<String>,
     /// The resolved network posture: [`NetworkPolicy`]'s built-in default — the deny-by-default
     /// filtering allowlist, which reaches only the proxy's self-equip set — unless the global
     /// config or a trusted project declared one of its own (`none`, `shared`, or one of the
@@ -2775,6 +2781,7 @@ fn resolve(
     }
 
     let mut nixpkgs_project = None;
+    let mut mise_files = Vec::new();
     // The secret resolver defaults a PROJECT-LOCAL app resolves against: the global defaults, plus
     // a trusted project's own `[secret.defaults]` (captured below), so an app declared in the
     // project's `.sbx.toml` honors the project's resolver order/bindings. A GLOBAL app keeps the
@@ -2933,6 +2940,10 @@ fn resolve(
             proj.accepts_fresh_releases,
             state,
         );
+        // The load names each entry that is no file's name, over the bytes the verdict is given on.
+        if trusted {
+            (mise_files, _) = crate::trust::usable_mise_files(&proj.mise_files);
+        }
         // `nixpkgs` is a security field — a trusted project may pin its tools'
         // source; an untrusted or changed one may not point the catalogue elsewhere.
         if let Some(value) = proj.nixpkgs {
@@ -3503,6 +3514,7 @@ fn resolve(
         // A mise file is discovered by I/O in `load`; the pure layering never sees one.
         mise: None,
         mise_ignored: Vec::new(),
+        mise_files,
         network,
         network_origin,
         net_groups,

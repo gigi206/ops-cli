@@ -578,6 +578,7 @@ fn delta(before: &Resolved, after: &Resolved, folded: Option<&Folded>, out: &mut
         nixpkgs_override: _,
         mise: _,
         mise_ignored: _,
+        mise_files,
         network,
         network_origin: _,
         net_groups: _,
@@ -686,6 +687,23 @@ fn delta(before: &Resolved, after: &Resolved, folded: Option<&Folded>, out: &mut
         if let Some(why) = package_grant(had.get(package.name.as_str()).copied(), package) {
             push("packages", package.name.clone(), Risk::Info, &why);
         }
+    }
+    for name in absent_from(mise_files, &before.mise_files) {
+        push(
+            "mise_files",
+            name.clone(),
+            Risk::Notable,
+            "the tools and variables it declares, and what it has mise run, become the project's",
+        );
+    }
+    let ranked = files_in_both(mise_files, &before.mise_files);
+    if ranked != files_in_both(&before.mise_files, mise_files) {
+        push(
+            "mise_files",
+            ranked.join(", "),
+            Risk::Info,
+            "read in another order, where the later one wins",
+        );
     }
     for name in absent_from(accepts_fresh_releases, &before.accepts_fresh_releases) {
         push(
@@ -1008,6 +1026,15 @@ fn delta(before: &Resolved, after: &Resolved, folded: Option<&Folded>, out: &mut
             push("task", task.name.clone(), Risk::Notable, &why);
         }
     }
+}
+
+/// The mise files of `list` that are in `beside` too, in the order mise reads them: as `list` has
+/// them, those of a `conf.d` directory before the others, which mise ranks above them.
+fn files_in_both<'a>(list: &'a [String], beside: &[String]) -> Vec<&'a str> {
+    let both = list.iter().filter(|name| beside.contains(name));
+    let mut both: Vec<&str> = both.map(String::as_str).collect();
+    both.sort_by_key(|name| !crate::trust::in_conf_d(name));
+    both
 }
 
 /// How many of the nixpkgs attributes a package is built against its line names before it counts the
@@ -3216,6 +3243,58 @@ mod tests {
                 assert_eq!(why(&after, &text(under, table)).as_deref(), Some(said));
             }
         }
+    }
+
+    /// The mise files a project adds are approved with it: one more is named, and so are those it
+    /// had once mise reads them in another order, which is what decides between two that declare the
+    /// same thing. One it no longer lists is nothing to approve.
+    #[test]
+    fn a_mise_file_added_or_ranked_otherwise_is_named() {
+        type Named = (&'static str, &'static str, Risk);
+        let file = |name| ("mise_files", name, Risk::Notable);
+        let order = |names| ("mise_files", names, Risk::Info);
+        let cases: [(&[&str], &[&str], &[Named]); 9] = [
+            (
+                &[],
+                &["a.toml", "b.toml"],
+                &[file("a.toml"), file("b.toml")],
+            ),
+            (&["a.toml"], &["b.toml", "a.toml"], &[file("b.toml")]),
+            (&["a.toml", "b.toml"], &["b.toml"], &[]),
+            (&["a.toml", "b.toml"], &["a.toml", "b.toml"], &[]),
+            (
+                &["a.toml", "b.toml"],
+                &["b.toml", "a.toml"],
+                &[order("b.toml, a.toml")],
+            ),
+            (
+                &["a.toml", "b.toml", "x.toml"],
+                &["b.toml", "c.toml", "a.toml"],
+                &[file("c.toml"), order("b.toml, a.toml")],
+            ),
+            // A file of a `conf.d` directory is below the others wherever it is listed.
+            (
+                &["a.toml", "mise/conf.d/b.toml"],
+                &["mise/conf.d/b.toml", "a.toml"],
+                &[],
+            ),
+            (
+                &["conf.d/a.toml", "z.toml", "conf.d/b.toml"],
+                &["conf.d/b.toml", "conf.d/a.toml", "z.toml"],
+                &[order("conf.d/b.toml, conf.d/a.toml, z.toml")],
+            ),
+            // What cannot name a file adds none.
+            (&[], &["../a.toml", "mise.toml"], &[]),
+        ];
+        let text = |names: &[&str]| format!("mise_files = {names:?}\n");
+        for (before, after, said) in cases {
+            let got = over(&text(before), &text(after));
+            assert_eq!(seen(&got), said, "{before:?} then {after:?}");
+        }
+        let one = text(&["a.toml"]);
+        let untrusted = resolved(&one, TrustState::Untrusted);
+        let first = grants(untrusted, resolved(&one, TrustState::Trusted));
+        assert!(seen(&first).contains(&file("a.toml")), "{first:?}");
     }
 
     fn inputs(files: &[(&str, &str)]) -> crate::trust::TrustInputs {

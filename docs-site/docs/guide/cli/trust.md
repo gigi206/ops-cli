@@ -104,7 +104,8 @@ can read, `git_writable`, a declared operation (its line says when its program i
 project, or when it may run an interpreter), a filtered network where there was none, a wildcard,
 a raw `tcp://` splice, cleartext `http://`, a private address, a port a database or cache
 listens on, a lifted `deny`, a content scan that reads less of each file, a changed or removed
-limit, a display, a device, an app whose home every project now shares, or an `env` name
+limit, a display, a device, an app whose home every project now shares, a file added to
+[`mise_files`](../concepts/trust#other-mise-files-mise_files), or an `env` name
 [reserved](../configuration/env#the-reserved-names) for what it can load or run. Any other
 `env` name is listed unmarked, and the value of either is left to the diff. A package that was
 approved is listed again when its table names another program (`main`) or other libraries to build

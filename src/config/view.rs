@@ -3572,6 +3572,7 @@ mod tests {
             nixpkgs_override: None,
             mise: None,
             mise_ignored: Vec::new(),
+            mise_files: Vec::new(),
             network: NetworkPolicy::Shared,
             network_origin: Provenance::Default,
             egress_stats: true,

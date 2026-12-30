@@ -2574,4 +2574,51 @@ mod tests {
         assert_eq!(shown, "G01\\x1b[7m\\x0aforged\\u{202e}X\\u{2028}Y");
         assert_eq!(get_output("plain value", true), "plain value");
     }
+
+    /// The suite that takes each gated field out of a project not approved holds one of every field
+    /// a config may carry, every key of its `[network]` included: the comparison it proves knows
+    /// nothing of a field that is left out of it, and says so nowhere else.
+    #[test]
+    fn every_gated_field_is_one_the_removal_suite_takes_out() {
+        // The names of the fields of a struct, all of them: one that is missing does not compile.
+        macro_rules! fields {
+            ($of:path: $($field:ident)*) => {{
+                fn all(whole: $of) {
+                    let $of { $($field: _),* } = whole;
+                }
+                let _ = all;
+                [$(stringify!($field)),*]
+            }};
+        }
+        use config::schema::{NetworkTable, RawConfig};
+        let fields = fields!(RawConfig: env binds packages accepts_fresh_releases apps flakes open
+            service tarball deb appimage binary nixpkgs distro mise mise_files network proc notify
+            gui timezone allow_insecure_http gpu audio dbus forward secret task app plugin broker
+            limits seccomp devices ssh_agent fs redact observe bundle net_group_files rest);
+        let keys = fields!(NetworkTable: mode allow deny mute http2 dns_cache_ttl pool idle_timeout
+            max_connections body_max_mb ca_roots capture websocket_secret capture_max_kb ask_timeout
+            ask_notice stats default_methods shared_credential reserve groups rest);
+        // Free, read from the global config alone, or no key of a file.
+        let left_out = ["timezone", "mise", "bundle", "net_group_files", "rest"];
+        let suite = include_str!("../../../tests/trust.rs");
+        let (_, body) = (suite.split_once("fn every_gated_field_taken_out_waits_for_trust() {"))
+            .expect("the suite is named as it is here");
+        let (body, _) = body.split_once("\n}\n").expect("the suite ends");
+        // A key opens a literal of its own, where the text a file holds escapes its quotes.
+        let body = body.replace("\\\"", "");
+        let held = |key: &str| {
+            ["\"", "."]
+                .iter()
+                .any(|end| body.contains(&format!("\"{key}{end}")))
+        };
+        for field in fields {
+            assert_ne!(held(field), left_out.contains(&field), "{field}");
+        }
+        // An app's alone, a file's of its own, or no key of a file.
+        let left_out = ["default_methods", "groups", "rest"];
+        for key in keys {
+            let held = held(&format!("network.{key}"));
+            assert_ne!(held, left_out.contains(&key), "network.{key}");
+        }
+    }
 }

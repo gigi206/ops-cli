@@ -1759,6 +1759,7 @@ pub(crate) fn resolved(
         nixpkgs_override: None,
         mise: None,
         mise_ignored: Vec::new(),
+        mise_files: Vec::new(),
         network: crate::config::NetworkPolicy::Shared,
         network_origin: Default::default(),
         egress_stats: true,

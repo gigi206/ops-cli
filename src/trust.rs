@@ -103,18 +103,10 @@ const MAX_DECLARED_MISE_FILES: usize = 16;
 const MAX_MISE_FILE_STEPS: usize = 1 << 12;
 
 /// The mise files the `.sbx.toml` bytes add to [`MISE_CONFIG_NAMES`] under [`MISE_FILES_KEY`], in
-/// the order written, with a refusal for each entry that cannot be one. Read from the raw TOML, as
-/// the sops files are ([`sops_files_named`]), so the trust hash, the read-only binds and the list a
-/// cage's mise reads all come from this one reading of the bytes the verdict is over. A key at the
-/// top of the file only: the same name in a table is another key.
-///
-/// A name is a path relative to the project, which mise looks for under that spelling in every
-/// directory it walks, as it does the fixed names. So it cannot be absolute, step through `.` or
-/// `..`, hold the `:` that separates mise's list, a pattern mise would not expand, or a control
-/// character; it ends in `.toml`, the one kind of file the list holds, and it is neither the
-/// `.sbx.toml` nor a name already covered. Past [`MAX_DECLARED_MISE_FILES`] the rest is refused, and
-/// past as many refusals the rest is counted: a project's config lists thousands, and each refusal
-/// is a line on the terminal of every command run there.
+/// the order written, with a refusal for each entry that cannot be one ([`usable_mise_files`]). Read
+/// from the raw TOML, as the sops files are ([`sops_files_named`]), so the trust hash, the read-only
+/// binds and the list a cage's mise reads all come from this one reading of the bytes the verdict is
+/// over. A key at the top of the file only: the same name in a table is another key.
 pub(crate) fn declared_mise_files(sbx_bytes: &[u8]) -> (Vec<String>, Vec<String>) {
     let Some(value) = std::str::from_utf8(sbx_bytes)
         .ok()
@@ -133,8 +125,22 @@ pub(crate) fn declared_mise_files(sbx_bytes: &[u8]) -> (Vec<String>, Vec<String>
     }) else {
         return (Vec::new(), Vec::new());
     };
+    usable_mise_files(&entries)
+}
+
+/// The `entries` of [`MISE_FILES_KEY`] that name a file, in the order written, with a refusal for
+/// each that cannot.
+///
+/// A name is a path relative to the project, which mise looks for under that spelling in every
+/// directory it walks, as it does the fixed names. So it cannot be absolute, step through `.` or
+/// `..`, hold the `:` that separates mise's list, a pattern mise would not expand, or a control
+/// character; it ends in `.toml`, the one kind of file the list holds, and it is neither the
+/// `.sbx.toml` nor a name already covered. Past [`MAX_DECLARED_MISE_FILES`] the rest is refused, and
+/// past as many refusals the rest is counted: a project's config lists thousands, and each refusal
+/// is a line on the terminal of every command run there.
+pub(crate) fn usable_mise_files(entries: &[impl AsRef<str>]) -> (Vec<String>, Vec<String>) {
     let (mut names, mut refused, mut unnamed) = (Vec::new(), Vec::new(), 0);
-    for name in entries {
+    for name in entries.iter().map(AsRef::as_ref) {
         let why = mise_file_name_refusal(name).or_else(|| {
             if names.iter().any(|kept| kept == name) {
                 Some("it is named twice")

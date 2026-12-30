@@ -880,7 +880,7 @@ fn a_write_the_load_ignores_is_not_said_to_wait_for_trust() {
 /// removal changes what a launch reads: the comparison the note is decided on has to hold each
 /// field below, one of every gated table a project may carry and every key of `[network]` a load
 /// reads there: a group is declared in a file of its own, and `default_methods` is an app's. A
-/// field added to the configuration is added here.
+/// field added to the configuration is added here, which a unit test of `sbx config` holds.
 #[test]
 fn every_gated_field_taken_out_waits_for_trust() {
     let (state, home, proj) = (
@@ -901,6 +901,7 @@ fn every_gated_field_taken_out_waits_for_trust() {
         ("forward", "[80]"),
         ("gpu", "true"),
         ("gui", "\"offer\""),
+        ("mise_files", "[\"mise.dev.toml\"]"),
         ("network", "\"allow\""),
         ("nixpkgs", "\"nixos-25.05\""),
         ("notify", "\"off\""),
