@@ -96,11 +96,11 @@ directories, the process- and filesystem-observation sockets with the decoys an
 [`[fs]`](../configuration/fs) policy mounts, and the declared-operations plane's socket
 directories.
 
-A clean exit unlinks them, but a cage normally ends on a signal (Ctrl-C,
-[`sbx session stop`](../cli/session), a detached session killed later) and the cleanup
-does not run then. A leftover is identified by its launcher pid: gone, it is removed; still
-live, it is never touched. Every launch already runs this sweep before adding its own files,
-so `--all` matters for a data directory nothing launches from any more.
+A clean exit unlinks them, and so does [`sbx session stop`](../cli/session#stop). A launch that ends
+on a signal of its own (Ctrl-C, its terminal closed, a `kill`) does not run that cleanup. A leftover
+is identified by its launcher pid: gone, it is removed; still live, it is never touched. Every
+launch already runs this sweep before adding its own files, so `--all` matters for a data directory
+nothing launches from any more.
 
 Per-session **egress statistics are folded, never swept**: they outlive their session by
 design, as the data [`sbx net stats`](../cli/net) aggregates, so `--all --prune` adds the finished

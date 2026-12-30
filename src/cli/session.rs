@@ -217,9 +217,10 @@ pub(crate) const STOP_DEFAULT_DELAY: Duration = Duration::from_secs(10);
 /// running sessions. With ids, stop the named ones (the pids `sbx session ls` shows); with `--all`,
 /// stop every live session.
 ///
-/// Sends SIGTERM, then SIGKILL after the grace delay (default 10s; `--delay 0` escalates at once).
-/// Either ids or `--all` is required (not both); a non-UTF-8 operand or a malformed `--delay` value
-/// is a usage error. A bare `--` ends the options: every token after it is taken as an id.
+/// Sends SIGTERM to what runs in the cage, then SIGKILL to what is left after the grace delay
+/// (default 10s; `--delay 0` escalates at once). Either ids or `--all` is required (not both); a
+/// non-UTF-8 operand or a malformed `--delay` value is a usage error. A bare `--` ends the options:
+/// every token after it is taken as an id.
 fn stop_cmd(args: Vec<OsString>) -> ExitCode {
     match parse_stop_args(args) {
         Err(code) => code,

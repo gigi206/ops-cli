@@ -358,6 +358,18 @@ pub(crate) fn wrap_command(
 /// allows at once.
 pub(super) const HALF_CLOSED: &str = "-t 300";
 
+/// Whether `cmdline`, as `/proc/<pid>/cmdline` holds it, is that of one of the cage's forwarders, or
+/// of the copy one of them makes of itself for a connection: `socat` with [`HALF_CLOSED`] first. A
+/// program of the cage can be started the same way, so no more than a notice may rest on this.
+pub(super) fn is_forwarder(cmdline: &[u8]) -> bool {
+    let mut args = cmdline.split(|&b| b == 0);
+    args.next()
+        .is_some_and(|program| program.rsplit(|&b| b == b'/').next() == Some(b"socat"))
+        && HALF_CLOSED
+            .split(' ')
+            .all(|option| args.next() == Some(option.as_bytes()))
+}
+
 /// How each forwarder's listening socket appears in `/proc/net/tcp`: the local address in the
 /// kernel's own spelling, little-endian hex for the IPv4 quad and big-endian hex for the port.
 ///
@@ -2328,6 +2340,32 @@ mod tests {
             ],
             "each `tcp://` listener is awaited on its own address too"
         );
+    }
+
+    /// What tells a forwarder is what every one of them is started with: `socat` by any path, then
+    /// the option they all carry. A `socat` of the cage's own is not one, nor is a program that is
+    /// handed those words.
+    #[test]
+    fn a_forwarder_is_told_by_what_each_is_started_with() {
+        for (line, wanted) in [
+            (
+                "/nix/store/x-socat/bin/socat | -t | 300 | TCP-LISTEN:18043 | ",
+                true,
+            ),
+            ("socat | -t | 300 | UNIX-LISTEN:/tmp/a | ", true),
+            (
+                "/nix/store/x-socat/bin/socat | -t | 30 | TCP-LISTEN:18043 | ",
+                false,
+            ),
+            ("socat | - | PROXY:127.0.0.1:h:22 | ", false),
+            ("socat | ", false),
+            ("/x/mysocat | -t | 300 | ", false),
+            ("bash | -c | socat -t 300 TCP-LISTEN:1 | ", false),
+            ("", false),
+        ] {
+            let args = line.replace(" | ", "\0");
+            assert_eq!(is_forwarder(args.as_bytes()), wanted, "{line}");
+        }
     }
 
     #[test]

@@ -1593,8 +1593,9 @@ pub(super) const PAGES: &[Page] = &[
                 "end sbx's own flags; every later word is an id, even --all",
             ),
         ],
-        details: "Sends SIGTERM, then SIGKILL after the grace delay. Either ids or --all is required,\n\
-            not both. --all targets every session, interactive shells included.",
+        details: "Sends SIGTERM to what runs in the cage, then SIGKILL to what is left after the grace\n\
+            delay, which several sessions share. Either ids or --all is required, not both. --all\n\
+            targets every session, interactive shells included.",
     },
     Page {
         path: &["trust"],

@@ -62,8 +62,8 @@ sbx session stop --all  # every session
   denylist, `no_new_privs`, dropped capabilities). The session's [`[proc]`](../configuration/proc)
   and [`[fs] scan`](../configuration/fs#scan-closing-a-file-by-what-it-holds) rules and its resource
   limits do **not** cover it: `attach` warns when the session has such rules.
-- [`sbx session stop`](../cli/session#stop) tears down the whole cage subtree (SIGTERM → SIGKILL after
-  `--delay`, default 10s).
+- [`sbx session stop`](../cli/session#stop) asks what runs in the cage to end (SIGTERM), and kills what
+  is left after `--delay` (SIGKILL, default 10s).
 
 The `<id>` is the NAME or the PID `sbx session ls` shows.
 

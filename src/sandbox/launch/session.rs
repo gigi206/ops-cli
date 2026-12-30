@@ -400,28 +400,26 @@ fn render_no_active_sessions(pal: &crate::style::Palette) -> String {
 }
 
 /// `sbx session stop <id>...` / `sbx session stop --all`: stop running sessions. With ids, stop the named ones (the
-/// pids `sbx session ls` shows); with `all`, stop every live session. Each session is sent SIGTERM, then
-/// SIGKILL if it has not exited within `grace`. Targets are resolved through the same
+/// pids `sbx session ls` shows); with `all`, stop every live session. What runs in each session's cage
+/// is sent SIGTERM, then SIGKILL if the session has not ended within `grace`
+/// ([`crate::session::Session::ask_to_end`]). They are all asked before any is waited for, so that
+/// `grace` is spent once and not once per session. Targets are resolved through the same
 /// liveness-validated registry `attach` uses, so a stale or reused pid is never signalled. For ids,
 /// reports each and exits 2 if any matched no live session, else 0; for `--all`, stopping nothing is
 /// a no-op success (there is simply nothing to do). A session the host refused a *handle* on — not
 /// the same thing as one that had already exited — is reported and exits 1 under either form: it
 /// may still be running, which outranks a name that matched nothing.
 ///
-/// Residuals (named, not fixed here), both because a signal terminates a supervisor without running
-/// its RAII drops:
-/// - the `network = "deny"` supervisor leaves its per-session egress socket and CA under
-///   `<data>/egress/` on disk, as any crash or `SIGKILL` of that process does. They stay until the
-///   next cage launches, which sweeps the runtime files of every launch whose pid is gone
-///   ([`crate::sandbox::gc::sweep_runtime_dirs`]), or until `sbx gc`.
-/// - stopping an interactive `sbx run` session signals its pty supervisor, which gives the owner's
-///   terminal back the moment the `SIGTERM` arrives, then ends. A supervisor stuck writing the
-///   session's output to a standard output that stopped taking it ends only at the `SIGKILL` after
-///   `grace`, with that terminal given back already. It cannot when the `SIGKILL` comes first (a
-///   `grace` of zero): that terminal is left in raw mode and needs a `reset`. Stopping a
-///   backgrounded agent — the verb's purpose — is unaffected. `--all` targets *every* session,
-///   interactive shells included (a deliberate choice — "all" means all, matching how `sbx session
-///   stop <id>` already treats a shell).
+/// The process that supervises a session ends by itself once its cage has, so it puts away its
+/// egress socket and its CA, gives an interactive session's terminal back and says what changed on
+/// the host meanwhile. One that does not, because it is stuck writing the session's output to a
+/// standard output that stopped taking it, is sent SIGTERM, on which it gives the terminal back,
+/// then SIGKILL. A signal terminates it without running its RAII drops: what it leaves under
+/// `<data>/egress/` stays until the next cage launches, which sweeps the runtime files of every
+/// launch whose pid is gone ([`crate::sandbox::gc::sweep_runtime_dirs`]), or until `sbx gc`.
+///
+/// `--all` targets *every* session, interactive shells included (a deliberate choice — "all" means
+/// all, matching how `sbx session stop <id>` already treats a shell).
 pub(crate) fn stop(ids: &[&str], grace: Duration, all: bool) -> ExitCode {
     let layout = match crate::layout_or_fail() {
         Ok(l) => l,
@@ -448,63 +446,48 @@ pub(crate) fn stop(ids: &[&str], grace: Duration, all: bool) -> ExitCode {
             outln!("{}", render_no_active_sessions(&pal));
             return ExitCode::SUCCESS;
         }
-        // Sessions are independent cages (separate pid namespaces), so they are torn down one after
-        // another — never interfering. A well-behaved agent exits on SIGTERM well before its grace
-        // window elapses, so this is not grace-per-session in practice.
-        let mut all_accounted = true;
-        for target in &sessions {
-            all_accounted &= stop_session(&registry, target, grace, &epal);
-        }
-        return ExitCode::from(stop_exit_code(!all_accounted, false));
+        let any_unstopped = stop_sessions(&registry, sessions.iter(), grace, &epal);
+        return ExitCode::from(stop_exit_code(any_unstopped, false));
     }
 
     let mut any_missing = false;
-    let mut any_unstopped = false;
-    // The sessions an earlier id of this run has stopped. The list was read once, before the
-    // first stop, so it still holds them.
-    let mut stopped: Vec<u32> = Vec::new();
+    let mut targets: Vec<&crate::session::Session> = Vec::new();
     for id in ids {
         // Weighed against every session, not the first match: a cage name is derived and several
         // live sessions can answer to it, and stopping the wrong one is not recoverable.
-        let target = match stop_target(&sessions, id, &stopped) {
-            Ok(Some(one)) => one,
-            Ok(None) => continue,
+        match stop_target(&sessions, id, &targets) {
+            Ok(Some(one)) => targets.push(one),
+            Ok(None) => {}
             Err(many) if many.is_empty() => {
                 crate::diag::error(&format!(
                     "sbx session stop: no live session '{}' — run `sbx session ls` to list them.",
                     crate::diag::visible(id)
                 ));
                 any_missing = true;
-                continue;
             }
             Err(many) => {
                 crate::session::report_ambiguous_id("session stop", id, &many);
                 any_missing = true;
-                continue;
             }
-        };
-        if stop_session(&registry, target, grace, &epal) {
-            stopped.push(target.pid);
-        } else {
-            any_unstopped = true;
         }
     }
+    let any_unstopped = stop_sessions(&registry, targets.into_iter(), grace, &epal);
 
     ExitCode::from(stop_exit_code(any_unstopped, any_missing))
 }
 
-/// The session `id` names for a `stop` run that has already stopped the sessions `stopped`, from
-/// the list the run read before its first stop ([`crate::session::answering`]), less those.
+/// The session `id` names for a `stop` run whose earlier ids named the sessions `named`
+/// ([`crate::session::answering`]), less those.
 ///
-/// `Ok(None)` when `id` names only sessions this run has stopped: an id typed twice, or a pid and a
-/// name for the same session, is done with, and is neither stopped again, which would report it as
-/// having exited, nor reported as an id that matched nothing. A name that answered a stopped
-/// session and another names the other: the list still holds the stopped one, and weighing it
-/// would refuse the name as ambiguous between a session that is gone and the one it can only mean.
+/// `Ok(None)` when `id` names only sessions already named: an id typed twice, or a pid and a name for
+/// the same session, is neither stopped twice, which would report it as having exited, nor reported
+/// as an id that matched nothing. A name that answers for one already named and for another names
+/// the other: weighing the first too would refuse the name as ambiguous between a session this run
+/// stops anyway and the one it can only mean.
 fn stop_target<'a>(
     sessions: &'a [crate::session::Session],
     id: &str,
-    stopped: &[u32],
+    named: &[&crate::session::Session],
 ) -> Result<Option<&'a crate::session::Session>, Vec<&'a crate::session::Session>> {
     let answering = match crate::session::answering(sessions, id) {
         Ok(one) => vec![one],
@@ -513,7 +496,7 @@ fn stop_target<'a>(
     };
     let left: Vec<_> = answering
         .into_iter()
-        .filter(|s| !stopped.contains(&s.pid))
+        .filter(|s| !named.iter().any(|one| one.pid == s.pid))
         .collect();
     match left.as_slice() {
         [] => Ok(None),
@@ -581,27 +564,44 @@ pub(crate) fn end_session(
     target: &crate::session::Session,
     grace: Duration,
 ) -> crate::session::StopOutcome {
-    let outcome = target.stop(grace);
+    ended(registry, target, target.stop(grace))
+}
+
+/// `outcome`, once the record of `target` is dropped where nothing of it is left running.
+fn ended(
+    registry: &crate::session::Registry,
+    target: &crate::session::Session,
+    outcome: crate::session::StopOutcome,
+) -> crate::session::StopOutcome {
     if accounted_for(&outcome) {
         registry.reap(target);
     }
     outcome
 }
 
-/// [`end_session`], its outcome reported by pid and label. Returns whether the session is
-/// accounted for: stopped, or already gone.
-fn stop_session(
+/// [`end_session`] for each of `targets`, all asked to end before the first is waited for. Each
+/// outcome is reported by pid and label. Returns whether one may still be running.
+fn stop_sessions<'a>(
     registry: &crate::session::Registry,
-    target: &crate::session::Session,
+    targets: impl Iterator<Item = &'a crate::session::Session>,
     grace: Duration,
     pal: &crate::style::Palette,
 ) -> bool {
-    let outcome = end_session(registry, target, grace);
-    errln!(
-        "{}",
-        render_stop_outcome(target.pid, &target.label(), &outcome, grace, pal)
-    );
-    accounted_for(&outcome)
+    let asked: Vec<_> = targets.map(|one| (one, one.ask_to_end())).collect();
+    let mut any_unstopped = false;
+    for (target, ending) in asked {
+        let outcome = match ending {
+            Ok(ending) => ending.within(grace),
+            Err(outcome) => outcome,
+        };
+        let outcome = ended(registry, target, outcome);
+        errln!(
+            "{}",
+            render_stop_outcome(target.pid, &target.label(), &outcome, grace, pal)
+        );
+        any_unstopped |= !accounted_for(&outcome);
+    }
+    any_unstopped
 }
 
 /// Whether `outcome` leaves nothing running, so the session's record can go.

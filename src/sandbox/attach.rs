@@ -360,11 +360,15 @@ pub(super) enum CageTarget {
 /// if the cage has no live in-namespace process (it just exited, or the host lacks user
 /// namespaces).
 pub(super) fn find_cage_target(session_pid: u32, project: &Path) -> Option<CageTarget> {
+    cage_target_among(descendants(session_pid, &parent_map()), project)
+}
+
+/// [`find_cage_target`] over the processes `pids`.
+fn cage_target_among(pids: Vec<u32>, project: &Path) -> Option<CageTarget> {
     let host = ns_link(std::process::id(), "user")?;
     let host_mounts = ns_link(std::process::id(), "mnt");
     let host_pids = ns_link(std::process::id(), "pid");
-    let parents = parent_map();
-    let candidates: Vec<Candidate> = descendants(session_pid, &parents)
+    let candidates: Vec<Candidate> = pids
         .into_iter()
         .map(|pid| Candidate {
             pid,
@@ -376,6 +380,34 @@ pub(super) fn find_cage_target(session_pid: u32, project: &Path) -> Option<CageT
         })
         .collect();
     choose_cage_pids(&candidates, &host)
+}
+
+/// The processes that run in the cage of a session: its command and what it started, and sbx's own
+/// forwarders beside them.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Members {
+    /// The command and what it started. A task the session runs is here too, its cage being on the
+    /// same project.
+    pub(crate) commands: Vec<u32>,
+    /// What carries the cage's connections to the host and back ([`super::egress::is_forwarder`]).
+    pub(crate) forwarders: Vec<u32>,
+}
+
+/// Those of `pids` that run in the cage of a session on `project`. A launch has other cages, each
+/// with processes of its own: the session's proxy, a plugin, the network tap. None of them is here
+/// ([`choose_cage_pids`]), and neither is bubblewrap.
+pub(crate) fn members(pids: Vec<u32>, project: &Path) -> Members {
+    let Some(CageTarget::Agent(pids)) = cage_target_among(pids, project) else {
+        return Members::default();
+    };
+    let (forwarders, commands) = pids.into_iter().partition(|pid| {
+        std::fs::read(format!("/proc/{pid}/cmdline"))
+            .is_ok_and(|line| super::egress::is_forwarder(&line))
+    });
+    Members {
+        commands,
+        forwarders,
+    }
 }
 
 /// The mount namespace of the cage started as the process `launched`, and the file that tells when

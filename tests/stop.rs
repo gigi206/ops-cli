@@ -6,14 +6,18 @@
 //! where teardown is non-trivial: it relies on bubblewrap dying with its parent. A session whose
 //! registered pid is the cage's own, which a launch without a network becomes, is stopped in
 //! `tests/detach.rs`. Skipped, not failed, where the host cannot sandbox.
+//!
+//! The other half is what the stop leaves the agent: the time to end by itself, with the network it
+//! had, and the session the time to put away what it has on the host.
 
 #[macro_use]
 mod common;
 use common::fixture::TmpDir;
 use common::procs::{
-    FingerprintCleanup, any_sleeping_for, egress_socket_exists, kill_sleeping_for, lists_pid,
-    parse_detach_pid, pids_sleeping_for, wait_until,
+    FingerprintCleanup, any_sleeping_for, becomes_the_cage, egress_socket_exists,
+    kill_sleeping_for, lists_pid, parse_detach_pid, pids_sleeping_for, wait_until,
 };
+use common::pty::{Pty, Reaped, controlled_through};
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -203,6 +207,12 @@ fn stop_takes_the_name_the_listing_leads_with() {
         "the name must resolve, not be refused: {}",
         String::from_utf8_lossy(&stopped.stderr)
     );
+    // Asked to go at once, the cage does, and the session still puts itself away.
+    assert_eq!(
+        left_of(data.path(), pid),
+        [""; 0],
+        "the stop left the session's own files behind"
+    );
     // The cage itself, and not only its line in the listing read next.
     assert!(
         wait_until(Instant::now() + Duration::from_secs(10), || {
@@ -221,6 +231,284 @@ fn stop_takes_the_name_the_listing_leads_with() {
         String::from_utf8_lossy(&after.stdout).contains("no active"),
         "the session must be gone after a stop by name: {}",
         String::from_utf8_lossy(&after.stdout)
+    );
+}
+
+/// The files that stand for the live session `pid` beside its data: its proxy's sockets and its
+/// certificate. The counts it leaves for the reports are not of these.
+fn left_of(data: &Path, pid: u32) -> Vec<String> {
+    let dir = data.join("sbx/egress");
+    let entries = std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+    let mut left: Vec<String> = entries
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains(&format!("-{pid}.")) && !name.starts_with("stats"))
+        .collect();
+    left.sort();
+    left
+}
+
+/// Start `sbx run --detach` on `script` in `project`, the options of `sbx` itself being `options`,
+/// and wait for the file `ready` the script makes there. Its session's pid.
+fn detached(project: &Path, data: &Path, state: &Path, options: &[&str], script: &str) -> u32 {
+    let args = [&["run", "--detach"], options, &["--", "bash", "-c", script]].concat();
+    let started = sbx_run(project, data, state, &args);
+    let said = String::from_utf8_lossy(&started.stderr);
+    let Some(pid) = parse_detach_pid(&started.stderr) else {
+        panic!("the detached run printed no session pid: {said}");
+    };
+    assert!(
+        wait_until(Instant::now() + Duration::from_secs(60), || {
+            project.join("ready").exists()
+        }),
+        "the detached agent never got ready: {said}"
+    );
+    pid
+}
+
+/// Give `project` what git requires to read it as a repository, whose `commondir` sbx looks for at
+/// the end of a session.
+fn a_repository(project: &Path) {
+    let git = project.join(".git");
+    for dir in ["hooks", "objects", "refs"] {
+        std::fs::create_dir_all(git.join(dir)).unwrap();
+    }
+    std::fs::write(git.join("config"), "[core]\n").unwrap();
+    std::fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+}
+
+/// Assert that the detached session `pid` told in its log what it left in the project's git, which
+/// is looked at once its cage has ended.
+fn told_what_appeared(project: &Path, data: &Path, state: &Path, pid: u32) {
+    let logged = sbx_run(project, data, state, &["session", "logs", &pid.to_string()]);
+    let log = String::from_utf8_lossy(&logged.stdout);
+    assert!(
+        log.contains(".git/commondir` appeared during the session"),
+        "{log}\n{}",
+        String::from_utf8_lossy(&logged.stderr)
+    );
+}
+
+/// An agent asked to end has the delay to do it in, and its network with it: what it takes a second
+/// to write once asked is there after the stop. So it is for a session sbx supervises and for one
+/// whose recorded process is the cage's own. The first puts away its proxy's files, and tells what
+/// the agent changed as late as that.
+#[test]
+fn an_agent_has_the_delay_to_end_in() {
+    const PROXY: &str = "0100007F:467B";
+    let data = TmpDir::prefixed("s", "ends-data");
+    let state = TmpDir::prefixed("s", "ends-state");
+    let _sweep = FingerprintCleanup(vec!["300.345", "300.346"]);
+    let project = TmpDir::prefixed("s", "ends-proj");
+    probe_or_skip!(
+        "stop leaves time e2e",
+        sandbox_probe(project.path(), data.path(), state.path())
+    );
+    let writable = "--config=fs.git_writable=true";
+    for (lasts, options, listens) in [
+        ("300.345", &[][..], "1"),
+        ("300.346", &["--net", "none", writable][..], "0"),
+    ] {
+        let project = TmpDir::prefixed("s", "ends-proj");
+        a_repository(project.path());
+        let script = format!(
+            "trap 'sleep 1; grep -c {PROXY} /proc/net/tcp >ended; echo done >>ended; \
+             echo ../x >.git/commondir; exit 0' TERM; touch ready; sleep {lasts} & wait"
+        );
+        let pid = detached(project.path(), data.path(), state.path(), options, &script);
+        let supervised = listens == "1";
+        assert_eq!(!left_of(data.path(), pid).is_empty(), supervised);
+        assert_eq!(becomes_the_cage(pid), !supervised, "{options:?}");
+
+        let id = pid.to_string();
+        let stopped = sbx_run(
+            project.path(),
+            data.path(),
+            state.path(),
+            &["session", "stop", "--delay", "60", &id],
+        );
+        let said = String::from_utf8_lossy(&stopped.stderr);
+        assert!(
+            stopped.status.success() && said.contains("stopped session"),
+            "{options:?}: {said}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(project.path().join("ended")).unwrap_or_default(),
+            format!("{listens}\ndone\n"),
+            "{options:?}: the agent was cut short"
+        );
+        assert_eq!(left_of(data.path(), pid), [""; 0], "{options:?}");
+        if supervised {
+            told_what_appeared(project.path(), data.path(), state.path(), pid);
+        }
+        assert!(
+            wait_until(Instant::now() + Duration::from_secs(10), || {
+                !any_sleeping_for(lasts)
+            }),
+            "{options:?}: what the agent had started outlived it"
+        );
+    }
+}
+
+/// Sessions stopped together share one delay: they are all asked before any is waited for. What
+/// ignores the asking is killed at the end of it, and its session still puts itself away and tells
+/// what it changed.
+#[test]
+fn sessions_stopped_together_share_one_delay() {
+    let data = TmpDir::prefixed("s", "deaf-data");
+    let state = TmpDir::prefixed("s", "deaf-state");
+    let _sweep = FingerprintCleanup(vec!["300.347", "300.348"]);
+    let project = TmpDir::prefixed("s", "deaf-proj");
+    probe_or_skip!(
+        "stop shares a delay e2e",
+        sandbox_probe(project.path(), data.path(), state.path())
+    );
+    const DELAY: Duration = Duration::from_secs(6);
+    let started = ["300.347", "300.348"].map(|lasts| {
+        let project = TmpDir::prefixed("s", "deaf-proj");
+        a_repository(project.path());
+        let script =
+            format!("trap '' TERM; echo ../x >.git/commondir; touch ready; sleep {lasts} & wait");
+        let pid = detached(project.path(), data.path(), state.path(), &[], &script);
+        (project, pid)
+    });
+    let ids = started.each_ref().map(|(_, pid)| pid.to_string());
+    let before = Instant::now();
+    let stopped = sbx_run(
+        project.path(),
+        data.path(),
+        state.path(),
+        &["session", "stop", "--delay", "6", &ids[0], &ids[1]],
+    );
+    let took = before.elapsed();
+    let said = String::from_utf8_lossy(&stopped.stderr);
+    assert!(stopped.status.success(), "{said}");
+    assert_eq!(said.matches("did not exit within 6s").count(), 2, "{said}");
+    assert!(took >= DELAY && took < 2 * DELAY, "{took:?}: {said}");
+    for (project, pid) in &started {
+        assert_eq!(left_of(data.path(), *pid), [""; 0], "{said}");
+        told_what_appeared(project.path(), data.path(), state.path(), *pid);
+    }
+    assert!(
+        wait_until(Instant::now() + Duration::from_secs(10), || {
+            !any_sleeping_for("300.347") && !any_sleeping_for("300.348")
+        }),
+        "a cage outlived its stop: {said}"
+    );
+}
+
+/// Start `sbx <args>` in `project` on a terminal of its own.
+fn on_a_terminal(project: &Path, data: &Path, state: &Path, args: &[&str]) -> (Pty, Reaped) {
+    let mut pty = Pty::open(Some((40, 120)));
+    let mut command = sbx();
+    command
+        .args(args)
+        .current_dir(project)
+        .env("XDG_DATA_HOME", data)
+        .env("XDG_STATE_HOME", state)
+        .env("TERM", "dumb")
+        .stdin(pty.stdio())
+        .stdout(pty.stdio())
+        .stderr(pty.stdio());
+    controlled_through(&mut command, libc::STDIN_FILENO);
+    let session = Reaped(command.spawn().expect("spawn sbx"));
+    drop(command);
+    pty.release_slave();
+    (pty, session)
+}
+
+/// What ignores SIGTERM on a terminal is told once that it closes, and has the rest of the delay
+/// when it does not end on it.
+#[test]
+fn what_stays_on_a_closing_terminal_is_told_so_once() {
+    let data = TmpDir::prefixed("s", "hup-data");
+    let state = TmpDir::prefixed("s", "hup-state");
+    let project = TmpDir::prefixed("s", "hup-proj");
+    probe_or_skip!(
+        "stop tells of a closing terminal once e2e",
+        sandbox_probe(project.path(), data.path(), state.path())
+    );
+    let script =
+        "trap '' TERM; trap 'echo told >>told' HUP; touch ready; while :; do sleep .1; done";
+    let args = ["run", "--", "bash", "-c", script];
+    let (pty, mut session) = on_a_terminal(project.path(), data.path(), state.path(), &args);
+    let mut out = Vec::new();
+    let by = Instant::now() + Duration::from_secs(60);
+    let ready = pty.read_until(&mut out, by, |_| project.path().join("ready").exists());
+    assert!(ready, "never started: {}", String::from_utf8_lossy(&out));
+
+    let id = session.0.id().to_string();
+    let before = Instant::now();
+    let stopped = sbx_run(
+        project.path(),
+        data.path(),
+        state.path(),
+        &["session", "stop", "--delay", "3", &id],
+    );
+    let took = before.elapsed();
+    let said = String::from_utf8_lossy(&stopped.stderr);
+    assert!(said.contains("did not exit within 3s"), "{said}");
+    assert!(took >= Duration::from_secs(3), "{took:?}: {said}");
+    assert!(wait_until(Instant::now() + Duration::from_secs(10), || {
+        session.0.try_wait().unwrap().is_some()
+    }));
+    assert_eq!(
+        std::fs::read_to_string(project.path().join("told")).unwrap_or_default(),
+        "told\n"
+    );
+}
+
+/// An interactive shell ignores SIGTERM, and is not waited for until the delay runs out: it is told
+/// that its terminal closes. Not before what it runs has ended, which it would pass that on to.
+#[test]
+fn an_interactive_shell_ends_once_what_it_runs_has() {
+    let data = TmpDir::prefixed("s", "tty-data");
+    let state = TmpDir::prefixed("s", "tty-state");
+    let _sweep = FingerprintCleanup(vec!["300.349"]);
+    let project = TmpDir::prefixed("s", "tty-proj");
+    probe_or_skip!(
+        "stop an interactive shell e2e",
+        sandbox_probe(project.path(), data.path(), state.path())
+    );
+    std::fs::write(
+        project.path().join("job.sh"),
+        "trap 'sleep 1; echo done >ended; exit 0' TERM\ntouch ready\nsleep 300.349 &\nwait\n",
+    )
+    .unwrap();
+    let (pty, mut session) = on_a_terminal(project.path(), data.path(), state.path(), &["run"]);
+    let mut out = Vec::new();
+    let by = Instant::now() + Duration::from_secs(60);
+    let up = pty.read_until(&mut out, by, common::shell_prompt_seen);
+    assert!(up, "no prompt: {}", String::from_utf8_lossy(&out));
+    pty.send(b"bash job.sh\n");
+    let ready = pty.read_until(&mut out, by, |_| project.path().join("ready").exists());
+    assert!(ready, "no job: {}", String::from_utf8_lossy(&out));
+
+    let id = session.0.id().to_string();
+    let stopping = sbx()
+        .args(["session", "stop", "--delay", "100", &id])
+        .current_dir(project.path())
+        .env("XDG_DATA_HOME", data.path())
+        .env("XDG_STATE_HOME", state.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn sbx session stop");
+    // Read to its end, so that nothing the session has left to write keeps it from ending.
+    let ended = {
+        let by = Instant::now() + Duration::from_secs(50);
+        while Instant::now() < by && pty.read_into(&mut out, 300) {}
+        wait_until(by, || session.0.try_wait().unwrap().is_some())
+    };
+    let shown = String::from_utf8_lossy(&out).into_owned();
+    assert!(ended, "the shell was still waited for: {shown}");
+    let stopped = stopping.wait_with_output().unwrap();
+    let said = String::from_utf8_lossy(&stopped.stderr);
+    assert!(said.contains("stopped session"), "{said}\n{shown}");
+    assert_eq!(
+        std::fs::read_to_string(project.path().join("ended")).unwrap_or_default(),
+        "done\n",
+        "what the shell ran was cut short: {shown}"
     );
 }
 

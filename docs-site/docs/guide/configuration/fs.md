@@ -102,8 +102,8 @@ replaced, so that you can decide:
   Look at the file before your own tools read it: a program the cage named in `.git/config` runs on
   your host at your next git command.
 
-A detached session writes this to its log. A session whose `sbx` is ended first, along with its
-terminal or by `sbx session stop`, cannot write it at all.
+A detached session writes this to its log. A session whose `sbx` is killed first, or ended along with
+its terminal, cannot write it at all. [`sbx session stop`](../cli/session#stop) leaves it the time to.
 
 A `readonly` path you replace with a symbolic link is not protected again, and is named with the
 reason. A [task](../tasks)'s own cage keeps the masks it started with: a denied file you
@@ -271,9 +271,8 @@ refuses on a `.git/commondir` too. Check what it names and remove it. To be ther
 cage exits, sbx stays its parent whenever `.git` is protected, and whenever the project's root
 holds no repository or one sbx does not hold (both below), which the default network posture
 already does. The cages of `sbx upgrade` are looked at the same way. A detached session writes the
-warning to its log, and a session whose `sbx` is ended first, along with its terminal or by
-`sbx session stop`, cannot write it at all: the next launch is then what catches a
-`.git/commondir`.
+warning to its log, and a session whose `sbx` is killed first, or ended along with its terminal,
+cannot write it at all: the next launch is then what catches a `.git/commondir`.
 
 Your git reads `.git` only while it recognizes it, and `.git/HEAD` is the cage's to write. With
 that file broken, git reads the project's root itself when it has the shape of a git directory: a

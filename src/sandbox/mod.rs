@@ -166,6 +166,7 @@ pub(crate) use binary::{
 };
 pub(crate) use cagedir::is_dir_beneath;
 
+pub(crate) use attach::members;
 pub(crate) use binds::{
     DEFAULT_ZONE, dir_as_entered, project_id, project_identity, structural_nesting_warning,
     unestablishable_bind_warning,

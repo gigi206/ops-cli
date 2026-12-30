@@ -310,14 +310,20 @@ the re-applied confinement bounds what it can do.
 sbx session stop [--delay <secs>] [--] <id>...|--all
 ```
 
-Stop running sessions. Sends `SIGTERM`, then `SIGKILL` after the grace delay, tearing down
-the whole cage subtree. Either ids or `--all` is required, not both.
+Stop running sessions. Sends `SIGTERM` to what runs in the cage, then `SIGKILL` to whatever is left
+after the grace delay. Either ids or `--all` is required, not both.
+
+The agent has the whole delay to end by itself, with the network the session gave it. The session is
+over as soon as its command has ended, and what else ran in the cage goes with it. The `sbx` that
+supervises the session ends last: it puts away what the session had on the host and tells what
+changed there, as at the end of any session, even when the cage had to be killed. Several sessions
+are all asked before the first is waited for, so they share one delay.
 
 | Option | Meaning |
 |---|---|
 | `<id>...` | the NAME or the PID `sbx session ls` shows, for each session to stop |
 | `--all` | stop every live session (mutually exclusive with explicit ids) |
-| `--delay <secs>` | seconds to wait after `SIGTERM` before `SIGKILL` (default 10; `0` = at once). A value above one year is refused, the same ceiling a config duration is held to and for the same reason: the grace becomes a deadline, and a number no clock can represent is not a long wait but an unusable one |
+| `--delay <secs>` | seconds to wait after `SIGTERM` before `SIGKILL` (default 10; `0` = at once). `sbx` itself then has up to six more to put the session away. A value above one year is refused, the same ceiling a config duration is held to and for the same reason: the grace becomes a deadline, and a number no clock can represent is not a long wait but an unusable one |
 
 A bare `--` ends the options: everything after it is read as an id, even `--all`
 (no session answers to `--all`, so `sbx session stop -- --all` reports an unknown session
@@ -326,15 +332,16 @@ rather than stopping everything).
 The **Sessions** page of the [web console](web#sessions) stops a session the same way, with the
 default delay.
 
-`--all` targets every session, interactive shells included. An interactive session stopped this
-way gives its terminal back before it ends: that terminal reads `sbx: this session was asked to
-stop.` and returns to its usual mode. What the program changed there and was not left the time to
-change back is put back as well, as it is when the program is killed or crashes on its own: the
-screen of a full-screen program goes, the cursor shows, and the mouse, the pasted text and the keys
-are sent as your shell expects them. While `sbx` is stuck writing the session's output to a
-terminal or pipe that stopped taking it, the terminal returns to its usual mode as soon as the stop
-arrives, and the session ends at the `SIGKILL` after the delay. With `--delay 0` the `SIGKILL`
-comes first. In both cases what the program changed stays, and that terminal needs a `reset`.
+`--all` targets every session, interactive shells included. A shell at its prompt ignores `SIGTERM`,
+so once it is all that is left in the cage it is told that its terminal closes (`SIGHUP`), and does
+not hold the stop for the whole delay. An interactive session stopped this way gives its terminal
+back as it ends. What the program changed there and was not left the time to change back is put back
+as well, as it is when the program is killed or crashes on its own: the screen of a full-screen
+program goes, the cursor shows, and the mouse, the pasted text and the keys are sent as your shell
+expects them. When `sbx` is stuck writing the session's output to a terminal or pipe that stopped
+taking it, it is stopped too, at the end of its own time: the terminal returns to its usual mode, but
+what the program changed there stays, and it needs a `reset`. What the session changed on the host is
+not told then.
 
 ```sh
 sbx session stop 12345
@@ -345,7 +352,7 @@ sbx session stop --all
 A session sbx could not get a handle on is a separate outcome from one that had already
 exited. Nothing was signalled, so the cage may still be running: the line names the reason,
 the session keeps its place in `sbx session ls` so a second attempt can still address it, and
-the command exits 1. So does a session the kernel still holds five seconds after its `SIGKILL`,
+the command exits 1. So does a session the kernel still holds five seconds after the last `SIGKILL`,
 which may be running too. An id that matched no live session still exits 2, and so does a NAME
 [several live sessions answer to](#which-session-a-command-acts-on): nothing is stopped until one
 of the listed PIDs names which.

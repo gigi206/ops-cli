@@ -173,8 +173,8 @@ directories, the process-observation sockets, the declared-operations plane's so
 directory, the two decoys an [`[fs]`](../configuration/fs) policy mounts over the
 project paths it closes, and the files of the cage's synthetic `/etc`. All but the decoys and
 the `/etc` files are removed when the launch exits
-cleanly, but a cage normally ends on a **signal** (Ctrl-C, `sbx session stop`, a
-detached session killed later), and the cleanup does not run then.
+cleanly, or is ended by [`sbx session stop`](session#stop). One that ends on a **signal** of its own
+(Ctrl-C, its terminal closed, a `kill`) does not run that cleanup.
 
 So every launch first sweeps whatever its predecessors left, identifying a leftover by
 its launcher pid: an entry whose pid is gone is removed, one whose pid is still live is

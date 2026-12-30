@@ -81,12 +81,12 @@ fn a_stop_that_left_something_running_outranks_an_id_that_matched_nothing() {
     assert_eq!(stop_exit_code(true, true), 1);
 }
 
-/// An id a `stop` run has already acted on is not weighed against the sessions it stopped: an id
-/// typed twice, or a pid and the name of the same session, is done with, and a name that answered a
-/// stopped session and a live one names the live one rather than being refused as ambiguous. What
-/// was ambiguous before any stop still is, and an id that names nothing still names nothing.
+/// A session an earlier id of a `stop` run named is not weighed for the ids after it: an id typed
+/// twice, or a pid and the name of the same session, is done with, and a name that answers for that
+/// session and another names the other rather than being refused as ambiguous. What was ambiguous
+/// first still is, and an id that names nothing still names nothing.
 #[test]
-fn a_stop_run_resolves_each_id_past_the_sessions_it_stopped() {
+fn a_stop_run_resolves_each_id_past_the_sessions_already_named() {
     let session = |pid: u32| crate::session::Session {
         project: PathBuf::from("/work/probe"),
         pid,
@@ -96,6 +96,7 @@ fn a_stop_run_resolves_each_id_past_the_sessions_it_stopped() {
         detached: false,
     };
     let sessions = [session(100), session(200)];
+    let [first, second] = &sessions;
     let name = crate::sandbox::cage_name(None, Path::new("/work/probe"));
     let pids = |r: Result<Option<&crate::session::Session>, Vec<&crate::session::Session>>| match r
     {
@@ -106,11 +107,14 @@ fn a_stop_run_resolves_each_id_past_the_sessions_it_stopped() {
         pids(stop_target(&sessions, &name, &[])),
         Err(vec![100, 200])
     );
-    assert_eq!(pids(stop_target(&sessions, &name, &[100])), Ok(Some(200)));
-    assert_eq!(pids(stop_target(&sessions, "100", &[100])), Ok(None));
-    assert_eq!(pids(stop_target(&sessions, &name, &[100, 200])), Ok(None));
-    assert_eq!(pids(stop_target(&sessions, "200", &[100])), Ok(Some(200)));
-    assert_eq!(pids(stop_target(&sessions, "999", &[100])), Err(vec![]));
+    assert_eq!(pids(stop_target(&sessions, &name, &[first])), Ok(Some(200)));
+    assert_eq!(pids(stop_target(&sessions, "100", &[first])), Ok(None));
+    assert_eq!(
+        pids(stop_target(&sessions, &name, &[first, second])),
+        Ok(None)
+    );
+    assert_eq!(pids(stop_target(&sessions, "200", &[first])), Ok(Some(200)));
+    assert_eq!(pids(stop_target(&sessions, "999", &[first])), Err(vec![]));
 }
 
 #[test]
@@ -142,14 +146,24 @@ fn a_stop_that_signalled_nothing_keeps_the_session_record() {
     // nothing about a process being alive — the stop reports it and keeps the record.
     let refused = record_at(0);
     reg.register(&refused).unwrap();
-    assert!(!stop_session(&reg, &refused, Duration::from_secs(0), &pal));
+    assert!(stop_sessions(
+        &reg,
+        [&refused].into_iter(),
+        Duration::ZERO,
+        &pal
+    ));
     assert_eq!(count(), 1, "an unsignalled session must stay addressable");
 
     // A pid above the kernel's ceiling cannot exist, so the same call answers `ESRCH` — truly
     // gone — and the record goes with it.
     let gone = record_at(1 << 30);
     reg.register(&gone).unwrap();
-    assert!(stop_session(&reg, &gone, Duration::from_secs(0), &pal));
+    assert!(!stop_sessions(
+        &reg,
+        [&gone].into_iter(),
+        Duration::ZERO,
+        &pal
+    ));
     assert_eq!(count(), 1, "only the unsignalled record is left");
 }
 

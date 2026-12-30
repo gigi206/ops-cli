@@ -27,9 +27,10 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io;
+use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// What kind of sandbox a record describes. Both are tracked: a command launch (`sbx run
 /// <cmd>`) is the autonomous-agent path (the sandboxes the registry most needs to surface)
@@ -246,10 +247,135 @@ impl Session {
         )
     }
 
-    /// Stop this session's process and its cage ([`stop_process`]).
+    /// Stop this session: [`Session::ask_to_end`], then [`Ending::within`] `grace`.
     pub(crate) fn stop(&self, grace: Duration) -> StopOutcome {
-        stop_process(self.pid, self.start_ticks, grace)
+        match self.ask_to_end() {
+            Ok(ending) => ending.within(grace),
+            Err(outcome) => outcome,
+        }
     }
+
+    /// Send SIGTERM to what runs in this session's cage, and to nothing else. The recorded process
+    /// is left alone: the cage dies with it, at once, so signalled too it would leave the agent no
+    /// time to end. The cage's forwarders are left alone as well, so that an agent that ends by
+    /// saving over the network still can ([`crate::sandbox::members`]).
+    ///
+    /// The `Err` is the outcome of a stop that has nothing more to do.
+    pub(crate) fn ask_to_end(&self) -> Result<Ending, StopOutcome> {
+        let held = Held::open(self.pid, self.start_ticks)?;
+        let pids = held.cage.iter().map(|&(pid, _)| pid).collect();
+        let members = crate::sandbox::members(pids, &self.project);
+        // With the start time read before the process was found to be in the cage: a pid reused
+        // since names another incarnation, and is not signalled.
+        let of = |pids: Vec<u32>| -> Vec<(u32, u64)> {
+            let listed = held.cage.iter().filter(|(pid, _)| pids.contains(pid));
+            listed.copied().collect()
+        };
+        let (commands, forwarders) = (of(members.commands), of(members.forwarders));
+        signal_each(&commands, libc::SIGTERM);
+        Ok(Ending {
+            held,
+            commands,
+            forwarders,
+            asked: Instant::now(),
+        })
+    }
+}
+
+/// A session whose cage was asked to end ([`Session::ask_to_end`]).
+pub(crate) struct Ending {
+    held: Held,
+    /// What was asked. Empty when nothing of the session's ran in its cage: one still being made
+    /// ready, or whose command has just ended.
+    commands: Vec<(u32, u64)>,
+    forwarders: Vec<(u32, u64)>,
+    asked: Instant,
+}
+
+/// How often a stop looks whether what is left of a cage waits for its terminal to close
+/// ([`waits_for_its_terminal`]).
+const TERMINALS_LOOKED_AT: Duration = Duration::from_millis(100);
+
+/// How long the process that supervises a cage has, once the cage was killed, to put away what the
+/// session left on the host and to say what it found there.
+const PUT_AWAY_WITHIN: Duration = Duration::from_secs(5);
+
+/// How long that process has after a SIGTERM of its own, on which it gives a terminal back.
+const GIVEN_BACK_WITHIN: Duration = Duration::from_secs(1);
+
+impl Ending {
+    /// Wait for the session to end, up to `grace` from when it was asked, then kill its cage.
+    ///
+    /// The cage goes first and the process that supervises it is left to end by itself, whichever
+    /// way the cage ended: it puts away what the session has on the host, and tells what changed
+    /// there. Only one that does not is stopped as [`stop_process`] stops any other.
+    pub(crate) fn within(self, grace: Duration) -> StopOutcome {
+        let left = grace.saturating_sub(self.asked.elapsed());
+        if self.commands.is_empty() {
+            return self.held.stop(left);
+        }
+        if self.ended(left) {
+            // What outlived the command, in a cage that does not die with its parent.
+            kill_cage(&self.held.cage);
+            return StopOutcome::Terminated;
+        }
+        let outcome = match self.running().next() {
+            Some(_) => StopOutcome::Killed,
+            // The cage ended in time, and only its supervisor has still to.
+            None => StopOutcome::Terminated,
+        };
+        kill_cage(&self.commands);
+        kill_cage(&self.forwarders);
+        if wait_for_exit(self.held.pidfd.as_raw_fd(), PUT_AWAY_WITHIN) {
+            kill_cage(&self.held.cage);
+            return outcome;
+        }
+        match self.held.stop(GIVEN_BACK_WITHIN) {
+            StopOutcome::StillRunning => StopOutcome::StillRunning,
+            _ => StopOutcome::Killed,
+        }
+    }
+
+    /// What was asked to end and has not.
+    fn running(&self) -> impl Iterator<Item = u32> {
+        let listed = self.commands.iter();
+        listed
+            .filter(|&&(pid, start)| incarnation_is_live(pid, start))
+            .map(|&(pid, _)| pid)
+    }
+
+    /// Whether the session ended within `left`. An interactive shell ignores SIGTERM, so one that
+    /// is all that is left of what was asked is told that its terminal closes, which ends it. Not
+    /// before: a shell passes that signal on to its jobs, and would cut short one that is ending.
+    /// Told once, whatever it does of it.
+    fn ended(&self, left: Duration) -> bool {
+        let deadline = Instant::now().checked_add(left);
+        let mut told = false;
+        loop {
+            // No representable end: nothing is taken from the window ([`wait_for_exit`]).
+            let left = deadline.map_or(left, |end| end.saturating_duration_since(Instant::now()));
+            if wait_for_exit(self.held.pidfd.as_raw_fd(), left.min(TERMINALS_LOOKED_AT)) {
+                return true;
+            }
+            if left <= TERMINALS_LOOKED_AT {
+                return false;
+            }
+            let waits =
+                |pid| read_stat(pid).is_ok_and(|stat| waits_for_its_terminal(&stat) == Some(true));
+            if !told && self.running().all(waits) {
+                signal_each(&self.commands, libc::SIGHUP);
+                told = true;
+            }
+        }
+    }
+}
+
+/// Whether the process whose `/proc/<pid>/stat` reads `stat` ignores SIGTERM and has a terminal, as
+/// an interactive shell does: fields 33, the signals ignored, and 7.
+fn waits_for_its_terminal(stat: &str) -> Option<bool> {
+    let fields: Vec<&str> = stat[stat.rfind(')')? + 1..].split_whitespace().collect();
+    let field = |n: usize| fields.get(n - 3)?.parse::<i64>().ok();
+    Some(field(33)? & (1 << (libc::SIGTERM - 1)) != 0 && field(7)? != 0)
 }
 
 /// Stop the process `pid` started at `start_ticks`, and the cage it runs: SIGTERM, then SIGKILL if
@@ -271,42 +397,74 @@ impl Session {
 /// any survivor directly — killing bubblewrap (pid 1 of the cage's pid namespace) makes the
 /// kernel reap everything left inside it. The exec path (recorded pid == bubblewrap) is covered
 /// by the same sweep.
+///
+/// A session is stopped by [`Session::stop`], which leaves its agent the time to end. Here the
+/// process recorded is signalled at once, which suits one that is not the supervisor of a session:
+/// a verb of sbx's, whose cages have nobody's work in them.
 pub(crate) fn stop_process(pid: u32, start_ticks: u64, grace: Duration) -> StopOutcome {
-    // Only `ESRCH` says the process is gone. Every other refusal means this stop could not get
-    // a handle on a process that may still be running, and reporting "already gone" there
-    // would be both a false statement and a lost session: the caller drops the record of a
-    // session it is told is gone, so a live cage would stop being listable — or nameable to a
-    // second attempt. This is the rule [`pid_is_live`] already states for `kill(2)` (an unexpected
-    // errno is inconclusive, never "dead"), applied to the one liveness answer in this module
-    // that read every failure as absence.
-    let pidfd = match open_pidfd(pid) {
-        Ok(fd) => fd,
-        Err(libc::ESRCH) => return StopOutcome::AlreadyGone,
-        Err(errno) => return StopOutcome::NotSignalled(errno),
-    };
-    // Confirm the pinned process is the one we recorded: the pid could have been reused
-    // between listing and the open. Once confirmed, the held fd keeps it pinned.
-    //
-    // A start time that cannot be read counts as gone here, and only here: the pidfd is proof
-    // the process existed a moment ago, so `/proc/<pid>/stat` being absent now means it exited
-    // and was reaped — not that this stop failed to look. The residual is an entry that exists
-    // but cannot be opened (descriptors exhausted between the two calls); it stays folded into
-    // "gone" because the open a line above just succeeded, and telling it apart would need an
-    // outcome of its own for a window one syscall wide.
-    if read_start_ticks(pid) != Some(start_ticks) {
-        close_fd(pidfd);
-        return StopOutcome::AlreadyGone;
+    match Held::open(pid, start_ticks) {
+        Ok(held) => held.stop(grace),
+        Err(outcome) => outcome,
     }
-    // Snapshot the cage members now, while the recorded process is still pinned. Two sources,
-    // unioned: the ppid subtree of the recorded process, and — the reliable one — the members of
-    // the cage's transient systemd scope, read from its cgroup. The subtree alone is racy: the
-    // resource-limit scope can reparent the cage out of the launcher's subtree (onto the systemd
-    // user manager), so `descendants` may miss it and leave the agent running after the launcher
-    // is signalled. The scope's cgroup lists exactly the cage's processes regardless of parentage.
-    let cage = union_cage_members(descendants(pid), scope_members(pid));
-    let outcome = stop_pinned(pidfd, &cage, grace, wait_for_exit);
-    close_fd(pidfd);
-    outcome
+}
+
+/// A process pinned by its pidfd, and the cages it ran when it was.
+struct Held {
+    pidfd: OwnedFd,
+    cage: Vec<(u32, u64)>,
+}
+
+impl Held {
+    /// Pin the process `pid` started at `start_ticks`, or the outcome of a stop that cannot.
+    fn open(pid: u32, start_ticks: u64) -> Result<Self, StopOutcome> {
+        Self::open_with(pid, start_ticks, scope_members)
+    }
+
+    /// [`Held::open`], with what lists the members of the scopes `pid` made ([`scope_members`]).
+    fn open_with(
+        pid: u32,
+        start_ticks: u64,
+        scoped: impl FnOnce(u32) -> Vec<(u32, u64)>,
+    ) -> Result<Self, StopOutcome> {
+        // Only `ESRCH` says the process is gone. Every other refusal means this stop could not get
+        // a handle on a process that may still be running, and reporting "already gone" there
+        // would be both a false statement and a lost session: the caller drops the record of a
+        // session it is told is gone, so a live cage would stop being listable — or nameable to a
+        // second attempt. This is the rule [`pid_is_live`] already states for `kill(2)` (an unexpected
+        // errno is inconclusive, never "dead"), applied to the one liveness answer in this module
+        // that read every failure as absence.
+        let pidfd = match open_pidfd(pid) {
+            // SAFETY: a descriptor just opened, which nothing else owns.
+            Ok(fd) => unsafe { OwnedFd::from_raw_fd(fd) },
+            Err(libc::ESRCH) => return Err(StopOutcome::AlreadyGone),
+            Err(errno) => return Err(StopOutcome::NotSignalled(errno)),
+        };
+        // Confirm the pinned process is the one we recorded: the pid could have been reused
+        // between listing and the open. Once confirmed, the held fd keeps it pinned.
+        //
+        // A start time that cannot be read counts as gone here, and only here: the pidfd is proof
+        // the process existed a moment ago, so `/proc/<pid>/stat` being absent now means it exited
+        // and was reaped — not that this stop failed to look. The residual is an entry that exists
+        // but cannot be opened (descriptors exhausted between the two calls); it stays folded into
+        // "gone" because the open a line above just succeeded, and telling it apart would need an
+        // outcome of its own for a window one syscall wide.
+        if read_start_ticks(pid) != Some(start_ticks) {
+            return Err(StopOutcome::AlreadyGone);
+        }
+        // Snapshot the cage members now, while the recorded process is still pinned. Two sources,
+        // unioned: the ppid subtree of the recorded process, and — the reliable one — the members of
+        // the cage's transient systemd scope, read from its cgroup. The subtree alone is racy: the
+        // resource-limit scope can reparent the cage out of the launcher's subtree (onto the systemd
+        // user manager), so `descendants` may miss it and leave the agent running after the launcher
+        // is signalled. The scope's cgroup lists exactly the cage's processes regardless of parentage.
+        let cage = union_cage_members(descendants(pid), scoped(pid));
+        Ok(Self { pidfd, cage })
+    }
+
+    /// SIGTERM to all of it, then SIGKILL past `grace` ([`stop_pinned`]).
+    fn stop(&self, grace: Duration) -> StopOutcome {
+        stop_pinned(self.pidfd.as_raw_fd(), &self.cage, grace, wait_for_exit)
+    }
 }
 
 /// The one live session `id` names, or `Err` with the ones it could have meant.
@@ -547,12 +705,9 @@ fn stop_pinned(
         kill_cage(cage);
         return StopOutcome::AlreadyGone;
     }
-    // Signalling the cage's own processes (not just the recorded parent) lets a well-behaved agent
-    // shut down — and on the supervised path that cascades a clean supervisor exit — instead of
-    // relying on a parent-death signal that may not arrive.
-    for &(pid, start) in cage {
-        signal_if_match(pid, start, libc::SIGTERM);
-    }
+    // The cage's own processes too, and not just the recorded parent, instead of relying on a
+    // parent-death signal that may not arrive.
+    signal_each(cage, libc::SIGTERM);
     let exited = ends_within(pidfd, grace);
     if !exited {
         // A SIGKILL on an already-exited process is harmless, so a late voluntary exit only
@@ -574,8 +729,14 @@ fn stop_pinned(
 /// time). For a cage's subtree this tears the namespace down: killing bubblewrap (pid 1 of the
 /// cage's pid namespace) makes the kernel reap everything left inside it.
 pub(crate) fn kill_cage(cage: &[(u32, u64)]) {
-    for &(pid, start) in cage {
-        signal_if_match(pid, start, libc::SIGKILL);
+    signal_each(cage, libc::SIGKILL);
+}
+
+/// Send `signal` to every one of `processes` that is still the incarnation listed
+/// ([`signal_if_match`]).
+fn signal_each(processes: &[(u32, u64)], signal: libc::c_int) {
+    for &(pid, start) in processes {
+        signal_if_match(pid, start, signal);
     }
 }
 
@@ -1111,9 +1272,8 @@ mod tests {
 
     #[test]
     fn union_cage_members_keeps_scope_members_when_the_ppid_subtree_misses_them() {
-        // The exact regression the fix guards: the resource-limit scope reparented the cage off the
-        // launcher, so the ppid subtree is empty — the scope cgroup's members are the only ones that
-        // reach the teardown sweep. A revert to descendants-only would return `[]` and fail here.
+        // The resource-limit scope reparented the cage off the launcher, so the ppid subtree is
+        // empty: the scope cgroup's members are the only ones that reach the teardown sweep.
         assert_eq!(
             union_cage_members(vec![], vec![(10, 1), (11, 2)]),
             vec![(10, 1), (11, 2)]
@@ -1962,6 +2122,175 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         };
         assert!(child_gone, "stopping the parent orphaned its child");
+    }
+
+    /// Whether the process `pid` started at `start` is gone within five seconds.
+    fn goes(pid: u32, start: u64) -> bool {
+        let by = Instant::now() + Duration::from_secs(5);
+        while incarnation_is_live(pid, start) {
+            if Instant::now() >= by {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        true
+    }
+
+    /// Whether the shell `pid` became the `sleep` it ends on within five seconds: what it did before,
+    /// as setting a trap, is done by then.
+    fn sleeps(pid: u32) -> bool {
+        let by = Instant::now() + Duration::from_secs(5);
+        while !proc_text(format!("/proc/{pid}/comm")).is_ok_and(|comm| comm == "sleep\n") {
+            if Instant::now() >= by {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        true
+    }
+
+    /// A stop ends on a SIGKILL to what is left of the cage, even when the process recorded ended
+    /// on the SIGTERM: a descendant that ignores SIGTERM goes with it.
+    #[test]
+    fn a_descendant_that_ignores_sigterm_does_not_outlive_the_stop() {
+        let deaf = "(trap '' TERM; exec sleep 300) & wait";
+        let (mut child, s) = spawn_session("sh", &["-c", deaf]);
+        let by = Instant::now() + Duration::from_secs(5);
+        let kid = loop {
+            let kids = descendants(s.pid);
+            if let [(pid, start)] = kids[..]
+                && sleeps(pid)
+            {
+                break (pid, start);
+            }
+            assert!(
+                Instant::now() < by,
+                "the descendant never started: {kids:?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(s.stop(Duration::from_secs(5)), StopOutcome::Terminated);
+        let _ = child.wait();
+        let gone = goes(kid.0, kid.1);
+        signal_if_match(kid.0, kid.1, libc::SIGKILL);
+        assert!(gone, "the descendant outlived the stop");
+    }
+
+    /// What the scope lists is stopped too, where the subtree of the process recorded misses it.
+    #[test]
+    fn a_stop_takes_what_the_scope_lists_and_the_subtree_misses() {
+        let (mut recorded, s) = spawn_session("sleep", &["30"]);
+        let (mut apart, other) = spawn_session("sleep", &["30"]);
+        let listed = (other.pid, other.start_ticks);
+        let held = Held::open_with(s.pid, s.start_ticks, |pid| {
+            assert_eq!(pid, s.pid);
+            vec![listed]
+        });
+        let outcome = held.map(|held| held.stop(Duration::from_secs(5)));
+        let _ = recorded.wait();
+        let gone = goes(listed.0, listed.1);
+        let _ = apart.kill();
+        let _ = apart.wait();
+        assert_eq!(outcome, Ok(StopOutcome::Terminated));
+        assert!(gone, "what the scope lists was left running");
+    }
+
+    /// What was not asked to end goes when the session does, whether its command ended by itself or
+    /// had to be killed.
+    #[test]
+    fn a_stop_takes_what_outlives_the_command_it_asked() {
+        for (command, grace, wanted) in [
+            (
+                "exec sleep 30",
+                Duration::from_secs(5),
+                StopOutcome::Terminated,
+            ),
+            (
+                "trap '' TERM; exec sleep 30",
+                Duration::ZERO,
+                StopOutcome::Killed,
+            ),
+        ] {
+            let (mut recorded, s) = spawn_session("sh", &["-c", command]);
+            let (mut apart, other) = spawn_session("sleep", &["30"]);
+            let left = (other.pid, other.start_ticks);
+            let held = Held::open_with(s.pid, s.start_ticks, |_| vec![left]);
+            let asked = vec![(s.pid, s.start_ticks)];
+            assert!(sleeps(s.pid), "{command}: never started");
+            signal_each(&asked, libc::SIGTERM);
+            let outcome = held.map(|held| {
+                let ending = Ending {
+                    held,
+                    commands: asked,
+                    forwarders: Vec::new(),
+                    asked: Instant::now(),
+                };
+                ending.within(grace)
+            });
+            let _ = recorded.wait();
+            let gone = goes(left.0, left.1);
+            let _ = apart.kill();
+            let _ = apart.wait();
+            assert!(
+                gone,
+                "{command}: what outlived the command was left running"
+            );
+            assert_eq!(outcome, Ok(wanted), "{command}");
+        }
+    }
+
+    /// What supervises a cage has a bounded time to end once the cage has, and is stopped past it.
+    /// The outcome says whether anything had to be killed.
+    #[test]
+    fn a_supervisor_that_outlives_its_cage_is_stopped_after_its_time() {
+        for (supervisor, delay, wanted) in [
+            ("sleep 2", 1, StopOutcome::Terminated),
+            ("trap '' TERM; exec sleep 30", 0, StopOutcome::Killed),
+        ] {
+            let (mut recorded, s) = spawn_session("sh", &["-c", supervisor]);
+            let (mut command, asked) = spawn_session("sleep", &["30"]);
+            assert!(delay > 0 || sleeps(s.pid), "{supervisor}: never started");
+            let commands = vec![(asked.pid, asked.start_ticks)];
+            signal_each(&commands, libc::SIGTERM);
+            let _ = command.wait();
+            let held = Held::open_with(s.pid, s.start_ticks, |_| Vec::new());
+            let outcome = held.map(|held| {
+                let ending = Ending {
+                    held,
+                    commands,
+                    forwarders: Vec::new(),
+                    asked: Instant::now(),
+                };
+                ending.within(Duration::from_secs(delay))
+            });
+            let _ = recorded.wait();
+            assert_eq!(outcome, Ok(wanted), "{supervisor}");
+        }
+    }
+
+    /// What waits for its terminal to close is a process that ignores SIGTERM and has a terminal.
+    /// One that has none, or that ends on SIGTERM, is not told that a terminal closes: that would
+    /// end it, or cut its ending short.
+    #[test]
+    fn a_shell_at_a_terminal_is_told_from_what_ends_on_sigterm() {
+        let stat = |tty: &str, ignored: &str| {
+            let mut fields: Vec<String> = (3..=52).map(|n| n.to_string()).collect();
+            fields[7 - 3] = tty.into();
+            fields[33 - 3] = ignored.into();
+            format!("1234 (a ) name) {}", fields.join(" "))
+        };
+        let (term, others) = ("16384", (0x384004 & !16384).to_string());
+        for (tty, ignored, wanted) in [
+            ("34816", "3686404", true),
+            ("34816", term, true),
+            ("0", term, false),
+            ("34816", &others, false),
+            ("34816", "0", false),
+        ] {
+            let got = waits_for_its_terminal(&stat(tty, ignored));
+            assert_eq!(got, Some(wanted), "terminal {tty}, ignored {ignored}");
+        }
+        assert_eq!(waits_for_its_terminal("1234 (short) S 1 2"), None);
     }
 
     #[test]
