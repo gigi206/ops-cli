@@ -242,7 +242,8 @@ struct Attested<'a> {
 ///
 /// A write `--trust` will bless is also held to what this read found ([`config::manage::admit_write`]),
 /// through the returned guard: the edit reads the file again, and a file put in place between the
-/// two reads is refused rather than written into and blessed.
+/// two reads is refused rather than written into and blessed. So is an edit whose trust would cover
+/// a mise or sops file that is none of those returned ([`config::manage::Admission::blessing`]).
 ///
 /// A config that is a link is refused first, whatever its gate
 /// ([`config::manage::ManageError::Link`]): the write would replace the link, and the file a launch
@@ -353,7 +354,8 @@ fn admit_config_write(
         )));
         return Err(ExitCode::from(2));
     }
-    let admission = trust_flag.then(|| config::manage::admit_write(path, read));
+    let admission =
+        trust_flag.then(|| config::manage::admit_write(path, read).blessing(gated, &mise));
     Ok((state == trust::TrustState::Trusted, mise, admission))
 }
 

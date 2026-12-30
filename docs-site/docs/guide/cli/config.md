@@ -418,6 +418,11 @@ another project's config, is admitted the same way; the exempt ones are those wi
 marker at all: the global config, the app profiles, and any other `-c` file. A file that
 does not exist yet is written and trusted, since sbx's own write is then the whole content.
 
+`--trust` also refuses, with exit code 1 and nothing written, an edit that would have the
+trust cover a mise or sops file you have not approved, such as `add mise_files dev.toml` or
+a value of `sops://s.yaml#key`: the file's contents were never shown to you. Make the edit
+without `--trust`, then run `sbx trust`. An edit that lets go of such a file goes through.
+
 A project config, here or named by `-c`, whose path is not UTF-8 text can record no
 trust, and `sbx trust` refuses that path too. There `--trust` is refused before anything
 is written, by these four verbs and by [`sbx config edit`](#sbx-config-edit) before the

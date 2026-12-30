@@ -295,6 +295,10 @@ pub(crate) enum ManageError {
     /// The file is no longer what the admission of this trust-gated write read ([`admit_write`]),
     /// so the write was refused before anything was written or trusted.
     ChangedSinceChecked(PathBuf),
+    /// The write is to be trusted as it lands, and the trust would cover a file the gate did not
+    /// judge: refused before anything is written, since the write would leave an approved file that
+    /// no longer is. It carries why, and the way through ([`held_to_blessing`]).
+    CannotBless(PathBuf, String),
     /// The config file is a link, to the file it carries ([`link_at`]): sbx writes no config over
     /// a link, which would put a file of its own in the link's place and leave the file the link
     /// leads to, the one a launch read through it, as it was.
@@ -670,6 +674,9 @@ impl std::fmt::Display for ManageError {
                 p = crate::diag::visible_path(p),
                 word = path_word(p)
             ),
+            ManageError::CannotBless(p, why) => {
+                write!(f, "{}: {why}", crate::diag::visible_path(p))
+            }
             ManageError::DocumentFaults(faults) => f.write_str(&faults.join("; ")),
             ManageError::Link(link, target) => f.write_str(&link_refusal(
                 link,
@@ -5761,15 +5768,38 @@ fn read_existing(path: &Path) -> Result<(DocumentMut, bool), ManageError> {
 }
 
 thread_local! {
-    /// What each trust-gated write in this thread was admitted on, by path ([`admit_write`]), and
-    /// whether the write's own read has matched it since.
-    static ADMITTED: std::cell::RefCell<
-        std::collections::HashMap<PathBuf, (crate::trust::ConfigRead, bool)>,
-    > = std::cell::RefCell::default();
+    /// What each trust-gated write in this thread was admitted on, by path ([`admit_write`]).
+    static ADMITTED: std::cell::RefCell<std::collections::HashMap<PathBuf, Admitted>> =
+        std::cell::RefCell::default();
+}
+
+/// What a trust-gated write was admitted on.
+struct Admitted {
+    /// The file as its admission read it.
+    judged: crate::trust::ConfigRead,
+    /// Whether the write's own read has matched it since.
+    verified: bool,
+    /// For a write trusted as it lands, the config whose trust that is, and the files it covered
+    /// when it was judged ([`Admission::blessing`]).
+    blessed: Option<(PathBuf, crate::trust::TrustInputs)>,
 }
 
 /// Holds the write that follows to what its admission read ([`admit_write`]), until it drops.
 pub(crate) struct Admission(PathBuf);
+
+impl Admission {
+    /// Have the write refused before it lands when the trust to be recorded with it, that of the
+    /// config at `config`, would cover a file that is none of `covered`, those its verdict was given
+    /// over.
+    pub(crate) fn blessing(self, config: &Path, covered: &crate::trust::TrustInputs) -> Self {
+        ADMITTED.with_borrow_mut(|admitted| {
+            if let Some(admitted) = admitted.get_mut(&self.0) {
+                admitted.blessed = Some((config.to_path_buf(), covered.clone()));
+            }
+        });
+        self
+    }
+}
 
 impl Drop for Admission {
     fn drop(&mut self) {
@@ -5790,7 +5820,12 @@ impl Drop for Admission {
 /// matched ([`admission_verified`]).
 pub(crate) fn admit_write(path: &Path, read: crate::trust::ConfigRead) -> Admission {
     ADMITTED.with_borrow_mut(|admitted| {
-        admitted.insert(path.to_path_buf(), (read, false));
+        let admission = Admitted {
+            judged: read,
+            verified: false,
+            blessed: None,
+        };
+        admitted.insert(path.to_path_buf(), admission);
     });
     Admission(path.to_path_buf())
 }
@@ -5799,7 +5834,7 @@ pub(crate) fn admit_write(path: &Path, read: crate::trust::ConfigRead) -> Admiss
 /// held at `path`: a caller that forgot to take one, or named the file another way, refuses to
 /// bless rather than attesting a read nothing checked.
 pub(crate) fn admission_verified(path: &Path) -> bool {
-    ADMITTED.with_borrow(|admitted| admitted.get(path).is_some_and(|(_, verified)| *verified))
+    ADMITTED.with_borrow(|admitted| admitted.get(path).is_some_and(|held| held.verified))
 }
 
 /// Refuse a read that is not what the admission held at `path` judged ([`admit_write`]), and mark
@@ -5807,20 +5842,54 @@ pub(crate) fn admission_verified(path: &Path) -> bool {
 fn held_to_admission(path: &Path, read: &std::io::Result<Vec<u8>>) -> Result<(), ManageError> {
     use crate::trust::ConfigRead;
     ADMITTED.with_borrow_mut(|admitted| {
-        let Some((judged, verified)) = admitted.get_mut(path) else {
+        let Some(held) = admitted.get_mut(path) else {
             return Ok(());
         };
-        let same = match (&*judged, read) {
+        let same = match (&held.judged, read) {
             (ConfigRead::Absent, Err(e)) => e.kind() == std::io::ErrorKind::NotFound,
             (ConfigRead::Bytes(judged), Ok(now)) => judged == now,
             _ => false,
         };
         if same {
-            *verified = true;
+            held.verified = true;
             Ok(())
         } else {
             Err(ManageError::ChangedSinceChecked(path.to_path_buf()))
         }
+    })
+}
+
+/// Refuse `text` at `path` when the trust the write is to be blessed with would cover a file its
+/// admission did not judge ([`Admission::blessing`]).
+///
+/// The write that names the file itself goes through without its trust, which a review then gives. A
+/// file that moved under a write that has nothing to do with it is reviewed first.
+fn held_to_blessing(path: &Path, text: &str) -> Result<(), ManageError> {
+    ADMITTED.with_borrow(|admitted| {
+        let held = admitted.get(path);
+        let Some((held, (config, covered))) =
+            held.and_then(|held| Some((held, held.blessed.as_ref()?)))
+        else {
+            return Ok(());
+        };
+        let refused = |bytes: &[u8]| match crate::trust::trust_inputs_for(config, bytes) {
+            Ok(inputs) => Ok(crate::trust::unjudged(config, bytes, &inputs, covered)),
+            Err(e) => Err(format!("{e}; nothing was written")),
+        };
+        let word = path_word(config);
+        let why = match refused(text.as_bytes()) {
+            Ok(None) => return Ok(()),
+            Ok(Some(why)) if refused(held.judged.bytes()) == Ok(None) => format!(
+                "{why}, so nothing was written — make the change without `--trust`, then run `sbx \
+                 trust {word}`, which shows what that file holds"
+            ),
+            Ok(Some(why)) => format!(
+                "{why}, so nothing was written — run `sbx trust {word}`, which shows what changed, \
+                 then retry"
+            ),
+            Err(why) => why,
+        };
+        Err(ManageError::CannotBless(path.to_path_buf(), why))
     })
 }
 
@@ -5838,6 +5907,7 @@ fn held_to_admission(path: &Path, read: &std::io::Result<Vec<u8>>) -> Result<(),
 fn write_doc(path: &Path, doc: &DocumentMut) -> Result<String, ManageError> {
     let held = super::safety::read_safe_bytes(path).unwrap_or_default();
     let text = written_like(&held, doc.to_string());
+    held_to_blessing(path, &text)?;
     write_text(path, &text, Some(0o600))?;
     Ok(text)
 }
@@ -16672,6 +16742,7 @@ mod tests {
         let path = || PathBuf::from(odd());
         let said = [
             ManageError::ChangedSinceChecked(path()),
+            ManageError::CannotBless(path(), "why".into()),
             ManageError::Link(path(), path()),
             ManageError::Write(path(), "denied".into()),
             ManageError::Parse(path(), "bad".into()),

@@ -488,6 +488,81 @@ fn a_sops_file_that_changes_is_named_among_the_grants() {
     assert!(!again.contains("  secret: "), "{again}");
 }
 
+/// A write trusted as it lands may not extend the trust to a file nobody approved, and says so
+/// before it writes: the project stays as it was, and approved. One that only lets go of a file is
+/// trusted as any other.
+#[test]
+fn a_trusted_write_covers_no_file_that_was_not_approved() {
+    let state = TmpDir::new("trust");
+    let proj = TmpDir::new("trust");
+    let cfg = proj.path().join(".sbx.toml");
+    let run = |args: &[&str]| {
+        let out = sbx()
+            .args(args)
+            .current_dir(proj.path())
+            .env("XDG_STATE_HOME", state.path())
+            .output()
+            .expect("spawn sbx");
+        let said = String::from_utf8_lossy(&out.stdout).into_owned();
+        (
+            out.status.code(),
+            said + &String::from_utf8_lossy(&out.stderr),
+        )
+    };
+    let trusted = || run(&["trust", "--show"]).1.contains("is trusted");
+    let base = "binds = [\"/opt/tools\"]\n";
+    std::fs::write(&cfg, base).unwrap();
+    std::fs::write(proj.path().join("dev.toml"), "[env]\nA = \"1\"\n").unwrap();
+    std::fs::write(proj.path().join("s.yaml"), "k: one\n").unwrap();
+    assert_eq!(run(&["trust", "--yes"]).0, Some(0));
+
+    for (args, file) in [
+        (["add", "mise_files", "dev.toml"], "`dev.toml`"),
+        (["set", "mise_files", "[\"dev.toml\"]"], "`dev.toml`"),
+        (["set", "env.KEY", "sops://s.yaml#k"], "`s.yaml`"),
+    ] {
+        let (code, said) = run(&["config", args[0], args[1], args[2], "--trust"]);
+        assert_eq!(code, Some(1), "{args:?}: {said}");
+        for word in [file, "nothing was written", "without `--trust`"] {
+            assert!(said.contains(word), "{args:?}: {said}");
+        }
+        assert_eq!(std::fs::read_to_string(&cfg).unwrap(), base, "{args:?}");
+        assert!(trusted(), "{args:?}: {said}");
+    }
+
+    // One no trust can cover is told as `sbx trust` would tell it.
+    let open_to_all = |mode| {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(proj.path().join("dev.toml"), mode).unwrap();
+    };
+    open_to_all(0o666);
+    let (code, said) = run(&["config", "add", "mise_files", "dev.toml", "--trust"]);
+    assert_eq!(code, Some(1), "{said}");
+    assert!(
+        said.contains("dev.toml: refusing") && said.contains("nothing was written"),
+        "{said}"
+    );
+    assert_eq!(std::fs::read_to_string(&cfg).unwrap(), base);
+    open_to_all(0o644);
+
+    // Without the flag the write lands, and the review then shows the file.
+    assert_eq!(run(&["config", "add", "mise_files", "dev.toml"]).0, Some(0));
+    let (code, said) = run(&["trust", "--yes"]);
+    assert_eq!(code, Some(0), "{said}");
+    assert!(said.contains("mise_files: dev.toml"), "{said}");
+
+    // A write that keeps the files as they were approved, then one that lets go of the added one.
+    for args in [
+        ["add", "binds", "/opt/more"],
+        ["rm", "mise_files", "dev.toml"],
+    ] {
+        let (code, said) = run(&["config", args[0], args[1], args[2], "--trust"]);
+        assert_eq!(code, Some(0), "{args:?}: {said}");
+        assert!(trusted(), "{args:?}: {said}");
+    }
+}
+
 #[test]
 fn trust_covers_a_sibling_mise_file_and_editing_it_re_arms() {
     let state = TmpDir::new("trust");

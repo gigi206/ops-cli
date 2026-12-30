@@ -334,6 +334,9 @@ The verbs that re-trust the project config they write (`sbx net allow`, `sbx fs 
 `sbx config set --trust` and their siblings) refuse before writing when that config, or a mise
 or sops file its trust covers, fails the gate. The refusal names the file and what is wrong with
 it, and not `sbx trust`, which would refuse it as well: fix the file or remove it, then retry.
+They refuse before writing too when the write itself would have the trust cover a file you have not
+approved, such as `sbx config add mise_files dev.toml --trust`: make it without `--trust`, then run
+`sbx trust`, which shows what the file holds. A write that lets go of a file goes through.
 
 One further refusal has nothing to do with the file's bytes and everything to do with its
 name. A recorded trust is stored under a name derived from the config's own path, so that

@@ -1521,9 +1521,10 @@ fn open_rule_write<'a>(
         // One read for the gate, the refusal and the write's admission: whether the file exists is
         // answered by the read the verdict was computed over, and the write is held to it. The mise
         // files the verdict was computed over are kept for the re-trust: the two must attest to the
-        // same bytes, or the window between them is one an in-cage write can use. The mise files
-        // beside the config stay a read of their own: for an absent config the attested inputs are
-        // empty, so one that appears or goes in between can only leave a marker that does not match.
+        // same bytes, or the window between them is one an in-cage write can use. The write is held
+        // to them before it lands, so one that changed since leaves the config as it was. The mise
+        // files beside the config stay a read of their own: for an absent config the attested inputs
+        // are empty, so one that appears in between refuses the write.
         let judged = trust::admission(&store, &path);
         if !local_save_permitted(
             judged.read.exists(),
@@ -1532,7 +1533,8 @@ fn open_rule_write<'a>(
         ) {
             return Err((2, local_save_refusal(&path, &judged)));
         }
-        let admission = config::manage::admit_write(&path, judged.read);
+        let admission =
+            config::manage::admit_write(&path, judged.read).blessing(&path, &judged.inputs);
         Some((store, judged.inputs, admission))
     } else {
         None
@@ -3506,6 +3508,55 @@ mod tests {
                 && !message.contains("sbx trust"),
             "{message}"
         );
+    }
+
+    /// A rule verb re-trusts the project config it writes, so a mise file the cage changed after the
+    /// verb judged it stops the write, before it lands: written, the rule would sit in a file no
+    /// longer approved.
+    #[test]
+    fn a_rule_is_not_written_beside_a_mise_file_that_changed_meanwhile() {
+        use config::manage::{self, EgressList, Inherited, ManageError, Scope};
+        let _env = crate::testutil::env_lock();
+        let home = crate::testutil::TmpDir::new();
+        let _state = crate::testutil::EnvVar::set("XDG_STATE_HOME", home.join("state"));
+        let _config = crate::testutil::EnvVar::set("XDG_CONFIG_HOME", home.join("config"));
+        let project = crate::testutil::TmpDir::new();
+        let cfg = project.path().join(config::PROJECT_CONFIG);
+        let mise = project.path().join("mise.toml");
+        let base = "[network]\nmode = \"deny\"\n";
+        std::fs::write(&cfg, base).expect("the project config");
+        std::fs::write(&mise, "[tools]\n").expect("its mise file");
+        let store = trust::default_store_dir().expect("a trust store");
+        trust::trust(&store, &cfg).expect("the project is approved");
+
+        let admitted = || {
+            open_rule_write(
+                "net",
+                "allow",
+                "",
+                true,
+                &Scope::Local,
+                None,
+                project.path(),
+            )
+        };
+        let write =
+            || manage::add_egress_rule(&cfg, None, EgressList::Allow, "a.test", Inherited::Nothing);
+        let held = admitted().unwrap_or_else(|(_, why)| panic!("{why}"));
+        std::fs::write(&mise, "[tools]\nnode = \"20\"\n").expect("the write from the cage");
+        let Err(refused @ ManageError::CannotBless(..)) = write() else {
+            panic!("the write is refused for the file that changed");
+        };
+        // The verb takes no `--trust`, so none is spoken of.
+        let said = held.reach.refusal(refused);
+        assert!(said.contains("`mise.toml` changed") && said.contains("then retry"));
+        assert!(!said.contains("--trust"), "{said}");
+        assert_eq!(std::fs::read_to_string(&cfg).unwrap(), base);
+        drop(held);
+
+        std::fs::write(&mise, "[tools]\n").expect("the file as it was approved");
+        let _held = admitted().unwrap_or_else(|(_, why)| panic!("{why}"));
+        assert!(write().is_ok());
     }
 
     /// An app name a rule write refuses is written out in the refusal: `net pending <id> --save -a`

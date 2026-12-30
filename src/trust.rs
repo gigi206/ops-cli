@@ -393,14 +393,15 @@ pub(crate) fn mise_inputs_for(config_path: &Path, sbx_bytes: &[u8]) -> io::Resul
         // The path relative to the project, not the filename: `.config/mise/config.toml` and
         // `.mise/config.toml` share the second and would share a tag, which is exactly what the
         // framing in `content_hash` may not allow.
-        let name = dir
-            .and_then(|d| path.strip_prefix(d).ok())
-            .unwrap_or(&path)
-            .to_string_lossy()
-            .into_owned();
-        out.push((name, bytes));
+        out.push((mise_tag(dir, &path), bytes));
     }
     Ok(out)
+}
+
+/// What the mise file at `path` is tagged with in the hash of a config in `dir`.
+fn mise_tag(dir: Option<&Path>, path: &Path) -> String {
+    let named = dir.and_then(|dir| path.strip_prefix(dir).ok());
+    named.unwrap_or(path).to_string_lossy().into_owned()
 }
 
 /// What a sops file's part of the hash is tagged with, before the file as the config spells it. No
@@ -654,7 +655,7 @@ pub(crate) fn sops_inputs_for(config_path: &Path, sbx_bytes: &[u8]) -> io::Resul
                         ),
                     ));
                 }
-                out.push((format!("{SOPS_TAG_PREFIX}{}", file.display()), bytes));
+                out.push((sops_tag(&file), bytes));
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             // `sbx trust` cannot clear this refusal, since it reads the same file; the way out is
@@ -672,6 +673,50 @@ pub(crate) fn sops_inputs_for(config_path: &Path, sbx_bytes: &[u8]) -> io::Resul
         }
     }
     Ok(out)
+}
+
+/// What the sops file a config names as `file` is tagged with in the hash.
+fn sops_tag(file: &Path) -> String {
+    format!("{SOPS_TAG_PREFIX}{}", file.display())
+}
+
+/// Why a trust recorded for the config at `config_path`, holding `sbx_bytes`, would cover contents
+/// no gate judged: `inputs` are the files it covers with those bytes ([`trust_inputs_for`]), and
+/// `judged` the ones the gate read for its verdict. `None` when each is one of those, as it was.
+///
+/// A file the config names no more is no reason, since the trust covers it no more. One it still
+/// names and that is gone is: its absence changes what the others declare, and was judged by nobody.
+pub(crate) fn unjudged(
+    config_path: &Path,
+    sbx_bytes: &[u8],
+    inputs: &TrustInputs,
+    judged: &TrustInputs,
+) -> Option<String> {
+    let shown = |tag: &str| crate::diag::visible(tag.strip_prefix(SOPS_TAG_PREFIX).unwrap_or(tag));
+    let new = inputs.iter().find(|input| !judged.contains(input));
+    if let Some((tag, _)) = new {
+        return Some(match judged.iter().any(|(had, _)| had == tag) {
+            true => format!("`{}` changed since sbx read it", shown(tag)),
+            false => format!(
+                "its trust would cover `{}`, which is no part of what you approved",
+                shown(tag)
+            ),
+        });
+    }
+    let declared = declared_mise_files(sbx_bytes).0;
+    let dir = config_path.parent();
+    let named: Vec<String> = mise_files_looked_for(config_path, &declared)
+        .iter()
+        .map(|path| mise_tag(dir, path))
+        .chain(
+            sops_files_named(sbx_bytes)
+                .iter()
+                .map(|file| sops_tag(file)),
+        )
+        .collect();
+    let gone = |tag: &String| named.contains(tag) && !inputs.iter().any(|(now, _)| now == tag);
+    let (tag, _) = judged.iter().find(|(tag, _)| gone(tag))?;
+    Some(format!("`{}` is gone since sbx read it", shown(tag)))
 }
 
 /// Every file the trust of `config_path` covers beside it: the mise files, then the sops files
@@ -1294,7 +1339,7 @@ pub(crate) fn trust(store_dir: &Path, config_path: &Path) -> io::Result<()> {
 /// The covered files — the sibling mise files and the sops files the config names — are still read
 /// here, because the caller did not write those — attesting to bytes it never composed would be
 /// inventing them. `expected` is what the caller's *gate* read of them ([`state_with_inputs`]), and
-/// the read here must still match it: the marker covers them too, a `nix:` tool in a mise file is
+/// what is read here must be among it ([`unjudged`]): the marker covers them too, a `nix:` tool in a mise file is
 /// provisioned host-side the moment the project reads `Trusted`, and a sops file's metadata is what
 /// the host's `sops` acts on. A file that changed, appeared or vanished in between is content no
 /// gate admitted, so it is refused rather than blessed.
@@ -1339,15 +1384,16 @@ fn trust_inner(
     let sbx_bytes = written.map(|(b, _)| b.to_vec()).unwrap_or(read_back);
     let inputs = trust_inputs_for(config_path, &sbx_bytes)?;
     // The covered files have no composed bytes to stand in for them, so they are read from disk
-    // here — a second read of files the caller's gate already judged. Anything that changed between
-    // the two reads was admitted by nobody, and pinning it would hand the marker to an in-cage
-    // writer: the marker is what releases a mise file's `nix:` provisioning on the host, and a sops
-    // file's metadata to the host's `sops`. Refusing instead leaves the project `Changed` and the
-    // verb reporting that it wrote but could not re-trust — the fail-safe the `.sbx.toml` half
-    // already gets from hashing the composed bytes. A sops file the composed config names and the
-    // gate's did not is refused the same way: nobody reviewed it.
+    // here — another read of files the caller's gate already judged. Anything that changed since was
+    // admitted by nobody, and pinning it would hand the marker to an in-cage writer: the marker is
+    // what releases a mise file's `nix:` provisioning on the host, and a sops file's metadata to the
+    // host's `sops`. A write is held to the same question before it lands
+    // ([`crate::config::manage::Admission::blessing`]), so what is left to refuse here is a file
+    // that changed in between: the project then reads `Changed`, and the verb reports that it wrote
+    // but could not re-trust — the fail-safe the `.sbx.toml` half already gets from hashing the
+    // composed bytes.
     if let Some((_, expected)) = written
-        && inputs != *expected
+        && unjudged(config_path, &sbx_bytes, &inputs, expected).is_some()
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -2657,6 +2703,43 @@ mod tests {
             content_hash(b"sbx", &[(".mise.toml".into(), b"x".to_vec())]),
             content_hash(b"sbx", &[("mise.toml".into(), b"x".to_vec())])
         );
+    }
+
+    /// What a trust would cover is held to what the gate judged, file by file: one more, one with
+    /// other bytes or one that is gone while the config still names it is told. One the config
+    /// names no more is let go.
+    #[test]
+    fn a_trust_covers_the_files_the_gate_judged_and_no_other() {
+        let config = Path::new("/project/.sbx.toml");
+        let files = |list: &[(&str, &str)]| -> TrustInputs {
+            let owned = |(tag, bytes): &(&str, &str)| (tag.to_string(), bytes.as_bytes().to_vec());
+            list.iter().map(owned).collect()
+        };
+        let lists = "mise_files = [\"dev.toml\"]\nenv.K = \"sops://s.yaml#k\"\n";
+        type Files<'a> = &'a [(&'a str, &'a str)];
+        let (one, both): (Files, Files) = (
+            &[("mise.toml", "1")],
+            &[("mise.toml", "1"), ("dev.toml", "1"), ("sops:s.yaml", "1")],
+        );
+        let cases: [(&str, Files, Files, Option<&str>); 10] = [
+            ("", &[], &[], None),
+            (lists, both, both, None),
+            (lists, &[both[1], both[0], both[2]], both, None),
+            (lists, both, one, Some("`dev.toml`, which is no part")),
+            (lists, both, &both[..2], Some("`s.yaml`, which is no part")),
+            ("", &[("mise.toml", "2")], one, Some("`mise.toml` changed")),
+            ("", one, both, None),
+            ("", &[], one, Some("`mise.toml` is gone")),
+            (lists, &both[..2], both, Some("`s.yaml` is gone")),
+            (lists, &[both[0], both[2]], both, Some("`dev.toml` is gone")),
+        ];
+        for (text, now, judged, why) in cases {
+            let got = unjudged(config, text.as_bytes(), &files(now), &files(judged));
+            match why {
+                None => assert_eq!(got, None, "{now:?} over {judged:?}"),
+                Some(why) => assert!(got.as_ref().is_some_and(|got| got.contains(why)), "{got:?}"),
+            }
+        }
     }
 
     /// The files a `.sbx.toml` adds for mise are read from its top-level `mise_files`, in the order

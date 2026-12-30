@@ -130,16 +130,16 @@ impl Found {
     }
 
     /// Why `text`, written here, cannot be trusted as it is written, or `None` when it can. A trust
-    /// covers the mise and sops files a config names besides the config: an edit that names one, or
-    /// no longer does, changes what is approved to files this page did not show.
+    /// covers the mise and sops files a config names besides the config: an edit that names one more
+    /// would approve a file this page did not show. One that lets go of a file approves less.
     fn untrusted_with(&self, text: &str) -> Option<String> {
         if self.untrusted_write.is_some() {
             return self.untrusted_write.clone();
         }
         let (_, approved) = self.trust.as_ref()?;
-        match trust::trust_inputs_for(&self.place.file, text.as_bytes()) {
-            Ok(covered) if covered == *approved => None,
-            Ok(_) => Some("it changes which mise or sops files the approval covers".into()),
+        let file = &self.place.file;
+        match trust::trust_inputs_for(file, text.as_bytes()) {
+            Ok(covered) => trust::unjudged(file, text.as_bytes(), &covered, approved),
             Err(e) => Some(format!("cannot trust {e}")),
         }
     }
@@ -1867,6 +1867,18 @@ pub(super) mod tests {
                 before
             );
         }
+        // An edit that lets go of a file that was approved is trusted as it is saved.
+        let both = "gpu = true\nmise_files = [\"extra.toml\"]\n";
+        desk.approved(both);
+        let doc = desk.get("document", json!({ "target": project_file() }));
+        let mut edit = json!({
+            "target": project_file(), "base": doc["base"], "text": "gpu = true\n",
+        });
+        let seen = desk.get("preview", edit.clone());
+        assert_eq!(seen["may_trust"], true, "{seen}");
+        edit["trust"] = json!(true);
+        desk.get("apply", edit);
+        assert_eq!(desk.trust_word(), "trusted");
         // One of a name mise reads by itself, planted beside an approved config, ends its trust.
         std::fs::rename(&planted, desk.project().join("mise.toml")).unwrap();
         let doc = desk.get("document", json!({ "target": project_file() }));
