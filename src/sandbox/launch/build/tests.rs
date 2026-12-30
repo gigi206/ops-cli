@@ -96,6 +96,42 @@ fn a_refused_tcp_broker_is_given_a_remedy_its_posture_reads() {
     }
 }
 
+/// Under a filtering posture a `tcp://` broker is stood up only for the host and the port a
+/// `tcp://` rule admits and no `deny` takes back, which is what the proxy answers for them. The
+/// refusal gives the rule to write.
+#[test]
+fn a_tcp_broker_is_admitted_by_the_rule_that_opens_its_address() {
+    use crate::allowlist::{EgressPolicy, classify};
+    use crate::config::NetworkPolicy;
+    for (allow, deny, host, port, admitted) in [
+        ("tcp://db.test:5432", None, "db.test", 5432, true),
+        ("tcp://db.test:5432", None, "db.test", 5433, false),
+        ("tcp://db.test:5432", None, "other.test", 5432, false),
+        (
+            "tcp://db.test:5432",
+            Some("db.test:*"),
+            "db.test",
+            5432,
+            false,
+        ),
+        ("https://db.test:5432", None, "db.test", 5432, false),
+        ("tcp://[::1]:5432", None, "::1", 5432, true),
+        ("tcp://[::1]:5432", None, "::1", 5433, false),
+    ] {
+        let rules = |entry: &str| vec![classify(entry).expect("a rule")];
+        let policy = EgressPolicy::new(rules(allow), deny.map(rules).unwrap_or_default());
+        let network = NetworkPolicy::Allowlist(Box::new(policy));
+        let said = tcp_broker_refusal(&network, "[broker.pg]", host, port);
+        let case = format!("{allow}, deny {deny:?}, to {host}:{port}: {said:?}");
+        assert_eq!(said.is_none(), admitted, "{case}");
+        if let Some(said) = said {
+            let target = format!("tcp://{}:{port}", crate::allowlist::display_host(host));
+            let remedy = format!("add `{target}` to `[network] allow`");
+            assert!(said.contains(&remedy), "{case}");
+        }
+    }
+}
+
 /// Which of the two ways to name a zone decides the link. The property under test is not a
 /// precedence preference, it is that **one** value drives both halves: `TZ` is what the cage's
 /// clock will read, so the link has to follow it or the two answer differently with no error.
@@ -2626,12 +2662,19 @@ fn the_socket_a_standing_broker_note_names_is_written_out() {
 
 /// Install a broker plugin named `fence` that may be given a credential, and that nothing here runs.
 fn install_fence(layout: &crate::store::Layout) {
+    install_fence_reached(layout, "cage_env = [\"FENCE_SOCK\"]");
+}
+
+/// [`install_fence`], with the line of the manifest that says how its clients find the socket.
+fn install_fence_reached(layout: &crate::store::Layout, reached: &str) {
     let plugin = layout.plugins_dir().join("fence");
     std::fs::create_dir_all(&plugin).unwrap();
     std::fs::write(
         plugin.join("plugin.toml"),
-        "name = \"fence\"\ntype = \"broker\"\nexec = \"broker\"\n[broker]\n\
-         cage_env = [\"FENCE_SOCK\"]\nframing = \"line\"\nmax_frame = 64\nuses_secret = true\n",
+        format!(
+            "name = \"fence\"\ntype = \"broker\"\nexec = \"broker\"\n[broker]\n\
+             {reached}\nframing = \"line\"\nmax_frame = 64\nuses_secret = true\n"
+        ),
     )
     .unwrap();
     std::fs::write(plugin.join("broker"), "").unwrap();
@@ -2736,6 +2779,51 @@ fn a_brokers_credential_is_not_read_for_a_socket_in_the_project() {
     let link = project.join("link.sock");
     std::os::unix::fs::symlink(&inside, &link).unwrap();
     assert_eq!(standing(&link, &[]), Some(0));
+}
+
+/// A launch stands up a broker for a `tcp://` address only where its network rules admit it, and
+/// never for a plugin whose clients look for the socket at the host's own path: there is none.
+#[test]
+fn a_launch_stands_up_a_tcp_broker_its_rules_admit() {
+    use crate::allowlist::{EgressPolicy, classify};
+    for (reached, rule, stands) in [
+        ("cage_env = [\"FENCE_SOCK\"]", "tcp://db.test:5432", 1),
+        ("cage_env = [\"FENCE_SOCK\"]", "tcp://db.test:5433", 0),
+        ("at_host_path = true", "tcp://db.test:5432", 0),
+    ] {
+        let dir = TmpDir::new();
+        let layout = crate::store::Layout::under(&dir.path().join("data"));
+        crate::store::ensure(&layout).unwrap();
+        install_fence_reached(&layout, reached);
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let mut cfg = crate::testutil::resolved(Vec::new(), Vec::new());
+        let policy = EgressPolicy::new(vec![classify(rule).unwrap()], Vec::new());
+        cfg.network = crate::config::NetworkPolicy::Allowlist(Box::new(policy));
+        cfg.brokers = vec![crate::config::BrokerBinding {
+            name: "fence".to_string(),
+            socket: crate::config::BrokerTarget::Tcp {
+                host: "db.test".to_string(),
+                port: 5432,
+            },
+            allow: Vec::new(),
+            secret: Vec::new(),
+            host: crate::plugins::HostConfig::default(),
+            origin: crate::config::Provenance::Global,
+        }];
+        let host = BrokerHost {
+            layout: &layout,
+            cfg: &cfg,
+            cwd: &project,
+            bwrap: Path::new("/nonexistent/bwrap"),
+            quiet: true,
+            needles: None,
+        };
+        let Ok(up) = broker_plugins(&host, None) else {
+            panic!("the launch stops, {reached}, under {rule}");
+        };
+        assert_eq!(up.reachable.len(), stands, "{reached}, under {rule}");
+    }
 }
 
 /// The socket of a broker at the address of the host's own is what the cage finds there, whatever
