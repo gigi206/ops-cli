@@ -12219,6 +12219,9 @@ fn sbx_attach_runs_a_command_inheriting_stdio_and_propagating_status() {
 /// back, and says what it finds. A path outside `[fs]` is replaced the same way, so the cage is seen
 /// to reach what the host wrote.
 ///
+/// One is replaced more times than sbx keeps masks in reserve, each time once the one before it is
+/// closed: the reserve is made anew, or a program that saves its file often would open it for good.
+///
 /// A read-only file replaced by a link is the one shape left open, since writing through the link
 /// reaches what it leads to, and the session says so.
 ///
@@ -12240,9 +12243,12 @@ fn a_masked_path_stays_closed_when_the_host_replaces_it() {
     // An untrusted project's `[fs]` is honoured, since it only closes.
     write(
         ".sbx.toml",
-        "[fs]\ndeny = [\"renamed\", \"remade\", \"moved\", \"dir/\"]\nreadonly = [\"held\", \"linked\"]\n",
+        "[fs]\ndeny = [\"often\", \"renamed\", \"remade\", \"moved\", \"dir/\"]\n\
+         readonly = [\"held\", \"linked\"]\n",
     );
-    for name in ["renamed", "remade", "moved", "held", "linked", "open"] {
+    for name in [
+        "often", "renamed", "remade", "moved", "held", "linked", "open",
+    ] {
         write(name, "at launch\n");
     }
     std::fs::create_dir(at("dir")).unwrap();
@@ -12253,6 +12259,13 @@ fn a_masked_path_stays_closed_when_the_host_replaces_it() {
     // Each path is asked for until it is closed, or for ten seconds.
     let script = r#"
         echo up > ready
+        for i in 1 2 3 4 5 6; do
+            until [ -e "again$i" ]; do sleep 0.05; done
+            n=0
+            while [ -r often ] && [ $n -lt 200 ]; do n=$((n+1)); sleep 0.05; done
+            [ -r often ] && echo "often: open the time $i"
+            echo > "seen$i"
+        done
         until [ -e go ]; do sleep 0.05; done
         echo "open: $(cat open)"
         for what in "-r renamed" "-r remade" "-r moved" "-r dir/file" "-w held"; do
@@ -12282,6 +12295,18 @@ fn a_masked_path_stays_closed_when_the_host_replaces_it() {
         std::thread::sleep(Duration::from_millis(50));
     }
 
+    for i in 1..=6 {
+        replace("often", "from the host\n");
+        write(&format!("again{i}"), "");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !at(&format!("seen{i}")).exists() {
+            assert!(
+                Instant::now() < deadline && matches!(session.0.try_wait(), Ok(None)),
+                "the cage did not look at the file replaced {i} times"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
     replace("renamed", "from the host\n");
     std::fs::remove_file(at("remade")).unwrap();
     write("remade", "from the host\n");
@@ -12344,6 +12369,10 @@ fn a_masked_path_stays_closed_when_the_host_replaces_it() {
         let path = format!("/{name}` was replaced on the host");
         assert!(told.contains(&path), "`{name}` is not told: {told}");
     }
+    assert!(
+        told.contains("/often` was replaced on the host 6 times during the session"),
+        "each time is counted: {told}"
+    );
     assert!(
         told.contains("/held` was replaced on the host")
             && told.contains("It has a line it did not"),
