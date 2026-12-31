@@ -300,11 +300,16 @@ a `plugin.toml`, two plugins sharing one name, an executable its owner may not e
 consumer would refuse (such as a description carrying one of the characters above),
 named by plugin and field. In a git repository it also refuses the files git ignores under
 `plugins/`, a `__pycache__` or an editor's leftovers: the digest would cover them and no clone
-would hold them, so every consumer would refuse the plugin. An omitted `--rev` continues the
-sequence (`1`, then `+1`) from the catalogue already there, and one that states no `rev` is refused
-rather than counted from zero; a `--rev` below it is stamped with a warning. It writes
-`.gitattributes` (`* -text`) so the signed bytes survive a clone verbatim. The four
-root files it writes (`catalogue.toml`, `catalogue.toml.sig`, `pubkey`,
+would hold them, so every consumer would refuse the plugin. A `.git` anywhere under `plugins/`, as
+in a plugin cloned in place, is refused for the same reason, whether the store is in git yet or not:
+git records a commit for the directory that holds one, and none of its files. Delete the `.git`. A
+commit recorded before that stays, and is refused too: `git rm --cached -f plugins/<name>`, then
+`git add plugins/<name>`, puts the files in its place.
+
+An omitted `--rev` continues the sequence (`1`, then `+1`) from the catalogue already there, and one
+that states no `rev` is refused rather than counted from zero; a `--rev` below it is stamped with a
+warning. It writes `.gitattributes` (`* -text`) so the signed bytes survive a clone verbatim. The
+four root files it writes (`catalogue.toml`, `catalogue.toml.sig`, `pubkey`,
 `.gitattributes`) are replaced whole, never emptied first: one that is a symlink, or anything but a
 regular file, is refused rather than followed, so a tree that came from someone else
 cannot have a publish write over a file outside it. The refusal comes before a key is

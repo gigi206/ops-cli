@@ -458,7 +458,8 @@ pub(crate) fn publish(dir: &Path, key_path: &Path, rev: Option<u64>) -> Result<P
     if listed.is_empty() {
         return Err("refusing to publish — no plugins found under `plugins/`".to_string());
     }
-    refuse_what_git_ignores(&dir)?;
+    refuse_a_repository_inside(&dir)?;
+    refuse_what_git_would_not_deliver(&dir)?;
 
     // Build the catalogue: each plugin pinned by the digest of its own subdirectory (`dir_digest`,
     // the exact function a consumer reproduces at install time).
@@ -667,18 +668,17 @@ fn present_rev(dir: &Path) -> Result<Option<u64>, String> {
     Ok(Some(existing.rev))
 }
 
-/// How long git may take to list the files it ignores in a store's repository.
+/// How long git may take over each listing of a store's repository.
 const LS_FILES_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// The files under `plugins/` that git ignores in the repository `dir` is the top of, as paths in
-/// it, or none when it is the top of none: a store is cloned whole, so its root is a repository's,
-/// and a tree not under git yet has nothing ignored.
+/// What git lists of `plugins/` when asked for `what`, in the repository `dir` is the top of, or
+/// nothing when it is the top of none: a store is cloned whole, so its root is a repository's, and
+/// git has nothing to say of a tree that is not under it yet.
 ///
 /// The operator's own git configuration is read, unlike for a clone, since `core.excludesFile` is
 /// where an editor's leftovers are most often ignored. The repository's is read with it, and the
 /// one setting there that would have this listing run a program is turned off on the command line.
-fn ignored_by_git(dir: &Path) -> Result<Vec<PathBuf>, String> {
-    use std::os::unix::ffi::OsStrExt as _;
+fn listed_by_git(dir: &Path, what: &[&str]) -> Result<Vec<Vec<u8>>, String> {
     if std::fs::symlink_metadata(dir.join(".git")).is_err() {
         return Ok(Vec::new());
     }
@@ -690,7 +690,7 @@ fn ignored_by_git(dir: &Path) -> Result<Vec<PathBuf>, String> {
         .arg("-C")
         .arg(dir)
         .args(["-c", "core.fsmonitor=false", "ls-files", "-z"])
-        .args(["--others", "--ignored", "--exclude-standard"])
+        .args(what)
         .args(["--", "plugins"]);
     let out = crate::sandbox::resolver::output_within(&mut cmd, LS_FILES_DEADLINE, "git ls-files")
         .map_err(|e| e.to_string())?;
@@ -700,45 +700,115 @@ fn ignored_by_git(dir: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(out
         .stdout
         .split(|byte| *byte == 0)
-        .filter(|path| !path.is_empty())
-        .map(|path| PathBuf::from(std::ffi::OsStr::from_bytes(path)))
+        .filter(|listed| !listed.is_empty())
+        .map(<[u8]>::to_vec)
         .collect())
 }
 
-/// Refuse to sign a tree holding files git ignores. The digest covers every file a plugin's
-/// directory holds, and a clone brings only what git records, so a plugin signed with one of them
-/// would match its digest in no clone and be refused by every consumer.
+/// What a clone of the store `dir` is the top of would not hold of `plugins/`, as paths in it: the
+/// files git ignores, and the directories it records as a commit of another repository, whose files
+/// it then never looks at. Such an entry stays after the repository is deleted. One whose directory
+/// is empty or gone has no file to deliver.
+fn undelivered(dir: &Path) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
+    use std::os::unix::ffi::OsStrExt as _;
+    /// The mode git gives an entry that is a commit.
+    const COMMIT: &[u8] = b"160000 ";
+    let path = |bytes: &[u8]| PathBuf::from(std::ffi::OsStr::from_bytes(bytes));
+    let ignored = listed_by_git(dir, &["--others", "--ignored", "--exclude-standard"])?;
+    let recorded = listed_by_git(dir, &["--stage"])?;
+    let commits = recorded
+        .iter()
+        .filter(|entry| entry.starts_with(COMMIT))
+        .filter_map(|entry| Some(path(entry.splitn(2, |byte| *byte == b'\t').nth(1)?)))
+        .filter(|at| std::fs::read_dir(dir.join(at)).is_ok_and(|mut held| held.next().is_some()));
+    Ok((
+        ignored.iter().map(|listed| path(listed)).collect(),
+        commits.collect(),
+    ))
+}
+
+/// Refuse to sign a tree a clone would not hold whole ([`undelivered`]). The digest covers every
+/// file a plugin's directory holds, and a clone brings only what git records, so a plugin signed
+/// with one more would match its digest in no clone and be refused by every consumer.
 ///
 /// git that cannot answer is said and does not stop the publish, which needs no git otherwise.
-fn refuse_what_git_ignores(dir: &Path) -> Result<(), String> {
-    const NAMED: usize = 10;
-    let ignored = match ignored_by_git(dir) {
-        Ok(ignored) => ignored,
+fn refuse_what_git_would_not_deliver(dir: &Path) -> Result<(), String> {
+    let (ignored, commits) = match undelivered(dir) {
+        Ok(undelivered) => undelivered,
         Err(why) => {
             crate::diag::warn(&format!(
-                "cannot tell which files under `plugins/` git ignores ({why}): one it ignores is \
-                 signed and reaches no clone of the store, whose consumers then refuse the plugin"
+                "cannot tell which files under `plugins/` git ignores or does not record ({why}): \
+                 one of them is signed and reaches no clone of the store, whose consumers then \
+                 refuse the plugin"
             ));
             return Ok(());
         }
     };
+    if !commits.is_empty() {
+        return Err(format!(
+            "refusing to publish — git records these as commits of another repository, so no clone \
+             of the store would hold their files, and every consumer would refuse the plugin: {} \
+             (`git rm --cached -f` each, which leaves its files, then `git add` it)",
+            first_named(&commits)
+        ));
+    }
     if ignored.is_empty() {
         return Ok(());
-    }
-    let mut named: Vec<String> = ignored
-        .iter()
-        .take(NAMED)
-        .map(|path| crate::diag::visible_path(path))
-        .collect();
-    if ignored.len() > NAMED {
-        named.push(format!("and {} more", ignored.len() - NAMED));
     }
     Err(format!(
         "refusing to publish — git ignores these files under `plugins/`, so no clone of the store \
          would hold them, and a plugin signed with them would be refused by every consumer: {} \
          (delete them, or have git record them with `git add -f`)",
-        named.join(", ")
+        first_named(&ignored)
     ))
+}
+
+/// Refuse to sign a tree holding a repository of its own under `plugins/`, whether the store is in
+/// git yet or not. git records nothing it finds in a `.git`, and of a directory that has one it
+/// records the commit alone, so a plugin cloned in place would be signed whole and be empty in
+/// every clone of the store.
+///
+/// The name is held in any letter case: git takes none of them for a file to record.
+fn refuse_a_repository_inside(dir: &Path) -> Result<(), String> {
+    let mut found = Vec::new();
+    let mut pending = vec![dir.join("plugins")];
+    while let Some(at) = pending.pop() {
+        let failed =
+            |e: std::io::Error| format!("cannot read `{}`: {e}", crate::diag::visible_path(&at));
+        for entry in std::fs::read_dir(&at).map_err(failed)? {
+            let entry = entry.map_err(failed)?;
+            if entry.file_name().eq_ignore_ascii_case(".git") {
+                let path = entry.path();
+                found.push(path.strip_prefix(dir).unwrap_or(&path).to_path_buf());
+            } else if entry.file_type().map_err(failed)?.is_dir() {
+                pending.push(entry.path());
+            }
+        }
+    }
+    if found.is_empty() {
+        return Ok(());
+    }
+    found.sort();
+    Err(format!(
+        "refusing to publish — git records nothing of a repository inside another, so no clone of \
+         the store would hold a plugin signed with one, and every consumer would refuse it: {} \
+         (delete each, and have git record the files beside it)",
+        first_named(&found)
+    ))
+}
+
+/// The first of `paths`, written out for a refusal, and how many more there are.
+fn first_named(paths: &[PathBuf]) -> String {
+    const NAMED: usize = 10;
+    let mut named: Vec<String> = paths
+        .iter()
+        .take(NAMED)
+        .map(|path| crate::diag::visible_path(path))
+        .collect();
+    if paths.len() > NAMED {
+        named.push(format!("and {} more", paths.len() - NAMED));
+    }
+    named.join(", ")
 }
 
 /// Reuse the Ed25519 signing key at `path`, or generate and persist a fresh one if the file does
@@ -4416,6 +4486,101 @@ mod tests {
         assert!(err.contains("and 3 more"), "{err}");
         git_run(&git, &repo, &["add", "-f", "plugins"]);
         publish(&repo, &key, None).expect("every file is recorded");
+    }
+
+    /// A plugin that is a repository of its own is recorded as a commit by the store's, so its
+    /// files reach no clone: a publish names what makes it one, at any depth and in git or not. A
+    /// name that only resembles it is a file like any other, and an install from such a directory
+    /// takes it as it is.
+    #[test]
+    fn a_publish_refuses_a_repository_inside_a_plugin() {
+        let outer = crate::testutil::TmpDir::new();
+        let repo = outer.path().join("store");
+        write_source_plugin(&repo, "pass", "secret-store");
+        let plugin = repo.join("plugins/pass");
+        let key = outer.path().join("store.key");
+        for (at, is_dir) in [
+            (".git", true),
+            (".git", false),
+            (".GIT", true),
+            ("vendor/deep/lib/.git", true),
+        ] {
+            let inside = plugin.join(at);
+            std::fs::create_dir_all(inside.parent().unwrap()).unwrap();
+            match is_dir {
+                true => {
+                    std::fs::create_dir(&inside).unwrap();
+                    std::fs::write(inside.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+                }
+                false => std::fs::write(&inside, "gitdir: ../../.git/modules/pass\n").unwrap(),
+            }
+            let err = publish(&repo, &key, None).expect_err(at);
+            assert!(err.contains(&format!("plugins/pass/{at} ")), "{at}: {err}");
+            assert!(!repo.join(CATALOGUE).exists() && !key.exists(), "{at}");
+            if is_dir {
+                let data = crate::testutil::TmpDir::new();
+                let layout = crate::store::Layout::under(data.path());
+                crate::plugins::install(&layout, &plugin).expect(at);
+                std::fs::remove_dir_all(&inside).unwrap();
+            } else {
+                std::fs::remove_file(&inside).unwrap();
+            }
+        }
+        std::fs::write(plugin.join(".gitattributes"), "").unwrap();
+        publish(&repo, &key, None).expect("none of them");
+    }
+
+    /// The commit git recorded for a plugin that was a repository of its own outlives the `.git`
+    /// that is deleted, and `git add` alone keeps it: the files still reach no clone, so the
+    /// publish names it until git records them.
+    #[test]
+    fn a_publish_refuses_a_plugin_git_still_records_as_a_commit() {
+        let Some(git) = git_or_skip() else { return };
+        let outer = crate::testutil::TmpDir::new();
+        let repo = outer.path().join("store");
+        write_source_plugin(&repo, "pass", "secret-store");
+        write_source_plugin(&repo, "other", "other");
+        let plugin = repo.join("plugins/pass");
+        let key = outer.path().join("store.key");
+        commit_repo(&git, &plugin);
+        git_run(&git, &repo, &["init", "-q"]);
+        commit_all(&git, &repo, "a plugin cloned in place");
+        std::fs::remove_dir_all(plugin.join(".git")).unwrap();
+        git_run(&git, &repo, &["add", "plugins"]);
+        let err = publish(&repo, &key, None).expect_err("a commit in place of the files");
+        assert!(err.contains("git rm --cached -f"), "{err}");
+        assert!(
+            err.contains("plugins/pass ") && !err.contains("plugins/other"),
+            "{err}"
+        );
+        assert!(!repo.join(CATALOGUE).exists() && !key.exists());
+
+        git_run(&git, &repo, &["rm", "-q", "--cached", "-f", "plugins/pass"]);
+        git_run(&git, &repo, &["add", "plugins/pass"]);
+        publish(&repo, &key, None).expect("git records its files");
+        // A file git recorded where a directory is now is no commit, and the next `git add` has it.
+        let program = plugin.join("resolve");
+        let lib = repo.join("plugins/other/lib");
+        std::fs::copy(&program, &lib).unwrap();
+        git_run(&git, &repo, &["add", "plugins/other"]);
+        std::fs::remove_file(&lib).unwrap();
+        std::fs::create_dir(&lib).unwrap();
+        std::fs::copy(&program, lib.join("part")).unwrap();
+        publish(&repo, &key, None).expect("a directory in place of a file");
+
+        let commit = format!("160000,{},plugins/pass/vendor", "1".repeat(40));
+        git_run(
+            &git,
+            &repo,
+            &["update-index", "--add", "--cacheinfo", &commit],
+        );
+        publish(&repo, &key, None).expect("a directory that is gone");
+        let vendor = plugin.join("vendor");
+        std::fs::create_dir(&vendor).unwrap();
+        publish(&repo, &key, None).expect("an empty directory");
+        std::fs::write(vendor.join("lib"), "").unwrap();
+        let err = publish(&repo, &key, None).expect_err("a file in it");
+        assert!(err.contains("plugins/pass/vendor "), "{err}");
     }
 
     /// The writer behind a publish neither follows a link nor waits on a FIFO for a reader, and the

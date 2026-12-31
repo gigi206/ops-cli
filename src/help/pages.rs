@@ -4191,7 +4191,11 @@ pub(super) const PAGES: &[Page] = &[
             host; the public key it prints is what consumers pin.\n\
             \n\
             In a git repository, a file under `plugins/` that git ignores is refused by name: it\n\
-            would be signed and reach no clone, so every consumer would refuse the plugin.",
+            would be signed and reach no clone, so every consumer would refuse the plugin. A\n\
+            `.git` under `plugins/` is refused for the same reason, in a repository or not: git\n\
+            records a commit for the directory that holds one, and none of its files. The commit it\n\
+            recorded stays after the `.git` is deleted, and is refused until the files take its\n\
+            place.",
     },
     Page {
         path: &["plugins", "store", "update"],
