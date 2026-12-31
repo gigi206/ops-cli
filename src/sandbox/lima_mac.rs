@@ -220,14 +220,20 @@ fn boot_tag() -> &'static str {
 /// between writing a note and publishing it, which the exclusive create would otherwise refuse.
 /// Nothing can take one in between, since within a boot the pid is this process's alone while it
 /// runs. A name whose presence cannot be read is taken, and the create then reports what is wrong.
-fn note_name(source: NoteSource, staging: &OwnedFd, queue: &OwnedFd) -> std::io::Result<OsString> {
+/// `seq` is [`NOTE_SEQ`] outside a test.
+fn note_name(
+    source: NoteSource,
+    seq: &AtomicU64,
+    staging: &OwnedFd,
+    queue: &OwnedFd,
+) -> std::io::Result<OsString> {
     loop {
         let name = format!(
             "{}{}-{}-{}.note",
             source.prefix(),
             boot_tag(),
             std::process::id(),
-            NOTE_SEQ.fetch_add(1, Ordering::Relaxed)
+            seq.fetch_add(1, Ordering::Relaxed)
         );
         let name = OsString::from(name);
         let taken = |dir: &OwnedFd| -> std::io::Result<bool> {
@@ -255,6 +261,16 @@ pub(crate) fn queue_note(
     subtitle: &str,
     body: &str,
 ) -> std::io::Result<bool> {
+    queue_text(&NOTE_SEQ, dir, source, &note_text(title, subtitle, body))
+}
+
+/// [`queue_note`] of the note `text`, its name numbered from `seq`.
+fn queue_text(
+    seq: &AtomicU64,
+    dir: &Path,
+    source: NoteSource,
+    text: &str,
+) -> std::io::Result<bool> {
     use std::io::Write as _;
     use std::os::fd::AsRawFd as _;
 
@@ -268,13 +284,13 @@ pub(crate) fn queue_note(
     if waiting >= QUEUE_CAP {
         return Ok(false);
     }
-    let name = note_name(source, &staging, &queue)?;
+    let name = note_name(source, seq, &staging, &queue)?;
     let staged = cagedir::entry(&staging, &name)?;
     let written = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&staged)
-        .and_then(|mut file| file.write_all(note_text(title, subtitle, body).as_bytes()));
+        .and_then(|mut file| file.write_all(text.as_bytes()));
     if let Err(e) = written {
         // Only what this call created is removed: an exclusive create that failed made nothing.
         if e.kind() != std::io::ErrorKind::AlreadyExists {
@@ -309,45 +325,13 @@ mod tests {
     /// `osascript` that records what it is given; what `osascript` makes of it is not run here.
     #[test]
     fn the_bridge_hands_osascript_no_field_an_option_parser_could_take() {
-        use std::os::unix::fs::PermissionsExt as _;
-        let dir = TmpDir::new();
-        let recorded = dir.path().join("argv");
-        let stand_in = dir.path().join("osascript");
-        std::fs::write(
-            &stand_in,
-            format!(
-                "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > {}\n",
-                crate::testutil::sh_word(&recorded)
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&stand_in, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let bridge = dir.path().join("sbx-bridge");
-        let script = include_str!("../../dist/macos/sbx-bridge");
-        assert!(
-            script.contains("/usr/bin/osascript"),
-            "the bridge names osascript"
-        );
-        std::fs::write(
-            &bridge,
-            script.replace("/usr/bin/osascript", &crate::testutil::sh_word(&stand_in)),
-        )
-        .unwrap();
-        let state = dir.path().join("state");
-        std::fs::create_dir_all(state.join("notify/queue")).unwrap();
-        std::fs::write(
-            state.join("notify/queue/app-1-1.note"),
+        let mac = Mac::new();
+        mac.queues(
+            "app-1-1.note",
             "-e\nproperty p : (do shell script \"date\")\n-l\n",
-        )
-        .unwrap();
-        let ran = std::process::Command::new("sh")
-            .arg(&bridge)
-            .arg("notify")
-            .env("SBX_BRIDGE_DIR", &state)
-            .status()
-            .unwrap();
-        assert!(ran.success(), "{ran}");
-        let argv = std::fs::read_to_string(&recorded).expect("the note was raised");
+        );
+        mac.runs("notify");
+        let argv = mac.kept("argv").expect("the note was raised");
         let argv: Vec<&str> = argv.lines().collect();
         // The statements come as `-e <line>` pairs; whatever follows them is the note.
         let mut at = 0;
@@ -365,6 +349,239 @@ mod tests {
                 .any(|line| line.contains("text 2 thru -1")),
             "the script strips the mark it is given: {argv:?}"
         );
+    }
+
+    /// The Mac's side of the two channels: its real bridge, in a directory of its own, with
+    /// stand-ins for the programs of the Mac it runs. Each keeps what it was given in a file.
+    struct Mac {
+        dir: TmpDir,
+    }
+
+    impl Mac {
+        fn new() -> Self {
+            let mac = Self { dir: TmpDir::new() };
+            let mut bridge = include_str!("../../dist/macos/sbx-bridge").to_string();
+            for (program, body) in [
+                // The three lines of the note, after the statements, and what the queue held then.
+                (
+                    "osascript",
+                    "printf '%s\\n' \"$@\" > argv; while [ \"$1\" = -e ]; do shift 2; done\n\
+                     printf '%s\\n' \"$@\" >> raised; ls state/notify/queue >> beside",
+                ),
+                // The files it is asked to open, after `-g -a <application>`, each then removed as
+                // the application does. Refused where the test says so.
+                (
+                    "open",
+                    "shift 3; echo \"$#\" >> launches; [ -e no-app ] && exit 1\n\
+                     cat \"$@\" >> opened; rm \"$@\"",
+                ),
+                (
+                    "defaults",
+                    "[ \"$*\" = 'read -g AppleInterfaceStyle' ] && cat style",
+                ),
+            ] {
+                let at = mac.dir.join(program);
+                let home = crate::testutil::sh_word(mac.dir.path());
+                crate::testutil::write_script(&at, &format!("cd {home}\n{body}"));
+                let named = format!("/usr/bin/{program}");
+                if program != "defaults" {
+                    assert!(bridge.contains(&named), "the bridge names {named}");
+                    bridge = bridge.replace(&named, &crate::testutil::sh_word(&at));
+                }
+            }
+            std::fs::write(mac.dir.join("sbx-bridge"), bridge).unwrap();
+            std::fs::create_dir_all(mac.queue()).unwrap();
+            mac
+        }
+
+        fn queue(&self) -> std::path::PathBuf {
+            self.dir.join("state/notify/queue")
+        }
+
+        fn queues(&self, name: &str, note: &str) {
+            std::fs::write(self.queue().join(name), note).unwrap();
+        }
+
+        /// Run the bridge as `launchd` does, in a process that is ended should it wait on what the
+        /// queue holds, and see that it leaves nothing it was given behind.
+        fn runs(&self, channel: &str) {
+            let path = std::env::var("PATH").unwrap_or_default();
+            let ran = crate::testutil::run_within(
+                std::process::Command::new("sh")
+                    .arg(self.dir.join("sbx-bridge"))
+                    .arg(channel)
+                    .env("PATH", format!("{}:{path}", self.dir.path().display()))
+                    .env("SBX_BRIDGE_DIR", self.dir.join("state"))
+                    .stdin(std::process::Stdio::null()),
+                "the bridge",
+            );
+            assert!(ran.status.success(), "{}: {}", ran.status, ran.stderr);
+            for emptied in ["notify/queue", "notify-work", "notify-raise"] {
+                let held = std::fs::read_dir(self.dir.join("state").join(emptied));
+                let held: Vec<_> = held.into_iter().flatten().flatten().collect();
+                assert!(held.is_empty(), "left in {emptied}: {held:?}");
+            }
+        }
+
+        /// What a stand-in has kept in `file` since this was last asked.
+        fn kept(&self, file: &str) -> Option<String> {
+            let kept = std::fs::read_to_string(self.dir.join(file)).ok()?;
+            std::fs::remove_file(self.dir.join(file)).unwrap();
+            Some(kept)
+        }
+    }
+
+    /// Only a regular file under a name of the shape sbx gives is read, once it is out of the
+    /// directory the guest writes, and everything else goes unread: the queue is watched, and what
+    /// stayed in it would have the bridge started again without end.
+    #[test]
+    fn the_bridge_reads_a_note_of_its_own_and_clears_the_rest() {
+        let mac = Mac::new();
+        let secret = mac.dir.join("secret");
+        std::fs::write(&secret, "a file of the Mac\n").unwrap();
+        std::os::unix::fs::symlink(&secret, mac.queue().join("sbx-1.note")).unwrap();
+        let fifo = mac.queue().join("sbx-2.note");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        assert!(made.unwrap().success());
+        let within = mac.queue().join("sbx-3.note");
+        std::fs::create_dir(&within).unwrap();
+        std::fs::write(within.join("held"), "in a directory\n").unwrap();
+        for name in [
+            "a b.note",
+            "sbx-4.txt",
+            ".sbx-5.note",
+            "..sbx-6.note",
+            "$(id).note",
+        ] {
+            mac.queues(name, "under another name\n");
+        }
+        mac.runs("notify");
+        assert_eq!(mac.kept("raised"), None);
+        assert!(secret.exists(), "what a link leads to stays");
+
+        mac.queues("sbx-7.note", "title\nsubtitle\nbody\n");
+        mac.runs("notify");
+        assert_eq!(
+            mac.kept("raised").as_deref(),
+            Some("xtitle\nxsubtitle\nxbody\n")
+        );
+        assert_eq!(mac.kept("beside").as_deref(), Some(""), "read in the share");
+    }
+
+    /// A note reaches Notification Center as three lines of text: its control characters are taken
+    /// out, the other separators a line may break on are spaces, and nothing past its first bytes
+    /// is read. One with no title is not raised.
+    #[test]
+    fn the_bridge_cleans_the_lines_of_a_note() {
+        let mac = Mac::new();
+        mac.queues(
+            "sbx-1.note",
+            "ti\u{1b}[31mt\u{7}le\t\r\u{7f}\nsu\u{85}b\nb\u{2028}o\u{2029}dy é\nmore\n",
+        );
+        mac.runs("notify");
+        assert_eq!(
+            mac.kept("raised").as_deref(),
+            Some("xti[31mtle\nxsu b\nxb o dy é\n")
+        );
+
+        mac.queues("sbx-2.note", &format!("title\n\n{}", "b".repeat(5000)));
+        mac.runs("notify");
+        let raised = mac.kept("raised").unwrap();
+        let body = raised.lines().nth(2).unwrap();
+        assert_eq!(body.len(), "x".len() + NOTE_BYTES_CAP - "title\n\n".len());
+
+        mac.queues("sbx-3.note", "\nsubtitle\nbody\n");
+        mac.runs("notify");
+        assert_eq!(mac.kept("raised"), None);
+    }
+
+    /// One run raises five notes of each source at most, and clears the others with them.
+    #[test]
+    fn the_bridge_raises_a_few_notes_of_each_source() {
+        let mac = Mac::new();
+        for n in 1..8 {
+            mac.queues(&format!("app-{n}.note"), &format!("app {n}\n\n\n"));
+            mac.queues(&format!("sbx-{n}.note"), &format!("sbx {n}\n\n\n"));
+        }
+        mac.runs("notify");
+        let raised = mac.kept("raised").unwrap();
+        for source in ["xapp ", "xsbx "] {
+            assert_eq!(raised.matches(source).count(), 5, "{raised}");
+        }
+    }
+
+    /// With sbx's application beside the bridge, one launch of it is given every note, in files of
+    /// the Mac's own; when it cannot be opened, each is raised the other way. A file it never
+    /// opened goes after a while.
+    #[test]
+    fn the_bridge_raises_notes_under_the_application_or_without_it() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mac = Mac::new();
+        std::fs::create_dir(mac.dir.join("sbx.app")).unwrap();
+        let two = || {
+            mac.queues("app-1.note", "one\nof\ntwo\n");
+            mac.queues("sbx-1.note", "two\nof\ntwo\n");
+        };
+        two();
+        mac.runs("notify");
+        assert_eq!(mac.kept("launches").as_deref(), Some("2\n"));
+        assert_eq!(
+            mac.kept("opened").as_deref(),
+            Some("one\nof\ntwo\ntwo\nof\ntwo\n")
+        );
+        assert_eq!(mac.kept("raised"), None);
+        for own in ["notify-work", "notify-raise"] {
+            let dir = mac.dir.join("state").join(own);
+            let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "{own}: {mode:o}");
+        }
+
+        let stale = mac.dir.join("state/notify-raise/sbx-0.note.sbxnote");
+        std::fs::write(&stale, "never\nopened\n\n").unwrap();
+        let hour = std::time::Duration::from_secs(3600);
+        let then = std::time::SystemTime::now().checked_sub(hour).unwrap();
+        let file = std::fs::File::options().write(true).open(&stale).unwrap();
+        file.set_modified(then).unwrap();
+        std::fs::write(mac.dir.join("no-app"), "").unwrap();
+        two();
+        mac.runs("notify");
+        assert_eq!(mac.kept("launches").as_deref(), Some("2\n"));
+        assert_eq!(
+            mac.kept("raised").as_deref(),
+            Some("xone\nxof\nxtwo\nxtwo\nxof\nxtwo\n")
+        );
+    }
+
+    /// The word of the Mac's appearance is written when it changes and left alone otherwise, and it
+    /// takes its name whole: the guest may read it at any moment.
+    #[test]
+    fn the_bridge_writes_the_appearance_on_a_change_only() {
+        use std::os::unix::fs::MetadataExt as _;
+        let mac = Mac::new();
+        let word = mac.dir.join("state/theme").join(THEME_FILE);
+        let runs = |style: Option<&str>| {
+            match style {
+                Some(style) => std::fs::write(mac.dir.join("style"), style).unwrap(),
+                None => drop(std::fs::remove_file(mac.dir.join("style"))),
+            }
+            mac.runs("theme");
+            let meta = std::fs::metadata(&word).unwrap();
+            let when = (meta.ino(), meta.ctime(), meta.ctime_nsec());
+            (std::fs::read_to_string(&word).unwrap(), when)
+        };
+        let light = runs(None);
+        assert_eq!(light.0, "light\n");
+        // Held, so that no other file is given its number.
+        let held = std::fs::File::open(&word).unwrap();
+        assert_eq!(runs(None), light, "written again");
+        let dark = runs(Some("Dark\n"));
+        assert_eq!(dark.0, "dark\n");
+        assert_ne!(dark.1.0, light.1.0, "written in place");
+        drop(held);
+        assert_eq!(runs(Some("Dark\n")), dark, "written again");
+        assert_eq!(runs(None).0, "light\n");
+        let beside = std::fs::read_dir(mac.dir.join("state/theme")).unwrap();
+        assert_eq!(beside.count(), 1, "the name it was written under is left");
     }
 
     /// The exact mount point on virtiofs, and none of the shapes that only resemble it.
@@ -535,16 +752,15 @@ mod tests {
         let dir = TmpDir::new();
         let queue = dir.join(QUEUE);
         std::fs::create_dir_all(&queue).unwrap();
-        // The names an earlier holder of this pid gave the notes it left, from the counter this
-        // process is at onwards. Fewer than the cap, so the new note is still let in.
-        let next = NOTE_SEQ.load(Ordering::Relaxed);
-        let left: Vec<String> = (next..next + 24)
-            .map(|n| format!("sbx-{}-{}-{n}.note", boot_tag(), std::process::id()))
-            .collect();
+        // The names an earlier holder of this pid gave the notes it left, from the counter this one
+        // is at onwards. Fewer than the cap, so the new note is still let in.
+        let left: Vec<String> = (0..24).map(numbered).collect();
         for name in &left {
             std::fs::write(queue.join(name), "left\nwaiting\n\n").unwrap();
         }
-        assert!(queue_note(dir.path(), NoteSource::Sbx, "new", "", "note").unwrap());
+        let seq = AtomicU64::new(0);
+        assert!(queue_text(&seq, dir.path(), NoteSource::Sbx, "new\n\nnote\n").unwrap());
+        assert!(queue.join(numbered(24)).is_file(), "the first name free");
         for name in &left {
             assert_eq!(
                 std::fs::read_to_string(queue.join(name)).unwrap(),
@@ -571,8 +787,38 @@ mod tests {
         );
     }
 
+    /// The name of the note of this process's numbered `n`.
+    fn numbered(n: u64) -> String {
+        format!("sbx-{}-{}-{n}.note", boot_tag(), std::process::id())
+    }
+
+    /// A note is whole before it has a name in the queue, which the Mac reads at any moment: it is
+    /// written in `staging`, and one that cannot be written there is not queued.
+    #[test]
+    fn a_note_is_written_in_staging_before_it_is_queued() {
+        use std::os::unix::fs::PermissionsExt as _;
+        // SAFETY: `geteuid` reads this process's credentials and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            skip_incapable!("running as root, which writes in a directory whatever its mode");
+            return;
+        }
+        let dir = TmpDir::new();
+        let staging = dir.join(STAGING);
+        std::fs::create_dir(&staging).unwrap();
+        let mode = |mode| {
+            std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        mode(0o555);
+        let refused = queue_note(dir.path(), NoteSource::Sbx, "t", "", "b");
+        mode(0o755);
+        let why = refused.expect_err("it has nowhere to be written first");
+        assert_eq!(why.kind(), std::io::ErrorKind::PermissionDenied, "{why}");
+        assert_eq!(std::fs::read_dir(dir.join(QUEUE)).unwrap().count(), 0);
+    }
+
     /// A link left in the channel is not followed: not at a name the next note may be staged
-    /// under, and not in place of `staging` itself.
+    /// under, which is passed over for one that is free, and not in place of `staging` or of
+    /// `queue`.
     ///
     /// The channel is a directory on the Mac, and a guest that shares more of the Mac's home than
     /// the template's default reaches it under a second path the control plane does not name. A
@@ -587,27 +833,36 @@ mod tests {
         std::fs::create_dir_all(channel.join(QUEUE)).unwrap();
         let victim = dir.join("victim");
         std::fs::write(&victim, "kept\n").unwrap();
-        let next = NOTE_SEQ.load(Ordering::Relaxed);
-        for n in next..next + 24 {
-            let name = format!("sbx-{}-{}-{n}.note", boot_tag(), std::process::id());
-            std::os::unix::fs::symlink(&victim, staging.join(name)).unwrap();
+        for n in 0..3 {
+            std::os::unix::fs::symlink(&victim, staging.join(numbered(n))).unwrap();
         }
-        let _ = queue_note(&channel, NoteSource::Sbx, "echo written", "", "");
+        let seq = AtomicU64::new(0);
+        let written = queue_text(&seq, &channel, NoteSource::Sbx, "echo written\n\n\n");
+        assert!(written.unwrap(), "the note is queued all the same");
         assert_eq!(
             std::fs::read_to_string(&victim).unwrap(),
             "kept\n",
             "a staged name that is a link was written through"
         );
+        assert_eq!(
+            std::fs::read_to_string(channel.join(QUEUE).join(numbered(3))).unwrap(),
+            "echo written\n\n\n"
+        );
 
         let elsewhere = dir.join("elsewhere");
         std::fs::create_dir_all(&elsewhere).unwrap();
-        std::fs::remove_dir_all(&staging).unwrap();
-        std::os::unix::fs::symlink(&elsewhere, &staging).unwrap();
-        assert!(
-            queue_note(&channel, NoteSource::Sbx, "t", "", "b").is_err(),
-            "a link in place of `staging` is refused"
-        );
-        assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+        for replaced in [&staging, &channel.join(QUEUE)] {
+            std::fs::remove_dir_all(replaced).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, replaced).unwrap();
+            assert!(
+                queue_note(&channel, NoteSource::Sbx, "t", "", "b").is_err(),
+                "a link in place of {} is refused",
+                replaced.display()
+            );
+            assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+            std::fs::remove_file(replaced).unwrap();
+            std::fs::create_dir(replaced).unwrap();
+        }
     }
 
     /// A caged app that fills its share of the queue leaves sbx's share untouched, and the other
