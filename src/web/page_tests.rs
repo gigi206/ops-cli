@@ -1349,6 +1349,87 @@ fn the_answer_asked_for_last_is_how_things_are() {
     }
 }
 
+/// What is typed and not added stays where it is when the page is drawn anew for what changed while
+/// the person was at another window, with the keyboard on it, and is not added by itself. What has
+/// no line there any more is told.
+#[test]
+fn what_is_typed_and_not_added_outlives_a_change_made_elsewhere() {
+    let task = "[task.build]\ncmd = [\"make\"]\n";
+    let Some(mut stage) = Stage::open(|desk| {
+        desk.write_global("bundles/tools.toml", BUNDLE);
+        desk.approved(task);
+    }) else {
+        return;
+    };
+    let writes = |stage: &mut Stage, text: &str| {
+        std::fs::write(stage.desk.config(), text).unwrap();
+        stage.browser.tells("dispatchEvent(new Event('focus'))");
+    };
+    let changed = "Boolean(sbx.named('Discard'))";
+    let line = |label: &str| format!("document.querySelector('[data-adds][aria-label={label:?}]')");
+    let (name, at_once) = (line("Name"), line("Add to Accept releases at once"));
+    stage.browser.goes("#/edit/project/-/packages");
+    stage.browser.fills("Name", "yq");
+    stage
+        .browser
+        .clicks("document.querySelector('.page .more summary')");
+    stage
+        .browser
+        .fills("Add to Accept releases at once", "node");
+    stage
+        .browser
+        .tells(&format!("{at_once}.setSelectionRange(1, 2)"));
+    writes(&mut stage, &format!("{task}[packages]\njq = \"nix:jq\"\n"));
+    stage.browser.until("sbx.named('Remove jq')");
+    let held = format!(
+        "[{name}.value, {at_once}.value, {at_once}.closest('details').open, \
+         document.activeElement === {at_once}, {at_once}.selectionStart, {at_once}.selectionEnd].join()"
+    );
+    assert_eq!(stage.browser.tells(&held), "yq,node,true,true,1,2");
+    assert_eq!(stage.browser.tells(changed), false);
+
+    // An entry it was typed in is unfolded again, as long as the file has it.
+    stage.browser.fills("Add to Accept releases at once", "");
+    stage.browser.goes("#/edit/project/-/tasks");
+    stage
+        .browser
+        .clicks("document.querySelector('.page .entry summary')");
+    stage
+        .browser
+        .fills("Add to Destinations it may reach", "db.internal");
+    let more = format!("{task}description = \"Build it\"\n");
+    writes(&mut stage, &more);
+    stage
+        .browser
+        .until("sbx.field('What it does')?.value === 'Build it'");
+    let adds = line("Add to Destinations it may reach");
+    let held = format!("[{adds}.value, document.activeElement === {adds}].join()");
+    assert_eq!(stage.browser.tells(&held), "db.internal,true");
+    assert_eq!(stage.browser.tells("sbx.text('.toasts')"), "");
+    writes(&mut stage, &more.replace("task.build", "task.ship"));
+    stage.browser.reads(
+        "This page changed elsewhere, and has no line any more for what you typed and did not add: “db.internal”.",
+    );
+    assert_eq!(stage.browser.tells(changed), false);
+
+    // The lists of names are filtered by it.
+    stage.browser.goes("#/bundles");
+    let filter = line("Filter, or name a new bundle");
+    stage.browser.fills("Filter, or name a new bundle", "to");
+    stage
+        .desk
+        .write_global("bundles/spare.toml", "[packages]\nyq = \"nix:yq\"\n");
+    stage.browser.tells("dispatchEvent(new Event('focus'))");
+    stage
+        .browser
+        .until("sbx.text('.map a[href=\"#/bundles\"] .count') === '2'");
+    stage.browser.until(&format!(
+        "{filter}?.value === 'to' && document.activeElement === {filter}"
+    ));
+    assert_eq!(stage.browser.tells("sbx.text('.names')"), "tools");
+    assert_eq!(stage.browser.wrong(), Vec::<String>::new());
+}
+
 /// A console that takes what it is asked and answers nothing, as one that is suspended does, is
 /// told on every page, and what waits is not told as nothing. The page goes on once it answers.
 #[test]

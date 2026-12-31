@@ -482,7 +482,7 @@ function drawFields(type, slot, path, only) {
       : drawn(field))),
     groups.size > 0 && h("div", {}, [...groups].map(([title, fields]) => {
       const set = fields.some((field) => slot.get()?.[field.key] !== undefined);
-      return h("details", { class: "more", open: set }, h("summary", {}, title), h("div", { class: "fields" }, fields.map(drawn)));
+      return h("details", { class: "more", open: set, "data-at": JSON.stringify([...path, title]) }, h("summary", {}, title), h("div", { class: "fields" }, fields.map(drawn)));
     })),
     unknownKeys(type, slot, only));
 }
@@ -924,7 +924,7 @@ function namedEntries(field, slot, path, reserved) {
         const own = childSlot(slot, name, true);
         const line = h("span", { class: "about" }, about(own.get()));
         const inside = h("div", { class: "inside" });
-        const entry = h("details", { class: "entry", open: name === opened, ontoggle: () => {
+        const entry = h("details", { class: "entry", open: name === opened, "data-at": JSON.stringify([...path, name]), ontoggle: () => {
           if (entry.open && !inside.firstChild) fill();
           if (!entry.open) line.textContent = visible(about(own.get()));
         } }, h("summary", {}, h("code", {}, name), line), inside);
@@ -1281,6 +1281,46 @@ async function reload(draft) {
   drawPage();
 }
 
+/** Where a line that adds something stands, which another drawing of its page has as well. */
+const placeOfAdding = (input) => JSON.stringify([input.closest('[id^="s-"]')?.id, input.getAttribute("aria-label")]);
+/** What is unfolded in `page`, which is about to be drawn anew, and what is typed and not added in
+ * its lines that add something. They are emptied: a line that goes adds what is left in it. */
+function leaveOff(page) {
+  const unfolded = [...page.querySelectorAll("details[data-at][open]")].map((el) => el.dataset.at);
+  const typed = [...page.querySelectorAll("[data-adds]")].filter((input) => input.value || input === document.activeElement).map((input) => {
+    const { value: text, selectionStart, selectionEnd } = input;
+    input.value = "";
+    return { at: placeOfAdding(input), text, on: input === document.activeElement && [selectionStart, selectionEnd] };
+  });
+  return { unfolded, typed };
+}
+/** Have `page`, now that it is drawn anew, go on from where it was left off, and tell what was
+ * typed in a line it has no more. */
+function goOnFrom(page, { unfolded, typed }) {
+  // The outermost first, which draws the ones inside it.
+  for (const at of unfolded) {
+    const el = [...page.querySelectorAll("details[data-at]")].find((el) => el.dataset.at === at);
+    if (!el || el.open) continue;
+    el.open = true;
+    // A browser tells of it later, and what is in there is needed now.
+    el.dispatchEvent(new Event("toggle"));
+  }
+  const lines = new Map([...page.querySelectorAll("[data-adds]")].map((input) => [placeOfAdding(input), input]));
+  const gone = typed.filter(({ at, text, on }) => {
+    const input = lines.get(at);
+    if (!input) return text.trim();
+    input.value = text;
+    // A list is filtered by what is typed.
+    input.dispatchEvent(new Event("input"));
+    if (on) {
+      input.focus({ preventScroll: true });
+      input.setSelectionRange(...on);
+    }
+    return false;
+  });
+  if (gone.length) toast(`This page changed elsewhere, and has no line any more for what you typed and did not add: ${gone.map(({ text }) => `“${text.trim()}”`).join(", ")}.`, true);
+}
+
 /** What is typed in a line of the page that adds something, and was not added. */
 const unadded = () => [...document.querySelectorAll(".page [data-adds]")].find((input) => input.value.trim());
 
@@ -1589,7 +1629,9 @@ async function drawPage(stays = false) {
   // The person has gone to another page since, which this one must not take the place of.
   if (turn !== drawing) return;
   const { scrollTop } = page;
+  const was = stays && leaveOff(page);
   page.replaceChildren(...[content].flat(Infinity).filter(Boolean));
+  if (was) goOnFrom(page, was);
   // A browser asks a console a few things at once, and one it waits for in vain would hold its turn.
   left.abort();
   left = new AbortController();
@@ -1798,7 +1840,7 @@ async function drawLibrary(kind) {
   const apps = kind === "app" && (await call("effective", { project })).apps;
   const list = h("div", { class: apps ? "apps" : "names" });
   const at = (name) => (kind === "app" ? scopeOfApp(name) : { kind, name });
-  const input = h("input", { class: "mono", "aria-label": `Filter, or name a new ${one}`, placeholder: names().length ? `Filter, or name a new ${one}` : placeholder, spellcheck: "false", oninput: () => draw() });
+  const input = h("input", { class: "mono", "aria-label": `Filter, or name a new ${one}`, placeholder: names().length ? `Filter, or name a new ${one}` : placeholder, spellcheck: "false", "data-adds": "", oninput: () => draw() });
   const create = h("button", { class: "button" }, "Create");
   const draw = () => {
     const wanted = input.value.trim().toLowerCase();
