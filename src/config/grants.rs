@@ -19,8 +19,8 @@ use std::rc::Rc;
 use super::manage::notes_beyond;
 use super::{GuiPolicy, NetworkPolicy, Resolved};
 use crate::allowlist::{
-    DefaultAction, EgressPolicy, KindIdentity, Layer, Ports, Reservation, Rule, RuleIdentity,
-    RuleKind, domains_over,
+    DefaultAction, EgressPolicy, KindIdentity, Layer, Methods, Ports, Reservation, Rule,
+    RuleIdentity, RuleKind, domains_over,
 };
 use crate::proc_policy::{ProcMode, ProcPolicy};
 use crate::sandbox::{AddrRefusal, ip_refusal};
@@ -213,6 +213,8 @@ pub(crate) fn grants(before: Resolved, after: Resolved) -> Vec<Grant> {
         (before.taken_apart(), after.taken_apart());
     let listed = ListedRules::of(&was_alone, &now_alone);
     let weighed = RefCell::default();
+    let mut held = held_back(&was_alone, &now_alone, &[]);
+    let mut verbs = HashSet::new();
     for (name, app) in &now_apps {
         let old = was_apps.get(name);
         let mut was = was_alone.clone();
@@ -236,6 +238,18 @@ pub(crate) fn grants(before: Resolved, after: Resolved) -> Vec<Grant> {
         };
         delta(&was, &now, Some(&folded), &mut own);
         app_grants(old, app, &mut own);
+        // The credential the app gains is named by its line, so the baseline's has nothing to add.
+        if !held.is_empty() {
+            let (had, gets) = (by_header(&was.secrets), by_header(&now.secrets));
+            held.retain(|(secret, _)| {
+                found(&had, secret) == Some(secret) || found(&gets, secret) != Some(secret)
+            });
+        }
+        let of_app = held_back(&was, &now, &now_alone.declared_secrets);
+        own.extend(of_app.into_iter().map(|(_, line)| line));
+        if let NetworkPolicy::Allowlist(policy) = &now.network {
+            verbs.insert(policy.unscoped_methods().clone());
+        }
         for granted in own.into_iter().filter(|g| !baseline.contains(g)) {
             let apps = of_apps.entry(granted).or_default();
             if apps.last() != Some(name) {
@@ -243,8 +257,96 @@ pub(crate) fn grants(before: Resolved, after: Resolved) -> Vec<Grant> {
             }
         }
     }
+    out.extend(held.into_iter().map(|(_, line)| line));
+    out.extend(shared_rules(&was_alone, &now_alone, &of_apps, &verbs));
     out.extend((of_apps.into_iter()).map(|(granted, apps)| Grant { apps, ..granted }));
     sort_grants(&mut out);
+    out
+}
+
+/// The credentials `after` declares that its network keeps from the cage, `none` and `shared`
+/// having no proxy to inject one, each with its line, less those `before` declared alike and those
+/// of `listed`, which are named elsewhere.
+///
+/// The approval is what grants one: `--net deny`, or an app whose own network filters, injects it
+/// with no question asked again.
+fn held_back<'a>(
+    before: &'a Resolved,
+    after: &'a Resolved,
+    listed: &[super::HeaderSecret],
+) -> Vec<(&'a super::HeaderSecret, Grant)> {
+    let mode = match after.network {
+        NetworkPolicy::Allowlist(_) => return Vec::new(),
+        NetworkPolicy::Isolated => "none",
+        NetworkPolicy::Shared => "shared",
+    };
+    let listed = by_header(listed);
+    let opened = credentials_opened(&before.declared_secrets, &after.declared_secrets);
+    let opened = opened.filter(|opened| found(&listed, opened.secret) != Some(opened.secret));
+    let line = |opened: OpenedCredential<'a>| {
+        let why = match opened.why {
+            NEW_CREDENTIAL => "a credential",
+            why => why,
+        };
+        let why = format!("{why}, not injected while the network is `{mode}`");
+        let line = grant("secret", opened.what, opened.risk, &why);
+        (opened.secret, line)
+    };
+    opened.map(line).collect()
+}
+
+/// What the rules of `[apps.network]` grant that none of `of_apps`, the lines of the project's
+/// apps, says: no app takes them, or each held it already. They stand for every app launched from
+/// the project, one that is imported later among them, with no question asked again.
+///
+/// `verbs` are those an app of the project reads a rule for that names none, which its line shows.
+fn shared_rules(
+    before: &Resolved,
+    after: &Resolved,
+    of_apps: &HashMap<Grant, Vec<String>>,
+    verbs: &HashSet<Methods>,
+) -> Vec<Grant> {
+    let (was, now) = (&before.apps_network.rules, &after.apps_network.rules);
+    let named = of_apps.keys().filter(|line| line.field == "network");
+    let named: HashSet<&str> = named.map(|line| line.what.as_str()).collect();
+    let mut out = Vec::new();
+    let mut tell = |what: String, risk: Risk, why: &str| {
+        out.push(grant("apps.network", what, risk, why));
+    };
+    let added = |why: &str| {
+        let to = "added to the rules of any app launched from here";
+        let why = [why, to].into_iter().filter(|why| !why.is_empty());
+        why.collect::<Vec<_>>().join(", ")
+    };
+    for opened in opened_rules(Some(was), now, &after.declared_secrets) {
+        let rule = opened.rule;
+        let under = |methods: &Methods| {
+            let methods = methods.clone();
+            let rule = Rule {
+                methods,
+                ..rule.clone()
+            };
+            named.contains(allow_line(&rule).as_str())
+        };
+        let unscoped = rule.methods == Methods::Unspecified;
+        if under(&rule.methods) || (unscoped && verbs.iter().any(under)) {
+            continue;
+        }
+        let (what, risk, why) = opened.line();
+        tell(what, risk, &added(&why));
+    }
+    for setting in now.settings_opened_from(was) {
+        if !named.contains(setting.what.as_str()) {
+            let risk = setting_risk(&setting);
+            tell(setting.what, risk, &added(setting.why));
+        }
+    }
+    for rule in rules_absent_from(was.deny_rules(), now.deny_rules()) {
+        let (what, risk, why) = lifted_line(rule);
+        if !named.contains(what.as_str()) {
+            tell(what, risk, &format!("{why} for any app launched from here"));
+        }
+    }
     out
 }
 
@@ -480,7 +582,25 @@ struct OpenedRule<'a> {
 
 impl OpenedRule<'_> {
     fn line(self) -> RuleLine {
-        (format!("allow {}", self.rule), self.risk, self.why)
+        (allow_line(self.rule), self.risk, self.why)
+    }
+}
+
+/// How the review writes an `allow` rule that opens.
+fn allow_line(rule: &Rule) -> String {
+    format!("allow {rule}")
+}
+
+/// How it writes a `deny` rule that is gone, with its weight and why.
+fn lifted_line(rule: &Rule) -> (String, Risk, &'static str) {
+    (format!("deny {rule}"), Risk::Notable, "a refusal is lifted")
+}
+
+/// How much a setting of the network that opens weighs.
+fn setting_risk(setting: &crate::allowlist::OpenedSetting) -> Risk {
+    match setting.widens {
+        true => Risk::Notable,
+        false => Risk::Info,
     }
 }
 
@@ -564,7 +684,7 @@ fn delta(before: &Resolved, after: &Resolved, folded: Option<&Folded>, out: &mut
         apps_read_project_pool,
         apps_read_project_pool_origin: _,
         // Each entry is already in the policy of every app it reaches, so [`grants`] names it with
-        // those apps, and naming it here too would name it twice.
+        // those apps, and one that reaches none by itself ([`shared_rules`]).
         apps_network: _,
         apps_network_origin: _,
         plugin,
@@ -624,6 +744,7 @@ fn delta(before: &Resolved, after: &Resolved, folded: Option<&Folded>, out: &mut
         observe_record,
         observe_record_origin: _,
         secrets,
+        // Those the network keeps from the cage are named beside this ([`held_back`]).
         declared_secrets: _,
         tasks,
         apps: _,
@@ -963,44 +1084,8 @@ fn delta(before: &Resolved, after: &Resolved, folded: Option<&Folded>, out: &mut
             "session record",
         );
     }
-    // One target may carry several credentials, each in headers of its own, so what one changes is
-    // one it shares a header with. No two of a configuration share one
-    // ([`super::secrets::upsert_secret`]), so a credential that did not change is found by any of
-    // its headers, and so is one whose programs alone did.
-    let written = |secret| {
-        let headers = super::HeaderSecret::headers(secret).into_iter();
-        let folded = |header| Vec::from_iter(crate::sandbox::folded_header_name(header));
-        headers.map(move |header| (secret.to.identity(), folded(header)))
-    };
-    let writers = before.secrets.iter();
-    let writer: HashMap<(RuleIdentity, Vec<u8>), &super::HeaderSecret> = writers
-        .flat_map(|secret| written(secret).map(move |header| (header, secret)))
-        .collect();
-    for secret in secrets {
-        match written(secret).find_map(|header| writer.get(&header).copied()) {
-            Some(was) if was == secret => {}
-            None => push(
-                "secret",
-                format!("{} ({})", secret.to, secret.header),
-                Risk::High,
-                "a credential is injected here",
-            ),
-            Some(was) => match by_change(was, secret) {
-                Some(ByChange::Narrowed) => {}
-                Some(ByChange::Widened(what, risk, why)) => push(
-                    "secret",
-                    format!("{} ({}) {what}", secret.to, secret.header),
-                    risk,
-                    why,
-                ),
-                None => push(
-                    "secret",
-                    format!("{} ({})", secret.to, secret.header),
-                    Risk::High,
-                    "credential source or shape changed",
-                ),
-            },
-        }
+    for opened in credentials_opened(&before.secrets, secrets) {
+        push("secret", opened.what, opened.risk, opened.why);
     }
     let declared = first_by(&before.tasks, |task| task.name.as_str());
     for task in tasks {
@@ -1019,6 +1104,74 @@ fn delta(before: &Resolved, after: &Resolved, folded: Option<&Folded>, out: &mut
             push("task", task.name.clone(), Risk::Notable, &why);
         }
     }
+}
+
+/// Why a credential no layer declared before is named.
+const NEW_CREDENTIAL: &str = "a credential is injected here";
+
+/// A credential one list holds that the one before it did not, or not alike, as the review says it.
+struct OpenedCredential<'a> {
+    secret: &'a super::HeaderSecret,
+    what: String,
+    risk: Risk,
+    why: &'static str,
+}
+
+/// What each credential writes: a header, folded as the wire compares them, sent to a target.
+type Written<'a> = (RuleIdentity<'a>, Vec<u8>);
+
+/// Each header `secret` writes, with where it goes.
+fn written(secret: &super::HeaderSecret) -> impl Iterator<Item = Written<'_>> {
+    let folded = |header| Vec::from_iter(crate::sandbox::folded_header_name(header));
+    let headers = super::HeaderSecret::headers(secret).into_iter();
+    headers.map(move |header| (secret.to.identity(), folded(header)))
+}
+
+/// `secrets` by each header one writes, for [`found`].
+fn by_header(secrets: &[super::HeaderSecret]) -> HashMap<Written<'_>, &super::HeaderSecret> {
+    let each = secrets.iter();
+    each.flat_map(|secret| written(secret).map(move |header| (header, secret)))
+        .collect()
+}
+
+/// The credential of `among` that stands where `secret` would.
+///
+/// One target may carry several credentials, each in headers of its own, so what one changes is
+/// one it shares a header with. No two of a configuration share one
+/// ([`super::secrets::upsert_secret`]), so a credential that did not change is found by any of its
+/// headers, and so is one whose programs alone did.
+fn found<'a>(
+    among: &HashMap<Written<'a>, &'a super::HeaderSecret>,
+    secret: &super::HeaderSecret,
+) -> Option<&'a super::HeaderSecret> {
+    written(secret).find_map(|header| among.get(&header).copied())
+}
+
+/// The credentials of `after` that `before` did not hold, or held otherwise, one held for fewer
+/// programs aside: that opens nothing.
+fn credentials_opened<'a>(
+    before: &'a [super::HeaderSecret],
+    after: &'a [super::HeaderSecret],
+) -> impl Iterator<Item = OpenedCredential<'a>> {
+    let had = by_header(before);
+    after.iter().filter_map(move |secret| {
+        let named = format!("{} ({})", secret.to, secret.header);
+        let (what, risk, why) = match found(&had, secret) {
+            Some(was) if was == secret => return None,
+            None => (named, Risk::High, NEW_CREDENTIAL),
+            Some(was) => match by_change(was, secret) {
+                Some(ByChange::Narrowed) => return None,
+                Some(ByChange::Widened(what, risk, why)) => (format!("{named} {what}"), risk, why),
+                None => (named, Risk::High, "credential source or shape changed"),
+            },
+        };
+        Some(OpenedCredential {
+            secret,
+            what,
+            risk,
+            why,
+        })
+    })
 }
 
 /// The mise files of `list` that are in `beside` too, in the order mise reads them: as `list` has
@@ -1505,11 +1658,7 @@ fn policy_grants(
     }
     let none = EgressPolicy::default();
     for setting in after.settings_opened_from(before.unwrap_or(&none)) {
-        let risk = if setting.widens {
-            Risk::Notable
-        } else {
-            Risk::Info
-        };
+        let risk = setting_risk(&setting);
         push("network", setting.what, risk, setting.why);
     }
     if let Some(before) = before {
@@ -1522,12 +1671,8 @@ fn policy_grants(
         });
         let lifted = (!named).then(|| rules_absent_from(before.deny_rules(), after.deny_rules()));
         for rule in lifted.into_iter().flatten() {
-            push(
-                "network",
-                format!("deny {rule}"),
-                Risk::Notable,
-                "a refusal is lifted",
-            );
+            let (what, risk, why) = lifted_line(rule);
+            push("network", what, risk, why);
         }
         if before.reserved().is_empty() {
             return;
@@ -2710,6 +2855,147 @@ mod tests {
                 "https://api.github.com (Authorization)",
                 Risk::High
             )]
+        );
+    }
+
+    /// A credential declared where the network filters nothing goes nowhere yet, and the approval
+    /// grants it all the same: `--net deny`, or an app whose own network filters, injects it with
+    /// no question asked again. It is said once, by the app that gets it now when there is one.
+    #[test]
+    fn a_credential_the_posture_holds_back_is_named() {
+        let secret = |at: &str, from: &str| {
+            format!(
+                "[{at}.\"k.test\"]\nfrom = \"env://{from}\"\nheader = \"X-Key\"\ntype = \"raw\"\n"
+            )
+        };
+        let app = |network: &str| format!("[app.a]\ncmd = [\"x\"]\nnetwork = \"{network}\"\n");
+        let lines = |before: &str, after: &str| -> Vec<String> {
+            let got = over(before, after).into_iter();
+            let got = got.filter(|g| g.field == "secret").inspect(|g| {
+                assert_eq!((&*g.what, g.risk), ("https://k.test (X-Key)", Risk::High));
+            });
+            got.map(|g| format!("{}: {}", g.apps.join(" "), g.why))
+                .collect()
+        };
+        let (injected, changed) = (
+            "a credential is injected here",
+            "credential source or shape changed",
+        );
+        for mode in ["none", "shared"] {
+            let net = format!("network = \"{mode}\"\n");
+            let held = net.clone() + &secret("secret", "K");
+            let back = format!("not injected while the network is `{mode}`");
+            assert_eq!(lines(&net, &held), [format!(": a credential, {back}")]);
+            let other = net.clone() + &secret("secret", "OTHER");
+            assert_eq!(lines(&held, &other), [format!(": {changed}, {back}")]);
+            assert_eq!(
+                lines(&held, &(held.clone() + "[env]\nA = \"1\"\n")),
+                [""; 0]
+            );
+
+            let filtered = "network = \"deny\"\n".to_string() + &secret("secret", "K");
+            assert_eq!(lines(&held, &filtered), [format!(": {injected}")]);
+            assert_eq!(
+                lines("network = \"deny\"\n", &filtered),
+                [format!(": {injected}")]
+            );
+            assert_eq!(lines(&filtered, &held), [""; 0]);
+
+            // An app that filters gets it, one that does not has nothing to add to the line.
+            let of = |more: &str| net.clone() + &secret("secret", "K") + more;
+            assert_eq!(lines(&net, &of(&app("deny"))), [format!("a: {injected}")]);
+            assert_eq!(
+                lines(&net, &of(&app("none"))),
+                [format!(": a credential, {back}")]
+            );
+
+            // One the app held already is not named for it, and another under its name neither.
+            let own = |from: &str| app("deny") + &secret("app.a.secret", from);
+            let had = |from: &str| net.clone() + &own(from);
+            for from in ["K", "OTHER"] {
+                assert_eq!(
+                    lines(&had(from), &of(&own(from))),
+                    [format!(": a credential, {back}")]
+                );
+            }
+
+            // Its own, under a posture of its own, is the app's.
+            let closed = "network = \"deny\"\n".to_string() + &app(mode);
+            let mine = closed.clone() + &secret("app.a.secret", "K");
+            assert_eq!(lines(&closed, &mine), [format!("a: a credential, {back}")]);
+        }
+    }
+
+    /// A rule of `[apps.network]` stands for every app launched from the project, those that come
+    /// later without a question included. One that no line of an app names, because no app takes
+    /// the rules or because each had it, is named for them.
+    #[test]
+    fn a_shared_rule_no_app_gains_is_named() {
+        let shared = |lists: &str| format!("[apps.network]\n{lists}");
+        let lines = |before: &str, after: &str| -> Vec<(String, &str, String, Risk)> {
+            let got = over(before, after).into_iter().filter(|g| g.field != "cmd");
+            got.map(|g| (g.apps.join(" "), g.field, g.what, g.risk))
+                .collect()
+        };
+        let one =
+            |app: &str, field, what: &str, risk| (app.to_string(), field, what.to_string(), risk);
+        let app = |network: &str| format!("[app.a]\ncmd = [\"x\"]\n[app.a.network]\n{network}");
+
+        let lists = "allow = [\"s.test\"]\ndeny = [\"d.test\"]\nmute = [\"m.test\"]\n";
+        let both = [
+            one("", "apps.network", "allow https://s.test", Risk::Info),
+            one("", "apps.network", "mute https://m.test", Risk::Info),
+        ];
+        assert_eq!(lines("", &shared(lists)), both);
+        let why: Vec<_> = over("", &shared(lists))
+            .into_iter()
+            .map(|g| g.why)
+            .collect();
+        assert_eq!(why[0], "added to the rules of any app launched from here");
+        assert!(
+            why[1].ends_with(", added to the rules of any app launched from here"),
+            "{why:?}"
+        );
+        assert_eq!(lines(&shared(lists), &shared(lists)), []);
+
+        let wide = shared("allow = [\"*.s.test\"]\n");
+        let got = over("", &wide);
+        assert_eq!(got[0].risk, Risk::Notable);
+        assert!(
+            got[0].why.starts_with("every subdomain, added to"),
+            "{got:?}"
+        );
+
+        // An app under `none` takes none of them, and one that filters names what it gains, with
+        // the verbs it reads a rule for.
+        let closed = app("mode = \"none\"\n");
+        assert_eq!(lines(&closed, &(closed.clone() + &shared(lists))), both);
+        for (methods, verbs) in [("", "GET,HEAD"), ("default_methods = [\"POST\"]\n", "POST")] {
+            let open = app(&format!("mode = \"deny\"\n{methods}"));
+            let gained = [
+                one(
+                    "a",
+                    "network",
+                    &format!("allow {{{verbs}}} https://s.test"),
+                    Risk::Info,
+                ),
+                one("a", "network", "mute https://m.test", Risk::Info),
+            ];
+            assert_eq!(lines(&open, &(open.clone() + &shared(lists))), gained);
+        }
+        let had = app("mode = \"deny\"\nallow = [\"s.test\"]\n");
+        let allow = shared("allow = [\"s.test\"]\n");
+        assert_eq!(lines(&had, &(had.clone() + &allow)), both[..1]);
+
+        let denies = shared("deny = [\"d.test\"]\n");
+        let lifted = |app: &str, field| [one(app, field, "deny https://d.test", Risk::Notable)];
+        assert_eq!(lines(&denies, ""), lifted("", "apps.network"));
+        let why = over(&denies, "").remove(0).why;
+        assert_eq!(why, "a refusal is lifted for any app launched from here");
+        let open = app("mode = \"allow\"\n");
+        assert_eq!(
+            lines(&(open.clone() + &denies), &open),
+            lifted("a", "network")
         );
     }
 

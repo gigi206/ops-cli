@@ -1476,8 +1476,7 @@ pub(super) fn warn_apps_section(
 /// from `policies`, and the apps past it are left as they were, since no launch of the project goes
 /// on.
 ///
-/// Returns the entries it added, each prefixed with its list, for the project-level view; empty
-/// when it added none.
+/// Returns what it adds, whether or not an app of the project takes it.
 pub(super) fn apply_apps_section(
     warnings: &mut Vec<String>,
     policies: &mut super::ceiling::Allowance,
@@ -1486,7 +1485,7 @@ pub(super) fn apply_apps_section(
     project: Option<(schema::RawApps, TrustState)>,
     net_groups: &NetGroups,
     baseline_network: &NetworkPolicy,
-) -> Vec<String> {
+) -> super::AppsNetwork {
     if let Some(global) = &global {
         warn_apps_section(warnings, GLOBAL_CONFIG, global, true);
     }
@@ -1500,20 +1499,20 @@ pub(super) fn apply_apps_section(
         ));
     }
     let Some((section, state)) = project else {
-        return Vec::new();
+        return Default::default();
     };
     warn_apps_section(warnings, PROJECT_CONFIG, &section, false);
     let Some(table) = section.network else {
-        return Vec::new();
+        return Default::default();
     };
     if table.allow.is_empty() && table.deny.is_empty() && table.mute.is_empty() {
-        return Vec::new();
+        return Default::default();
     }
     if state != TrustState::Trusted {
         refuse_untrusted(warnings, PROJECT_CONFIG, "`[apps.network]`", state);
-        return Vec::new();
+        return Default::default();
     }
-    let shown: Vec<String> = [
+    let entries: Vec<String> = [
         ("allow", &table.allow),
         ("deny", &table.deny),
         ("mute", &table.mute),
@@ -1527,16 +1526,14 @@ pub(super) fn apply_apps_section(
             matches!(network, NetworkPolicy::Allowlist(_))
         })
         .collect();
-    if amended.is_empty() {
-        return shown;
-    }
     let source = shared_rules_source(PROJECT_CONFIG);
     let mut refusals = Vec::new();
+    let mut said = Vec::new();
     let mut read = |slot, entries| {
         let folded = &super::load::FoldOrigin::NONE;
         super::classify_entries_stopping(
             "each app it is added to stops at launch",
-            warnings,
+            &mut said,
             &mut refusals,
             &source,
             folded,
@@ -1548,6 +1545,15 @@ pub(super) fn apply_apps_section(
     let allow = read(crate::allowlist::Slot::Allow, table.allow);
     let deny = read(crate::allowlist::Slot::Deny, table.deny);
     let mute = read(crate::allowlist::Slot::Mute, table.mute);
+    // What is wrong with an entry is wrong with the launch of an app that takes it.
+    if !amended.is_empty() {
+        warnings.append(&mut said);
+    }
+    let rules = crate::allowlist::EgressPolicy::default().amended_with(
+        allow.clone(),
+        deny.clone(),
+        mute.clone(),
+    );
     let refused = (!refusals.is_empty()).then(|| {
         format!(
             "{source}: `deny` entries it adds to the app are left out (`sbx config check` names \
@@ -1592,5 +1598,5 @@ pub(super) fn apply_apps_section(
         app.network_origin = Provenance::Project;
         app.refusals.extend(refused.clone());
     }
-    shown
+    super::AppsNetwork { entries, rules }
 }

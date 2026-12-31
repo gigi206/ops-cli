@@ -123,6 +123,14 @@ another verb, or a host one of the app's own credentials goes to. That holds for
 project gains as well. The marks are heuristics over what is granted, not a verdict: none of them
 refuses anything.
 
+What has no effect yet is listed too, since the approval is what grants it. A credential declared
+under `network = "none"` or `"shared"` is listed as not injected while the network is that one: a
+launch with `--net deny`, or an app whose own network filters, injects it with no further question.
+A rule that no app of the project gains, among those
+[every app shares](../configuration/network#rules-every-app-of-the-project-shares-appsnetwork), is
+listed as `apps.network`: it joins the rules of any app you launch there, one you import later
+included.
+
 Contents that say the same as those you approved, a comment or the way they are written aside, read
 `no security field changes`. Any other change with nothing to list, such as a bind or a hook taken
 out or another `timezone`, reads `nothing more is granted`. When the contents do not resolve at all, the review says the

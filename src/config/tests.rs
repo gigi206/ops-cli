@@ -18516,7 +18516,7 @@ fn apps_network_adds_its_rules_to_every_filtering_app_and_keeps_each_mode() {
     }
     // The project-level view names what was added, list by list, and the layer that added it.
     assert_eq!(
-        r.apps_network,
+        r.apps_network.entries,
         [
             "allow shared.example.com",
             "deny blocked.example.com",
@@ -18574,7 +18574,7 @@ fn apps_network_is_project_only_and_trusted_only() {
         "neither layer added a rule: {allow:?}"
     );
     assert!(
-        r.apps_network.is_empty(),
+        r.apps_network.entries.is_empty() && r.apps_network.rules == Default::default(),
         "nothing is shown as added: {:?}",
         r.apps_network
     );

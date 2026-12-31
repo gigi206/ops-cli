@@ -555,6 +555,17 @@ pub(crate) struct BrokerBinding {
     pub(crate) origin: Provenance,
 }
 
+/// The rules a trusted project's `[apps.network]` adds to those of its apps.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct AppsNetwork {
+    /// Each entry as the project wrote it, prefixed with its list (`allow …`, `deny …`, `mute …`):
+    /// what `sbx config show` names at the project level, where no single app is in view.
+    pub(crate) entries: Vec<String>,
+    /// The rules they come to, over a policy that holds nothing else: what an app added later gets,
+    /// which the review weighs where no app of the project takes them.
+    pub(super) rules: crate::allowlist::EgressPolicy,
+}
+
 /// The resolved configuration the launcher applies: the layered environment and
 /// the host binds, the declared tools, plus any warnings worth surfacing
 /// (dropped fields, an unparseable or unsafe file). Nothing here is a hard error —
@@ -605,11 +616,9 @@ pub(crate) struct Resolved {
     /// Which layer granted it (`Default` when none did, and never `Global`: there is no global
     /// form).
     pub(crate) apps_read_project_pool_origin: Provenance,
-    /// The `[apps.network]` entries added to every app's network policy, as the project wrote
-    /// them and prefixed with their list (`allow …`, `deny …`, `mute …`); empty when no trusted
-    /// project adds any. Each app's own policy already carries them; this is what `sbx config show`
-    /// names at the project level, where no single app is in view.
-    pub(crate) apps_network: Vec<String>,
+    /// What `[apps.network]` adds to every app's network policy; nothing when no trusted project
+    /// adds any. The policy of each app it reaches already carries it.
+    pub(crate) apps_network: AppsNetwork,
     /// Which layer added them (`Default` when none did, and never `Global`: there is no global
     /// form).
     pub(crate) apps_network_origin: Provenance,
@@ -3487,7 +3496,7 @@ fn resolve(
         apps_share_install_pools_origin,
         apps_read_project_pool,
         apps_read_project_pool_origin,
-        apps_network_origin: if apps_network.is_empty() {
+        apps_network_origin: if apps_network.entries.is_empty() {
             Provenance::Default
         } else {
             Provenance::Project
