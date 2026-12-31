@@ -88,7 +88,8 @@ config re-trusts it (it must be already trusted, or absent with no
 and app profiles are trusted by location.
 
 `sbx net unallow` / `sbx net undeny` take a persisted rule back out of the file it was
-written to, matched exactly as `rules` lists it; the posture is left alone. With `--session` they
+written to, matched exactly as it is written there (`api.test`, which `rules` lists in full as
+`https://api.test`); the posture is left alone. With `--session` they
 take a live one back from the running sessions. See
 [`sbx net unallow`, `undeny` and `unmute`](../cli/net#sbx-net-unallow-undeny-and-unmute).
 

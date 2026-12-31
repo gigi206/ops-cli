@@ -2309,9 +2309,10 @@ fn learned_proc_also(
 
 /// Remove a rule from the scoped config file, trust-gating a project write and re-trusting it after
 /// — the shared writer behind `sbx net unallow|undeny|unmute` and `sbx proc unallow|undeny`. A rule
-/// that is not present is a reported no-op: no write, no re-trust. `family` names the command
-/// namespace for the admission, `words` is the removal verb and the rule noun exactly as each
-/// family's `removal_words` yields them, and `remove` performs the edit — the one step the two
+/// that is not present is a reported no-op: no write, no re-trust, and the entries that say the
+/// same another way are named, since a listing shows the full form of one. `family` names the
+/// command namespace for the admission, `words` is the removal verb and the rule noun exactly as
+/// each family's `removal_words` yields them, and `remove` performs the edit — the one step the two
 /// families do differently.
 ///
 /// Same scope vocabulary, trust gate and exit codes as the add path ([`persist_egress_rule`]): a
@@ -2360,7 +2361,22 @@ fn persist_removal<E: std::fmt::Display>(
 
     let shown = diag::visible(rule);
     match outcome {
-        RemoveOutcome::NotPresent => Ok(format!("{noun} {shown} was not in {target} — no change")),
+        RemoveOutcome::NotPresent { alike } => {
+            let mut said = format!("{noun} {shown} was not in {target} — no change");
+            if !alike.is_empty() {
+                let what = if family == "fs" {
+                    "path"
+                } else {
+                    "destination"
+                };
+                let held = crate::plugins::quoted_list(&alike);
+                said.push_str(&format!(
+                    "\nits {noun} list holds {held} for the same {what}: an entry is taken out as it \
+                     is written"
+                ));
+            }
+            Ok(said)
+        }
         RemoveOutcome::Removed { text, .. } => {
             // Re-trust only after an actual change (the file bytes changed). Fail-safe ordering: a
             // crash between the write and the trust leaves a correct-but-untrusted file the next

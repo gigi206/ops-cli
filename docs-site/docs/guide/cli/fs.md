@@ -89,10 +89,12 @@ sbx fs unreadonly <path> [-l|--local|-g|--global] [-a|--app <name>]
 ```
 
 Remove a mask added by its namesake, so an entry is undone with the vocabulary it was written in.
-The `<path>` is an **exact-string** match of what the file holds, and one a list holds twice is
-taken out whole. [`sbx config show`](config#sbx-config-show) lists the normalized form, so an entry
-written `./prod.key` shows there as `prod.key` and is removed as `./prod.key`. Idempotent: removing an entry that is not there is a
-reported no-op, not an error. The two do not reach each other's list.
+The `<path>` is an **exact-string** match, but for the spaces around it, of what the file holds, and
+one a list holds twice is taken out whole. [`sbx config show`](config#sbx-config-show) lists the
+normalized form, so an entry written `./prod.key` shows there as `prod.key` and is removed as
+`./prod.key`. Idempotent: removing an entry that is not there is a reported no-op, not an error, and
+it names the entry that list holds for the same path, if there is one. The two do not reach each
+other's list.
 
 ```sh
 sbx fs undeny prod.key             # the cage can read it again from the next launch

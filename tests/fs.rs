@@ -2297,6 +2297,22 @@ fn fs_undeny_removes_what_fs_deny_wrote_and_is_idempotent() {
     assert!(stdout.contains("no change"), "stdout: {stdout}");
 }
 
+/// `config show` lists a mask in its normalized form, which may not be how the file holds it: the
+/// removal names the entry for the same path.
+#[test]
+fn a_mask_asked_for_in_another_form_is_named_as_it_is_written() {
+    let p = Project::new("fsmask");
+    p.write_project("[fs]\nreadonly = [\"./Cargo.lock\"]\n");
+    p.run_ok(&["trust", "--yes", ".sbx.toml"]);
+    let out = p.run_ok(&["fs", "unreadonly", "Cargo.lock"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("no change")
+            && stdout.contains("its readonly list holds `./Cargo.lock` for the same path"),
+        "stdout: {stdout}"
+    );
+}
+
 #[test]
 fn fs_undeny_does_not_reach_the_readonly_list() {
     // The two lists are distinct, so the verb that undoes one must not silently undo the other:

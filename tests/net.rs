@@ -305,6 +305,48 @@ fn net_mute_and_unmute_round_trip_through_config() {
     );
 }
 
+/// `net rules` lists the full form of a rule, which is not how the file holds it. Asked for by that
+/// form, a removal names the entry that is for the same destination, written out, and leaves the
+/// file as it is.
+#[test]
+fn a_removal_by_the_listed_form_names_the_entry_as_it_is_written() {
+    let fx = Project::new("net");
+    let config = "[network]\nmode = \"deny\"\nallow = [\"api.test\"]\ndeny = [\"{POST} b.test\"]\n\
+                  mute = [\"{GET} re:^https://c`\\\\x1b\"]\n";
+    fx.write_project(config);
+    fx.run_ok(&["trust", "--yes", ".sbx.toml"]);
+    let rules = fx.run_ok(&["net", "rules"]);
+    let rules = String::from_utf8_lossy(&rules.stdout).into_owned();
+    assert!(rules.contains("https://api.test"), "{rules}");
+
+    for (verb, listed, noun, held) in [
+        ("unallow", "https://api.test", "allow", "`api.test`"),
+        ("undeny", "{POST} https://b.test", "deny", "`{POST} b.test`"),
+        (
+            "unmute",
+            "re:^https://c`\\x1b",
+            "mute",
+            "`{GET} re:^https://c\\x60\\x1b`",
+        ),
+    ] {
+        let out = fx.run_ok(&["net", verb, listed]);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let line = format!("its {noun} list holds {held} for the same destination");
+        assert!(stdout.contains("no change"), "{verb}: {stdout}");
+        assert!(stdout.contains(&line), "{verb}: no `{line}` in: {stdout}");
+    }
+    let left = std::fs::read_to_string(fx.proj.path().join(".sbx.toml")).unwrap();
+    assert_eq!(left, config);
+
+    // A rule the list holds in no form is named with nothing beside it.
+    let out = fx.run_ok(&["net", "unallow", "https://b.test"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("no change") && !stdout.contains("list holds"),
+        "{stdout}"
+    );
+}
+
 /// A rule is taken back out with the vocabulary it was written in: `unallow` undoes `allow`,
 /// `undeny` undoes `deny`. Both arms of the removal path were unreachable before these verbs were
 /// routed, so this is the first thing that exercises them at all.

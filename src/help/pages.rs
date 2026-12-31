@@ -686,7 +686,7 @@ pub(super) const PAGES: &[Page] = &[
         options: &[
             (
                 "<rule>",
-                "the allow rule to remove — an exact-string match of what was written, as `sbx config show` lists it",
+                "the allow rule to remove — an exact-string match, but for the spaces around it, of what the file holds, as `sbx config show --details` lists it",
             ),
             ("-l, --local", "edit the project .sbx.toml (the default)"),
             ("-g, --global", "edit the global sbx.toml"),
@@ -771,7 +771,7 @@ pub(super) const PAGES: &[Page] = &[
         options: &[
             (
                 "<rule>",
-                "the deny rule to remove — an exact-string match of what was written, as `sbx config show` lists it",
+                "the deny rule to remove — an exact-string match, but for the spaces around it, of what the file holds, as `sbx config show --details` lists it",
             ),
             ("-l, --local", "edit the project .sbx.toml (the default)"),
             ("-g, --global", "edit the global sbx.toml"),
@@ -950,7 +950,7 @@ pub(super) const PAGES: &[Page] = &[
         options: &[
             (
                 "<path>",
-                "the deny entry to remove — an exact-string match of what the file holds (`sbx config show` lists the normalized form, `prod.key` for `./prod.key`)",
+                "the deny entry to remove — an exact-string match, but for the spaces around it, of what the file holds (`sbx config show` lists the normalized form, `prod.key` for `./prod.key`)",
             ),
             ("-l, --local", "edit the project .sbx.toml (the default)"),
             ("-g, --global", "edit the global sbx.toml"),
@@ -1000,7 +1000,7 @@ pub(super) const PAGES: &[Page] = &[
         options: &[
             (
                 "<path>",
-                "the readonly entry to remove — an exact-string match of what the file holds (`sbx config show` lists the normalized form, `prod.key` for `./prod.key`)",
+                "the readonly entry to remove — an exact-string match, but for the spaces around it, of what the file holds (`sbx config show` lists the normalized form, `prod.key` for `./prod.key`)",
             ),
             ("-l, --local", "edit the project .sbx.toml (the default)"),
             ("-g, --global", "edit the global sbx.toml"),
@@ -3418,7 +3418,7 @@ pub(super) const PAGES: &[Page] = &[
         options: &[
             (
                 "<rule>",
-                "the allow rule to remove — an exact-string match of what was written, as `sbx net rules` lists it",
+                "the allow rule to remove — an exact-string match, but for the spaces around it, of what the file holds (`sbx net rules` lists the full form, `https://api.test` for `api.test`)",
             ),
             ("-l, --local", "edit the project .sbx.toml (the default)"),
             ("-g, --global", "edit the global sbx.toml"),
@@ -3494,7 +3494,7 @@ pub(super) const PAGES: &[Page] = &[
         options: &[
             (
                 "<rule>",
-                "the deny rule to remove — an exact-string match of what was written, as `sbx net rules` lists it",
+                "the deny rule to remove — an exact-string match, but for the spaces around it, of what the file holds (`sbx net rules` lists the full form, `https://api.test` for `api.test`)",
             ),
             ("-l, --local", "edit the project .sbx.toml (the default)"),
             ("-g, --global", "edit the global sbx.toml"),
@@ -3585,7 +3585,7 @@ pub(super) const PAGES: &[Page] = &[
         options: &[
             (
                 "<rule>",
-                "the mute rule to remove — an exact-string match of what was muted",
+                "the mute rule to remove — an exact-string match, but for the spaces around it, of what the file holds (`sbx net rules` lists the full form, `https://api.test` for `api.test`)",
             ),
             ("-l, --local", "edit the project .sbx.toml (the default)"),
             ("-g, --global", "edit the global sbx.toml"),

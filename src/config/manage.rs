@@ -5065,7 +5065,7 @@ fn new_proc_table(mode: &str, list: ProcList, rule: &str) -> Table {
     t
 }
 
-/// The result of removing an egress rule.
+/// The result of removing a rule or a path mask.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum RemoveOutcome {
     /// The rule was present and removed, carrying the document sbx composed and wrote.
@@ -5074,7 +5074,7 @@ pub(crate) enum RemoveOutcome {
     /// attest" are the same fact. A caller re-trusting a project config must hash *these* bytes,
     /// not a second read of the path: the project tree is bind-mounted read-write into the cage,
     /// so a payload writing between sbx's write and that read would have its own config attested
-    /// and applied at the next launch. The no-op arm carries nothing because it wrote nothing,
+    /// and applied at the next launch. The no-op arm carries no text because it wrote nothing,
     /// which makes "re-trust after a no-op" unspellable rather than merely unused.
     Removed {
         text: String,
@@ -5082,7 +5082,26 @@ pub(crate) enum RemoveOutcome {
         writing: WriteGuard,
     },
     /// The rule was not present (nothing changed): an idempotent no-op.
-    NotPresent,
+    NotPresent {
+        /// The entries of the list that say the same another way, as they are written there. A
+        /// listing shows the full form of an entry, and an entry is taken out as it is written.
+        alike: Vec<String>,
+    },
+}
+
+/// Whether two egress rules are for one destination, reached the same way. Their methods are left
+/// out: a listing gives an app's rule those it reads by default, which the rule does not name.
+fn one_destination(a: &str, b: &str) -> bool {
+    let read = |rule| crate::allowlist::classify(rule).ok();
+    let (a, b) = (read(a), read(b));
+    a.zip(b)
+        .is_some_and(|(a, b)| a.kind == b.kind && a.layer == b.layer)
+}
+
+/// Whether two path masks are for one path.
+fn one_path(a: &str, b: &str) -> bool {
+    let read = |entry| super::fspolicy::validate_entry(entry).ok();
+    read(a).zip(read(b)).is_some_and(|(a, b)| a == b)
 }
 
 /// Remove an egress `rule` from the `list` of the target's `[network]` table — the inverse of
@@ -5093,7 +5112,7 @@ pub(crate) fn remove_egress_rule(
     list: EgressList,
     rule: &str,
 ) -> Result<RemoveOutcome, ManageError> {
-    remove_rule_from(path, app, "network", list.key(), rule)
+    remove_rule_from(path, app, "network", list.key(), rule, one_destination)
 }
 
 /// Remove a process/exec `rule` from the `list` of the target's `[proc]` table — the inverse of
@@ -5109,7 +5128,8 @@ pub(crate) fn remove_proc_rule(
     list: ProcList,
     rule: &str,
 ) -> Result<RemoveOutcome, ManageError> {
-    remove_rule_from(path, app, "proc", list.key(), rule)
+    // A listing shows a rule as it is written, so no other entry is the one it was read from.
+    remove_rule_from(path, app, "proc", list.key(), rule, |_, _| false)
 }
 
 /// Add one path `entry` to `[fs].deny` or `[fs].readonly` in the scoped config file, creating the
@@ -5204,7 +5224,7 @@ pub(crate) fn remove_fs_mask(
     list: FsList,
     entry: &str,
 ) -> Result<RemoveOutcome, ManageError> {
-    remove_rule_from(path, app, "fs", list.key(), entry)
+    remove_rule_from(path, app, "fs", list.key(), entry, one_path)
 }
 
 /// Take one `rule` out of the array at `key` inside the target's `table` (`network`, `proc` or
@@ -5214,12 +5234,16 @@ pub(crate) fn remove_fs_mask(
 /// Unlike the add paths it **never creates** the app/table scaffolding — there is nothing to remove
 /// from a table that does not exist. Preserves comments/formatting and writes atomically only when
 /// it actually removed something.
+///
+/// `alike` says whether two entries say the same: those the list holds in place of `rule` come back
+/// with the no-op.
 fn remove_rule_from(
     path: &Path,
     app: Option<&str>,
     table: &str,
     key: &str,
     rule: &str,
+    alike: fn(&str, &str) -> bool,
 ) -> Result<RemoveOutcome, ManageError> {
     // An absent file reads as an empty document, which holds nothing to remove; any other failure
     // to read it is reported rather than taken for an absence.
@@ -5237,15 +5261,18 @@ fn remove_rule_from(
             .and_then(Item::as_table_like_mut),
     };
     let Some(parent) = parent else {
-        return Ok(RemoveOutcome::NotPresent);
+        return Ok(RemoveOutcome::NotPresent { alike: Vec::new() });
     };
+    // An entry is in force without the spaces written around it, and a verb is given a rule without
+    // them.
+    let named = |v: &Value| v.as_str().map(str::trim) == Some(rule.trim());
     let mut emptied = false;
     let removed = match parent.get_mut(table) {
         Some(Item::Table(t)) => {
             let hit = t
                 .get_mut(key)
                 .and_then(Item::as_array_mut)
-                .is_some_and(|arr| remove_entries(arr, |v| v.as_str() == Some(rule)));
+                .is_some_and(|arr| remove_entries(arr, named));
             emptied = t
                 .get(key)
                 .and_then(Item::as_array)
@@ -5259,7 +5286,7 @@ fn remove_rule_from(
             let hit = it
                 .get_mut(key)
                 .and_then(Value::as_array_mut)
-                .is_some_and(|arr| remove_entries(arr, |v| v.as_str() == Some(rule)));
+                .is_some_and(|arr| remove_entries(arr, named));
             emptied = it
                 .get(key)
                 .and_then(Value::as_array)
@@ -5270,7 +5297,10 @@ fn remove_rule_from(
         _ => false,
     };
     if !removed {
-        return Ok(RemoveOutcome::NotPresent);
+        let mut held = entries_in(&doc, app, table, key);
+        let mut named = std::collections::HashSet::new();
+        held.retain(|entry| alike(entry, rule) && named.insert(entry.clone()));
+        return Ok(RemoveOutcome::NotPresent { alike: held });
     }
     // Drop a now-empty list so no `mute = []` residue is left behind.
     if emptied {
@@ -5329,10 +5359,12 @@ fn held_field<'d>(doc: &'d DocumentMut, app: Option<&str>, field: &str) -> Optio
 /// [`remove_rule_from`] does so the two cannot disagree about where a rule lives. Unreadable file,
 /// absent table, bare-string posture: all simply empty, never an error.
 fn rules_in(path: &Path, app: Option<&str>, table: &str, key: &str) -> Vec<String> {
-    let Ok(doc) = read_or_empty(path) else {
-        return Vec::new();
-    };
-    let array = match held_field(&doc, app, table) {
+    read_or_empty(path).map_or_else(|_| Vec::new(), |doc| entries_in(&doc, app, table, key))
+}
+
+/// [`rules_in`] of a file already read.
+fn entries_in(doc: &DocumentMut, app: Option<&str>, table: &str, key: &str) -> Vec<String> {
+    let array = match held_field(doc, app, table) {
         Some(Item::Table(t)) => t.get(key).and_then(Item::as_array),
         Some(Item::Value(v)) if v.is_inline_table() => v
             .as_inline_table()
@@ -15378,7 +15410,7 @@ mod tests {
         assert!(body.contains("allow = [\"api.test\"]"), "{body}");
         assert_eq!(
             remove_egress_rule(&p, None, EgressList::Mute, "play.googleapis.com").unwrap(),
-            RemoveOutcome::NotPresent
+            RemoveOutcome::NotPresent { alike: vec![] }
         );
     }
 
@@ -16168,14 +16200,14 @@ mod tests {
         let p = tmp.path().join("nothing-here.toml");
         assert_eq!(
             remove_fs_mask(&p, None, FsList::Deny, "x").unwrap(),
-            RemoveOutcome::NotPresent,
+            RemoveOutcome::NotPresent { alike: vec![] },
             "an absent file is a clean no-op, never an error"
         );
 
         let p = doc_at(tmp.path(), "[fs]\ndeny = [\"prod.key\"]\n");
         assert_eq!(
             remove_fs_mask(&p, None, FsList::Readonly, "prod.key").unwrap(),
-            RemoveOutcome::NotPresent,
+            RemoveOutcome::NotPresent { alike: vec![] },
             "the entry is in the other list, so this list does not hold it"
         );
         assert!(matches!(
@@ -17070,8 +17102,86 @@ mod tests {
         std::os::unix::fs::symlink(tmp.path().join("missing"), &p).unwrap();
         assert!(matches!(
             remove_egress_rule(&p, None, EgressList::Allow, "github.com").unwrap(),
-            RemoveOutcome::NotPresent
+            RemoveOutcome::NotPresent { .. }
         ));
+    }
+
+    /// An entry is in force without the spaces written around it: a removal takes it out by the
+    /// name a listing gives it, with the one written plainly beside it.
+    #[test]
+    fn an_entry_written_with_spaces_around_it_is_taken_out() {
+        let tmp = crate::testutil::TmpDir::new();
+        let p = doc_at(
+            tmp.path(),
+            "network = { mode = \"deny\", allow = [\" a.test\", \"b.test\", \"a.test\"] }\n\
+             [fs]\ndeny = [\"prod.key \", \"b\"]\n\
+             [proc]\nmode = \"enforce\"\ndeny = [\" git \", \"b\"]\n",
+        );
+        for removed in [
+            remove_egress_rule(&p, None, EgressList::Allow, "a.test").unwrap(),
+            remove_fs_mask(&p, None, FsList::Deny, "prod.key").unwrap(),
+            remove_proc_rule(&p, None, ProcList::Deny, "git").unwrap(),
+        ] {
+            assert!(matches!(removed, RemoveOutcome::Removed { .. }));
+        }
+        assert_eq!(egress_rules_in(&p, None, EgressList::Allow), ["b.test"]);
+        assert_eq!(fs_masks_in(&p, None, FsList::Deny), ["b"]);
+        assert_eq!(proc_rules_in(&p, None, ProcList::Deny), ["b"]);
+    }
+
+    /// A removal that finds nothing gives back what the list holds for the same destination, or for
+    /// the same path, as it is written: that is the spelling to ask for, and a listing shows
+    /// another. What is for another destination, or reaches it another way, is not it, and neither
+    /// is an entry of another list.
+    #[test]
+    fn a_removal_that_finds_nothing_gives_the_entries_that_say_the_same() {
+        let tmp = crate::testutil::TmpDir::new();
+        let held = "[network]\nmode = \"deny\"\nallow = [\"api.test\", \"{POST} api.test\", \
+                    \"api.test\", \"api.test:8443\", \"tcp://api.test:443\", \"@demo\", \"api.test/v1/\"]\n\
+                    deny = [\"other.test\"]\n[fs]\ndeny = [\"./prod.key\", \"prod.key/\"]\n\
+                    [proc]\nmode = \"enforce\"\ndeny = [\"curl\"]\n";
+        let own = doc_at(tmp.path(), held);
+        let sub = tmp.path().join("app");
+        std::fs::create_dir(&sub).unwrap();
+        let of_app = held.replace("\n[", "\n[app.demo.");
+        let of_app = doc_at(&sub, &format!("[app.demo.{}", &of_app[1..]));
+        for (p, app) in [(&own, None), (&of_app, Some("demo"))] {
+            let before = std::fs::read_to_string(p).unwrap();
+            let net = |list, rule| remove_egress_rule(p, app, list, rule).unwrap();
+            let fs = |rule| remove_fs_mask(p, app, FsList::Deny, rule).unwrap();
+            let proc = |rule| remove_proc_rule(p, app, ProcList::Deny, rule).unwrap();
+            for (said, alike) in [
+                (
+                    net(EgressList::Allow, "https://api.test"),
+                    &["api.test", "{POST} api.test"][..],
+                ),
+                (
+                    net(EgressList::Allow, "{GET,HEAD} https://api.test:443"),
+                    &["api.test", "{POST} api.test"],
+                ),
+                (
+                    net(EgressList::Allow, "https://api.test:8443"),
+                    &["api.test:8443"],
+                ),
+                (
+                    net(EgressList::Allow, "https://api.test/v1/"),
+                    &["api.test/v1/"],
+                ),
+                (net(EgressList::Allow, "http://api.test"), &[]),
+                (net(EgressList::Allow, "https://other.test"), &[]),
+                (net(EgressList::Allow, "not a rule"), &[]),
+                (net(EgressList::Deny, "https://api.test"), &[]),
+                (net(EgressList::Mute, "https://api.test"), &[]),
+                (fs("prod.key"), &["./prod.key"]),
+                (fs("./prod.key/"), &["prod.key/"]),
+                (fs("prod"), &[]),
+                (proc("/usr/bin/curl"), &[]),
+            ] {
+                let alike = alike.iter().map(|entry| entry.to_string()).collect();
+                assert_eq!(said, RemoveOutcome::NotPresent { alike }, "{app:?}");
+            }
+            assert_eq!(std::fs::read_to_string(p).unwrap(), before);
+        }
     }
 
     /// Every spelling of one config file names one guard, and two files never share one: the
