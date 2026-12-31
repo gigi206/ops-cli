@@ -2829,13 +2829,11 @@ mod tests {
         crate::testutil::TmpDir,
         crate::plugins::broker::BrokerPlugin,
     ) {
-        use std::os::unix::fs::PermissionsExt;
         let root = crate::testutil::TmpDir::new();
         let dir = root.join("plugins").join("fake-broker");
         std::fs::create_dir_all(&dir).unwrap();
         let exec = dir.join("broker");
-        std::fs::write(&exec, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testutil::write_script(&exec, body);
         let plugin = crate::plugins::broker::BrokerPlugin {
             name: "fake-broker".to_string(),
             dir,
@@ -2917,6 +2915,77 @@ done"#,
             .expect("a verdict");
         assert_eq!(answer.verdict, Verdict::Deny(None));
         assert_eq!(answer.label.as_deref(), Some("nothing is allowed"));
+    }
+
+    /// A connection served whole, for a broker that was given a secret. The plugin's process is
+    /// told a marker at the handshake and never the value, it builds its frame around the marker,
+    /// and the host receives the value in its place.
+    #[test]
+    fn a_connection_gives_the_host_the_secret_and_the_plugin_a_marker() {
+        use std::os::unix::net::{UnixListener, UnixStream};
+        let Some(bwrap) = crate::pathfind::find_on_path("bwrap")
+            .filter(|_| matches!(crate::probe_userns(), crate::Userns::Ok))
+        else {
+            skip_incapable!("skipping broker plugin run: no bwrap or no capability-bearing userns");
+            return;
+        };
+        // What it was told at the handshake is its label, which the decision record keeps.
+        let (root, mut plugin) = staged_broker(
+            r#"read -r hello
+marker=$(printf '%s' "$hello" | sed 's/.*"secret_marker":"\([^"]*\)".*/\1/')
+told=$(printf '%s' "$hello" | tr -d '"')
+data=$(printf 'AUTH %s' "$marker" | od -An -v -tx1 | tr -d ' \n')
+printf '{"ok":true}\n'
+while read -r line; do
+  seq=$(printf '%s' "$line" | sed 's/.*"seq":\([0-9]*\).*/\1/')
+  printf '{"seq":%s,"verdict":"forward","data":"%s","label":"%s"}\n' "$seq" "$data" "$told"
+done"#,
+        );
+        plugin.broker.uses_secret = true;
+        let framed = |body: &[u8]| [&(body.len() as u32).to_be_bytes()[..], body].concat();
+        let unframed = |stream: &mut UnixStream| {
+            let mut len = [0; 4];
+            stream.read_exact(&mut len).expect("a length");
+            let mut body = vec![0; u32::from_be_bytes(len) as usize];
+            stream.read_exact(&mut body).expect("a body");
+            String::from_utf8(body).expect("text")
+        };
+        let path = root.join("host.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let answer = framed(b"welcome");
+        let host = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let received = unframed(&mut stream);
+            stream.write_all(&answer).unwrap();
+            received
+        });
+        let (mut client, cage) = UnixStream::pair().unwrap();
+        client.write_all(&framed(b"hello")).unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        let ring = super::super::broker_control::BrokerRing::new(8);
+        serve_conn(
+            cage,
+            &bwrap,
+            &plugin,
+            &[],
+            &HostResource {
+                target: crate::config::BrokerTarget::Unix(path),
+                trees: no_trees(),
+            },
+            &ring,
+            Some(("hunter2", 4)),
+        )
+        .expect("the connection is served");
+
+        assert_eq!(host.join().unwrap(), "AUTH hunter2");
+        assert_eq!(unframed(&mut client), "welcome");
+        let events = ring.snapshot(None).events;
+        let [event] = &events[..] else {
+            panic!("one decision: {events:?}");
+        };
+        let told = &event.detail;
+        assert!(told.contains("secret_marker:SBX-SECRET-"), "{told}");
+        assert!(!told.contains("hunter2"), "{told}");
     }
 
     /// The line bound, driven through the real process. A test against the fake decider never
@@ -3030,9 +3099,9 @@ printf '{"ok":false,"error":"this build brokers nothing"}\n'"#,
     }
 
     /// What the capability is for: the plugin places a marker, and the bytes that reach the host
-    /// carry the credential the plugin never saw.
+    /// carry the credential in its place.
     #[test]
-    fn the_secret_reaches_the_host_and_the_plugin_only_ever_held_a_marker() {
+    fn a_marker_reaches_the_host_as_the_secret_it_stands_for() {
         let marker = marker_for("hunter2");
         let token = marker.token();
         let mut host = FakeHost::with(vec![b"R".to_vec()]);
