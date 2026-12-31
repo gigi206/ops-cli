@@ -421,6 +421,33 @@ mod tests {
         }
     }
 
+    /// A launch that found the tree damaged waits for the one staging it, and then keeps what that
+    /// one put there: a cage may have it mounted already, and would lose its files with it.
+    #[test]
+    fn a_launch_that_waited_keeps_the_tree_another_has_staged() {
+        use std::os::unix::fs::MetadataExt as _;
+        let data = TmpDir::new();
+        let dir = stage(data.path()).expect("stage the plugin");
+        let lock = data.path().join("mise-plugin").join(STAGE_LOCK);
+        let manifest = dir.join("metadata.lua");
+        let whole = std::fs::read(&manifest).unwrap();
+        std::fs::write(&manifest, b"").unwrap();
+        let tree = || std::fs::metadata(&dir).unwrap().ino();
+        let before = tree();
+        let held = crate::sandbox::projectstore::flock_at(&lock, true, None).unwrap();
+        let waited = crate::testutil::waits_for_the_lock_while(
+            held,
+            || std::fs::write(&manifest, &whole).unwrap(),
+            || assert_eq!(stage(data.path()).expect("stage again"), dir),
+        );
+        assert!(
+            waited,
+            "it did not wait for the launch that stages the tree"
+        );
+        assert_eq!(tree(), before, "the tree was taken out and put back");
+        assert_eq!(std::fs::read(&manifest).unwrap(), whole);
+    }
+
     #[test]
     fn stage_materializes_a_complete_tree_idempotently() {
         let data = TmpDir::new();
