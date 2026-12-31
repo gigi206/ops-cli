@@ -2296,6 +2296,35 @@ mod tests {
         );
     }
 
+    /// A scope that starts is reported with what keeps the cage in the cgroup that carries its
+    /// limits: the leaf step that could not be placed, or what that step says when it could not
+    /// move the cage. It is another program, so its prefix is read here from its own source.
+    #[test]
+    fn a_cage_left_in_the_cgroup_of_its_limits_is_reported() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let note = |leaf_placed: bool, stderr: &str| {
+            let report = live_scope_report(
+                vec!["TasksMax=16384".into()],
+                leaf_placed,
+                Ok(std::process::Output {
+                    status: std::process::ExitStatus::from_raw(0),
+                    stdout: Vec::new(),
+                    stderr: stderr.into(),
+                }),
+            );
+            assert!(report.verified);
+            report.note
+        };
+        assert_eq!(note(true, ""), None);
+        assert_eq!(note(true, "Running scope as unit: demo.scope\n"), None);
+        assert_eq!(note(false, ""), Some(LEAF_ABSENT.to_string()));
+        let stays = format!("{LEAF_SAYS} the cage stays in its resource scope's own cgroup");
+        assert_eq!(note(true, &format!("{stays}\n")), Some(stays));
+        let step = include_str!("../../proc-shim/src/cgroup_leaf.rs");
+        let says = format!("writeln!(io::stderr(), \"{LEAF_SAYS} {{message}}\")");
+        assert!(step.contains(&says), "{says}");
+    }
+
     /// The profile properties must produce the intended kernel limits, not merely
     /// parse. Launch a real transient scope carrying them and read the cgroup files
     /// back from inside it. Skips (does not fail) where no systemd user session can

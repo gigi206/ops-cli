@@ -279,7 +279,8 @@ mod tests {
         };
         watch.follow(cage.id());
         let ended = cage.wait().expect("the cage ends");
-        watch.ended(ended.code().unwrap_or(0));
+        // The shell itself may be what the kernel kills, and it has no code of its own then.
+        watch.ended(crate::sandbox::launch::status_code(ended));
         // By the kill that was counted, or by the ceiling it was held at where the scope went before
         // the kill could be read: never as a machine that ran out.
         let said = watch.finding().expect("it is said");
