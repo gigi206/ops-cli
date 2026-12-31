@@ -8626,6 +8626,41 @@ fn the_three_resolve_forms_coexist_as_distinct_backends() {
     ));
 }
 
+/// An attribute sbx writes into a nix expression has a name between its dots: with none, nix
+/// refuses the expression from inside a build, which says neither the attribute nor the field. One
+/// handed to nix as an argument, an inline flake's, may start with a dot, which nix reads as "from
+/// the outputs themselves".
+#[test]
+fn an_attribute_written_into_an_expression_has_a_name_between_its_dots() {
+    for attr in ["a..b", ".a", "a.", "."] {
+        let refused = parse_backend(&format!("nix:{attr}"), false).expect_err(attr);
+        assert_eq!(refused, format!("invalid nix attribute `{attr}`"));
+        let programs = [String::from("op")];
+        let locator = format!("nix:{attr}");
+        let refused = super::program_attr(&programs, "op", &locator).expect_err(attr);
+        assert_eq!(refused, format!("`{attr}` is not a nix attribute"));
+        let raw: RawConfig = toml::from_str(&format!(
+            "[packages]\ndemo = \"deb:https://example.com/demo.deb\"\n\
+             [deb.demo]\nlibs = [\"gtk3\", \"{attr}\"]\n\
+             [flakes.own]\nflake = \"{{ }}\"\nattr = \".packages.demo\"\n"
+        ))
+        .expect("the config parses");
+        let r = resolve_no_plugins(raw, None);
+        let demo = r.packages.iter().find(|p| p.name == "demo").expect("demo");
+        assert_eq!(demo.libs, ["gtk3"]);
+        let said = format!("ignoring invalid library attribute `{attr}` in ");
+        assert!(
+            r.warnings.iter().any(|w| w.contains(&said)),
+            "{:?}",
+            r.warnings
+        );
+        let own = r.packages.iter().find(|p| p.name == "own").expect("own");
+        assert!(
+            matches!(&own.backend, Backend::FlakeInline { attr, .. } if attr == ".packages.demo")
+        );
+    }
+}
+
 #[test]
 fn package_name_and_attribute_validators() {
     for n in ["node", "python3", "rust-analyzer", "a.b", "_x"] {
@@ -8655,8 +8690,8 @@ fn package_name_and_attribute_validators() {
     // The `+` above is admitted on purpose, and the two rules part company here: an attribute
     // handed to nix as `<flakeref>#<attr>` rides argv and never meets nix's grammar, while one
     // *interpolated* into an expression does, and there `+` is the addition operator.
-    assert!(is_valid_attr("libstdc++") && !is_bare_nix_attr("libstdc++"));
-    assert!(is_bare_nix_attr("gst_all_1.gst-plugins-base"));
+    assert!(is_valid_attr("libstdc++") && !is_written_nix_attr("libstdc++"));
+    assert!(is_written_nix_attr("gst_all_1.gst-plugins-base"));
     // mise tokens: the everyday forms plus PEP 508 extras (`pkg[web]`, `pkg[web,messaging]`)
     // admitted so a Python install can select optional dependency groups, and the
     // whitespace/control characters that a real token never carries still refused.

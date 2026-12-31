@@ -2563,7 +2563,8 @@ pub(crate) fn nix_instantiate() -> Option<PathBuf> {
 }
 
 /// Ask nix whether `expr` is an expression at all, and fail with nix's own error beside the text
-/// when it is not. `emitter` names what produced it.
+/// when it is not. `emitter` names what produced it. The answer is the expression as nix read it,
+/// each part of it in parentheses: text it accepts may say something else than was meant.
 ///
 /// Every expression sbx hands to nix is built by substituting into a template, and what the tests
 /// around those templates assert is `contains` on the pieces -- which a missing `;`, an unbalanced
@@ -2572,7 +2573,7 @@ pub(crate) fn nix_instantiate() -> Option<PathBuf> {
 ///
 /// `--parse` is the right depth: it answers "is this an expression?" without fetching the pinned
 /// nixpkgs or building anything, so it needs no network and costs milliseconds.
-pub(crate) fn assert_nix_parses(instantiate: &Path, emitter: &str, expr: &str) {
+pub(crate) fn assert_nix_parses(instantiate: &Path, emitter: &str, expr: &str) -> String {
     let out = std::process::Command::new(instantiate)
         .args(["--parse", "-E", expr])
         .output()
@@ -2582,7 +2583,15 @@ pub(crate) fn assert_nix_parses(instantiate: &Path, emitter: &str, expr: &str) {
         "`{emitter}` emits an expression nix rejects:\n{}\n--- expression ---\n{expr}",
         String::from_utf8_lossy(&out.stderr),
     );
+    String::from_utf8(out.stdout).expect("nix prints text")
 }
+
+/// Names a nixpkgs attribute may carry that nix does not read as one where they are written bare:
+/// its keywords, and one that does not start as an identifier does.
+pub(crate) const NAMES_NIX_DOES_NOT_READ_BARE: [&str; 13] = [
+    "if", "then", "else", "assert", "with", "let", "in", "rec", "inherit", "or", "4Blocks", "12",
+    "-foo",
+];
 
 /// A skip must promise only what it can keep: an off-host condition is counted, never enforced.
 ///

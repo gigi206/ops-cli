@@ -491,13 +491,14 @@ libs = ["webkitgtk_4_1", "libsoup_3", "gst_all_1.gst-plugins-base"]
 Per package because widening the shared set would put WebKitGTK's closure (hundreds of MiB) into
 every Electron app that never asked for it. The table needs no `resolve` for this: `libs` decorates
 a package declared any of the ways above, and the two fields can also appear together. Each name is
-interpolated into the generated derivation, so it passes the same charset check as a `nix:`
-attribute; an invalid one is dropped with a warning and the rest still apply. So is a name
-that carries a `+`, because this list is written inside a nix expression, where nix reads it as the
-addition operator. (A `nix:` attribute that carries one is refused too, by the launch that builds
-it.) No package of the pinned nixpkgs is named with one, so nothing you can install is out of reach;
-the drop is warned about by name, which the build's own `syntax error` would not have been. `libs`
-is a [trusted-only](../concepts/trust) field, like the package it decorates.
+interpolated into the generated derivation, so it passes the same check as a `nix:` attribute (its
+characters, and a name between each of its dots); an invalid one is dropped with a warning and the
+rest still apply. A name nix would not read bare, such as `haskellPackages.4Blocks`, is quoted for
+you. Dropped too is a name that carries a `+`, which nix reads as the addition operator in an
+expression. (A `nix:` attribute that carries one is refused too, by the launch that builds it.) No
+package of the pinned nixpkgs is named with one, so nothing you can install is out of reach; the
+drop is warned about by name, which the build's own `syntax error` would not have been. `libs` is a
+[trusted-only](../concepts/trust) field, like the package it decorates.
 
 The package may come from a [bundle](bundles) the app uses. An app's `[deb.<name>]` with no
 `resolve` replaces the `libs` or the `main` it writes and keeps the rest of the bundle's table,

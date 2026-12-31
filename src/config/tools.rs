@@ -581,11 +581,11 @@ fn apply_prebuilt_decor(
         // attribute but not where this list is written.
         let mut valid = Vec::with_capacity(raw.libs.len());
         for attr in raw.libs.iter().cloned() {
-            if !is_valid_attr(&attr) {
+            if !is_attr_path(&attr) {
                 warnings.push(format!(
                     "{of_libs}: ignoring invalid library attribute `{attr}` in {table}"
                 ));
-            } else if !is_bare_nix_attr(&attr) {
+            } else if !is_written_nix_attr(&attr) {
                 warnings.push(format!(
                     "{of_libs}: ignoring library attribute `{attr}` in {table} — this list \
                      is written into the generated derivation, where nix reads its `+` as the \
@@ -836,7 +836,7 @@ pub(super) fn parse_backend(value: &str, allow_insecure_http: bool) -> Result<Ba
 /// Split out so the hint can be decided by asking this function the same question twice.
 fn classify_backend(value: &str, allow_insecure_http: bool) -> Result<Backend, String> {
     if let Some(attr) = value.strip_prefix("nix:") {
-        if !is_valid_attr(attr) {
+        if !is_attr_path(attr) {
             return Err(format!("invalid nix attribute `{attr}`"));
         }
         Ok(Backend::Nix(attr.to_string()))
@@ -1177,20 +1177,49 @@ pub(crate) fn is_valid_attr(attr: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '+'))
 }
 
-/// An attribute that can be written **bare into a nix expression**, as opposed to one handed to nix
-/// positionally as `<flakeref>#<attr>`.
+/// [`is_valid_attr`], with a name between each of its dots: what an attribute has to be to be
+/// written into a nix expression. As an argument, `<flakeref>#.<attr>` is a form of nix's own,
+/// which selects from the outputs themselves.
+pub(crate) fn is_attr_path(attr: &str) -> bool {
+    is_valid_attr(attr) && attr.split('.').all(|name| !name.is_empty())
+}
+
+/// An attribute sbx writes **into a nix expression** ([`nix_attr_path`]), as opposed to one handed
+/// to nix positionally as `<flakeref>#<attr>`.
 ///
 /// [`is_valid_attr`] admits `+`, and that is right for the callers that pass an attribute as an
-/// argument: a flake output name carrying one reaches nix as argv and never meets its grammar. It
-/// is wrong for a caller that *interpolates*, because inside an expression `+` is the addition
-/// operator: `with pkgs; [ libstdc++ ]` is a syntax error rather than a lookup, and the failure
-/// surfaces from inside a derivation instead of from the field that caused it.
+/// argument: a flake output name carrying one reaches nix as argv and never meets its grammar. In
+/// an expression `+` is the addition operator, and a name that carries one is refused by the field
+/// that holds it rather than looked up.
 ///
 /// Nothing reachable is refused by the distinction. No attribute of the pinned nixpkgs carries a
 /// `+`, at the top level or in the sets a library entry names in practice, so the character can be
-/// rejected where it would break an expression without taking away a package anyone can install.
-pub(crate) fn is_bare_nix_attr(attr: &str) -> bool {
-    is_valid_attr(attr) && !attr.contains('+')
+/// rejected without taking away a package anyone can install.
+pub(crate) fn is_written_nix_attr(attr: &str) -> bool {
+    is_attr_path(attr) && !attr.contains('+')
+}
+
+/// `attr` as a nix expression selects it, after a dot: each of its names as it stands, or quoted
+/// where nix would read something else than a name.
+///
+/// nixpkgs has such names (`haskellPackages.4Blocks`, `perlPackages.if`). Most are a syntax error,
+/// raised from inside a build that names neither the attribute nor the field, but in a list
+/// `a.4Blocks` is three elements and `a or` one. A name that stands bare is left so: the text of an
+/// expression is what a build is known by, and quoting it would build again what is there.
+///
+/// The charset of [`is_valid_attr`] holds nothing to escape in a quoted name.
+pub(crate) fn nix_attr_path(attr: &str) -> String {
+    const KEYWORDS: [&str; 10] = [
+        "if", "then", "else", "assert", "with", "let", "in", "rec", "inherit", "or",
+    ];
+    let written = |name: &str| {
+        let bare = name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_');
+        match bare && !KEYWORDS.contains(&name) {
+            true => name.to_string(),
+            false => format!("\"{name}\""),
+        }
+    };
+    attr.split('.').map(written).collect::<Vec<_>>().join(".")
 }
 
 /// A mise backend token (the part after `mise:`), e.g. `aqua:example/demo-tool`, `bare-tool`,

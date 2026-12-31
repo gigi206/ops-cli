@@ -173,7 +173,7 @@ pub(crate) fn provision_unfree(
     // handing it to nix positionally, so it answers to the same rule as a prebuilt package's
     // library list. Refused here rather than left to fail as a syntax error from inside the
     // derivation, which names neither the attribute nor the field that carried it.
-    if !crate::config::is_bare_nix_attr(attr) {
+    if !crate::config::is_written_nix_attr(attr) {
         return Err(io::Error::other(format!(
             "cannot build `{attr}` with its licence allowed: this attribute is written into a nix \
              expression, where a `+` reads as the addition operator rather than as part of a name"
@@ -246,13 +246,14 @@ fn provision_command(
         // not a global eval switch. The derivation is byte-identical to the `flake_ref#attr` build
         // (same `.drv`), so nothing is unpinned — only the licence gate opens. `attr` is a dotted
         // attr-path (`python3Packages.foo` → nested access, matching the flakeref `#attr` form),
-        // and it has passed `is_bare_nix_attr` at the entry point: a segment carrying the `+` that
-        // `is_valid_attr` admits would parse here as the addition operator, so it is refused where
-        // the caller can be told why rather than left to fail inside the derivation.
+        // whose names are quoted where nix would not read one, and it has passed
+        // `is_written_nix_attr` at the entry point: one that carries the `+` `is_valid_attr` admits
+        // is refused where the caller can be told why.
         let system = format!("{}-linux", std::env::consts::ARCH);
+        let selected = crate::config::nix_attr_path(attr);
         cmd.arg("--expr").arg(format!(
             "(import (builtins.getFlake \"{flake_ref}\").outPath \
-             {{ config.allowUnfree = true; system = \"{system}\"; }}).{attr}"
+             {{ config.allowUnfree = true; system = \"{system}\"; }}).{selected}"
         ));
     } else {
         cmd.arg(format!("{flake_ref}#{attr}"));
@@ -1009,6 +1010,45 @@ mod tests {
         );
         let expr = expr_arg(&unfree).expect("unfree build must select via --expr");
         crate::testutil::assert_nix_parses(&instantiate, "store: the unfree build --expr", &expr);
+    }
+
+    /// The licensed path selects the attribute it is given, whatever its names: one nix would not
+    /// read as a name is quoted, and any other is written as it stands.
+    #[test]
+    fn the_unfree_expr_selects_the_attribute_it_is_given() {
+        let layout = Layout::under(Path::new("/data/sbx"));
+        let expr = |attr: &str| {
+            let nix = Path::new("/nix");
+            let cmd = provision_command(nix, &layout, Path::new("/g"), "nixpkgs", attr, true);
+            expr_arg(&cmd).expect("an unfree build selects via --expr")
+        };
+        let set = |of: &str| {
+            of.rsplit_once("})")
+                .expect("the set selected from")
+                .1
+                .to_string()
+        };
+        for attr in ["kiro-cli", "python3Packages.requests", "_a.b-1.or-x"] {
+            assert_eq!(set(&expr(attr)), format!(".{attr}"));
+        }
+        let nested = |name: &str| expr(&format!("somePackages.{name}.x"));
+        for name in crate::testutil::NAMES_NIX_DOES_NOT_READ_BARE {
+            assert_eq!(set(&expr(name)), format!(".\"{name}\""));
+            assert_eq!(set(&nested(name)), format!(".somePackages.\"{name}\".x"));
+        }
+        let Some(instantiate) = crate::testutil::nix_instantiate() else {
+            skip_incapable!("skipping unfree expr parse: no nix-instantiate on this host");
+            return;
+        };
+        for name in crate::testutil::NAMES_NIX_DOES_NOT_READ_BARE {
+            let read = crate::testutil::assert_nix_parses(&instantiate, name, &nested(name));
+            // nix prints a name it could read bare without its quotes.
+            let read = read.trim_end().replace('"', "");
+            assert!(
+                read.ends_with(&format!(").somePackages.{name}.x")),
+                "{read}"
+            );
+        }
     }
 
     #[test]

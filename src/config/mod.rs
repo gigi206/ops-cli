@@ -74,8 +74,8 @@ pub(crate) use schema::{RawBundle, serialize_bundle, serialize_group, shown_key,
 // The locator grammar, reached from the fetching backends and the store as `crate::config::…`:
 // every URL a backend derives is re-validated through the same predicate the declaration passed.
 pub(crate) use tools::{
-    is_bare_nix_attr, is_valid_appimage_url, is_valid_attr, is_valid_binary_url, is_valid_deb_url,
-    is_valid_tarball_url, names_a_remote_flake,
+    is_attr_path, is_valid_appimage_url, is_valid_attr, is_valid_binary_url, is_valid_deb_url,
+    is_valid_tarball_url, is_written_nix_attr, names_a_remote_flake, nix_attr_path,
 };
 // The per-app overlay engine, which the resolution engine drives once per resolution.
 use apps::{apply_apps_section, resolve_apps};
@@ -2281,7 +2281,7 @@ pub(crate) fn program_attr<'a>(
     let Some(attr) = locator.strip_prefix("nix:").filter(|a| !a.is_empty()) else {
         return Err("only a `nix:<attribute>` value can be provisioned for a plugin".to_string());
     };
-    if !is_valid_attr(attr) {
+    if !is_attr_path(attr) {
         return Err(format!("`{attr}` is not a nix attribute"));
     }
     Ok(attr)

@@ -308,6 +308,9 @@ pub(crate) fn decor_of<'a>(packages: &'a [crate::config::Package], name: &str) -
 /// Electron/Chromium set plus whatever its own table declared, space-joined for the generated
 /// derivation's `buildInputs`. Deduplicated and order-stable so an attribute named in both lands
 /// once and the expression (and therefore the store path) does not churn on a re-declaration.
+///
+/// A quoted name alone in a list is a string, so an attribute with one is selected from `pkgs`,
+/// which every derivation that takes the list binds.
 pub(crate) fn lib_set(extra: &[String]) -> String {
     let mut names: Vec<&str> = ELECTRON_LIBS.to_vec();
     for attr in extra {
@@ -315,7 +318,14 @@ pub(crate) fn lib_set(extra: &[String]) -> String {
             names.push(attr);
         }
     }
-    names.join(" ")
+    let written = |attr: &&str| {
+        let path = crate::config::nix_attr_path(attr);
+        match path == *attr {
+            true => path,
+            false => format!("pkgs.{path}"),
+        }
+    };
+    names.iter().map(written).collect::<Vec<_>>().join(" ")
 }
 
 /// An SRI SHA-256 hash string as `nix store prefetch-file` emits (`sha256-<base64>`).
@@ -3148,6 +3158,38 @@ error: unable to download 'https://example.com/app.deb': Could not resolve hostn
         assert_eq!(lib_set(&[]), ELECTRON_LIBS.join(" "));
     }
 
+    /// Each library is one element of the list, the one it names. A name nix would read as
+    /// something else, two numbers or a keyword, is quoted; any other is written as it stands, for
+    /// the text is what a build is known by.
+    #[test]
+    fn a_library_nix_would_not_read_bare_is_quoted() {
+        let own = |attr: &str| {
+            let set = lib_set(&[attr.to_string()]);
+            let built_in = lib_set(&[]);
+            set.strip_prefix(&built_in)
+                .expect("the built-in set first")
+                .to_string()
+        };
+        for attr in ["webkitgtk_4_1", "gst_all_1.gst-plugins-base", "_a.or-x"] {
+            assert_eq!(own(attr), format!(" {attr}"));
+        }
+        for name in crate::testutil::NAMES_NIX_DOES_NOT_READ_BARE {
+            assert_eq!(own(name), format!(" pkgs.\"{name}\""));
+            assert_eq!(own(&format!("a.{name}")), format!(" pkgs.a.\"{name}\""));
+        }
+        let Some(instantiate) = crate::testutil::nix_instantiate() else {
+            skip_incapable!("skipping library list parse: no nix-instantiate on this host");
+            return;
+        };
+        for name in crate::testutil::NAMES_NIX_DOES_NOT_READ_BARE {
+            let list = format!("pkgs: with pkgs; [ gtk3{} atk ]", own(&format!("a.{name}")));
+            let read = crate::testutil::assert_nix_parses(&instantiate, name, &list);
+            let read = read.trim_end().replace('"', "");
+            let meant = format!("[ (gtk3) ((pkgs).a.{name}) (atk) ]))");
+            assert!(read.ends_with(&meant), "{read}");
+        }
+    }
+
     /// Run the launcher snippet against a real directory tree and report what it wrapped.
     ///
     /// The assertions above pin the snippet's *text*; this runs it. `makeWrapper` is a shell
@@ -3553,8 +3595,10 @@ error: unable to download 'https://example.com/app.deb': Could not resolve hostn
         const HASH: &str = "sha256-jBGtMS5lpJWVXe+KzQgRSho8BcaEzGvONzIbAWled0w=";
 
         for kind in DIRECT_ORDER {
-            // Both shapes of the library list: an empty `buildInputs` is its own syntax case.
-            for libs in [Vec::new(), vec!["gtk3".to_string(), "nss".to_string()]] {
+            // The shapes of the library list: an empty `buildInputs` is its own syntax case, and so
+            // is a name written between quotes.
+            let own = |libs: &[&str]| libs.iter().map(ToString::to_string).collect::<Vec<_>>();
+            for libs in [own(&[]), own(&["gtk3", "nss"]), own(&["a.4Blocks", "nss"])] {
                 let expr = kind.derivation_expr(
                     "github:NixOS/nixpkgs/abc",
                     "x86_64-linux",
