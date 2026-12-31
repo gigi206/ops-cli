@@ -365,18 +365,16 @@ fn secret_row_task(row: &str) -> Option<String> {
     head.get("task").map(|task| task.to_string())
 }
 
-/// The DELIVERY cell and the description of one `secrets` row, from its fields and trailing text.
+/// The DELIVERY cell of one `secrets` row, from its fields.
 ///
-/// A variable the environment carries always comes with its `encode` field, and an injection never
-/// does, so that field tells the two apart. The trailing text cannot: for a variable it is the
-/// description the operator wrote, which may begin with the words an injection's note does.
-fn secret_delivery(fields: &BTreeMap<&str, &str>, tail: String) -> (String, String) {
-    if let Some(encode) = fields.get("encode") {
-        return (format!("env ({encode})"), tail);
-    }
-    match tail.strip_prefix("wire-injected for ") {
-        Some(to) => (format!("wire -> {to}"), String::new()),
-        None => ("env (raw)".to_string(), tail),
+/// A variable the environment carries comes with its `encode` field, and an injection with the `to`
+/// it is sent to, so the fields tell the two apart. The trailing text never does: it is the
+/// description the operator wrote, for one as for the other.
+fn secret_delivery(fields: &BTreeMap<&str, &str>) -> String {
+    match (fields.get("encode"), fields.get("to")) {
+        (Some(encode), _) => format!("env ({encode})"),
+        (None, Some(to)) => format!("wire -> {to}"),
+        (None, None) => NONE.to_string(),
     }
 }
 
@@ -391,18 +389,17 @@ pub(crate) struct CarriedSecret {
 }
 
 impl CarriedSecret {
-    /// Read a row of the plane. The trailing field is the description, or the delivery note of an
-    /// injection, and may itself contain `=`, so the row is split by position rather than parsed.
+    /// Read a row of the plane. The trailing field is the description and may itself contain `=`,
+    /// so the row is split by position rather than parsed.
     pub(crate) fn from_row(row: &str) -> Self {
         let mut fields = row.split('\t');
         let name = fields.next().unwrap_or_default().to_string();
         let rest: Vec<String> = fields.map(str::to_string).collect();
-        let (map, tail) = split_fields(&rest);
-        let (delivery, description) = secret_delivery(&map, tail);
+        let (map, description) = split_fields(&rest);
         CarriedSecret {
             name,
             task: map.get("task").map(|task| task.to_string()),
-            delivery,
+            delivery: secret_delivery(&map),
             description,
         }
     }
@@ -2110,37 +2107,47 @@ mod tests {
             Some("build".to_string())
         );
         assert_eq!(
-            secret_row_task("api\ttask=deploy\twire-injected for api.test"),
+            secret_row_task("api\ttask=deploy\tto=api.test\ttask=build"),
             Some("deploy".to_string())
         );
         assert_eq!(secret_row_task("TOKEN\tencode=raw\ttask=deploy"), None);
     }
 
-    /// An injection is told from a variable by the field only a variable carries, so a description
-    /// that begins with an injection's words stays the variable's description.
+    /// An injection is told from a variable by the fields each carries, so a description that reads
+    /// like one of those fields stays a description. A row that carries neither says so.
     #[test]
     fn a_secrets_row_is_classified_by_its_fields_not_its_description() {
-        let row = |fields: &[&str]| fields.iter().map(|f| f.to_string()).collect::<Vec<_>>();
-        let delivery = |fields: &[&str]| {
-            let fields = row(fields);
-            let (map, tail) = split_fields(&fields);
-            secret_delivery(&map, tail)
-        };
-        assert_eq!(
-            delivery(&["task=deploy", "encode=raw", "wire-injected for api.test"]),
+        for (row, delivery, description) in [
             (
-                "env (raw)".to_string(),
-                "wire-injected for api.test".to_string()
-            )
-        );
-        assert_eq!(
-            delivery(&["task=deploy", "wire-injected for api.test/v1"]),
-            ("wire -> api.test/v1".to_string(), String::new())
-        );
-        assert_eq!(
-            delivery(&["task=deploy", "encode=base64", "the deploy key"]),
-            ("env (base64)".to_string(), "the deploy key".to_string())
-        );
+                "X\ttask=t\tencode=raw\tto=api.test",
+                "env (raw)",
+                "to=api.test",
+            ),
+            (
+                "X\ttask=t\tencode=base64\tthe key",
+                "env (base64)",
+                "the key",
+            ),
+            (
+                "X\ttask=t\tto=api.test/v1\tencode=raw",
+                "wire -> api.test/v1",
+                "encode=raw",
+            ),
+            ("X\ttask=t\tto=api.test/k=v\t", "wire -> api.test/k=v", ""),
+            (
+                "X\ttask=t\tencode=raw\tto=api.test\tthe key",
+                "env (raw)",
+                "the key",
+            ),
+            ("X\ttask=t\tto=api.test", NONE, "to=api.test"),
+        ] {
+            let read = CarriedSecret::from_row(row);
+            assert_eq!(
+                (read.delivery.as_str(), read.description.as_str()),
+                (delivery, description),
+                "{row:?}"
+            );
+        }
     }
 
     /// An invocation whose operation the session no longer knows is `null` in the document, never its

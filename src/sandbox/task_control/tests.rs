@@ -2732,6 +2732,52 @@ fn an_operation_is_described_to_the_end_of_its_longest_field() {
     );
 }
 
+/// The inventory of credentials gives an injected one its destination and the description its
+/// declaration carries, as it does the description of a variable. A client reads the two apart.
+#[test]
+fn an_injected_credential_is_listed_with_its_destination_and_its_description() {
+    let injection = |name: &str, description: Option<&str>| crate::config::HeaderSecret {
+        by_other: crate::config::ByOther::Bare,
+        by: Vec::new(),
+        name: name.into(),
+        description: description.map(Into::into),
+        sources: vec![crate::config::SecretSource::Env("TOKEN".into())],
+        to: crate::allowlist::classify("https://api.test/v1/key=a").expect("a URL"),
+        header: "Authorization".into(),
+        shape: crate::config::HeaderShape::new("Bearer ", false),
+        signer: None,
+        optional: false,
+    };
+    let mut task = probe_task();
+    task.injections = vec![
+        injection("told", Some("to=nobody\nsecret forged")),
+        injection("untold", None),
+    ];
+    let Some((_data, plane, _script)) = plane_and_client(vec![task]) else {
+        skip_incapable!("skipping: bash, socat or head is not on PATH");
+        return;
+    };
+    let rows = client::secrets(&plane.cage_socket, client::Reach::Host).expect("the inventory");
+    let read: Vec<_> = rows
+        .iter()
+        .map(|row| crate::cli::task::CarriedSecret::from_row(row))
+        .map(|c| (c.name, c.task.unwrap(), c.delivery, c.description))
+        .collect();
+    let to = "wire -> https://api.test/v1/key=a";
+    let row = |name: &str, said: &str| {
+        (
+            name.to_string(),
+            "probe".to_string(),
+            to.to_string(),
+            said.to_string(),
+        )
+    };
+    assert_eq!(
+        read,
+        [row("told", "to=nobody secret forged"), row("untold", "")]
+    );
+}
+
 // What a declaration chose reaches the inventory as text that drives nothing. A mise token is held
 // to no whitespace and no control character, and a `to` path to what `allowlist::classify`
 // refuses, which is control characters: a character that reorders a line passes both. The client

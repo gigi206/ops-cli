@@ -208,9 +208,9 @@ needs to know is which credentials an operation carries, not where they come fro
 ```
 $ sbx task secrets
 session 318106 — /home/you/work/api
-NAME        OPERATION  DELIVERY               DESCRIPTION
-PGPASSWORD  db-query   env (raw)              staging database password
-gh_token    gh-issue   wire -> https://api.github.com
+NAME        OPERATION  DELIVERY                        DESCRIPTION
+PGPASSWORD  db-query   env (raw)                       staging database password
+gh_token    gh-issue   wire -> https://api.github.com  read-only GitHub API token
 ```
 
 `DELIVERY` is the field to read: `env (…)` means the command's own environment carries the value,

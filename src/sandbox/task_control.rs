@@ -29,7 +29,9 @@
 //!
 //! ```text
 //! → LIST                          ← task <name>\tparams=a,b\tdeclared-in=<where>\t<desc>… `ok`
-//! → SECRETS                       ← secret <name>\t<where>\t<description>… then `ok`
+//! → SECRETS                       ← secret <name>\ttask=<name>\t<how>\t<desc>… then `ok`, `<how>`
+//!                                    being `encode=<form>` for a variable of the command's own
+//!                                    environment and `to=<destination>` for one put on the wire
 //! → RUN <name>                    ← id <n>, exit <code>, redacted <n>, truncated <0|1>,
 //!   param <key> <len>\n<bytes>       timed-out <0|1>, stopped <0|1>, elapsed-ms <n>,
 //!   env <key> <len>\n<bytes>         [nonce <hex>], [refused-exec <caller> <path>…],
@@ -1064,15 +1066,17 @@ fn serve_cage(
                     sanitize(secret.description.as_deref().unwrap_or("")),
                 )?;
             }
-            // The destination folded like the description: `allowlist::classify` refuses control
-            // characters in a `to` path, not the characters that reorder a line.
+            // The destination has a field of its own, so the last one is the description here too.
+            // It is folded like it: `allowlist::classify` refuses control characters in a `to`
+            // path, not the characters that reorder a line.
             for injection in &task.injections {
                 writeln!(
                     writer,
-                    "secret {}\ttask={}\twire-injected for {}",
+                    "secret {}\ttask={}\tto={}\t{}",
                     injection.name,
                     task.name,
                     sanitize(&injection.to.to_string()),
+                    sanitize(injection.description.as_deref().unwrap_or("")),
                 )?;
             }
         }
