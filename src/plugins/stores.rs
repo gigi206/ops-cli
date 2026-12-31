@@ -15,6 +15,7 @@
 //! and places nothing. Authenticity rests entirely on the signature: git moves bytes and
 //! checks their integrity, never their origin, so the transport is not a trust boundary.
 
+use super::catalogue::Unverified;
 use super::{ensure_owner_only, write_owner_only};
 use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
@@ -159,7 +160,8 @@ fn add_inner(
     // location.
     let (catalogue_bytes, signature) = catalogue_and_signature(&checkout)?;
     let catalogue =
-        crate::plugins::catalogue::verified_catalogue(&catalogue_bytes, &signature, &pubkey)?;
+        crate::plugins::catalogue::verified_catalogue(&catalogue_bytes, &signature, &pubkey)
+            .map_err(|why| why.to_string())?;
 
     seal_stage(&stage, url, &pubkey, tofu, catalogue.rev)?;
 
@@ -1240,8 +1242,14 @@ pub(crate) fn rekey(
     let (catalogue_bytes, signature) = catalogue_and_signature(&checkout)?;
     let catalogue =
         crate::plugins::catalogue::verified_catalogue(&catalogue_bytes, &signature, &pubkey)
-            .map_err(|why| {
-                format!("{why} — the key you supplied does not sign this store's catalogue")
+            .map_err(|why| match (&why, trust) {
+                (Unverified::Content(_), _) => why.to_string(),
+                (Unverified::Signature(_), TrustChoice::Pinned(_)) => {
+                    format!("{why} — the key you supplied does not sign this store's catalogue")
+                }
+                (Unverified::Signature(_), TrustChoice::Tofu) => {
+                    format!("{why} — the key this store ships does not sign its catalogue")
+                }
             })?;
 
     seal_stage(&stage, &cfg.url, &pubkey, tofu, catalogue.rev)?;
@@ -1302,7 +1310,11 @@ pub(crate) fn update(
         // The verifier is deliberately an opaque "it did not verify" (no oracle). But the single
         // likeliest cause is one this side *can* name without weakening that: the store now ships a
         // different key than the one pinned. Saying so turns an unactionable failure into a
-        // decision — a rotation the author announced, or a store that is no longer the same one.
+        // decision — a rotation the author announced, or a store that is no longer the same one. A
+        // catalogue that did verify has nothing to do with the key, whichever the store ships.
+        if matches!(why, Unverified::Content(_)) {
+            return why.to_string();
+        }
         match read_repo_pubkey(&checkout) {
             Ok(shipped) if shipped != cfg.pubkey => format!(
                 "the catalogue is no longer signed by the key pinned for store `{name}` — the \
@@ -1313,7 +1325,7 @@ pub(crate) fn update(
                 crate::plugins::catalogue::to_hex(&cfg.pubkey),
                 crate::plugins::catalogue::to_hex(&shipped)
             ),
-            _ => why,
+            _ => why.to_string(),
         }
     })?;
 
@@ -3772,6 +3784,63 @@ mod tests {
         assert_eq!(cfg.pubkey, pubkey_of(&second));
         assert_eq!(cfg.locked_rev, 2);
         update(&layout, "hub", &git).expect("the store verifies against the new key");
+    }
+
+    /// A key is named for a signature that fails, and as whose it is: the one supplied, or the one
+    /// the store ships. A catalogue that verifies and cannot be read, as one listing a kind of
+    /// plugin this sbx does not know, is another matter, whatever key the store ships.
+    #[test]
+    fn a_key_is_blamed_for_a_signature_that_fails_and_for_nothing_else() {
+        let Some(git) = git_or_skip() else { return };
+        let repo = crate::testutil::TmpDir::new();
+        let data = crate::testutil::TmpDir::new();
+        let layout = crate::store::Layout::under(data.path());
+        let (first, second, third) = (keypair(), keypair(), keypair());
+        sign_store(repo.path(), 1, &first);
+        let url = commit_repo(&git, repo.path());
+        add(&layout, "hub", &url, pubkey_of(&first), &git).expect("add");
+
+        let pinned = TrustChoice::Pinned(pubkey_of(&third));
+        sign_store(repo.path(), 2, &second);
+        ship_pubkey(repo.path(), &pubkey_of(&third));
+        commit_all(&git, repo.path(), "a key that does not sign");
+        for (trust, blamed) in [
+            (&pinned, "the key you supplied does not sign this store"),
+            (
+                &TrustChoice::Tofu,
+                "the key this store ships does not sign its catalogue",
+            ),
+        ] {
+            let err = rekey(&layout, "hub", trust, &git).unwrap_err();
+            assert!(err.contains(blamed), "{err}");
+        }
+
+        let unknown = format!(
+            "rev = 3\n[plugin.kp]\ntype = \"of tomorrow\"\nversion = \"1\"\npath = \"plugins/kp\"\n\
+             sha256 = \"{}\"\n",
+            "0".repeat(64)
+        );
+        let signs = |kp: &Ed25519KeyPair| {
+            std::fs::write(repo.path().join(CATALOGUE), &unknown).unwrap();
+            let signature = to_hex(kp.sign(unknown.as_bytes()).as_ref());
+            std::fs::write(repo.path().join(CATALOGUE_SIG), signature).unwrap();
+        };
+        let unread = |err: &str| {
+            assert!(err.contains("this sbx cannot read the catalogue"), "{err}");
+            assert!(err.contains("of tomorrow"), "{err}");
+            for word in ["does not sign", "has CHANGED", "verification failed"] {
+                assert!(!err.contains(word), "{word}: {err}");
+            }
+        };
+        signs(&third);
+        commit_all(&git, repo.path(), "a kind of tomorrow, under the new key");
+        for trust in [&pinned, &TrustChoice::Tofu] {
+            unread(&rekey(&layout, "hub", trust, &git).unwrap_err());
+        }
+        unread(&add_inner(&layout, "new", &url, &pinned, &git).unwrap_err());
+        signs(&first);
+        commit_all(&git, repo.path(), "the same, under the pinned key");
+        unread(&update(&layout, "hub", &git).unwrap_err());
     }
 
     #[test]

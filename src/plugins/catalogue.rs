@@ -180,6 +180,28 @@ pub(crate) fn verify_catalogue(
         .map_err(|_| "store catalogue signature verification failed".to_string())
 }
 
+/// Why [`verified_catalogue`] gave no catalogue. The two call for different things: another key, or
+/// another catalogue or sbx.
+#[derive(Debug)]
+pub(crate) enum Unverified {
+    /// The signature does not verify under the key, so nothing was read of the bytes.
+    Signature(String),
+    /// It verifies, and the bytes are no catalogue this sbx reads.
+    Content(String),
+}
+
+impl std::fmt::Display for Unverified {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Unverified::Signature(why) => f.write_str(why),
+            Unverified::Content(why) => write!(
+                f,
+                "the signature is right, and this sbx cannot read the catalogue it signs: {why}"
+            ),
+        }
+    }
+}
+
 /// Verify a catalogue's signature and parse the **same** bytes — the single
 /// chokepoint that binds the verdict to the consumed artifact, so a re-serialized or
 /// swapped buffer can never be parsed as if it were the signed one. Verify first;
@@ -188,9 +210,9 @@ pub(crate) fn verified_catalogue(
     catalogue_bytes: &[u8],
     signature: &[u8],
     public_key: &[u8; 32],
-) -> Result<Catalogue, String> {
-    verify_catalogue(catalogue_bytes, signature, public_key)?;
-    Catalogue::parse(catalogue_bytes)
+) -> Result<Catalogue, Unverified> {
+    verify_catalogue(catalogue_bytes, signature, public_key).map_err(Unverified::Signature)?;
+    Catalogue::parse(catalogue_bytes).map_err(Unverified::Content)
 }
 
 /// The deterministic content digest of a plugin directory, as pinned by a catalogue
@@ -870,9 +892,12 @@ mod tests {
         // short-circuits before the parser ever sees the bytes.
         let junk = b"not valid toml @@@";
         let by_wrong = verified_catalogue(junk, &sign(&other, junk), &pk).unwrap_err();
-        assert!(by_wrong.contains("signature"), "{by_wrong}");
+        assert!(matches!(by_wrong, Unverified::Signature(_)), "{by_wrong}");
         let by_right = verified_catalogue(junk, &sign(&kp, junk), &pk).unwrap_err();
-        assert!(by_right.contains("invalid catalogue.toml"), "{by_right}");
+        let Unverified::Content(why) = &by_right else {
+            panic!("{by_right}");
+        };
+        assert!(why.contains("invalid catalogue.toml"), "{why}");
     }
 
     // --- catalogue parsing and validation ---

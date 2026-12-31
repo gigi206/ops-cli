@@ -269,6 +269,9 @@ superseded catalogue), and `--trust`: re-accepting whatever the store now ships,
 Rekeying to the already-pinned key is refused (`already pinned to that key`), not a
 no-op success.
 
+A catalogue whose signature is right and that this `sbx` cannot read, such as one listing a kind of
+plugin it does not know, is refused for that and blames no key: a newer `sbx` may read it.
+
 Rotating is not the same as `store rm` + `store add`: that path also ends with a new
 key pinned, but silently, which is why `rekey` exists. It forgets the rollback floor too: the
 store added again has none, so whatever revision it serves is accepted.
