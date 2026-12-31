@@ -125,6 +125,18 @@ fn doctor_prints_the_preflight_structure() {
     // A check of its own where the boundary failed, a note under the launch that proved it
     // elsewhere, so it is looked for as a phrase.
     assert!(stdout.contains("user namespaces"), "stdout was: {stdout}");
+    // The settings of this host that bear on it are told as the kernel gives them, where it has
+    // them: they also choose what is proposed on a host that refuses the namespace.
+    for name in [
+        "kernel.apparmor_restrict_unprivileged_userns",
+        "kernel.unprivileged_userns_clone",
+    ] {
+        let setting = std::path::Path::new("/proc/sys").join(name.replace('.', "/"));
+        if let Ok(value) = std::fs::read_to_string(setting) {
+            let note = format!("· {name} = {}\n", value.trim());
+            assert!(stdout.contains(&note), "no `{note}` in: {stdout}");
+        }
+    }
     the_check(&stdout, "nix");
     // the channel line is present; with a fresh data dir nothing is locked yet
     assert!(

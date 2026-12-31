@@ -794,12 +794,15 @@ fn is_mise_shim(candidate: &Path) -> bool {
 
 /// Whether the host enforces the AppArmor unprivileged-userns restriction: the sysctl
 /// reads a non-zero value. Absent, unreadable, or zero ⇒ not restricted (prefer the bundled
-/// engine). A non-numeric value is treated as not restricted — the sysctl is a 0/1 boolean.
-pub(crate) fn apparmor_userns_restricted() -> bool {
-    match std::fs::read_to_string(APPARMOR_USERNS_RESTRICT) {
-        Ok(s) => s.trim().parse::<i64>().map(|v| v != 0).unwrap_or(false),
-        Err(_) => false,
-    }
+/// engine).
+fn apparmor_userns_restricted() -> bool {
+    std::fs::read_to_string(APPARMOR_USERNS_RESTRICT).is_ok_and(|v| apparmor_restricts(&v))
+}
+
+/// Whether `value`, the AppArmor sysctl's, enforces the restriction. A non-numeric one is treated
+/// as not restricted — the sysctl is a 0/1 boolean.
+pub(crate) fn apparmor_restricts(value: &str) -> bool {
+    value.trim().parse::<i64>().is_ok_and(|v| v != 0)
 }
 
 /// Materialize sbx's bundled static bwrap into the owned engine directory, idempotently.

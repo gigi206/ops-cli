@@ -157,7 +157,13 @@ unprotected.
 If `doctor` reports that user namespaces are missing or non-capability-bearing:
 
 - On many distributions, unprivileged user namespaces are enabled by default. Some
-  harden them off.
+  harden them off, by `kernel.unprivileged_userns_clone = 0` or
+  `user.max_user_namespaces = 0`. `doctor` names the setting that refuses them, and
+  the command that changes it. `sysctl -w` holds until the next boot: a file in
+  `/etc/sysctl.d/` keeps it.
+- Where none of these settings refuses them, `doctor` names none: a container or a
+  service that filters system calls does, or a security module, or a kernel built
+  without them.
 - On restricted Ubuntu 24.04+, an AppArmor policy
   (`kernel.apparmor_restrict_unprivileged_userns`) can grant the capability only to
   a binary carrying a matching profile. A release that pins the host's

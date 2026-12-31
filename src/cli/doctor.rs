@@ -13,11 +13,108 @@ use crate::{
 };
 
 /// Remediation for a missing capability-bearing user namespace — the boundary
-/// the whole sandbox rests on. Distro-dependent and needs root once.
-const USERNS_REMEDIATION: &str = "enable capability-bearing unprivileged user namespaces \
-(no security boundary without them; no fallback): \
-`sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`, \
-or an AppArmor profile allowing unprivileged userns for sbx";
+/// the whole sandbox rests on — with the way to have one where the cause is the one named.
+macro_rules! userns_remediation {
+    ($how:literal) => {
+        concat!(
+            "enable capability-bearing unprivileged user namespaces ",
+            "(no security boundary without them; no fallback): ",
+            $how
+        )
+    };
+}
+
+/// Where the settings of the kernel are read.
+const SYSCTLS: &str = "/proc/sys";
+
+/// The settings of this host that can refuse a program an unprivileged user namespace, or strip the
+/// one it gets, each as the kernel gives it. `None` for one this kernel does not have.
+struct UsernsSettings {
+    apparmor: Option<String>,
+    /// Debian's own, which other distributions carry too.
+    unprivileged: Option<String>,
+    /// How many each user may have.
+    max: Option<String>,
+}
+
+impl UsernsSettings {
+    /// Read them under `sysctls` ([`SYSCTLS`]).
+    fn read(sysctls: &str) -> Self {
+        let read = |name: &str| read_sysctl(&format!("{sysctls}/{name}"));
+        Self {
+            apparmor: read("kernel/apparmor_restrict_unprivileged_userns"),
+            unprivileged: read("kernel/unprivileged_userns_clone"),
+            max: read("user/max_user_namespaces"),
+        }
+    }
+
+    /// Whether AppArmor keeps the capabilities of a namespace from a program without a profile.
+    fn restricted_by_apparmor(&self) -> bool {
+        self.apparmor
+            .as_deref()
+            .is_some_and(store::apparmor_restricts)
+    }
+
+    /// Whether a user may have none at all.
+    fn none_allowed(&self) -> bool {
+        self.max.as_deref() == Some("0")
+    }
+
+    /// What to change on this host: one line for each setting that refuses the namespace, since
+    /// lifting one leaves the others. Where none does, no setting is named: the cause is then
+    /// something sbx has not read, and a command that changes nothing would be a guess.
+    fn remediation(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if self.none_allowed() {
+            out.push(userns_remediation!(
+                "`sudo sysctl -w user.max_user_namespaces=15000`, which is 0 here and allows none. \
+                 To keep it past the next boot, write it in a file of /etc/sysctl.d/"
+            ));
+        }
+        if self.unprivileged.as_deref() == Some("0") {
+            out.push(userns_remediation!(
+                "`sudo sysctl -w kernel.unprivileged_userns_clone=1`. To keep it past the next \
+                 boot, write it in a file of /etc/sysctl.d/"
+            ));
+        }
+        if self.restricted_by_apparmor() {
+            out.push(userns_remediation!(
+                "an AppArmor profile allowing unprivileged userns for sbx, or `sudo sysctl -w \
+                 kernel.apparmor_restrict_unprivileged_userns=0`, which lifts the restriction for \
+                 every program. To keep that past the next boot, write it in a file of \
+                 /etc/sysctl.d/"
+            ));
+        }
+        if out.is_empty() {
+            out.push(userns_remediation!(
+                "no setting sbx reads refuses them here, so what surrounds sbx does: a container \
+                 or a service that filters system calls, a security module, a kernel built without \
+                 them. Allow them there, or run sbx outside it"
+            ));
+        }
+        out
+    }
+
+    /// The context lines of the boundary. The count of namespaces is told where it allows none: any
+    /// other is not a cause.
+    fn notes(&self) -> Vec<String> {
+        let max = self.max.as_ref().filter(|_| self.none_allowed());
+        [
+            (
+                "kernel.apparmor_restrict_unprivileged_userns",
+                self.apparmor.as_ref(),
+            ),
+            (
+                "kernel.unprivileged_userns_clone",
+                self.unprivileged.as_ref(),
+            ),
+            ("user.max_user_namespaces", max),
+        ]
+        .into_iter()
+        .filter_map(|(name, value)| Some(format!("{name} = {}", value?)))
+        .collect()
+    }
+}
 
 /// Remediation when the namespace itself is fine but a real launch still failed —
 /// the fault is the engine, not the boundary.
@@ -238,20 +335,17 @@ pub(crate) fn doctor(json: bool) -> ExitCode {
     // conclusively than a raw `unshare` can — bubblewrap cannot nest its
     // namespaces on a cap-stripped one. The `unshare` stand-in survives only to
     // classify a failure (and as a launch's first answer, which falls back to this
-    // same real launch when it says no). The sysctls below are advisory context
-    // for the remediation hint.
+    // same real launch when it says no). The sysctls are advisory context, and choose
+    // the remediation hint.
+    let settings = UsernsSettings::read(SYSCTLS);
     report_security_boundary(
         &mut rep,
         bwrap.as_ref().ok().map(|c| c.path.as_path()),
+        &settings,
         &mut remediation,
     );
-    if let Some(v) = read_sysctl("/proc/sys/kernel/apparmor_restrict_unprivileged_userns") {
-        rep.note(&format!(
-            "kernel.apparmor_restrict_unprivileged_userns = {v}"
-        ));
-    }
-    if let Some(v) = read_sysctl("/proc/sys/kernel/unprivileged_userns_clone") {
-        rep.note(&format!("kernel.unprivileged_userns_clone = {v}"));
+    for note in settings.notes() {
+        rep.note(&note);
     }
     report_resource_limits(&mut rep, &config::global_limits(), layout.as_ref());
     // Read before anything later adds to it: what is recorded so far is the engine and the
@@ -706,6 +800,7 @@ fn report_storage_in(rep: &mut Report<'_>, default_dir: &Path) {
 fn report_security_boundary(
     rep: &mut Report<'_>,
     bwrap: Option<&Path>,
+    settings: &UsernsSettings,
     remediation: &mut Vec<&'static str>,
 ) {
     let Some(bwrap) = bwrap else {
@@ -724,7 +819,7 @@ fn report_security_boundary(
                 );
                 rep.note("user namespaces: capability-bearing (cannot prove without bubblewrap)");
             }
-            other => classify_namespace_failure(rep, &other, remediation),
+            other => classify_namespace_failure(rep, &other, settings, remediation),
         }
         return;
     };
@@ -740,12 +835,12 @@ fn report_security_boundary(
                 rep.note("note: the host $HOME was visible inside the probe sandbox");
             }
         }
-        Ok(report) => classify_launch_failure(rep, Some(&report.stderr), remediation),
+        Ok(report) => classify_launch_failure(rep, Some(&report.stderr), settings, remediation),
         Err(e) => {
             // The probe could not even spawn bwrap. Classified first and said why after, since a
             // note lands under whichever check was recorded last: said first, the reason went
             // under the engine's line, which had just reported the engine found.
-            classify_launch_failure(rep, None, remediation);
+            classify_launch_failure(rep, None, settings, remediation);
             rep.note(&format!("could not run the launch probe: {e}"));
         }
     }
@@ -757,6 +852,7 @@ fn report_security_boundary(
 fn classify_launch_failure(
     rep: &mut Report<'_>,
     bwrap_stderr: Option<&str>,
+    settings: &UsernsSettings,
     remediation: &mut Vec<&'static str>,
 ) {
     match probe_userns() {
@@ -780,7 +876,7 @@ fn classify_launch_failure(
             }
             remediation.push(BWRAP_LAUNCH_REMEDIATION);
         }
-        other => classify_namespace_failure(rep, &other, remediation),
+        other => classify_namespace_failure(rep, &other, settings, remediation),
     }
 }
 
@@ -791,6 +887,7 @@ fn classify_launch_failure(
 fn classify_namespace_failure(
     rep: &mut Report<'_>,
     userns: &Userns,
+    settings: &UsernsSettings,
     remediation: &mut Vec<&'static str>,
 ) {
     let detail = match userns {
@@ -801,21 +898,18 @@ fn classify_namespace_failure(
         Userns::Ok => "transient namespace probe failure",
     };
     rep.check("fail", "user namespaces", detail);
-    report_apparmor_profile(rep);
-    remediation.push(USERNS_REMEDIATION);
+    if settings.restricted_by_apparmor() {
+        report_apparmor_profile(rep);
+    }
+    remediation.extend(settings.remediation());
 }
 
-/// Print the AppArmor profile that grants `userns` to this binary, when the host's AppArmor
-/// restriction is what is in force.
+/// Print the AppArmor profile that grants `userns` to this binary, for a host whose AppArmor
+/// restriction is in force.
 ///
-/// Only then, and only under the failed boundary: the restriction is a cause this host states
-/// (its sysctl is set), where any other would be a guess. The profile is the narrow form of the
-/// remedy [`USERNS_REMEDIATION`] names beside the sysctl: the sysctl lifts the restriction for
-/// every program on the host, the profile for this binary alone.
+/// It is the narrow form of the remedy [`UsernsSettings::remediation`] names beside the sysctl: the
+/// sysctl lifts the restriction for every program on the host, the profile for this binary alone.
 fn report_apparmor_profile(rep: &mut Report<'_>) {
-    if !store::apparmor_userns_restricted() {
-        return;
-    }
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
@@ -1121,7 +1215,8 @@ mod tests {
         let mut rep = Report::new(true, &pal);
         rep.check("ok", "bubblewrap", &engine.display().to_string());
         let mut remediation = Vec::new();
-        report_security_boundary(&mut rep, Some(engine), &mut remediation);
+        let settings = UsernsSettings::read(SYSCTLS);
+        report_security_boundary(&mut rep, Some(engine), &settings, &mut remediation);
         assert!(
             rep.checks[0].notes.is_empty(),
             "the engine's line took a note: {:?}",
@@ -1139,6 +1234,65 @@ mod tests {
         );
     }
 
+    /// What is proposed for a refused namespace is the setting that refuses it on this host, every
+    /// one of them, and none on a host whose settings allow it: the AppArmor key does not exist on
+    /// a kernel hardened by another one. The profile follows the AppArmor restriction alone.
+    #[test]
+    fn a_refused_namespace_is_remedied_by_the_setting_that_refuses_it() {
+        const APPARMOR: &str = "kernel/apparmor_restrict_unprivileged_userns";
+        const CLONE: &str = "kernel/unprivileged_userns_clone";
+        const MAX: &str = "user/max_user_namespaces";
+        let all = [
+            "user.max_user_namespaces=15000",
+            "kernel.unprivileged_userns_clone=1",
+            "kernel.apparmor_restrict_unprivileged_userns=0",
+            "no setting sbx reads refuses them",
+        ];
+        for (set, proposed, noted) in [
+            (
+                &[(APPARMOR, "1"), (CLONE, "1"), (MAX, "9")][..],
+                &all[2..3],
+                2,
+            ),
+            (&[(APPARMOR, "0"), (CLONE, "0"), (MAX, "9")], &all[1..2], 2),
+            (&[(CLONE, "1"), (MAX, "0")], &all[..1], 2),
+            (&[(APPARMOR, "2"), (CLONE, "0"), (MAX, "0")], &all[..3], 3),
+            (&[(APPARMOR, "0"), (CLONE, "1"), (MAX, "9")], &all[3..], 2),
+            (&[(APPARMOR, "yes")], &all[3..], 1),
+            (&[], &all[3..], 0),
+        ] {
+            let sysctls = crate::testutil::TmpDir::new();
+            for dir in ["kernel", "user"] {
+                std::fs::create_dir(sysctls.join(dir)).unwrap();
+            }
+            for (name, value) in set {
+                std::fs::write(sysctls.join(name), format!("{value}\n")).unwrap();
+            }
+            let settings = UsernsSettings::read(sysctls.path().to_str().unwrap());
+            let pal = style::Palette::plain();
+            let mut rep = Report::new(true, &pal);
+            let mut remediation = Vec::new();
+            classify_namespace_failure(&mut rep, &Userns::Unsupported, &settings, &mut remediation);
+            let named: Vec<&str> = all
+                .into_iter()
+                .filter(|key| remediation.iter().any(|line| line.contains(key)))
+                .collect();
+            assert_eq!(named, proposed, "{set:?}: {remediation:#?}");
+            assert_eq!(remediation.len(), proposed.len(), "{remediation:#?}");
+            let profile = rep.checks[0]
+                .notes
+                .iter()
+                .any(|n| n.contains("for sbx alone"));
+            assert_eq!(profile, proposed.contains(&all[2]), "{set:?}");
+            assert_eq!(
+                settings.notes().len(),
+                noted,
+                "{set:?}: {:?}",
+                settings.notes()
+            );
+        }
+    }
+
     /// With no bubblewrap to launch, what is said about the boundary goes under a check of its own
     /// and not under the missing engine's line. Where the stand-in finds a capability-bearing
     /// namespace, nothing used to record a check at all, so its word and the sysctls after it
@@ -1150,7 +1304,8 @@ mod tests {
         let mut rep = Report::new(true, &pal);
         rep.check("fail", "bubblewrap", "not found");
         let mut remediation = Vec::new();
-        report_security_boundary(&mut rep, None, &mut remediation);
+        let settings = UsernsSettings::read(SYSCTLS);
+        report_security_boundary(&mut rep, None, &settings, &mut remediation);
         assert!(
             rep.checks[0].notes.is_empty(),
             "the missing engine's line took a note: {:?}",

@@ -20,12 +20,12 @@ See also: [Prerequisites](doctor) · [Trust](../concepts/trust) · [Networking o
 ```text
 sbx: missing prerequisite(s) — sbx CANNOT run until these are resolved:
        • install bubblewrap (the sandbox engine)
-       • enable capability-bearing unprivileged user namespaces (no security boundary without them; no fallback): `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`, or an AppArmor profile allowing unprivileged userns for sbx
+       • enable capability-bearing unprivileged user namespaces (no security boundary without them; no fallback): an AppArmor profile allowing unprivileged userns for sbx, or `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`, which lifts the restriction for every program. To keep that past the next boot, write it in a file of /etc/sysctl.d/
 ```
 
 This is **by design**: there is no silent fallback, because without a capability-bearing
 user namespace there is no security boundary. Fix the listed item (usually bubblewrap or the
-`kernel.apparmor_restrict_unprivileged_userns` sysctl) and re-run. See
+setting of this host that refuses user namespaces, which the line names) and re-run. See
 [Prerequisites](doctor).
 
 On a host that restricts unprivileged user namespaces, the `user namespaces` line of the same report
