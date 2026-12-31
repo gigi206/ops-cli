@@ -1074,7 +1074,10 @@ fn what_is_started_is_told_so_when_the_page_cannot_be_read_after_it() {
     let Some(_plane) = plane else { return };
     let unread = |browser: &mut Browser| {
         browser.until("sbx.text('.page h2') === 'This page could not be read'");
+        assert_eq!(browser.tells("document.activeElement.className"), "page");
         browser.tells("globalThis.busy = false");
+        browser.presses("Try again");
+        browser.until("sbx.text('.page h2') !== 'This page could not be read'");
     };
     within(&mut stage.browser, std::process::id(), "Run its tasks");
     stage.browser.until("sbx.named('Run it')");

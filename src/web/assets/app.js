@@ -1591,7 +1591,10 @@ async function drawRoute() {
 /** Say in the place of the page of this `turn` why it could not be read. */
 function drawUnread(e, turn) {
   if (turn !== drawing || !token) return;
-  $(".page")?.replaceChildren(h("div", { class: "notice bad" }, h("h2", {}, "This page could not be read"), h("p", {}, coded(e.message))));
+  const page = $(".page");
+  page?.replaceChildren(h("div", { class: "notice bad" }, h("h2", {}, "This page could not be read"), h("p", {}, coded(e.message)),
+    h("button", { class: "button", type: "button", onclick: drawRoute }, "Try again")));
+  if (document.activeElement === document.body) page?.focus({ preventScroll: true });
 }
 
 /** The pages that stand on what is read once, and keep what was typed in them. */
