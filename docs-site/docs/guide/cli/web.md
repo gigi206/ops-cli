@@ -310,6 +310,9 @@ A session that was reached and did not say what it has waiting is named as such 
 the top bar says that it does not answer. It may be stopped or stuck, and it may have something
 waiting.
 
+A console that does not answer within ten seconds is told as such on every page, until it does. That
+is what one suspended with `Ctrl-Z` does: bring it back with `fg` in its terminal.
+
 ### Start a session
 
 **Start a session**, on the overview and on the **Sessions** page, runs a command or an app in the

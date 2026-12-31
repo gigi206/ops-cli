@@ -63,15 +63,20 @@ const doubt = () => { doubts += 1; };
 document.addEventListener("visibilitychange", doubt);
 addEventListener("focus", doubt);
 
+/** How long the console is given to say what runs, or to prove what it is: far more than it takes.
+ * What it does for a person has no such end, for it may be long. */
+const ANSWERS_WITHIN = 10000;
+
 /** Send `body` to `name`, with `headers`, and give what came back. */
 async function post(name, body, headers, signal) {
   try {
     const answer = await fetch(`/api/${name}`, { method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(body), signal });
     return { status: answer.status, ok: answer.ok, data: await answer.json() };
   } catch (e) {
-    if (signal?.aborted) throw e;
+    const late = e.name === "TimeoutError";
+    if (signal?.aborted && !late) throw e;
     doubt();
-    throw Object.assign(new Error("The console has stopped. Run `sbx web` again and open its link."), { lost: true });
+    throw Object.assign(new Error(late ? "The console does not answer. It may be suspended in the terminal it runs in, or stuck." : "The console has stopped. Run `sbx web` again and open its link."), { lost: true });
   }
 }
 
@@ -80,7 +85,7 @@ async function prove() {
   const asked = doubts;
   if (!sessionStorage.getItem("sbx-proof") || !crypto.subtle) return endSession("This browser cannot check that the console is still what answers here, so the page keeps no session once you leave it. Open a new link, in another browser if you can.");
   const nonce = [...crypto.getRandomValues(new Uint8Array(32))].map((byte) => byte.toString(16).padStart(2, "0")).join("");
-  const { data } = await post("proof", { nonce });
+  const { data } = await post("proof", { nonce }, {}, AbortSignal.timeout(ANSWERS_WITHIN));
   if (await isProof(data?.proof, nonce)) proved = asked;
   else endSession("The console this page was opened by has ended, and something else answers at its address. Run `sbx web` again and open its link.");
 }
@@ -1444,7 +1449,7 @@ function drawFrame() {
       h("div", { class: "spacer" }),
       h("button", { class: "button finder", type: "button", onclick: find, "aria-label": "Find a page or a setting" }, h("b", { "aria-hidden": "true" }, "Find"), h("span", {}, "Find a page or a setting"), h("kbd", {}, "Ctrl K")),
       themeButton()),
-    h("div", { class: "moved", role: "status", hidden: true }),
+    h("div", { class: "strip", role: "status", hidden: true }),
     h("nav", { class: "map", id: "map", "aria-label": "Settings" }),
     h("main", { class: "page", tabindex: "-1" }),
     pane),
@@ -2056,7 +2061,7 @@ async function listen() {
   clearTimeout(listening);
   const turn = ++turnOfLive;
   try {
-    const now = await call("live", {});
+    const now = await call("live", {}, AbortSignal.timeout(ANSWERS_WITHIN));
     if (turn !== turnOfLive) return;
     live = now;
     for (const { pid, start, project: of } of live.sessions) projects.set(`${pid}/${start}`, of);
@@ -2081,8 +2086,8 @@ function drawWaiting() {
   const number = (name, n) => { const at = $(`[data-live="${name}"]`); if (at) at.replaceChildren(n ? String(n) : ""); };
   number("sessions", live?.sessions.length);
   for (const run of ["rolling", "cleaning", "moving", "acting"]) number(run, live?.[run] && (live[run].ended ? "ended" : "under way"));
-  number("requests", waiting || (silent && "?"));
-  $('[data-live="requests"]')?.classList.toggle("waits", waiting + silent > 0);
+  number("requests", waiting || ((silent || lost) && "?"));
+  $('[data-live="requests"]')?.classList.toggle("waits", waiting + silent > 0 || Boolean(lost));
   const chip = $(".asks");
   const words = [
     waiting && (waiting === 1 ? "1 request waits for you" : `${waiting} requests wait for you`),
@@ -2098,7 +2103,7 @@ function drawWaiting() {
   const { kind, name } = route.scope ?? {};
   const whose = { global: "every project", app: `${name} app`, here: `${name} app in this project`, bundle: `${name} bundle`, group: `${name} network group` }[kind];
   const page = [...new Set([$(".page h1")?.textContent, whose, project.split("/").pop()])].filter(Boolean).join(", ");
-  document.title = `${waiting || silent ? `(${waiting || "?"}) ` : ""}${page ? `${page} (sbx)` : "sbx"}`;
+  document.title = `${waiting || silent || lost ? `(${waiting || "?"}) ` : ""}${page ? `${page} (sbx)` : "sbx"}`;
 }
 
 /** The parts of a live page already drawn, by what each is about. They are changed in place, so
@@ -2107,20 +2112,23 @@ const drawn = new Map();
 /** When what is on screen has stood still long enough to be what a click was meant for. */
 let steadyFrom = 0;
 
-/** Say on every page that the data is not where this console reads it, for as long as that lasts. */
-function drawMoved() {
-  const strip = $(".moved");
+/** Say on every page that the console does not answer, or that the data is not where it reads it,
+ * for as long as that lasts. */
+function drawStrip() {
+  const strip = $(".strip");
   if (!strip) return;
-  const { how, why } = live?.moved ?? {};
-  strip.hidden = !how;
+  // What shows what runs says it beside that.
+  const silent = !$(".live") && lost;
+  const { how, why } = silent ? {} : live?.moved ?? {};
+  strip.hidden = !silent && !how;
   // Storage is where the link leads.
   const leads = how && how !== "elsewhere" && route.page !== "storage";
-  say(strip, how && coded(why), leads && h("a", { href: "#/storage" }, "See what can be done"));
+  say(strip, silent ? coded(silent) : how && coded(why), leads && h("a", { href: "#/storage" }, "See what can be done"));
 }
 
 function drawLive() {
   drawWaiting();
-  drawMoved();
+  drawStrip();
   drawRunning();
   drawAsked();
   terminalHead?.();

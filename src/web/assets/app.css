@@ -183,8 +183,8 @@ kbd { font: 500 0.75rem var(--mono); color: var(--muted); border: 1px solid var(
 a.trust { text-decoration: none; }
 .trust.waits { background: var(--waiting-soft); color: var(--waiting-strong); font-weight: 600; }
 .menu-button { display: none; }
-.moved { grid-area: note; background: var(--waiting-soft); color: var(--waiting-strong); padding: 0.55rem 1.1rem; overflow-wrap: anywhere; }
-.moved a { color: inherit; margin-left: 0.6rem; }
+.strip { grid-area: note; background: var(--waiting-soft); color: var(--waiting-strong); padding: 0.55rem 1.1rem; overflow-wrap: anywhere; }
+.strip a { color: inherit; margin-left: 0.6rem; }
 
 .map { grid-area: map; overflow-y: auto; padding: 1rem 0.75rem 2rem; border-right: 1px solid var(--line); }
 .map section + section { margin-top: 1.15rem; }
@@ -688,7 +688,7 @@ section > .ticks { max-height: 14rem; }
 @media (pointer: coarse) { .touch ~ .hint { display: none; } }
 .terminal.rung { animation: rung 0.35s; }
 /* With the window to itself, all that stands beside it is one row. */
-[data-full] :is(.bar, .moved, .map, .ink-pane, .sheet-button), [data-full] .activity > :is(.lead, .hint) { display: none; }
+[data-full] :is(.bar, .strip, .map, .ink-pane, .sheet-button), [data-full] .activity > :is(.lead, .hint) { display: none; }
 html[data-full] .shell { grid-template: "page" 1fr / minmax(0, 1fr); }
 [data-full] .page:has(> .activity) { padding: 0.45rem 0.6rem 0.5rem; background: var(--stone); color: var(--stone-ink); }
 [data-full] .titled { flex-wrap: nowrap; }

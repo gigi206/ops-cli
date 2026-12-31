@@ -1349,6 +1349,54 @@ fn the_answer_asked_for_last_is_how_things_are() {
     }
 }
 
+/// A console that takes what it is asked and answers nothing, as one that is suspended does, is
+/// told on every page, and what waits is not told as nothing. The page goes on once it answers.
+#[test]
+fn a_console_that_does_not_answer_is_told_on_every_page() {
+    let Some(mut stage) = Stage::open(|_| ()) else {
+        return;
+    };
+    let page = &mut stage.browser;
+    page.tells(
+        "(() => { const [real, after] = [fetch, AbortSignal.timeout.bind(AbortSignal)]; \
+         AbortSignal.timeout = (ms) => after(ms / 100); \
+         globalThis.fetch = (address, asked) => address.endsWith(`/${globalThis.silent}`) \
+         ? new Promise((_, fails) => asked.signal?.addEventListener('abort', () => fails(asked.signal.reason))) \
+         : real(address, asked); })()",
+    );
+    // The page asks anew when it is looked at, and has the console prove itself first.
+    let looks = "document.dispatchEvent(new Event('visibilitychange'))";
+    let menu = "sbx.text('[data-live=requests]')";
+    let told = format!("{STRIP}.includes('The console does not answer.')");
+    page.goes("#/");
+    page.until("document.title === 'shop (sbx)'");
+    assert_eq!(page.tells(menu), "");
+    for call in ["live", "proof"] {
+        page.tells(&format!("globalThis.silent = {call:?}"));
+        page.tells(looks);
+        page.until(&told);
+        assert_eq!(page.tells(menu), "?", "{call}");
+        assert_eq!(
+            page.tells("document.querySelector('[data-live=requests]').matches('.waits')"),
+            true
+        );
+        assert_eq!(page.tells("document.title"), "(?) shop (sbx)");
+        if call == "live" {
+            // The page of what waits says it beside that, once.
+            page.goes("#/requests");
+            page.reads("The console does not answer.");
+            assert_eq!(page.tells(STRIP), "");
+            page.goes("#/");
+            page.until(&told);
+        }
+        page.tells("globalThis.silent = ''");
+        page.tells(looks);
+        page.until(&format!("{STRIP} === ''"));
+        assert_eq!(page.tells(menu), "", "{call}");
+    }
+    assert_eq!(page.wrong(), Vec::<String>::new());
+}
+
 /// Have each answer of the calls `names` wait in `queue`, in the order they were asked for:
 /// `queue[n]()` gives it to the page, and ends once the page has done with it. `queue.came` counts
 /// the ones the console has given, which tell how things were by then.
@@ -4788,7 +4836,7 @@ fn keeps_records(desk: &Desk) {
 }
 
 /// The strip every page has once the data is somewhere else, as it reads.
-const STRIP: &str = "(document.querySelector('.moved:not([hidden])')?.innerText ?? '')";
+const STRIP: &str = "(document.querySelector('.strip:not([hidden])')?.innerText ?? '')";
 
 #[test]
 fn a_volume_is_created_and_the_data_moved_into_it_from_the_page() {
@@ -4897,7 +4945,7 @@ fn a_volume_is_detached_mounted_again_and_left_from_the_page() {
     page.reads("asked: down");
     page.until(&format!("{STRIP}.includes('not mounted')"));
     page.goes("#/sessions");
-    page.clicks("document.querySelector('.moved a')");
+    page.clicks("document.querySelector('.strip a')");
     page.presses("Done");
     page.until("sbx.named('Mount the volume')");
     assert_eq!(page.wrong(), Vec::<String>::new());
