@@ -1771,7 +1771,8 @@ SHA256: 3333333333333333333333333333333333333333333333333333333333333333
     const SERVED_FROM: &str = "https://vendor.test/apt/dists/stable/main/binary-amd64/Packages";
 
     /// A stand-in engine that serves the files of `dir` under their own names, and its `key.asc` as
-    /// the keyserver's answer. A file that is not there is a fetch that fails.
+    /// the keyserver's answer. A file that is not there is a fetch that fails. What it is asked is
+    /// kept in `asked`, one line per call.
     fn serving(tmp: &TmpDir, dir: &Path) -> std::path::PathBuf {
         std::fs::create_dir_all(dir).expect("the served directory is made");
         std::fs::write(dir.join("Packages"), SERVED_INDEX).expect("the index is served");
@@ -1782,6 +1783,7 @@ SHA256: 3333333333333333333333333333333333333333333333333333333333333333
             &nix,
             &format!(
                 "cd {} || exit 1\n\
+                 printf '%s ' \"$@\" >> asked; echo >> asked\n\
                  case \"$*\" in *by-fingerprint*) exec cat key.asc;; esac\n\
                  for f in Packages InRelease Release.gpg Release; do\n\
                  case \"$*\" in *\"/$f\\\"\"*) exec cat \"$f\";; esac\n\
@@ -1995,6 +1997,41 @@ SHA256: 3333333333333333333333333333333333333333333333333333333333333333
         let url = pick("pool/main/d/demo-app/demo-app_1.2.3+b1_all.deb");
         let whole = "https://vendor.test/apt/pool/main/d/demo-app/demo-app_1.2.3+b1_all.deb";
         assert_eq!(url.as_deref(), Ok(whole));
+    }
+
+    /// The digest an attested index publishes is given to nix with the fetch of the `.deb`, so one
+    /// that is not the one the index promised never enters the store. The index of a repository
+    /// that signs nothing attests nothing, and its `.deb` is pinned as it arrives, as every other
+    /// source's is: with no digest given, nothing would tell a checked fetch from a first sight.
+    /// The artifact is not served here.
+    #[test]
+    fn the_digest_of_an_attested_index_is_what_its_package_is_fetched_by() {
+        let digest = SERVED_INDEX.split("SHA256: ").nth(1).unwrap().trim();
+        for (n, (files, held)) in [(TWO_ARCHS[0], true), (TWO_ARCHS[1], true), (&[][..], false)]
+            .into_iter()
+            .enumerate()
+        {
+            let tmp = TmpDir::new();
+            let dir = tmp.join("served");
+            let nix = serving(&tmp, &dir);
+            std::fs::write(dir.join("key.asc"), TWO_ARCHS_KEY).expect("the key is served");
+            serve_signed(&dir, files);
+            let layout = Layout::under(&tmp.join("data"));
+            let locator = format!("apt:{SERVED_FROM}");
+            resolve_source(&nix, &layout, &locator, "x86_64-linux", true, false)
+                .expect_err("the stand-in serves no artifact");
+            let asked = std::fs::read_to_string(dir.join("asked")).expect("it was asked");
+            let fetches: Vec<_> = asked
+                .lines()
+                .filter(|call| call.contains("/demo-app_1.2.3_all.deb"))
+                .collect();
+            let [fetch] = fetches[..] else {
+                panic!("{n}: one fetch of the package: {asked}");
+            };
+            let by = format!("--expected-hash sha256:{digest} ");
+            assert_eq!(fetch.contains(&by), held, "{n}: {fetch}");
+            assert_eq!(fetch.contains("--expected-hash"), held, "{n}: {fetch}");
+        }
     }
 
     /// A dry run holds a repository to its signature as a roll does and records no key: a first pin

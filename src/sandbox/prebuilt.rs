@@ -1986,54 +1986,30 @@ mod tests {
 
     /// Minting is the slow part — a download and a hash, or a resolve command in a cage — so a
     /// concurrent cold provision of the same project has a wide window to pin a *different*
-    /// package while this one works. Writing back the snapshot taken before the mint dropped that
-    /// pin, and the package then re-resolved and re-pinned on the next launch: a second
-    /// trust-on-first-use and a network round-trip on a path documented as offline. The write is
-    /// additive against what is on disk at the moment it happens.
+    /// package while this one works. That pin is kept: writing back what the lock held before the
+    /// mint would drop it, and the package would be resolved and pinned again on the next launch,
+    /// a second trust-on-first-use and a network round-trip on a path documented as offline.
     #[test]
     fn a_pin_written_after_a_slow_mint_keeps_one_a_concurrent_launch_recorded() {
         let tmp = TmpDir::new();
         let layout = crate::store::Layout::under(tmp.path());
-        let lock_file = "prebuilt.lock";
-        let id = "proj";
-        std::fs::create_dir_all(lock_path(&layout, id, lock_file).parent().unwrap()).unwrap();
-
-        // This launch's snapshot: empty, taken before its mint.
-        let stale: BTreeMap<String, Pin> = BTreeMap::new();
-
-        // A concurrent launch pins a different package while the mint is still running.
-        let mut theirs: BTreeMap<String, Pin> = BTreeMap::new();
-        theirs.insert(
-            "deb:other".to_string(),
-            Pin {
-                url: "https://e/other.deb".to_string(),
-                hash: "sha256-OOOO".to_string(),
-            },
-        );
-        write_pins(&layout, id, lock_file, &theirs).unwrap();
-
-        // This launch's mint completes and records only its own key against the current disk.
-        let mut mine = stale.clone();
-        mine.insert(
-            "deb:demo".to_string(),
-            Pin {
-                url: "https://e/demo.deb".to_string(),
-                hash: "sha256-DDDD".to_string(),
-            },
-        );
-        let mut disk = pins(&layout, id, lock_file);
-        disk.insert("deb:demo".to_string(), mine["deb:demo"].clone());
-        write_pins(&layout, id, lock_file, &disk).unwrap();
-
+        let (id, lock_file) = ("proj", "prebuilt.lock");
+        let of = |name: &str| (format!("https://e/{name}.deb"), format!("sha256-{name}"));
+        let answered = pin_or_mint(&layout, id, lock_file, "deb:demo", || {
+            // What the other launch does while this one's mint is running.
+            let (url, hash) = of("other");
+            let theirs = BTreeMap::from([("deb:other".to_string(), Pin { url, hash })]);
+            write_pins(&layout, id, lock_file, &theirs)?;
+            Ok(of("demo"))
+        })
+        .expect("this launch's package is pinned");
+        assert_eq!(answered, of("demo"));
         let back = pins(&layout, id, lock_file);
-        assert_eq!(
-            back["deb:demo"].hash, "sha256-DDDD",
-            "this launch's pin is recorded"
-        );
-        assert_eq!(
-            back["deb:other"].hash, "sha256-OOOO",
-            "the concurrent launch's pin survives — writing the pre-mint snapshot would drop it"
-        );
+        assert_eq!(back.len(), 2);
+        for name in ["demo", "other"] {
+            let pin = &back[&format!("deb:{name}")];
+            assert_eq!((pin.url.clone(), pin.hash.clone()), of(name));
+        }
     }
     use super::super::appimage::AppImage;
     use super::super::deb::Deb;
@@ -3617,28 +3593,6 @@ error: unable to download 'https://example.com/app.deb': Could not resolve hostn
                 );
             }
         }
-    }
-
-    /// The one digest in the tree that attests an artefact independently reaches nix as one.
-    ///
-    /// `prefetch_hash` takes the digest before the fetch, so a `.deb` that is not the one the
-    /// index promised never enters the store. Every other backend passes `None` and pins what
-    /// arrived, which is the honest answer where nothing attests the bytes; `apt:` is the case
-    /// where something does, and dropping the argument there would silently turn a checked fetch
-    /// into a first-sight one, with no failure to notice it by. The guide's plaintext section
-    /// tells readers this separation exists, so it is held here rather than left to the call site.
-    #[test]
-    fn the_apt_index_digest_is_handed_to_the_fetch_that_uses_it() {
-        let source = include_str!("deb.rs");
-        let call = source
-            .split("prefetch_hash(")
-            .nth(1)
-            .expect("deb.rs fetches through prefetch_hash");
-        let args = call.split(')').next().unwrap();
-        assert!(
-            args.contains("expected"),
-            "the apt index's digest is the argument that makes this fetch a checked one: {args}"
-        );
     }
 
     #[test]
