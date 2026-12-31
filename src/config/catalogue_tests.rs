@@ -2647,10 +2647,9 @@ fn a_shipped_profile_with_audio_says_what_its_network_policy_does_not_cover() {
     assert!(open >= 5, "the scan read {open} profile(s) with audio");
 }
 
-/// Every shipped app's egress policy, by app name, as the loader resolves it with the shipped groups
-/// declared and the shipped bundles folded in: what a launch of that app hands its proxy before the
-/// built-in rules are unioned in.
-pub(crate) fn shipped_egress_policies() -> Vec<(String, crate::allowlist::EgressPolicy)> {
+/// The catalogue as the loader resolves it: every shipped app, with the shipped groups declared and
+/// the shipped bundles folded in.
+fn shipped_apps() -> super::Resolved {
     let toml_files = |dir: &str| -> Vec<(String, Vec<u8>)> {
         shipped_files(dir)
             .into_iter()
@@ -2689,8 +2688,44 @@ pub(crate) fn shipped_egress_policies() -> Vec<(String, crate::allowlist::Egress
         &mut super::load::BundleFold::default(),
         super::load::FoldLayer::Profile,
     );
-    let resolved = super::resolve(global, None, &super::PluginRegistry::default());
-    resolved
+    super::resolve(global, None, &super::PluginRegistry::default())
+}
+
+/// The catalogue loads whole, each app with its groups and its bundles, and every app refuses what
+/// it does not name. A guard that reads one file alone sees neither a package dropped because its
+/// table and its resolver are not named alike, nor an app left without a policy of its own.
+#[test]
+fn the_shipped_catalogue_loads_whole_and_refuses_by_default() {
+    let resolved = shipped_apps();
+    assert!(resolved.warnings.is_empty(), "{:#?}", resolved.warnings);
+    assert!(resolved.refusals.is_empty(), "{:#?}", resolved.refusals);
+    let refuses = |app: &super::ResolvedApp| match &app.network {
+        Some(super::NetworkPolicy::Allowlist(policy)) => {
+            policy.default_action() == crate::allowlist::DefaultAction::Deny
+        }
+        _ => false,
+    };
+    let open: Vec<&String> = resolved
+        .apps
+        .iter()
+        .filter(|(_, app)| !refuses(app))
+        .map(|(name, _)| name)
+        .collect();
+    assert!(open.is_empty(), "open by default: {open:?}");
+    let refused: Vec<_> = resolved
+        .apps
+        .iter()
+        .filter(|(_, app)| !app.refusals.is_empty() || !app.warnings.is_empty())
+        .map(|(name, app)| (name, &app.refusals, &app.warnings))
+        .collect();
+    assert!(refused.is_empty(), "{refused:#?}");
+    assert_eq!(resolved.apps.len(), shipped_files("examples/app").len());
+}
+
+/// Every shipped app's egress policy, by app name, as [`shipped_apps`] resolves it: what a launch
+/// of that app hands its proxy before the built-in rules are unioned in.
+pub(crate) fn shipped_egress_policies() -> Vec<(String, crate::allowlist::EgressPolicy)> {
+    shipped_apps()
         .apps
         .iter()
         .filter_map(|(name, app)| match &app.network {
