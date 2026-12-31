@@ -53,7 +53,7 @@ const BACKOFF: Duration = Duration::from_millis(20);
 /// The egress proxy's loop and the egress control plane's carry this same defence inline, written
 /// out with the history of how each came to need it; `who` names the plane so the line reads the
 /// same as theirs.
-pub(super) fn accept_backoff(who: &str, e: &std::io::Error) {
+pub(crate) fn accept_backoff(who: &str, e: &std::io::Error) {
     crate::diag::error(&format!("sbx: {who}: accept error: {e}"));
     std::thread::sleep(BACKOFF);
 }

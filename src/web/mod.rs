@@ -191,9 +191,7 @@ pub(crate) fn serve(port: u16, open: bool, project: PathBuf) -> ExitCode {
             "web: a click on a notification will not open this console: {e}"
         ));
     }
-    for stream in listener.incoming().flatten() {
-        take(&console, stream);
-    }
+    take_each(&console, listener.incoming());
     ExitCode::SUCCESS
 }
 
@@ -308,6 +306,17 @@ fn sbx_in(exe: &Path, project: &Path) -> Command {
         command.env("PATH", path);
     }
     command
+}
+
+/// [`take`] each of `streams`, the connections made to `console`. One that could not be taken is
+/// told, and the next one waited for.
+fn take_each(console: &Arc<Console>, streams: impl Iterator<Item = std::io::Result<TcpStream>>) {
+    for stream in streams {
+        match stream {
+            Ok(stream) => take(console, stream),
+            Err(e) => crate::sandbox::conncap::accept_backoff("web", &e),
+        }
+    }
 }
 
 /// Answer `stream` on a thread of its own. It waits among the others until it shows a session.
@@ -649,11 +658,7 @@ mod tests {
         let console = Arc::new(console);
         let answers = Arc::clone(&console);
         // It ends with the process: a listener has no end of its own.
-        std::thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
-                take(&answers, stream);
-            }
-        });
+        std::thread::spawn(move || take_each(&answers, listener.incoming()));
         (console, at)
     }
 
@@ -666,6 +671,36 @@ mod tests {
         let mut answer = String::new();
         stream.read_to_string(&mut answer).unwrap();
         answer
+    }
+
+    /// A machine out of descriptors refuses each connection for as long as it is, at once: what is
+    /// asked again and again without a pause takes a whole core. The console goes on after it.
+    #[test]
+    fn a_connection_that_cannot_be_taken_is_waited_after() {
+        use std::io::{Read as _, Write as _};
+        let (listener, at) = address::listen(0).unwrap();
+        let console = Console::new(Gate::new(at), "/".into(), api::State::new(None), false);
+        let mut client = TcpStream::connect(at).unwrap();
+        write!(client, "GET / HTTP/1.1\r\nHost: {at}\r\n\r\n").unwrap();
+        let mut asked = Vec::new();
+        let mut left = 3;
+        take_each(
+            &Arc::new(console),
+            std::iter::from_fn(|| {
+                asked.push(std::time::Instant::now());
+                left -= 1;
+                match left {
+                    0.. => Some(Err(std::io::Error::from_raw_os_error(libc::EMFILE))),
+                    -1 => Some(Ok(listener.accept().unwrap().0)),
+                    _ => None,
+                }
+            }),
+        );
+        let paused = |two: &[std::time::Instant]| two[1] - two[0] >= Duration::from_millis(10);
+        assert!(asked[..4].windows(2).all(paused), "{asked:?}");
+        let mut answer = String::new();
+        client.read_to_string(&mut answer).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
     }
 
     /// Any program of the user reaches the port, one of a cage on the machine's network among them.

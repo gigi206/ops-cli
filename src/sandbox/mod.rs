@@ -23,7 +23,7 @@ mod launchdir;
 // budget runs out, stated once.
 mod cagewait;
 // The ceiling every host-side accept loop applies to the connections it will serve at once.
-mod conncap;
+pub(crate) mod conncap;
 pub(crate) mod deadline;
 // Which locks recover from a poisoning panic and which degrade, decided in one place.
 mod fhs;

@@ -115,11 +115,7 @@ impl Stage {
         let served = Arc::clone(&console);
         let address = link(&console.gate).unwrap();
         // It ends with the process: a listener has no end of its own.
-        std::thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
-                take(&served, stream);
-            }
-        });
+        std::thread::spawn(move || take_each(&served, listener.incoming()));
         let profile = TmpDir::new();
         let mut browser = Browser::start(&exe, profile.path(), &address);
         browser.opens(&address);
