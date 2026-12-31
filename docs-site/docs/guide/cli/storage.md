@@ -492,7 +492,18 @@ from the data directory: one can still run there after `sbx storage unuse`, and 
 into the copy. `sbx session` does not see it then, so the refusal names the command that does.
 It asks again for running sandboxes, and for a launch or an upgrade at work, right before the switch,
 since one may have started during a long copy; if one has, nothing is switched. The dated name is always a new directory: should it be taken,
-a `-1`, `-2`… suffix follows.
+a `-1`, `-2`… suffix follows. A data directory that is a link to another disk is set aside there,
+beside the directory it leads to.
+
+`migrate` ends with the command that deletes what it set aside, for once you are satisfied. It opens
+the directories first, since a store's are read-only and `rm -rf` alone removes nothing from them:
+
+```sh
+chmod -R u+rwX ~/.local/share/sbx.old-1767225600 && rm -rf ~/.local/share/sbx.old-1767225600
+```
+
+Should the old data not be set aside, it says so: sbx reads the volume all the same, and all that is
+left in the data directory can go but `storage.toml`, which says where the volume is.
 
 The copy needs room in two places, and is refused before it starts when either is short of the data's
 size, or cannot be read: in the volume, and on the disk its image is on. The image is

@@ -715,7 +715,7 @@ fn migrate(args: Vec<OsString>) -> ExitCode {
             diag::error(&format!(
                 "sbx storage: could not set the previous data aside: {e}"
             ));
-            diag::hint("       it is unused now; remove it by hand when you are satisfied.");
+            diag::hint(&left_in_place_line(&dir));
         }
     }
     // After the set-aside, which takes everything but the pointer with it, the record included.
@@ -994,10 +994,7 @@ fn after_stopped_copy(
 ) -> (Volume, String) {
     let spent = || storage::flush(mount_point).is_err();
     if !was_empty {
-        return (
-            Volume::HoldsCopy,
-            volume_after_failed_copy(false).to_string(),
-        );
+        return (Volume::HoldsCopy, volume_after_failed_copy(false));
     }
     if !written || spent() {
         return (Volume::Spent, String::new());
@@ -1008,7 +1005,7 @@ fn after_stopped_copy(
             format!(
                 "\n       the copy is still in the volume, which a sandbox may be running from: \
                  `SBX_DATA_DIR={} sbx session ls` lists them — stop them, then clear the volume \
-                 before re-running",
+                 before re-running {CLEARED_BY_HAND}",
                 config::manage::path_word(mount_point)
             ),
         );
@@ -1018,7 +1015,7 @@ fn after_stopped_copy(
         return (Volume::Spent, String::new());
     }
     match cleared {
-        Ok(()) => (Volume::Clear, volume_after_failed_copy(true).to_string()),
+        Ok(()) => (Volume::Clear, volume_after_failed_copy(true)),
         Err(e) => (
             Volume::HoldsCopy,
             format!(
@@ -1096,12 +1093,20 @@ fn volume_is_empty(mount_point: &Path) -> bool {
 /// named instead: unmentioned, they turn the next attempt into the unrelated-looking
 /// "already holds …" refusal, and `--force` does not rescue it (the copy hits an entry it cannot
 /// recreate over the stale one).
-fn volume_after_failed_copy(swept: bool) -> &'static str {
+fn volume_after_failed_copy(swept: bool) -> String {
     if swept {
-        return " and the volume was cleared, so this can simply be re-run";
+        return " and the volume was cleared, so this can simply be re-run".to_string();
     }
-    "\n       the partial copy is still in the volume — clear it before re-running"
+    format!(
+        "\n       the partial copy is still in the volume — clear it before re-running \
+         {CLEARED_BY_HAND}"
+    )
 }
+
+/// What removing a store by hand takes, for a message that leaves it to the reader. It names no
+/// directory: the volume may hold more than the copy, which a command over all of it would change.
+const CLEARED_BY_HAND: &str =
+    "(a store's directories are read-only: `rm` empties one only after `chmod -R u+rwX`)";
 
 /// Empty a directory of everything it contains, leaving the directory itself. What a cage wrote is
 /// in there, as deep as it liked ([`sandbox::gc::force_remove_dir_all`]).
@@ -1125,7 +1130,10 @@ fn clear_tree(root: &Path) -> std::io::Result<()> {
 /// The sibling is created fresh, never adopted: a name already taken — a second migration in the
 /// same second, or anything else at that path, a symlink included — moves on to the next suffix
 /// rather than merging into it. Each rename is atomic, so an interruption leaves every entry either
-/// in `dir` or in the sibling; an error says where the sibling is, since part of the data is there.
+/// in `dir` or in the sibling; an error says where the sibling is, when part of the data is there.
+///
+/// It is the sibling of the directory `dir` leads to, not of a link to it: that directory may be on
+/// another disk, and nothing is renamed from one to the other.
 fn set_aside(dir: &Path, skip: &[&str]) -> std::io::Result<Option<PathBuf>> {
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1137,6 +1145,7 @@ fn set_aside(dir: &Path, skip: &[&str]) -> std::io::Result<Option<PathBuf>> {
 /// [`set_aside`] under the timestamp `stamp`, which its name carries.
 fn set_aside_stamped(dir: &Path, skip: &[&str], stamp: u64) -> std::io::Result<Option<PathBuf>> {
     use std::os::unix::fs::DirBuilderExt as _;
+    let dir = &std::fs::canonicalize(dir)?;
     let base = format!(
         "{}.old-{stamp}",
         dir.file_name().unwrap_or_default().to_string_lossy()
@@ -1167,14 +1176,18 @@ fn set_aside_stamped(dir: &Path, skip: &[&str], stamp: u64) -> std::io::Result<O
             let _ = std::fs::remove_dir(&old);
             Ok(None)
         }
-        Err(e) => Err(std::io::Error::new(
-            e.kind(),
-            format!(
-                "{e} — what was moved before it is in {}, the rest is still in {}",
-                diag::visible_path(&old),
-                diag::visible_path(dir)
-            ),
-        )),
+        Err(e) => {
+            let left = diag::visible_path(dir);
+            // Removed only while it is empty, which is when nothing was moved.
+            let said = match std::fs::remove_dir(&old) {
+                Ok(()) => format!("{e} — all of it is still in {left}"),
+                Err(_) => format!(
+                    "{e} — what was moved before it is in {}, the rest is still in {left}",
+                    diag::visible_path(&old)
+                ),
+            };
+            Err(std::io::Error::new(e.kind(), said))
+        }
     }
 }
 
@@ -1628,7 +1641,8 @@ fn migrating_line(dir: &Path, mount_point: &Path) -> String {
 }
 
 /// Where `migrate` set the previous data aside, then the command that deletes it, the directory in
-/// it quoted for the shell as one word.
+/// it quoted for the shell as one word. A store's directories are read-only, and `rm` removes
+/// nothing from one: they are opened first.
 ///
 /// Quoted because the data directory is held to no charset, so a space in it would split the
 /// command into several paths for `rm -rf` to delete. The word quoted is the written-out form, so a
@@ -1636,9 +1650,21 @@ fn migrating_line(dir: &Path, mount_point: &Path) -> String {
 /// path no one has, rather than one cut at the line break.
 fn kept_at_lines(old: &Path) -> String {
     let shown = shown_path(old);
+    let word = sandbox::shell_quote(&shown);
     format!(
-        "the previous data is kept at {shown} — delete it when you are satisfied:\n  rm -rf {}",
-        sandbox::shell_quote(&shown)
+        "the previous data is kept at {shown} — delete it when you are satisfied:\n  \
+         chmod -R u+rwX {word} && rm -rf {word}"
+    )
+}
+
+/// What `migrate` adds when it could not set aside all that the data directory `dir` held: what can
+/// go, and the one file that must stay.
+fn left_in_place_line(dir: &Path) -> String {
+    format!(
+        "       what is left in {} is unused now, all but `{}`, which says where the volume is: \
+         remove the rest by hand when you are satisfied {CLEARED_BY_HAND}.",
+        shown_path(dir),
+        storage::POINTER
     )
 }
 
@@ -2182,8 +2208,50 @@ mod tests {
         let text = kept_at_lines(Path::new("/home/you/My Data/sbx.old-1"));
         assert_eq!(
             text.lines().nth(1),
-            Some("  rm -rf '/home/you/My Data/sbx.old-1'"),
+            Some(
+                "  chmod -R u+rwX '/home/you/My Data/sbx.old-1' && \
+                 rm -rf '/home/you/My Data/sbx.old-1'"
+            ),
             "{text}"
+        );
+    }
+
+    /// The command `migrate` prints deletes what it set aside, and touches nothing else: a store's
+    /// directories are read-only, and its links lead to paths the host does not have, or to ones of
+    /// the user's.
+    #[test]
+    fn the_command_that_deletes_the_previous_data_deletes_a_store() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = crate::testutil::TmpDir::new();
+        let old = tmp.path().join("my sbx.old-1");
+        let bin = old.join("store/nix/store/x/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("tool"), b"x").unwrap();
+        std::os::unix::fs::symlink("/nix/store/none/bin/tool", bin.join("dead")).unwrap();
+        let theirs = tmp.path().join("theirs");
+        std::fs::create_dir(&theirs).unwrap();
+        std::fs::write(theirs.join("file"), b"x").unwrap();
+        std::fs::set_permissions(&theirs, std::fs::Permissions::from_mode(0o500)).unwrap();
+        std::os::unix::fs::symlink(&theirs, bin.join("live")).unwrap();
+        for dir in bin.ancestors().take(2) {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        let text = kept_at_lines(&old);
+        let command = text.lines().nth(1).expect("the command");
+        let out = std::process::Command::new("sh")
+            .args(["-c", command])
+            .output()
+            .expect("run it");
+        assert!(
+            out.status.success() && old.symlink_metadata().is_err(),
+            "{command}: {}\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let mode = std::fs::metadata(&theirs).unwrap().permissions().mode() & 0o777;
+        assert!(
+            mode == 0o500 && theirs.join("file").is_file(),
+            "what a link leads to was changed: {mode:o}"
         );
     }
 
@@ -2551,13 +2619,51 @@ mod tests {
         let old = set_aside_stamped(&dir, &[storage::POINTER], 7)
             .unwrap()
             .expect("the store was moved");
-        assert_eq!(old, tmp.path().join("sbx.old-7-1"));
+        let at = std::fs::canonicalize(tmp.path()).unwrap();
+        assert_eq!(old, at.join("sbx.old-7-1"));
         assert!(old.join("store").is_dir());
         assert!(dir.join(storage::POINTER).is_file(), "the pointer stays");
         assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
     }
 
-    /// A set-aside that fails part-way says where the part already moved went.
+    /// A data directory that is a link to another place, a disk of its own for one, is set aside
+    /// beside that place: beside the link, the renames would cross from one disk to the other.
+    #[test]
+    fn a_data_directory_behind_a_link_is_set_aside_where_it_is() {
+        let tmp = crate::testutil::TmpDir::new();
+        let (disk, home) = (tmp.path().join("disk"), tmp.path().join("home"));
+        std::fs::create_dir_all(disk.join("data/store")).unwrap();
+        std::fs::create_dir(&home).unwrap();
+        let link = home.join("sbx");
+        std::os::unix::fs::symlink(disk.join("data"), &link).unwrap();
+
+        let old = set_aside_stamped(&link, &[], 7)
+            .unwrap()
+            .expect("the store was moved");
+        let disk = std::fs::canonicalize(&disk).unwrap();
+        assert_eq!(old, disk.join("data.old-7"));
+        assert!(old.join("store").is_dir());
+        assert_eq!(std::fs::read_dir(&home).unwrap().count(), 1);
+        assert!(link.is_symlink() && link.is_dir(), "the link leads on");
+    }
+
+    /// What is left where it was once a set-aside failed can go, all but the pointer: removed with
+    /// the rest, it would leave nothing that names the volume.
+    #[test]
+    fn what_a_failed_set_aside_leaves_is_told_from_the_pointer() {
+        let forged = "sbx: note: forged";
+        let said = left_in_place_line(&PathBuf::from(format!("/d/sbx\n{forged}")));
+        assert!(
+            said.contains("all but `storage.toml`")
+                && said.contains("`chmod -R u+rwX`")
+                && said.contains("/d/sbx\\x0a")
+                && said.lines().count() == 1,
+            "{said}"
+        );
+    }
+
+    /// A set-aside that fails says where the data is: all of it where it was when nothing moved,
+    /// with no empty directory left beside it, else which part went where.
     #[test]
     fn a_failed_set_aside_names_both_halves() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -2578,9 +2684,34 @@ mod tests {
         let err = set_aside_stamped(&dir, &[], 9).expect_err("nothing can leave a read-only dir");
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         let text = err.to_string();
+        let (at, old) = (
+            std::fs::canonicalize(&dir).unwrap(),
+            tmp.path().join("sbx.old-9"),
+        );
         assert!(
-            text.contains(&tmp.path().join("sbx.old-9").display().to_string())
-                && text.contains(&format!("still in {}", dir.display())),
+            text.contains(&format!("all of it is still in {}", at.display()))
+                && !text.contains("sbx.old-9")
+                && old.symlink_metadata().is_err(),
+            "{text}"
+        );
+
+        // A read-only directory is not renamed into another one, since its `..` would be written.
+        // The entry listed before it has moved by then.
+        std::fs::create_dir(dir.join("projects")).unwrap();
+        let listed: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        let shut = dir.join(&listed[1]);
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let err = set_aside_stamped(&dir, &[], 9).expect_err("a read-only entry stops it");
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let text = err.to_string();
+        assert!(
+            text.contains(&format!("still in {}", at.display()))
+                && text.contains(&at.with_file_name("sbx.old-9").display().to_string())
+                && old.join(&listed[0]).is_dir()
+                && shut.is_dir(),
             "{text}"
         );
 
@@ -2594,7 +2725,7 @@ mod tests {
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         let text = err.to_string();
         assert!(
-            text.contains("the rest is still in")
+            text.contains("all of it is still in")
                 && !text.lines().any(|line| line.starts_with(forged)),
             "{text}"
         );
@@ -3019,7 +3150,9 @@ mod tests {
             "a copy that could not be swept must not pass in silence"
         );
         assert!(
-            kept.contains("still in the volume") && kept.contains("clear it"),
+            kept.contains("still in the volume")
+                && kept.contains("clear it")
+                && kept.contains("`chmod -R u+rwX`"),
             "the leftovers are named, with what to do about them: {kept}"
         );
     }
@@ -3170,7 +3303,11 @@ mod tests {
             } else {
                 Volume::HoldsCopy
             };
-            if gone != cleared || left != wanted || said.contains("was cleared") != cleared {
+            if gone != cleared
+                || left != wanted
+                || said.contains("was cleared") != cleared
+                || said.contains("`chmod -R u+rwX`") == cleared
+            {
                 wrong.push(format!(
                     "{shape}: cleared {gone}, left {left:?}, said {said:?}"
                 ));
