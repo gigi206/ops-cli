@@ -597,6 +597,33 @@ mod tests {
         }
     }
 
+    /// What a class takes, written out by hand: a `!` or a `^` first negates it, a `]` first is a
+    /// member, and so is a `-` at either end. None takes a `/`.
+    #[test]
+    fn a_class_takes_the_members_it_names() {
+        for (pattern, taken, left) in [
+            ("key[0-9]", "key0 key5 key9", "key keya key10 key/"),
+            ("key[!0-9]", "keya key- key!", "key5 key key/"),
+            ("key[^0-9]", "keya key- key!", "key5 key key/"),
+            ("[id].key", "i.key d.key", "[id].key id.key .key"),
+            ("[[]id].key", "[id].key", "i.key d.key id].key"),
+            ("a[]b]", "a] ab", "a[ a a]b]"),
+            ("a[!]b]", "ac a[", "a] ab"),
+            ("a[^]b]", "ac a[", "a] ab"),
+            ("a[-b]", "a- ab", "aa ac"),
+            ("a[b-]", "ab a-", "aa ac"),
+            ("a[b!]", "ab a!", "ac"),
+            ("a[b^]", "ab a^", "ac"),
+        ] {
+            for (names, verdict) in [(taken, true), (left, false)] {
+                for name in names.split(' ') {
+                    let got = glob_match(pattern.as_bytes(), name.as_bytes());
+                    assert_eq!(got, verdict, "`{pattern}` against `{name}`");
+                }
+            }
+        }
+    }
+
     /// A control byte in an entry is refused, not carried into the diagnostic that names it.
     ///
     /// Every refusal an entry earns prints the entry, and a `[task] unmask` entry travels furthest:

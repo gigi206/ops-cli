@@ -1732,9 +1732,9 @@ mod tests {
         assert!(ov.is_empty());
     }
 
-    /// A blob populating every field `overlay_into` carries. The five it deliberately drops
-    /// (`flakes`/`tarball`/`deb`/`appimage`/`task`) are absent on purpose: including one would
-    /// assert the opposite of the documented fail-closed behavior.
+    /// A blob populating every field `overlay_into` carries. Those it deliberately drops
+    /// ([`DROPPED_TABLES`]) are absent on purpose: including one would assert the opposite of the
+    /// documented fail-closed behavior.
     const FULLY_POPULATED_BLOB: &str = r#"
         nixpkgs = "nixos-23.11"
         gui = "wayland"
@@ -1743,8 +1743,18 @@ mod tests {
         gpu = true
         audio = false
         dbus = true
+        allow_insecure_http = true
+        timezone = "UTC"
         forward = [1455]
         binds = ["/opt/data"]
+        [redact]
+        min_len = 12
+        [observe]
+        record = false
+        [open]
+        https = { cmd = ["demo-open"] }
+        [service.api]
+        cmd = ["serve"]
         [env]
         E = "1"
         [packages]
@@ -1757,9 +1767,13 @@ mod tests {
         allow = ["/dev/kvm"]
         [ssh_agent]
         allow = ["deploy-key"]
+        confirm = true
         [fs]
         deny = [".env"]
         readonly = ["Cargo.lock"]
+        scan = ["src"]
+        scan_max_kb = 64
+        git_writable = true
         [secret."api.example.com"]
         from = "env://K"
         header = "X"
@@ -1804,6 +1818,100 @@ mod tests {
             parse_blob(FULLY_POPULATED_BLOB).unwrap(),
             "an empty higher side must leave the base intact"
         );
+    }
+
+    /// A setting two blobs give is the one of the blob that ranks higher, one that closes what the
+    /// other opened as much as the reverse.
+    #[test]
+    fn a_setting_both_sides_give_is_the_higher_ones() {
+        for (one, other) in [
+            ("nixpkgs = \"nixos-23.11\"", "nixpkgs = \"nixos-24.05\""),
+            ("network = \"none\"", "network = \"allow\""),
+            ("gui = \"none\"", "gui = \"wayland\""),
+            ("timezone = \"UTC\"", "timezone = \"Europe/Paris\""),
+            ("proc = \"off\"", "proc = \"enforce\""),
+            ("notify = \"off\"", "notify = \"always\""),
+            ("allow_insecure_http = false", "allow_insecure_http = true"),
+            ("gpu = false", "gpu = true"),
+            ("audio = false", "audio = true"),
+            ("dbus = false", "dbus = true"),
+            ("[redact]\nmin_len = 4", "[redact]\nmin_len = 16"),
+            ("[observe]\nrecord = false", "[observe]\nrecord = true"),
+            ("[fs]\ngit_writable = false", "[fs]\ngit_writable = true"),
+            ("[limits]\ntasks_max = 1", "[limits]\ntasks_max = 2"),
+            ("[env]\nK = \"1\"", "[env]\nK = \"2\""),
+            ("[packages]\np = \"nix:a\"", "[packages]\np = \"nix:b\""),
+            (
+                "[open]\nhttps = { cmd = [\"a\"] }",
+                "[open]\nhttps = { cmd = [\"b\"] }",
+            ),
+            (
+                "[service.api]\ncmd = [\"a\"]",
+                "[service.api]\ncmd = [\"b\"]",
+            ),
+        ] {
+            for (lower, higher) in [(one, other), (other, one)] {
+                let read = |blob: &str| parse_blob(blob).unwrap();
+                let folded = overlay_into(read(lower), read(higher));
+                assert_eq!(folded, read(higher), "{higher} over {lower}");
+            }
+        }
+    }
+
+    /// Each variable, and the flag of the same setting, reaches the field it is named for. The
+    /// three that are a yes or a no are told apart by being given alone.
+    #[test]
+    fn a_variable_and_its_flag_reach_the_field_they_name() {
+        use crate::testutil::EnvVar;
+        let _lock = crate::testutil::env_lock();
+        let settings = [
+            ("SBX_NET", "--net", "none", "network = \"none\""),
+            ("SBX_GUI", "--gui", "wayland", "gui = \"wayland\""),
+            ("SBX_PROC", "--proc", "enforce", "proc = \"enforce\""),
+            ("SBX_NOTIFY", "--notify", "once", "notify = \"once\""),
+            (
+                "SBX_NIXPKGS",
+                "--nixpkgs",
+                "nixos-23.11",
+                "nixpkgs = \"nixos-23.11\"",
+            ),
+            ("SBX_GPU", "--gpu", "true", "gpu = true"),
+            ("SBX_AUDIO", "--audio", "true", "audio = true"),
+            ("SBX_DBUS", "--dbus", "true", "dbus = true"),
+            (
+                "SBX_BIND",
+                "--bind",
+                "/opt/data:rw",
+                "binds = [{ path = \"/opt/data\", mode = \"rw\" }]",
+            ),
+            ("SBX_FORWARD", "--forward", "1455", "forward = [1455]"),
+            (
+                "SBX_SECCOMP",
+                "--seccomp",
+                "ptrace",
+                "[seccomp]\nallow = [\"ptrace\"]",
+            ),
+            (
+                "SBX_DEVICE",
+                "--device",
+                "/dev/kvm",
+                "[devices]\nallow = [\"/dev/kvm\"]",
+            ),
+            ("SBX_FS", "--fs", "deny=.env", "[fs]\ndeny = [\".env\"]"),
+        ];
+        // What whoever runs the tests has set for their own launches is not in the way.
+        let _own = [EnvVar::unset(SBX_CONFIG)];
+        let _others = settings.map(|(variable, ..)| EnvVar::unset(variable));
+        for (variable, flag, given, meant) in settings {
+            let meant = parse_blob(meant).unwrap();
+            let set = EnvVar::set(variable, given);
+            let ambient = collect(&CliOverrides::default()).expect(variable);
+            drop(set);
+            assert_eq!(ambient.raw, meant, "{variable}");
+            let mut typed = CliOverrides::default();
+            typed.values_of(flag).expect(flag).push(given.to_string());
+            assert_eq!(collect(&typed).expect(flag).raw, meant, "{flag}");
+        }
     }
 
     #[test]
@@ -2203,26 +2311,44 @@ mod tests {
         );
     }
 
-    /// Every security field an ambient blob can carry has to be named, not just the ones someone
-    /// remembered to list. These four were not: a stale `SBX_CONFIG` could turn off the refusal to
-    /// speak cleartext, hand the cage the ssh-agent, rewrite the `[fs]` lens, or give it a handler
-    /// to invoke on the host, and the launch said nothing about where any of it came from.
+    /// Every security field an ambient blob can carry is named, and none that it does not carry: a
+    /// stale `SBX_CONFIG` can hand the cage the ssh-agent, add a credential or lift a limit, and
+    /// the notice is what says where that came from.
     #[test]
     fn every_security_field_an_ambient_blob_carries_is_named() {
-        let ov = ambient(AmbientOverrides {
-            config: Some(
-                "allow_insecure_http = true\n\
-                 [ssh_agent]\nallow = [\"deploy-key\"]\n\
-                 [fs]\ndeny = [\".env\"]\n\
-                 [open]\nhttps = { cmd = [\"xdg-open\"] }\n\
-                 [service.api]\ncmd = [\"serve\"]\n"
-                    .into(),
-            ),
-            ..Default::default()
-        })
-        .unwrap();
-        let said = ov.notices().join("\n");
-        for field in ["allow_insecure_http", "ssh_agent", "fs", "open", "service"] {
+        let of = |blob: &str| {
+            ambient(AmbientOverrides {
+                config: Some(blob.into()),
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        for (field, blob) in [
+            ("nixpkgs", "nixpkgs = \"nixos-23.11\""),
+            ("network", "network = \"none\""),
+            ("gui", "gui = \"wayland\""),
+            ("proc", "proc = \"off\""),
+            ("notify", "notify = \"off\""),
+            ("gpu", "gpu = true"),
+            ("audio", "audio = true"),
+            ("dbus", "dbus = true"),
+            ("redact", "[redact]\nmin_len = 4"),
+            ("observe", "[observe]\nrecord = false"),
+            ("allow_insecure_http", "allow_insecure_http = true"),
+            ("binds", "binds = [\"/opt/data\"]"),
+            ("packages", "[packages]\np = \"nix:hello\""),
+            ("limits", "[limits]\ntasks_max = 4096"),
+            ("forward", "forward = [1455]"),
+            ("seccomp", "[seccomp]\nallow = [\"ptrace\"]"),
+            ("secret", "[secret.\"api.example.com\"]\nfrom = \"env://K\""),
+            ("devices", "[devices]\nallow = [\"/dev/kvm\"]"),
+            ("fs", "[fs]\ndeny = [\".env\"]"),
+            ("ssh_agent", "[ssh_agent]\nallow = [\"deploy-key\"]"),
+            ("open", "[open]\nhttps = { cmd = [\"xdg-open\"] }"),
+            ("service", "[service.api]\ncmd = [\"serve\"]"),
+        ] {
+            let said = of(blob).notices().join("\n");
+            assert_eq!(said.matches("security field `").count(), 1, "{said}");
             assert!(
                 said.contains(&format!("security field `{field}`")),
                 "an ambient `{field}` must be named: {said}"

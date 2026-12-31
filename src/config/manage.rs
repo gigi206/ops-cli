@@ -7285,6 +7285,55 @@ mod tests {
         assert!(after.contains("BAZ = \"qux\""), "new key added:\n{after}");
     }
 
+    /// What is written around a value stays where it is, beside the value and above it, whether
+    /// `set` changes a value, replaces a list, or adds a key or a table.
+    #[test]
+    fn a_set_leaves_every_comment_where_it_was() {
+        let tmp = crate::testutil::TmpDir::new();
+        for (before, key, value, after) in [
+            (
+                "# why\nnixpkgs = \"a\" # pinned\ngpu = true\n",
+                "nixpkgs",
+                "b",
+                "# why\nnixpkgs = \"b\" # pinned\ngpu = true\n",
+            ),
+            (
+                "forward = [1] # the login port\n\n# last\n",
+                "forward",
+                "[2, 3]",
+                "forward = [2, 3] # the login port\n\n# last\n",
+            ),
+            (
+                "# what this file is for\n\ngpu = true\n",
+                "nixpkgs",
+                "b",
+                "# what this file is for\n\ngpu = true\nnixpkgs = \"b\"\n",
+            ),
+            (
+                "# what this file is for\n",
+                "nixpkgs",
+                "b",
+                "# what this file is for\n\nnixpkgs = \"b\"\n",
+            ),
+            (
+                "# what this file is for\n",
+                "env.K",
+                "b",
+                "# what this file is for\n\n[env]\nK = \"b\"\n",
+            ),
+            (
+                "gpu = true\n# audio = true\n",
+                "nixpkgs",
+                "b",
+                "gpu = true\nnixpkgs = \"b\"\n# audio = true\n",
+            ),
+        ] {
+            let p = doc_at(tmp.path(), before);
+            set(&p, key, value).unwrap();
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), after, "{before:?}");
+        }
+    }
+
     #[test]
     fn set_creates_a_missing_file_and_its_tables() {
         let tmp = crate::testutil::TmpDir::new();

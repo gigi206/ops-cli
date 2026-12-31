@@ -2271,14 +2271,49 @@ mod tests {
 
     /// The families the gate refuses in every population are refused whole: the program git runs
     /// for ssh beside the command, sudo's askpass beside ssh's, zsh's startup directory beside
-    /// `BASH_ENV`, every CA-bundle name egress sets and every proxy name, in any case. Every name
-    /// a population admits is reported together.
+    /// `BASH_ENV`, every CA-bundle name egress sets and every proxy name, in any case. The names
+    /// are written here a second time, so that one taken off the list the gate reads is missed.
+    /// Every name a population admits is reported together.
     #[test]
     fn a_refused_family_is_refused_whole_in_every_population() {
         let admitted: Vec<String> = [
-            "GIT_SSH",
-            "SUDO_ASKPASS",
+            "PATH",
+            "HOME",
+            "IFS",
+            "ENV",
+            "BASH_ENV",
             "ZDOTDIR",
+            "SHELL",
+            "GCONV_PATH",
+            "GLIBC_TUNABLES",
+            "LOCPATH",
+            "NLSPATH",
+            "HOSTALIASES",
+            "RESOLV_HOST_CONF",
+            "PYTHONSTARTUP",
+            "NODE_OPTIONS",
+            "PERL5OPT",
+            "RUBYOPT",
+            "GIT_SSH_COMMAND",
+            "GIT_SSH",
+            "GIT_PROXY_COMMAND",
+            "GIT_CONFIG",
+            "GIT_CONFIG_GLOBAL",
+            "GIT_CONFIG_SYSTEM",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_KEY_0",
+            "GIT_CONFIG_VALUE_0",
+            "SSH_ASKPASS",
+            "SUDO_ASKPASS",
+            "GIT_SSL_CAPATH",
+            "GIT_SSL_NO_VERIFY",
+            "LD_PRELOAD",
+            "NIX_LD",
+            "NIX_LD_LIBRARY_PATH",
+            "SSL_CERT_DIR",
+            "SSL_CERT_FILE",
+            "CURL_CA_BUNDLE",
             "NIX_SSL_CERT_FILE",
             "GIT_SSL_CAINFO",
             "REQUESTS_CA_BUNDLE",

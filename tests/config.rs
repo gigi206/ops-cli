@@ -5750,11 +5750,12 @@ fn config_edit_reads_the_editors_exit_under_an_ignored_sigchld() {
     );
 }
 
-/// A config directory sbx creates on a key write is owner-only, as `config edit` and the imports
-/// make it: one at the umask lists the names of an operator's apps and bundles to every other uid.
-/// An exported fragment is meant to be handed on, so its directory still takes the umask.
+/// A config sbx creates on a key write is owner-only, the file and its directory, as `config edit`
+/// and the imports make them: a value may be a token, and a directory at the umask lists the names
+/// of an operator's apps and bundles to every other uid. An exported fragment is meant to be handed
+/// on, so its directory still takes the umask.
 #[test]
-fn a_config_directory_a_key_write_creates_is_owner_only() {
+fn a_config_a_key_write_creates_is_owner_only() {
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::process::CommandExt;
     /// Run `cmd` under umask 022, whatever the test runner's is, asserted to have succeeded.
@@ -5780,6 +5781,7 @@ fn a_config_directory_a_key_write_creates_is_owner_only() {
     under_umask_022(&mut fx.cmd(&["config", "set", "-g", "env.X", "1"]));
     let global = fx.config_home.path().join("sbx");
     assert_eq!(mode(&global), "700", "the global config directory");
+    assert_eq!(mode(&global.join("sbx.toml")), "600", "the file it holds");
 
     let explicit = fx.scratch().join("new/a/b.toml");
     under_umask_022(
@@ -5790,6 +5792,14 @@ fn a_config_directory_a_key_write_creates_is_owner_only() {
     for dir in [fx.scratch().join("new"), fx.scratch().join("new/a")] {
         assert_eq!(mode(&dir), "700", "{}", dir.display());
     }
+    assert_eq!(mode(&explicit), "600", "a file named on the command line");
+    under_umask_022(&mut fx.cmd(&["net", "allow", "api.test"]));
+    let project = fx.proj.path().join(".sbx.toml");
+    assert_eq!(
+        mode(&project),
+        "600",
+        "a project's own, a rule verb made it"
+    );
 
     fx.write_bundle("demo", "packages = { jq = \"nix:jq\" }\n");
     let out = fx.scratch().join("exported/demo.toml");

@@ -619,9 +619,10 @@ The rules, and why each one is there:
   is not. Every component above the last being a literal name is what lets a match read one
   directory instead of walking the project.
 - **The wildcards are `*`, `?` and `[...]`.** `?` is one byte, and `[...]` one of a set, with ranges
-  (`[a-z]`), negated by a leading `!` or `^`. A name that really holds a bracket is therefore read
-  as a set: `[id].key` names `i.key` and `d.key`. Write `[[]id].key` for the file `[id].key`, and
-  close a directory above it when the bracket is in a directory's name.
+  (`[a-z]`), negated by a leading `!` or `^`. A `]` written first in the set, or a `-` first or
+  last, is one of its bytes. A name that really holds a bracket is therefore read as a set:
+  `[id].key` names `i.key` and `d.key`. Write `[[]id].key` for the file `[id].key`, and close a
+  directory above it when the bracket is in a directory's name.
 - **`**` is refused.** A recursive match walks the whole tree: on a large repository that is
   9 to 23 seconds of launch time, against hundredths of a second for an anchored pattern.
   Name the directory instead, which is also the stronger answer (see below).

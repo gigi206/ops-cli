@@ -4085,6 +4085,32 @@ mod tests {
         );
     }
 
+    /// A profile is trusted for where it stands, so one that every account may write is not read,
+    /// nor one whose name is no text: each is named, and the profile beside them is.
+    #[test]
+    fn a_profile_anyone_may_write_is_not_read() {
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = TmpDir::new();
+        let unnamed = std::ffi::OsStr::from_bytes(b"\xff.toml");
+        for file in ["fine.toml".as_ref(), "open.toml".as_ref(), unnamed] {
+            std::fs::write(tmp.path().join(file), "cmd = \"demo\"\n").unwrap();
+        }
+        let open = tmp.join("open.toml");
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let mut warnings = Vec::new();
+        let read = read_profile_apps_from(tmp.path(), &mut warnings);
+        assert_eq!(read.keys().collect::<Vec<_>>(), ["fine"]);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        let named = format!(
+            "{}: refusing to load config: world-writable",
+            open.display()
+        );
+        assert!(warnings.iter().any(|w| w.contains(&named)), "{warnings:?}");
+        let unnamed = "its file name is not valid UTF-8";
+        assert!(warnings.iter().any(|w| w.contains(unnamed)), "{warnings:?}");
+    }
+
     /// What a second reading of a bundle repeats is dropped, and only that: one note more of the
     /// bundle in the same words is one fault more, and a note of the layer's own is kept whatever
     /// the first layer said.

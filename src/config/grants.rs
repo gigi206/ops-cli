@@ -3072,6 +3072,231 @@ mod tests {
         );
     }
 
+    /// Each field that opens something has a line in the review, with its weight, and none when the
+    /// change is made the other way round and closes it.
+    #[test]
+    fn each_field_that_opens_is_named_and_none_that_closes() {
+        use Risk::{High, Info, Notable};
+        let enforce = |rest: &str| format!("[proc]\nmode = \"enforce\"\n{rest}");
+        let ask = |rest: &str| format!("[proc]\nmode = \"ask\"\n{rest}");
+        let proc = |mode: &str| format!("proc = \"{mode}\"\n");
+        let gui = |posture: &str| format!("gui = \"{posture}\"\n");
+        let none = String::new;
+        let mut wrong = Vec::new();
+        for (closed, open, field, what, risk) in [
+            (
+                "[packages]\ntool = \"nix:tool\"\n".into(),
+                "accepts_fresh_releases = [\"tool\"]\n[packages]\ntool = \"nix:tool\"\n".into(),
+                "accepts_fresh_releases",
+                "tool",
+                Notable,
+            ),
+            (
+                none(),
+                "[packages]\ntool = \"nix:tool\"\n".into(),
+                "packages",
+                "tool",
+                Info,
+            ),
+            (
+                none(),
+                "[apps]\nshare_install_pools = true\n".into(),
+                "[apps] share_install_pools",
+                "true",
+                Notable,
+            ),
+            (
+                none(),
+                "[open]\nhttps = { cmd = [\"demo\"] }\n".into(),
+                "open",
+                "https",
+                Notable,
+            ),
+            (
+                none(),
+                "[service.api]\ncmd = [\"demo\"]\n".into(),
+                "service",
+                "api",
+                Notable,
+            ),
+            (
+                none(),
+                "nixpkgs = \"nixos-24.05\"\n".into(),
+                "nixpkgs",
+                "nixos-24.05",
+                Info,
+            ),
+            (
+                none(),
+                "distro = \"oci:docker.io/library/debian:13\"\n".into(),
+                "distro",
+                "oci:docker.io/library/debian:13",
+                Info,
+            ),
+            (proc("observe"), proc("off"), "proc", "mode = off", Notable),
+            (
+                proc("enforce"),
+                proc("observe"),
+                "proc",
+                "mode = observe",
+                Notable,
+            ),
+            (
+                proc("ask"),
+                proc("enforce"),
+                "proc",
+                "mode = enforce",
+                Notable,
+            ),
+            (
+                enforce("deny = [\"curl\"]\n"),
+                enforce(""),
+                "proc",
+                "deny curl",
+                Notable,
+            ),
+            (
+                ask(""),
+                ask("allow = [\"curl\"]\n"),
+                "proc",
+                "allow curl",
+                Info,
+            ),
+            (gui("none"), gui("offscreen"), "gui", "offscreen", Notable),
+            (gui("offscreen"), gui("wayland"), "gui", "wayland", Notable),
+            (none(), "gpu = true\n".into(), "gpu", "true", Notable),
+            (none(), "audio = true\n".into(), "audio", "true", Notable),
+            (none(), "dbus = true\n".into(), "dbus", "true", Notable),
+            (
+                none(),
+                "allow_insecure_http = true\n".into(),
+                "allow_insecure_http",
+                "true",
+                Notable,
+            ),
+            (
+                none(),
+                "forward = [8080]\n".into(),
+                "forward",
+                "8080",
+                Notable,
+            ),
+            (
+                none(),
+                "[seccomp]\nallow = [\"ptrace\"]\n".into(),
+                "seccomp",
+                "ptrace",
+                High,
+            ),
+            (
+                none(),
+                "[devices]\nallow = [\"/dev/kvm\"]\n".into(),
+                "devices",
+                "/dev/kvm",
+                Notable,
+            ),
+            (
+                none(),
+                "[ssh_agent]\nallow = [\"deploy\"]\n".into(),
+                "ssh_agent",
+                "deploy",
+                High,
+            ),
+            (
+                "[fs]\nreadonly = [\"a\"]\n".into(),
+                none(),
+                "fs",
+                "readonly a",
+                Notable,
+            ),
+            (
+                "[fs]\nscan = [\"AKIA[0-9A-Z]{16}\"]\n".into(),
+                none(),
+                "fs",
+                "scan AKIA[0-9A-Z]{16}",
+                Notable,
+            ),
+            (
+                none(),
+                "[fs]\ngit_writable = true\n".into(),
+                "fs",
+                "git_writable = true",
+                Notable,
+            ),
+            (
+                none(),
+                "[network]\nstats = false\n".into(),
+                "network",
+                "stats = false",
+                Notable,
+            ),
+            (
+                "[redact]\nmin_len = 8\n".into(),
+                "[redact]\nmin_len = 16\n".into(),
+                "redact",
+                "min_len = 16",
+                Notable,
+            ),
+        ] {
+            let said = over(&closed, &open);
+            if seen(&said) != [(field, what, risk)] {
+                wrong.push(format!("{closed:?} to {open:?}: {:?}", seen(&said)));
+            }
+            let back = over(&open, &closed);
+            if !back.is_empty() {
+                wrong.push(format!("{open:?} to {closed:?}: {:?}", seen(&back)));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// A setting no direction of which only closes is named whichever way it changes.
+    #[test]
+    fn a_change_that_is_neither_wider_nor_narrower_is_named_both_ways() {
+        let once = "notify = \"once\"\n";
+        let off = "notify = \"off\"\n";
+        for (one, other) in [(once, off), (off, once)] {
+            assert_eq!(
+                seen(&over(one, other)),
+                vec![("notify", "changed", Risk::Info)]
+            );
+        }
+        let observe = |on: bool| format!("[observe]\nrecord = {on}\n");
+        let limit = |max: u32| format!("[limits]\ntasks_max = {max}\n");
+        for (one, other) in [(true, false), (false, true)] {
+            let said = over(&observe(one), &observe(other));
+            let what = format!("record = {other}");
+            assert_eq!(seen(&said), vec![("observe", &what[..], Risk::Info)]);
+        }
+        for (one, other) in [(64, 128), (128, 64)] {
+            let said = over(&limit(one), &limit(other));
+            let what = format!("tasks_max = {other}");
+            assert_eq!(seen(&said), vec![("limits", &what[..], Risk::Notable)]);
+        }
+    }
+
+    /// What only the global file declares is compared too, for the console, which shows the review
+    /// of a write to it.
+    #[test]
+    fn a_plugins_settings_and_a_broker_are_named() {
+        let global = |toml: &str| {
+            let raw = schema::parse_layer(toml.as_bytes(), &mut Vec::new()).expect("a valid layer");
+            super::super::resolve(raw, None, &PluginRegistry::default())
+        };
+        let broker = "[broker.agent]\nsocket = \"/run/agent.sock\"\n";
+        let plugin = "[plugin.vault]\nenv = { K = \"v\" }\n";
+        for (toml, field, what, risk) in [
+            (broker, "broker", "agent", Risk::Notable),
+            (plugin, "plugin", "vault", Risk::Info),
+        ] {
+            assert_eq!(
+                seen(&grants(global(""), global(toml))),
+                vec![(field, what, risk)]
+            );
+            assert_eq!(grants(global(toml), global("")), vec![]);
+        }
+    }
+
     /// A limit the project no longer sets is a change of the cage's limits like any other, and is
     /// named with what applies in its place.
     #[test]

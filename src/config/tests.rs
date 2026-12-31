@@ -4940,7 +4940,7 @@ fn the_import_report_names_the_secret_defaults_of_a_profile() {
 /// before importing", about a section the summary had rendered in full one line above. Setting all
 /// of them at once is what makes the next rename fail here instead of passing quietly.
 #[test]
-fn a_profile_declaring_every_explained_section_appends_no_catch_all() {
+fn a_profile_declaring_every_explained_section_has_a_line_for_each() {
     let everything = validate_profile(
         br#"
             cmd = "demo-app"
@@ -4958,16 +4958,21 @@ fn a_profile_declaring_every_explained_section_appends_no_catch_all() {
             hello = "nix:hello"
             [network]
             allow = ["example.com"]
+            deny = ["example.com/admin"]
+            reserve."api.example.com" = { by = ["curl", "git"] }
             [devices]
             allow = ["/dev/kvm"]
             [seccomp]
             allow = ["userfaultfd"]
             [ssh_agent]
             allow = ["deploy@example"]
+            confirm = true
             [secret.defaults]
             order = ["env"]
             [secret."api.example.com"]
             from = "env:API_KEY"
+            [secret."bare.example.com"]
+            header = "X"
             [task.deploy]
             cmd = ["deploy"]
             [service.api]
@@ -4975,11 +4980,38 @@ fn a_profile_declaring_every_explained_section_appends_no_catch_all() {
             "#,
     )
     .unwrap();
-    let joined = everything.summary.join("\n");
-    assert!(
-        !joined.contains("also declares:"),
-        "every section here has a line of its own: {joined}"
-    );
+    // Written out whole: this report is all an import says of what it grants, and a section left
+    // out of it is one the catch-all does not name either.
+    let told = [
+        "command: demo-app",
+        "contract: --prompt-file /opt/sbx/contract-summary.md (appended to the command)",
+        "home: project",
+        "uses bundles: demo-bundle",
+        "packages: hello",
+        "binds: /etc/hostname",
+        "network: (no `mode`: the global config's `deny` or `ask`, else `deny`) — allow \
+         example.com — deny example.com/admin — reserve api.example.com for curl, git",
+        "gui: offscreen",
+        "devices: /dev/kvm",
+        "seccomp allow: userfaultfd",
+        "ssh-agent: deploy@example — this app's cage may ask your agent to sign with that key, \
+         asking you before each signature",
+        "secret: api.example.com <- from env:API_KEY",
+        "secret: bare.example.com <- from (unspecified)",
+        "secret defaults: order = [\"env\"] — how this app's credentials are read and sent where \
+         they do not say",
+        "allow_insecure_http: true — this app's packages may be fetched over plain HTTP, \
+         unencrypted, from a source written `http://`",
+        "gpu: true — the host GPU is bound into the cage",
+        "audio: true — the host audio server is reachable",
+        "dbus: true — the cage's notifications reach the host desktop",
+        "forward: 8080 — host loopback ports, reachable by every local user, that lead to what \
+         listens inside this cage",
+        "tasks: deploy — declared operations this app may run, each with its own network and \
+         credentials",
+        "services: api — commands started with the cage, beside the app",
+    ];
+    assert_eq!(everything.summary, told);
 }
 
 /// The import report grants the contract only when the launch will honour it: one the resolution
@@ -6424,6 +6456,44 @@ fn a_bind_path_through_a_link_is_kept_as_declared() {
     });
     assert_eq!(r.bind_sources, kept);
     assert_eq!(r.binds, [ro_bind(&at("real"))]);
+}
+
+/// A read-write bind over what sbx keeps for itself is made read-only wherever it is declared: in
+/// the baseline, by an app and by a `--bind`. No later step holds one declared there.
+#[test]
+fn a_writable_bind_over_sbx_own_files_is_made_read_only_from_every_source() {
+    let _lock = crate::testutil::env_lock();
+    let tmp = TmpDir::new();
+    let root = tmp.path().canonicalize().unwrap();
+    let _config = crate::testutil::EnvVar::set("XDG_CONFIG_HOME", root.join("config"));
+    let _data = crate::testutil::EnvVar::set("XDG_DATA_HOME", root.join("data"));
+    let _state = crate::testutil::EnvVar::set("XDG_STATE_HOME", root.join("state"));
+    for dir in ["config/sbx/apps", "proj", "other"] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    let at = |rel: &str| root.join(rel).to_str().unwrap().to_string();
+    let rw = |path: &str| format!("{{ path = {path:?}, mode = \"rw\" }}");
+    let binds = |own: &str| format!("binds = [{}, {}]\n", rw(own), rw(&at("other")));
+    let own = at("config/sbx");
+    let global = root.join("config/sbx/sbx.toml");
+    let profile = root.join("config/sbx/apps/demo.toml");
+    let project = root.join("proj");
+    for source in ["baseline", "app", "--bind"] {
+        let of = |here: &str| match source == here {
+            true => binds(&own),
+            false => String::new(),
+        };
+        std::fs::write(&global, of("baseline")).unwrap();
+        std::fs::write(&profile, format!("cmd = \"demo\"\n{}", of("app"))).unwrap();
+        let mut r = load(&project);
+        r.merge_app(r.apps["demo"].clone());
+        let given = toml::from_str(&of("--bind")).unwrap();
+        r.apply_override(Override::for_test(given), Some(&project))
+            .expect("the override applies");
+        assert_eq!(r.binds, [ro_bind(&own), rw_bind(&at("other"))], "{source}");
+        let said = |w: &&String| w.contains("sbx's own control plane");
+        assert_eq!(r.warnings.iter().filter(said).count(), 1, "{source}");
+    }
 }
 
 /// Each bind is recorded with the layer that declared it, under the path it is bound at: the one
@@ -13102,6 +13172,34 @@ fn an_override_gui_and_limits_win_and_are_stamped_override() {
     assert_eq!(r.limits_origin.tasks_max, Provenance::Override);
 }
 
+/// A limit given for one launch that is no limit stops it, whichever of the three it is: the one
+/// the configuration sets may be wider than the one asked for.
+#[test]
+fn an_override_limit_that_is_no_limit_is_a_hard_error() {
+    let limits =
+        |text: &str| -> RawConfig { toml::from_str(&format!("[limits]\n{text}")).unwrap() };
+    let below = "memory_high = \"8G\"\nmemory_max = \"16G\"\ntasks_max = 4096";
+    for (field, given) in [
+        ("memory_high", "90"),
+        ("memory_max", "\"8X\""),
+        ("tasks_max", "\"many\""),
+    ] {
+        let mut resolved = resolve_no_plugins(limits(below), None);
+        let kept = resolved.limits.clone();
+        let given = limits(&format!("{field} = {given}"));
+        let errs = resolved
+            .apply_override(Override::for_test(given), None)
+            .expect_err(field);
+        let named = format!("invalid value for `limits.{field}` — refusing to launch");
+        assert!(errs[0].contains(&named), "{errs:?}");
+        assert_eq!(resolved.limits, kept, "{field}: nothing was applied");
+        let from = &resolved.limits_origin;
+        for from in [from.memory_high, from.memory_max, from.tasks_max] {
+            assert_eq!(from, Provenance::Global, "{field}");
+        }
+    }
+}
+
 #[test]
 fn an_override_relaxes_seccomp_and_grants_a_device_stamped_override() {
     // Trusted by invocation: a one-shot override may relax the denylist and grant a device that a
@@ -16807,10 +16905,10 @@ fn notify_parses_the_bare_mode_the_list_and_the_per_event_table() {
 
     // A list is an inclusion: the named events keep the table's mode, the rest go quiet.
     let list: RawConfig =
-        toml::from_str("[notify]\nmode = \"always\"\nevents = [\"network\", \"proc\"]").unwrap();
+        toml::from_str("[notify]\nmode = \"once\"\nevents = [\"network\", \"proc\"]").unwrap();
     let r = resolve_no_plugins(list, None);
-    assert_eq!(r.notify.mode_for(NotifyEvent::Network), NotifyMode::Always);
-    assert_eq!(r.notify.mode_for(NotifyEvent::Proc), NotifyMode::Always);
+    assert_eq!(r.notify.mode_for(NotifyEvent::Network), NotifyMode::Once);
+    assert_eq!(r.notify.mode_for(NotifyEvent::Proc), NotifyMode::Once);
     assert_eq!(
         r.notify.mode_for(NotifyEvent::Task),
         NotifyMode::Off,
@@ -16836,20 +16934,40 @@ fn notify_defaults_to_always_for_every_event() {
     assert_eq!(r.notify_origin, Provenance::Default);
 }
 
-/// A project `[notify]` table with no `mode` refines one event and inherits the rest per event from
-/// the global layer — it must not reset the others to a default.
+/// A project `[notify]` table with no `mode` keeps, event by event, the mode of the global layer
+/// where it does not say another, never the default: a table of events refines the ones it names, a
+/// list keeps them and silences the rest, and a table that names no event changes none.
 #[test]
 fn a_project_notify_table_without_a_mode_inherits_per_event() {
     use crate::notify::{NotifyEvent, NotifyMode};
-    let global: RawConfig = toml::from_str("notify = \"always\"").unwrap();
-    let project: RawConfig = toml::from_str("[notify]\n[notify.events]\ntask = \"off\"").unwrap();
-    let r = resolve_no_plugins(global, Some((project, TrustState::Trusted)));
-    assert_eq!(r.notify.mode_for(NotifyEvent::Task), NotifyMode::Off);
-    assert_eq!(
-        r.notify.mode_for(NotifyEvent::Network),
-        NotifyMode::Always,
-        "an event the project did not name keeps the global mode"
-    );
+    for (project, task, others) in [
+        (
+            "[notify.events]\ntask = \"always\"",
+            NotifyMode::Always,
+            NotifyMode::Once,
+        ),
+        (
+            "[notify]\nevents = [\"task\"]",
+            NotifyMode::Once,
+            NotifyMode::Off,
+        ),
+        (
+            "[notify]\nrepeat_after = \"5m\"",
+            NotifyMode::Once,
+            NotifyMode::Once,
+        ),
+    ] {
+        let global: RawConfig = toml::from_str("notify = \"once\"").unwrap();
+        let own: RawConfig = toml::from_str(project).unwrap();
+        let r = resolve_no_plugins(global, Some((own, TrustState::Trusted)));
+        for event in NotifyEvent::ALL {
+            let expected = match event {
+                NotifyEvent::Task => task,
+                _ => others,
+            };
+            assert_eq!(r.notify.mode_for(event), expected, "{project}: {event:?}");
+        }
+    }
 }
 
 /// An untrusted project may not quieten its own refusals — the whole point of the field being
@@ -16893,18 +17011,22 @@ fn an_unknown_notify_event_or_mode_is_named() {
     );
 
     // An unknown *mode* keeps the layer below rather than guessing a quieter one.
-    let bad_mode: RawConfig = toml::from_str("notify = \"one\"").unwrap();
-    let r = resolve_no_plugins(bad_mode, None);
-    assert!(
-        r.warnings
-            .iter()
-            .any(|w| w.contains("unknown notify mode `one`"))
-    );
-    assert_eq!(
-        r.notify.mode_for(NotifyEvent::Network),
-        NotifyMode::Always,
-        "an unrecognised mode must never silently disable notifications"
-    );
+    let bad = "notify = \"one\"";
+    for (global, project, kept) in [
+        (bad, None, NotifyMode::Always),
+        ("", Some(bad), NotifyMode::Always),
+        ("notify = \"once\"", Some(bad), NotifyMode::Once),
+    ] {
+        let read = |text: &str| -> RawConfig { toml::from_str(text).unwrap() };
+        let project = project.map(|text| (read(text), TrustState::Trusted));
+        let r = resolve_no_plugins(read(global), project);
+        assert!(
+            r.warnings
+                .iter()
+                .any(|w| w.contains("unknown notify mode `one`"))
+        );
+        assert_eq!(r.notify.mode_for(NotifyEvent::Network), kept);
+    }
 }
 
 /// `repeat_after` resolves, inherits, and is refused politely when it cannot mean anything.
