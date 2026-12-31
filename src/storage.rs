@@ -1645,15 +1645,25 @@ const IMAGE_WAIT: &str = "it may be formatting it, or waiting for your authorisa
 /// What another sbx holding the tool store's lock may be doing: provisioning before its format.
 const TOOL_STORE_WAIT: &str = "it may be downloading btrfs-progs";
 
-/// The lock file guarding `path`: its name with `.lock` appended.
+/// The path of what sbx keeps beside `path` for as long as it works on it: its name with `suffix`
+/// appended.
 ///
 /// Appended rather than put in place of the extension, which would give `a.btrfs` and `a.img` side
-/// by side one lock, so that either image waited on the other's `up`, and make an image named
-/// `x.lock` its own lock file. The tool store, which has no extension, keeps `storage-tools.lock`.
-fn lock_path(path: &Path) -> PathBuf {
+/// by side one such path, and make an image that ends with `suffix` its own.
+fn beside(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
-    name.push(".lock");
+    name.push(suffix);
     PathBuf::from(name)
+}
+
+/// The lock file guarding `path`, an image or the tool store.
+fn lock_path(path: &Path) -> PathBuf {
+    beside(path, ".lock")
+}
+
+/// The directory the volume of `image` is formatted in, before it gets that name.
+fn work_path(image: &Path) -> PathBuf {
+    beside(image, ".seed")
 }
 
 /// Lock `path` through a `.lock` file beside it ([`lock_path`]), saying why the wait may be long
@@ -2093,7 +2103,7 @@ pub(crate) fn init(
     //
     // It is created here or not used at all. A directory already at that name sits beside an image
     // path the user chose, so it may be theirs, and is not emptied.
-    let work = image.with_extension("seed");
+    let work = work_path(image);
     // Owner-only, like every other directory this crate makes.
     let owned = |dir: &Path| std::fs::DirBuilder::new().mode(0o700).create(dir);
     owned(&work).map_err(|e| match e.kind() {
@@ -5457,7 +5467,7 @@ this line has no separator at all
             "the image carries the whole data directory and must not take the umask's answer"
         );
         assert!(
-            !image.with_extension("seed").exists(),
+            !work_path(&image).exists(),
             "the seed directory is cleaned up either way"
         );
     }
@@ -5511,7 +5521,7 @@ this line has no separator at all
     fn init_leaves_a_directory_named_like_the_seed_untouched() {
         let base = crate::testutil::TmpDir::new();
         let image = base.path().join("x.btrfs");
-        let theirs = base.path().join("x.seed/keep");
+        let theirs = base.path().join("x.btrfs.seed/keep");
         std::fs::create_dir_all(&theirs).unwrap();
         std::fs::write(theirs.join("file"), b"theirs").unwrap();
         let nowhere = Mkfs::Host(PathBuf::from("/nonexistent-by-construction"));
@@ -5525,7 +5535,7 @@ this line has no separator at all
         )
         .unwrap_err();
         assert!(
-            err.contains(&base.path().join("x.seed").display().to_string()),
+            err.contains(&base.path().join("x.btrfs.seed").display().to_string()),
             "the refusal names the directory: {err}"
         );
         assert_eq!(
@@ -5552,7 +5562,7 @@ this line has no separator at all
         }
         let base = crate::testutil::TmpDir::new();
         let image = base.path().join("a.btrfs");
-        let seed = image.with_extension("seed");
+        let seed = work_path(&image);
         // This test stands in for the first `init`: it holds the image's lock.
         let first = lock_image(&image).expect("locked");
         let (tx, rx) = std::sync::mpsc::channel();
@@ -5683,9 +5693,38 @@ this line has no separator at all
             "a path this call did not create must survive the refusal"
         );
         assert!(
-            !image.with_extension("seed").exists(),
+            !work_path(&image).exists(),
             "the directory it formatted in is cleaned up either way"
         );
+    }
+
+    /// The directory a volume is formatted in is never the image's own path, whatever its name ends
+    /// with, nor the one of an image that differs by its extension.
+    #[test]
+    fn a_volume_is_created_whatever_the_name_of_its_image_ends_with() {
+        if !Path::new("/bin/true").exists() {
+            skip_incapable!("skipping: no `/bin/true` to stand in for a mkfs that does nothing");
+            return;
+        }
+        let mut wrong = Vec::new();
+        for name in ["x.seed", "x.lock", "x.btrfs", "x"] {
+            let base = crate::testutil::TmpDir::new();
+            let image = base.path().join(name);
+            let made = init(
+                &image,
+                DEFAULT_SIZE_BYTES,
+                DEFAULT_LABEL,
+                MetadataProfile::default(),
+                &Mkfs::Host(PathBuf::from("/bin/true")),
+            );
+            if made.is_err() || !image.is_file() || work_path(&image).exists() {
+                wrong.push(format!("{name}: {made:?}"));
+            }
+        }
+        if work_path(Path::new("/d/a.btrfs")) == work_path(Path::new("/d/a.img")) {
+            wrong.push("a.btrfs and a.img are formatted in one directory".to_string());
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     #[test]

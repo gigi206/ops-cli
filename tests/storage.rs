@@ -502,7 +502,7 @@ fn an_interrupted_format_leaves_no_image() {
     std::fs::create_dir_all(&bin).unwrap();
     let data_home = root.join("data");
     let image = root.join("vol.btrfs");
-    let work = root.join("vol.seed");
+    let work = root.join("vol.btrfs.seed");
     let named = image.display().to_string();
     let init = ["init", "--size", "2G", "--image", &named];
 

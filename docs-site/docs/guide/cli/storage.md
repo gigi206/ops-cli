@@ -205,11 +205,11 @@ An agent does not reach it either: a bind or a project that contains it shows it
 cannot be opened, as it shows sbx's directories empty. A bind of the image itself shows it,
 read-only. See
 [Security model](../concepts/security-model#the-control-plane-is-pinned).
-`init` formats the volume in a directory it creates beside the image under the same name,
-`x.seed` for `x.btrfs`, and the image gets its own name once it is formatted: an `init` interrupted
-on the way leaves that directory, and no image. A directory already at that name is refused rather
-than emptied or reused, since it may be yours; one a format that did not finish left behind is yours
-to remove. Two `init`s of one image take turns: the second waits for the
+`init` formats the volume in a directory it creates beside the image, named after it (`x.btrfs.seed`
+for `x.btrfs`), and the image gets its own name once it is formatted: an `init` interrupted on the
+way leaves that directory, and no image. A directory already at that name is refused rather than
+emptied or reused, since it may be yours; one a format that did not finish left behind is yours to
+remove. Two `init`s of one image take turns: the second waits for the
 first, then refuses the image it finds.
 
 Adopting a volume records its path as one quoted line in `storage.toml`, which is read back
