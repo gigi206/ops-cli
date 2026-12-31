@@ -144,12 +144,28 @@ fn exec(command: &[OsString]) -> ! {
 mod tests {
     use super::*;
 
+    /// A directory of the test's own, removed however it ends.
+    struct Own(PathBuf);
+
+    impl Drop for Own {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn the_leaf_is_created_below_the_cgroup_named_in_the_v2_line() {
-        let root = std::env::temp_dir().join(format!("sbx-cgroup-leaf-{}", std::process::id()));
+        let own = std::env::temp_dir().join(format!("sbx-cgroup-leaf-{}", std::process::id()));
+        // Not there yet: one another process left is not written into.
+        std::fs::create_dir(&own).unwrap();
+        let own = Own(own);
+        let root = own.0.join("fs");
         let scope = root.join("user.slice/app.slice/sbx-demo-0-42.scope");
         std::fs::create_dir_all(&scope).unwrap();
-        let file = root.join("cgroup");
+        // Where a path that leaves the namespace leads: there, so that only the check refuses it.
+        let escape = own.0.join("escape");
+        std::fs::create_dir(&escape).unwrap();
+        let file = own.0.join("cgroup");
         std::fs::write(&file, "0::/user.slice/app.slice/sbx-demo-0-42.scope\n").unwrap();
 
         enter_leaf(&file, &root).unwrap();
@@ -161,8 +177,8 @@ mod tests {
             enter_leaf(&file, &root).is_err(),
             "a path outside the namespace is refused"
         );
+        assert!(!escape.join(LEAF).exists(), "and nothing is made there");
         std::fs::write(&file, "1:name=systemd:/x\n").unwrap();
         assert!(enter_leaf(&file, &root).is_err(), "no v2 line, no leaf");
-        std::fs::remove_dir_all(&root).unwrap();
     }
 }
