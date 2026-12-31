@@ -82,6 +82,7 @@ use std::os::fd::OwnedFd;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 /// Owner-only mode for the directories the seed creates while it fills them, and the
 /// mode sbx's own runtime-tree directories keep for good. A store path's directories
@@ -1262,7 +1263,7 @@ fn load_db(
     closure: &[PathBuf],
 ) -> io::Result<()> {
     retry_load(store_dir, || {
-        load_db_once(engine, shared_store, nix_dir, closure)
+        load_db_once(engine, shared_store, store_dir, nix_dir, closure)
     })
 }
 
@@ -1304,12 +1305,66 @@ fn refused_since(store_dir: &Path, failed: io::Error) -> io::Error {
 /// race clears in well under a second, and a deterministic failure exhausts the budget promptly.
 const LOAD_DB_ATTEMPTS: u32 = 6;
 
+/// How long one registration may take. The load reads and writes a database the project's cage may
+/// hold open, or have filled with what keeps SQLite busy for ever, and the launch waits for it
+/// holding the shared store's lock, which `sbx gc` waits for in turn. Wide, for a first seed on a
+/// slow disk.
+const LOAD_TIME: LoadTime = LoadTime {
+    said: Duration::from_secs(10),
+    most: Duration::from_secs(600),
+};
+
+/// The time a registration's load has ([`LOAD_TIME`]).
+#[derive(Clone, Copy)]
+struct LoadTime {
+    /// After this long, the launch says what it is waiting for.
+    said: Duration,
+    /// After this long, the load is stopped.
+    most: Duration,
+}
+
+/// How often a load that runs is looked at. Short, since every launch waits for one.
+const LOAD_POLL: Duration = Duration::from_millis(2);
+
+/// How much of what a load says is kept: nix's reason comes at once.
+const LOAD_STDERR: usize = 64 * 1024;
+
+/// What a launch says of a registration into `store_dir` that takes long ([`LoadTime::said`]).
+fn long_load_note(store_dir: &Path) -> String {
+    format!(
+        "still registering what this launch seeded into `{}`: a session of the project that is \
+         writing the database there makes it wait",
+        crate::diag::visible_path(store_dir)
+    )
+}
+
+/// The failure of a registration into `store_dir` stopped after `most`. Of kind `TimedOut`, which
+/// [`retry_load`] does not try again. The way out it names is the database alone, which the next
+/// registration makes anew: the store paths beside it are read-only, and `rm` stops on them.
+fn load_out_of_time(store_dir: &Path, most: Duration) -> io::Error {
+    let shown = crate::diag::visible_path;
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        format!(
+            "registering what was seeded into `{}` did not end within {} seconds. A session of \
+             this project may be holding the database there: stop it, and launch again. If no \
+             session is running, what a cage wrote in the database keeps nix from ending: remove \
+             the directory `{}`, and the next launch makes it again, without what was installed \
+             from inside the cage",
+            shown(store_dir),
+            most.as_secs(),
+            shown(&store_dir.join("nix/var/nix/db"))
+        ),
+    )
+}
+
 /// One `--dump-db | --load-db` registration pass (see [`load_db`], which retries this on a lost
 /// lock race). The `--load-db` half's stderr is captured so a failure carries nix's reason (a
 /// locked database vs. a real error) — surfaced to the caller after the retry budget is spent.
 fn load_db_once(
     engine: &Engine<'_>,
     shared_store: &Path,
+    store_dir: &Path,
     nix_dir: &OwnedFd,
     closure: &[PathBuf],
 ) -> io::Result<()> {
@@ -1321,7 +1376,13 @@ fn load_db_once(
         .args(closure);
     // Built before the dump starts, so a registration cage that cannot be built leaves nothing
     // running.
-    let (dump_status, load) = run_piped(dump, load_command(engine, nix_dir)?)?;
+    let load = load_command(engine, nix_dir)?;
+    let slow = || crate::diag::note(&long_load_note(store_dir));
+    let (dump_status, load) =
+        run_piped(dump, load, LOAD_TIME, &slow).map_err(|e| match e.kind() {
+            io::ErrorKind::TimedOut => load_out_of_time(store_dir, LOAD_TIME.most),
+            _ => e,
+        })?;
     // Attribute the failure to the LOAD half first, with its captured stderr — it is the consumer,
     // and every real failure is best explained by its reason: a lock loss makes `load` exit
     // non-zero after draining (dump exits 0), and a `load` that dies *early* makes `dump` then hit
@@ -1353,8 +1414,12 @@ fn load_db_failure(stderr: &[u8]) -> io::Error {
     })
 }
 
-/// Run `load` reading what `dump` writes, its stderr captured, and return how `dump` exited and what
-/// `load` left. `dump`'s stderr is the caller's.
+/// Run `load` reading what `dump` writes, and return how `dump` and `load` exited and what `load`
+/// wrote to its stderr. `dump`'s stderr is the caller's.
+///
+/// A `load` that takes long is told to the caller through `slow`, once, and one that is past `time`
+/// is killed, which fails with [`io::ErrorKind::TimedOut`]. It is a cage's bwrap, and everything in
+/// the cage goes with it ([`super::cagewait`]).
 ///
 /// The reader consumes the pipe directly, and the writer is waited for once the reader has finished.
 /// This process keeps no copy of the reading end by then: `load`'s command holds one for as long as
@@ -1362,12 +1427,15 @@ fn load_db_failure(stderr: &[u8]) -> io::Error {
 /// the pipe holds waiting for room forever after a `load` that ended early, where the kernel tells a
 /// writer nobody reads that it is so (`EPIPE`).
 ///
-/// The writer is waited for on every path: a `load` that cannot be started reads nothing, so `dump`
-/// is killed and then reaped rather than left running, or unreaped once it ends.
+/// The writer is waited for on every path: a `load` that cannot be started, or that was killed,
+/// reads nothing, so `dump` is killed and then reaped rather than left running, or unreaped once it
+/// ends.
 fn run_piped(
     mut dump: std::process::Command,
-    mut load: std::process::Command,
-) -> io::Result<(std::process::ExitStatus, std::process::Output)> {
+    load: std::process::Command,
+    time: LoadTime,
+    slow: &dyn Fn(),
+) -> io::Result<(std::process::ExitStatus, Loaded)> {
     use std::process::Stdio;
     let mut dump = dump
         .stdout(Stdio::piped())
@@ -1379,20 +1447,55 @@ fn run_piped(
                   takes the handle first"
     )]
     let dump_out = dump.stdout.take().expect("stdout was requested as a pipe");
-    let ran = load
-        .stdin(Stdio::from(dump_out))
+    let ran = run_load(load, dump_out.into(), time, slow);
+    if ran.is_err() {
+        let _ = dump.kill();
+    }
+    let dumped = dump.wait();
+    let load = ran?;
+    Ok((dumped?, load))
+}
+
+/// How a load ended, and what it wrote to its stderr.
+struct Loaded {
+    status: std::process::ExitStatus,
+    stderr: Vec<u8>,
+}
+
+/// Run `load` on `dump`, within `time`, for [`run_piped`]. The command is this function's own, so
+/// the reading end of the pipe it holds is gone once this returns.
+fn run_load(
+    mut load: std::process::Command,
+    dump: std::process::Stdio,
+    time: LoadTime,
+    slow: &dyn Fn(),
+) -> io::Result<Loaded> {
+    use super::cagewait::{drain_capped, nap, wait_capped};
+    use std::process::Stdio;
+    let mut child = load
+        .stdin(dump)
+        .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .output();
-    drop(load);
-    let load = match ran {
-        Ok(load) => load,
-        Err(e) => {
-            let _ = dump.kill();
-            let _ = dump.wait();
-            return Err(e);
-        }
-    };
-    Ok((dump.wait()?, load))
+        .spawn()?;
+    let said = child.stderr.take();
+    // Read while it runs: a load that filled the pipe would wait for a reader until it is killed.
+    let reader = std::thread::spawn(move || {
+        said.map(|mut said| drain_capped(&mut said, LOAD_STDERR).0)
+            .unwrap_or_default()
+    });
+    let started = Instant::now();
+    while started.elapsed() < time.said && matches!(child.try_wait(), Ok(None)) {
+        nap(LOAD_POLL, started + time.said);
+    }
+    if matches!(child.try_wait(), Ok(None)) {
+        slow();
+    }
+    let (status, out_of_time) = wait_capped(&mut child, started + time.most, LOAD_POLL)?;
+    if out_of_time {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    let stderr = reader.join().unwrap_or_default();
+    Ok(Loaded { status, stderr })
 }
 
 /// Where the registration's cage sees the project's store: the `--store` it names, with the
@@ -3640,7 +3743,9 @@ mod tests {
         let mut dump = std::process::Command::new(&shell);
         dump.args(["-c", "echo dump"]);
 
-        let err = run_piped(dump, std::process::Command::new(base.join("no-such-load")))
+        let load = std::process::Command::new(base.join("no-such-load"));
+        let err = run_piped(dump, load, LOAD_TIME, &|| ())
+            .map(|_| ())
             .expect_err("a reader that does not exist cannot be started");
         assert_eq!(err.kind(), io::ErrorKind::NotFound, "{err}");
         let left = children_named(name);
@@ -3665,7 +3770,7 @@ mod tests {
         let (_, load) = crate::testutil::returns_within(
             std::time::Duration::from_secs(30),
             "a dump whose reader ended early",
-            move || run_piped(dump, load),
+            move || run_piped(dump, load, LOAD_TIME, &|| ()),
         )
         .unwrap();
         assert_eq!(load.status.code(), Some(1));
@@ -3674,6 +3779,49 @@ mod tests {
             "nix-store --load-db failed (it sees the project's store at `/project`): the database \
              is not one"
         );
+    }
+
+    /// A load that does not end is said to take long, then stopped with what feeds it, and is not
+    /// tried again: every launch of a project whose database never answers would wait for ever, and
+    /// hold the shared store's collector with it.
+    #[test]
+    fn a_load_that_does_not_end_is_stopped() {
+        let base = TmpDir::new();
+        let named = |name: &str| {
+            let shell = base.join(name);
+            symlink("/bin/sh", &shell).unwrap();
+            std::process::Command::new(shell)
+        };
+        // Both stop where they are once they have said something, the dump too: one that still
+        // wrote would end by itself, with nobody left to read it.
+        let mut dump = named("endless-dump");
+        dump.args(["-c", "echo a registration; kill -STOP $$"]);
+        let mut load = named("endless-load");
+        load.args(["-c", "echo it waits >&2; kill -STOP $$"]);
+        let time = LoadTime {
+            said: Duration::from_millis(50),
+            most: Duration::from_millis(300),
+        };
+        let (told, (err, slow)) = crate::testutil::returns_within(
+            Duration::from_secs(60),
+            "a load that does not end",
+            move || {
+                let slow = std::cell::Cell::new(0);
+                let started = Instant::now();
+                let ran = run_piped(dump, load, time, &|| slow.set(slow.get() + 1));
+                (
+                    started.elapsed(),
+                    (ran.map(|_| ()).unwrap_err(), slow.get()),
+                )
+            },
+        );
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+        assert!(told >= time.most, "{told:?}");
+        assert_eq!(slow, 1);
+        for name in ["endless-dump", "endless-load"] {
+            let left = children_named(name);
+            assert!(left.is_empty(), "{name} is still a child, pid {left:?}");
+        }
     }
 
     /// The pids of this process's children named `comm`, a child that has ended and is not reaped
@@ -4053,9 +4201,10 @@ mod tests {
 
     /// The paths a seed names lie under sbx's data directory, which the environment places, and a
     /// line break there must not start a line that reads as sbx's own. One row per message, each
-    /// with a phrase only that message prints: the notes before a wait for a lock, and the refusals
-    /// of an entry the seed does not copy, of one already there, of one where `nix-store` keeps a
-    /// file of its own, and of a root with no name.
+    /// with a phrase only that message prints: the notes before a wait for a lock and of a long
+    /// registration, the end of one that does not end, and the refusals of an entry the seed does
+    /// not copy, of one already there, of one where `nix-store` keeps a file of its own, and of a
+    /// root with no name.
     #[test]
     fn the_paths_a_seed_names_are_written_out() {
         const FORGED: &str = "sbx: note: forged";
@@ -4102,6 +4251,16 @@ mod tests {
                 "the seed record's lock",
                 seed_mode_lock_wait_note(&store_dir.join(SEED_MODE_LOCK)),
                 "while it records how the project's store was seeded",
+            ),
+            (
+                "a registration that takes long",
+                long_load_note(&store_dir),
+                "makes it wait",
+            ),
+            (
+                "a registration that does not end",
+                load_out_of_time(&store_dir, LOAD_TIME.most).to_string(),
+                "did not end within 600 seconds",
             ),
             (
                 "an entry the seed does not copy",

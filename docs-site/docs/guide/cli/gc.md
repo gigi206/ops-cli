@@ -114,6 +114,10 @@ store (`--all`) holds it for the whole collection: a launch waits for a collecti
 started, the collection waits for the launches still copying, and the side that waits names
 that file too.
 
+A launch then registers what it copied in the project's own database, still holding that lock. A
+session of the project that is writing there makes it wait: the launch says so after ten seconds,
+and stops after ten minutes, naming the directory to remove when no session holds it.
+
 [`sbx storage use`](storage) and `sbx storage migrate`, which switch the whole data directory, wait
 for none of these locks and keep none: they refuse while one is held.
 
