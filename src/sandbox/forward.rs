@@ -356,7 +356,7 @@ fn spawn_accept_with(
     shutdown: Arc<AtomicBool>,
 ) -> io::Result<JoinHandle<()>> {
     listener.set_nonblocking(true)?;
-    builder.spawn(move || accept_loop(listener, sock, shutdown))
+    builder.spawn(move || accept_loop(listener, sock, shutdown, MAX_CONCURRENT_CONNS))
 }
 
 /// Per-listener accept loop: for each accepted host TCP connection, connect to the in-cage
@@ -371,9 +371,10 @@ fn spawn_accept_with(
 /// is taken by the operation that tests it ([`super::conncap::ConnCap::take`]), and an accept that
 /// fails for anything but "nothing pending" names this plane and pauses
 /// ([`super::conncap::accept_backoff`]) instead of being folded into the idle case, where a listener
-/// that had stopped accepting read as an idle port for the rest of the session.
-fn accept_loop(listener: TcpListener, sock: PathBuf, shutdown: Arc<AtomicBool>) {
-    let cap = super::conncap::ConnCap::new(MAX_CONCURRENT_CONNS);
+/// that had stopped accepting read as an idle port for the rest of the session. `most` is that
+/// ceiling, [`MAX_CONCURRENT_CONNS`] outside a test.
+fn accept_loop(listener: TcpListener, sock: PathBuf, shutdown: Arc<AtomicBool>, most: usize) {
+    let cap = super::conncap::ConnCap::new(most);
     let port = listener.local_addr().map(|a| a.port()).unwrap_or_default();
     // Shared by this listener's connections, each on its own thread, so a run of failures is said
     // once per interval rather than once per connection.
@@ -584,6 +585,12 @@ fn pump_tcp_uds_with(
 /// cage can bind it, fill it and stop accepting, which held the dialing host thread — and a
 /// teardown joining it — for good.
 pub(crate) fn dial_cage_socket(sock: &Path) -> io::Result<UnixStream> {
+    dial_held(&hold_cage_socket(sock)?)
+}
+
+/// The socket at `sock` as it is now, held by a descriptor that opens nothing: the half of
+/// [`dial_cage_socket`] that reads the name, and the only one.
+fn hold_cage_socket(sock: &Path) -> io::Result<std::fs::File> {
     // Opened by the syscall rather than through `OpenOptions::custom_flags`, which cannot carry
     // `O_PATH` on the target this binary ships as. `OpenOptions` masks the custom flags with
     // `!O_ACCMODE` so they cannot disturb the access mode Rust set; glibc spells `O_ACCMODE` `3`,
@@ -626,6 +633,11 @@ pub(crate) fn dial_cage_socket(sock: &Path) -> io::Result<UnixStream> {
             ),
         ));
     }
+    Ok(pinned)
+}
+
+/// Connect to the socket [`hold_cage_socket`] held, whatever its name leads to now.
+fn dial_held(pinned: &std::fs::File) -> io::Result<UnixStream> {
     let stream = super::broker::connect_unix_within(
         Path::new(&format!("/proc/self/fd/{}", pinned.as_raw_fd())),
         DIAL_DEADLINE,
@@ -1452,10 +1464,90 @@ mod tests {
         // the name resolved to.
         std::fs::remove_file(&name).expect("clear the link");
         let cage = UnixListener::bind(&name).expect("bind the stand-in cage socket");
-        let _dialed = dial_cage_socket(&name).expect("a real socket at the name is dialed");
+        let dialed = dial_cage_socket(&name).expect("a real socket at the name is dialed");
         cage.accept()
             .expect("the dial reached the socket at the name");
+        let bound = dialed.write_timeout().expect("read the bound back");
+        assert_eq!(bound, None, "the bound is the connect's, not the traffic's");
         drop(client);
+    }
+
+    /// What the cage does to the name once it was read changes nothing: the connection goes to the
+    /// socket that was there, and none to the one a link put in its place leads to.
+    #[test]
+    fn a_name_swapped_after_it_was_read_does_not_move_the_connection() {
+        use std::os::unix::net::UnixListener;
+
+        let tmp = TmpDir::new();
+        let at = |file: &str| {
+            let sock = UnixListener::bind(tmp.path().join(file)).expect("bind a stand-in");
+            sock.set_nonblocking(true).expect("polled, never waited on");
+            sock
+        };
+        let (cage, host) = (at("p-9119.sock"), at("host-service.sock"));
+        let name = tmp.path().join("p-9119.sock");
+
+        let held = hold_cage_socket(&name).expect("a real socket is held");
+        std::fs::remove_file(&name).expect("the cage takes its name away");
+        std::os::unix::fs::symlink("host-service.sock", &name).expect("and plants a link there");
+        let _dialed = dial_held(&held).expect("what was held is dialed");
+
+        cage.accept().expect("the socket that was held is reached");
+        let other = host.accept().expect_err("nothing reaches the other one");
+        assert_eq!(other.kind(), io::ErrorKind::WouldBlock, "{other}");
+    }
+
+    /// Past its ceiling a forward closes the connection instead of giving it a thread, and the
+    /// place of one that ended serves the next.
+    #[test]
+    fn a_forward_closes_a_connection_past_its_ceiling() {
+        use std::os::unix::net::UnixListener;
+
+        let tmp = TmpDir::new();
+        let sock = tmp.path().join("p-9119.sock");
+        let cage = UnixListener::bind(&sock).expect("bind the stand-in cage socket");
+        cage.set_nonblocking(true).expect("polled, never waited on");
+        let port = TcpListener::bind("127.0.0.1:0").expect("bind a host listener");
+        port.set_nonblocking(true).expect("as a launch sets it");
+        let at = port.local_addr().unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let ends = Arc::clone(&shutdown);
+        let serving = std::thread::spawn(move || accept_loop(port, sock, ends, 1));
+
+        // A client, with the cage's end of its connection, or none when it was closed unanswered.
+        let connects = || {
+            let mut client = TcpStream::connect(at).expect("connect to the port");
+            client.set_nonblocking(true).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Ok((served, _)) = cage.accept() {
+                    return Some((client, served));
+                }
+                match client.read(&mut [0]) {
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    // The end of the stream, or a reset.
+                    _ => return None,
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "neither served nor closed"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let first = connects().expect("the first is served");
+        assert!(connects().is_none(), "the second is past the ceiling");
+        drop(first);
+        // The place is given back once the bridge has seen both ends close.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while connects().is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "its place is not given back"
+            );
+        }
+        shutdown.store(true, Ordering::Relaxed);
+        serving.join().expect("the loop ends at the flag");
     }
 
     /// The socket a connection is bridged into sits under the data directory, which the environment
