@@ -14216,6 +14216,37 @@ fn a_one_shot_credential_gets_its_plugins_table() {
     assert_eq!(said.count(), 1, "{:?}", r.warnings);
 }
 
+/// What the plugins directory has to say is said once by a launch whose override declares a
+/// credential: the override reads the same directory again for it.
+#[test]
+fn a_one_shot_credential_repeats_nothing_of_the_plugins_directory() {
+    let _lock = crate::testutil::env_lock();
+    let data = crate::testutil::TmpDir::new();
+    let dir = data.path().join("plugins/broken");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("plugin.toml"), "not a manifest").unwrap();
+    let _data_dir = crate::testutil::EnvVar::set("SBX_DATA_DIR", data.path());
+    let mut warnings = Vec::new();
+    let registry = PluginRegistry::load(&data.path().join("plugins"), &mut warnings);
+    let of_it = |warnings: &[String]| {
+        let said = |w: &&String| w.contains("ignoring `broken`");
+        warnings.iter().filter(said).count()
+    };
+    for already in [warnings, Vec::new()] {
+        let mut r = super::resolve(raw(&[], &[]), None, &registry);
+        r.warnings.extend(already);
+        let mut over = raw(&[], &[]);
+        over.network = Some(net_field("deny", &["api.example.com"], &[]));
+        over.secret = Some(raw_secret_section(vec![(
+            "api.example.com".to_string(),
+            raw_secret_from(vec!["env://TOKEN"]),
+        )]));
+        r.apply_override(Override::for_test(over), None)
+            .expect("the override applies");
+        assert_eq!(of_it(&r.warnings), 1, "{:?}", r.warnings);
+    }
+}
+
 #[test]
 fn a_plugin_table_supplies_only_the_variables_the_manifest_reads() {
     let reg = PluginRegistry::with([plugin_reading("vault", &["VAULT_ADDR"], &["VAULT_CACERT"])]);

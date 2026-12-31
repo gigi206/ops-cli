@@ -1698,6 +1698,8 @@ impl Resolved {
         // (the proxy injects it host-side). The secret↔posture invariant is re-checked against the
         // possibly-just-overridden posture below.
         if let Some((section, defaults, plugins)) = over_secret {
+            // This configuration was resolved with the same registry, which said the same then.
+            secret_notes.retain(|note| !self.warnings.contains(note));
             self.warnings.append(&mut secret_notes);
             if let Some(raw_defaults) = &section.defaults {
                 warn_resolver_bindings(&mut self.warnings, OVERRIDE_SOURCE, raw_defaults, &plugins);

@@ -207,8 +207,8 @@ pub(crate) fn plugin_args(ask: Ask<'_>) -> Result<Vec<OsString>, String> {
 
 /// Resolve the registry of installed resolver plugins from the data directory, or report why it
 /// could not be located. Shared by `list` and `info`; the layout is returned alongside so a caller
-/// can also read each plugin's recorded origin, and the validation warnings so it can surface them
-/// (the diagnostic for a plugin that was discovered but dropped as malformed).
+/// can also read each plugin's recorded origin, and the warnings of the load so it can surface them
+/// (why a plugin that was discovered was dropped as malformed, or what one is loaded without).
 fn load_plugin_registry() -> Result<(store::Layout, plugins::PluginRegistry, Vec<String>), ExitCode>
 {
     let layout = layout_or_fail()?;
@@ -3144,6 +3144,7 @@ fn plugins_info(key: Option<&str>, json: bool) -> ExitCode {
         // A name that names nothing is a usage error, the exit every verb gives it.
         return ExitCode::from(2);
     };
+    tell_unplaced(&registry, p.dir_name());
     if json {
         return print_info_json(&layout, p.dir_name(), resolver_document(p));
     }
@@ -3189,6 +3190,7 @@ fn info_of_a_name(
     pal: &style::Palette,
 ) -> Option<ExitCode> {
     if let Some(b) = registry.broker(name) {
+        tell_unplaced(registry, b.dir_name());
         return Some(if json {
             print_info_json(layout, b.dir_name(), broker_document(b))
         } else {
@@ -3196,6 +3198,7 @@ fn info_of_a_name(
         });
     }
     if let Some(s) = registry.signer(name) {
+        tell_unplaced(registry, s.dir_name());
         return Some(if json {
             print_info_json(layout, s.dir_name(), signer_document(s))
         } else {
@@ -3207,6 +3210,14 @@ fn info_of_a_name(
     Some(info_of_a_conflict(
         layout, registry, &over, claimants, json, pal,
     ))
+}
+
+/// Say what the plugin installed in `dir_name` is loaded without on this host: its page shows the
+/// grant as it is loaded, where the entry is missing.
+fn tell_unplaced(registry: &plugins::PluginRegistry, dir_name: &str) {
+    for line in registry.unplaced_of(dir_name) {
+        diag::warn(line);
+    }
 }
 
 /// Say, under the page of the name `word`, that it is a scheme too, and the key that details it.

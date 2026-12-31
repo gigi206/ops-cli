@@ -1855,7 +1855,12 @@ pub(super) fn broker_plugins(
         let mut plugin_warnings = Vec::new();
         let registry =
             crate::plugins::PluginRegistry::load(&given.layout.plugins_dir(), &mut plugin_warnings);
-        for w in &plugin_warnings {
+        // The configuration was resolved with the same registry, and what it had to say was told
+        // with the rest of what the configuration warns of.
+        for w in plugin_warnings
+            .iter()
+            .filter(|w| !given.cfg.warnings.contains(w))
+        {
             crate::diag::warn_config(w);
         }
         // The session's decision record, stood up once and shared by every broker below — one ring

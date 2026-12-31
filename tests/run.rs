@@ -13512,6 +13512,12 @@ fn a_broker_that_cannot_be_provided_warns_and_the_launch_still_succeeds() {
         String::from_utf8_lossy(&install.stdout)
     );
 
+    // Beside it, a plugin that does not load: the brokers are found by reading the same directory
+    // the configuration was resolved with, and what it has to say is not said again for them.
+    let broken = data.path().join("sbx/plugins/broken");
+    std::fs::create_dir(&broken).unwrap();
+    std::fs::write(broken.join("plugin.toml"), "not a manifest").unwrap();
+
     let missing = data.path().join("no-such-agent.sock");
     std::fs::write(
         sbx_cfg.join("sbx.toml"),
@@ -13533,6 +13539,11 @@ fn a_broker_that_cannot_be_provided_warns_and_the_launch_still_succeeds() {
     assert!(
         stderr.contains("does not exist"),
         "the launch must say the host resource is not there: {stderr}"
+    );
+    assert_eq!(
+        stderr.matches("ignoring `broken`").count(),
+        1,
+        "what the plugins directory has to say is said once: {stderr}"
     );
 
     // Neither launch left a broker feed behind. The socket is bound before the brokers start, so

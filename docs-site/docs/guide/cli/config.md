@@ -174,7 +174,7 @@ $ sbx config check
 | Finding | What it is |
 |---|---|
 | `[FAIL]` | what stops a launch: a file that cannot be read or parsed, a restriction that cannot be applied, a posture sbx does not know, two packages [rooted under one name](../configuration/packages), one host port [forwarded twice](../networking/forward), a NUL byte in an `[env]` value. One that names an app stops that app alone |
-| `[warn]` | what a launch says and goes on from: a value or an unknown key it leaves out, and also a remark on a setting that does apply, such as a syscall [`[seccomp] allow`](../configuration/seccomp) reopens |
+| `[warn]` | what a launch says and goes on from: a value or an unknown key it leaves out, and also a remark on a setting that does apply, such as a syscall [`[seccomp] allow`](../configuration/seccomp) reopens, or on what an installed plugin is loaded without here, such as a path under an unset [`$XDG_RUNTIME_DIR`](../plugins/manifest) |
 
 | Option | Meaning |
 |---|---|
@@ -183,7 +183,8 @@ $ sbx config check
 
 The exit code is 1 when there is a `[FAIL]` and 0 otherwise. A mistyped key is a `[warn]`,
 since a launch ignores it and goes on, so a CI job that must catch one passes `--strict`. The
-price is that a remark on a deliberate setting then fails the job as well.
+price is that a remark on a deliberate setting, or on a plugin installed there, then fails the job
+as well.
 
 A project is checked as it applies once [`sbx trust`](trust) approves it. A launch of an
 unapproved project leaves its security fields out without reading what is in them, so a check

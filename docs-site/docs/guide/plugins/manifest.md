@@ -131,7 +131,8 @@ brokers     = []                   # broker plugins whose fenced socket replaces
   refused, a literal must be absolute, no entry may climb with `..` (here and in
   `mask_paths`: what a grant reaches has to be known before it is mounted), and a
   variable that is not set to an absolute path drops just that entry with a
-  warning. `HOME` in the cage is a private tmpfs, so a tool that derives a
+  warning, told by the install, by a launch and by `sbx plugins list` and `info`.
+  `HOME` in the cage is a private tmpfs, so a tool that derives a
   location from it (a password store, a GnuPG keyring, a token file) looks where
   nothing exists: bind the host path and point the tool at it. Naming `PATH` in `allow_env` has no effect; the structural value wins.
   - On a **broker** or a **signer** the entry must be a regular file. A socket, a

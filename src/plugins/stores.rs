@@ -388,7 +388,14 @@ pub(crate) fn publish(dir: &Path, key_path: &Path, rev: Option<u64>) -> Result<P
     // warning and drops the plugin; for a deliberate publish that is a hard refusal, not a
     // silent omission.
     let mut warnings = Vec::new();
-    let registry = crate::plugins::PluginRegistry::load(&plugins_dir, &mut warnings);
+    // Loaded for what the tree says, so that what this host has no place for is not held against
+    // it.
+    let registry = crate::plugins::PluginRegistry::load_with(
+        &plugins_dir,
+        &crate::plugins::Expansion::from_env(),
+        &mut warnings,
+    );
+    warnings.extend(registry.conflict_warnings());
     // Each warning writes out the names it quotes, and a manifest's TOML error keeps the lines that
     // draw the fault, so the list is joined as it stands.
     if !warnings.is_empty() {

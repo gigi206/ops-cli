@@ -2279,6 +2279,81 @@ fn a_grant_entry_dropped_for_an_unset_variable_is_written_out() {
     );
 }
 
+/// A path a plugin asks to read that this host has no place for is told once by each command that
+/// loads the plugin for what it may do: the one that installs it, the listing, in the document
+/// where there is one, and its own page, which shows the grant without it. A command that only asks
+/// who holds a name says nothing of it, and it is nothing against a tree that is published.
+#[test]
+fn a_path_this_host_has_no_place_for_is_told_once() {
+    let home = TmpDir::new("plugins");
+    let src = TmpDir::new("plugins");
+    let names = ["kp", "br", "sg"];
+    let grant = |name: &str| format!("[sandbox]\nallow_paths=[\"$XDG_RUNTIME_DIR/{name}\"]\n");
+    let resolver = local_plugin(src.path(), "kp", "kp");
+    let manifest = resolver.join("plugin.toml");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    std::fs::write(&manifest, text + &grant("kp")).unwrap();
+    let sources = [
+        resolver,
+        local_broker(src.path(), "br", &grant("br")),
+        local_signer(src.path(), "sg", "X-Sig", &grant("sg")),
+    ];
+    let without = |cmd: &mut Command| both(cmd.env_remove("XDG_RUNTIME_DIR"));
+    let said = |text: &str| {
+        names.map(|name| {
+            let line = format!("not binding `$XDG_RUNTIME_DIR/{name}`");
+            text.matches(&line).count()
+        })
+    };
+
+    for (at, source) in sources.iter().enumerate() {
+        let mut only = [0; 3];
+        only[at] = 1;
+        let (code, out, err) = without(sbx(&["plugins", "install"], home.path()).arg(source));
+        assert_eq!((code, said(&err)), (0, only), "{out}{err}");
+        let (code, out, err) = without(sbx(&["plugins", "install"], home.path()).arg(source));
+        assert_eq!((code, said(&err)), (1, [0; 3]), "{out}{err}");
+        for json in [&[][..], &["--json"]] {
+            let args = [&["plugins", "info", names[at]], json].concat();
+            let (code, out, err) = without(&mut sbx(&args, home.path()));
+            assert_eq!((code, said(&err)), (0, only), "{args:?}: {out}{err}");
+        }
+    }
+    let (code, out, err) = without(&mut sbx(&["plugins", "list"], home.path()));
+    assert_eq!((code, said(&err)), (0, [1; 3]), "{out}{err}");
+    let (code, out, err) = without(&mut sbx(&["plugins", "list", "--json"], home.path()));
+    assert_eq!((code, said(&err)), (0, [0; 3]), "{out}{err}");
+    let doc: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(said(&doc["warnings"].to_string()), [1; 3], "{out}");
+    // A launch from here warns of it, which `--strict` fails on.
+    for (args, ends) in [
+        (&["config", "check"][..], 0),
+        (&["config", "check", "--strict"], 1),
+    ] {
+        let (code, out, err) = without(&mut sbx(args, home.path()));
+        let both = out + &err;
+        assert_eq!((code, said(&both)), (ends, [1; 3]), "{args:?}: {both}");
+    }
+
+    let runtime = TmpDir::new("plugins");
+    let (code, out, err) =
+        both(sbx(&["plugins", "list"], home.path()).env("XDG_RUNTIME_DIR", runtime.path()));
+    assert_eq!((code, said(&err)), (0, [0; 3]), "{out}{err}");
+
+    let repo = src.path().join("store");
+    std::fs::create_dir_all(repo.join("plugins")).unwrap();
+    for (name, source) in names.iter().zip(&sources) {
+        std::fs::rename(source, repo.join("plugins").join(name)).unwrap();
+    }
+    let (code, out, err) = without(
+        sbx(&["plugins", "store", "publish"], home.path())
+            .arg(&repo)
+            .arg("--key")
+            .arg(src.path().join("key")),
+    );
+    assert_eq!((code, said(&err)), (0, [0; 3]), "{out}{err}");
+}
+
 /// Run `sbx <args>` from a working directory removed before it starts, the one state in which the
 /// current directory cannot be read.
 fn run_from_a_removed_cwd(args: &[&str], home: &Path) -> (i32, String, String) {

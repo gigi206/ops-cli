@@ -736,6 +736,11 @@ pub(crate) struct PluginRegistry {
     /// plugin may then be installed that is in none of the maps above: a key missing from them is
     /// not one nothing claims.
     unread: bool,
+    /// What this host has no place for among the paths each plugin asks to read, a line for each,
+    /// under the name of the plugin's directory. The plugin is loaded without it, so it is told
+    /// where the plugins are loaded to run or to be listed ([`load_quiet`](Self::load_quiet)), and
+    /// is nothing against the plugin elsewhere.
+    unplaced: BTreeMap<String, Vec<String>>,
 }
 
 /// What the claim rule needs of a plugin: the token `sbx plugins rm` takes for it.
@@ -799,7 +804,8 @@ fn claim<T: Claimant>(
 
 impl PluginRegistry {
     /// Discover and validate every plugin under `<plugins_dir>/<name>/plugin.toml`, reporting
-    /// every reason a plugin was dropped — including scheme conflicts — as text in `warnings`.
+    /// every reason a plugin was dropped — including scheme conflicts — and what one is loaded
+    /// without as text in `warnings`.
     ///
     /// This is the form for a caller that only relays diagnostics (a launch, a config load); a
     /// caller that renders conflicts itself wants [`load_quiet`](Self::load_quiet).
@@ -814,11 +820,15 @@ impl PluginRegistry {
     /// but an ambiguous scheme is left to [`conflicts`](Self::conflicts) for the caller to render.
     pub(crate) fn load_quiet(plugins_dir: &Path, warnings: &mut Vec<String>) -> Self {
         let exp = Expansion::from_env();
-        Self::load_with(plugins_dir, &exp, warnings)
+        let registry = Self::load_with(plugins_dir, &exp, warnings);
+        warnings.extend(registry.unplaced.values().flatten().cloned());
+        registry
     }
 
     /// Core of [`load`](Self::load) with the environment expansion injected, so the path
-    /// expansion is testable without touching the process environment.
+    /// expansion is testable without touching the process environment. What this host has no place
+    /// for is left in the registry rather than added to `warnings`, which hold what is wrong with
+    /// the tree itself: a publish refuses it over any of them.
     fn load_with(plugins_dir: &Path, exp: &Expansion, warnings: &mut Vec<String>) -> Self {
         // Each entry is judged by its own type, never by what a link points at: a plugin is
         // trusted because its tree sits under this owner-only directory, and a link resolves
@@ -847,6 +857,7 @@ impl PluginRegistry {
             }
         };
         let mut unread = false;
+        let mut unplaced = BTreeMap::new();
         let mut dirs: Vec<(PathBuf, bool)> = Vec::new();
         for entry in entries {
             let entry = match entry {
@@ -904,7 +915,8 @@ impl PluginRegistry {
                     continue;
                 }
             };
-            let plugin = match parse_manifest(&dir, &manifest, exp) {
+            let mut without = Vec::new();
+            let plugin = match parse_manifest(&dir, &manifest, exp, &mut without) {
                 // A plugin is managed by its directory name: `sbx plugins rm`, `verify` and
                 // `upgrade` take it as their argument, and its origin record is filed under it.
                 // A name that is not UTF-8 cannot be written as any of those, so a plugin loaded
@@ -926,6 +938,10 @@ impl PluginRegistry {
                     continue;
                 }
             };
+            if !without.is_empty() {
+                let dir_name = dir.file_name().unwrap_or_default();
+                unplaced.insert(dir_name.to_string_lossy().into_owned(), without);
+            }
             match plugin {
                 Plugin::Resolver(plugin) => {
                     let scheme = plugin.scheme.clone();
@@ -1024,6 +1040,7 @@ impl PluginRegistry {
             conflicts,
             name_conflicts,
             unread,
+            unplaced,
         }
     }
 
@@ -1031,6 +1048,12 @@ impl PluginRegistry {
     /// answers is one no installed plugin claims.
     pub(crate) fn all_read(&self) -> bool {
         !self.unread
+    }
+
+    /// What the plugin installed in the directory `dir_name` is loaded without on this host, a line
+    /// for each path it asks to read that has no place here.
+    pub(crate) fn unplaced_of(&self, dir_name: &str) -> &[String] {
+        self.unplaced.get(dir_name).map_or(&[], Vec::as_slice)
     }
 
     /// The resolver claiming `scheme`, if any. A scheme claimed by more than one plugin has no
@@ -1284,9 +1307,15 @@ impl Plugin {
 /// `plugin.toml` (skip it); `Ok(Some)` for a valid plugin; `Err` (with a reason) for a
 /// present-but-invalid manifest, which the registry turns into a warning and an install into a
 /// refusal.
-fn load_one(dir: &Path, exp: &Expansion) -> Result<Option<Plugin>, String> {
+///
+/// Each path it asks to read that this host has no place for adds a line to `unplaced`.
+fn load_one(
+    dir: &Path,
+    exp: &Expansion,
+    unplaced: &mut Vec<String>,
+) -> Result<Option<Plugin>, String> {
     read_manifest(dir)?
-        .map(|manifest| parse_manifest(dir, &manifest, exp))
+        .map(|manifest| parse_manifest(dir, &manifest, exp, unplaced))
         .transpose()
 }
 
@@ -1299,8 +1328,14 @@ fn read_manifest(dir: &Path) -> Result<Option<Vec<u8>>, String> {
     stores::read_plain_file_if_present(&dir.join("plugin.toml"), "plugin.toml")
 }
 
-/// The plugin the `manifest` of `dir` declares, or the reason it is refused.
-fn parse_manifest(dir: &Path, manifest: &[u8], exp: &Expansion) -> Result<Plugin, String> {
+/// The plugin the `manifest` of `dir` declares, or the reason it is refused. What it is loaded
+/// without is added to `unplaced`, as [`load_one`] says.
+fn parse_manifest(
+    dir: &Path,
+    manifest: &[u8],
+    exp: &Expansion,
+    unplaced: &mut Vec<String>,
+) -> Result<Plugin, String> {
     let text = std::str::from_utf8(manifest).map_err(|_| "plugin.toml is not valid UTF-8")?;
     // A refusal quotes the value it refuses, and a manifest is text sbx did not write: a store's
     // plugin carries the publisher's. An install prints the refusal through `diag::error`, which
@@ -1317,12 +1352,18 @@ fn parse_manifest(dir: &Path, manifest: &[u8], exp: &Expansion) -> Result<Plugin
             crate::diag::visible_lines(&e.to_string().replace(said, &crate::diag::visible(said)))
         )
     })?;
-    admit_manifest(dir, raw, exp).map_err(|e| crate::diag::visible(&e))
+    admit_manifest(dir, raw, exp, unplaced).map_err(|e| crate::diag::visible(&e))
 }
 
 /// A parsed manifest held to the rules of its type: the plugin it declares, or the reason it is
-/// refused, quoting the value at fault as it is written.
-fn admit_manifest(dir: &Path, raw: RawManifest, exp: &Expansion) -> Result<Plugin, String> {
+/// refused, quoting the value at fault as it is written. What it is loaded without is added to
+/// `unplaced`.
+fn admit_manifest(
+    dir: &Path,
+    raw: RawManifest,
+    exp: &Expansion,
+    unplaced: &mut Vec<String>,
+) -> Result<Plugin, String> {
     let dir_name = dir.file_name().and_then(OsStr::to_str).unwrap_or("?");
     let name = raw.name.unwrap_or_else(|| dir_name.to_string());
 
@@ -1376,7 +1417,7 @@ fn admit_manifest(dir: &Path, raw: RawManifest, exp: &Expansion) -> Result<Plugi
     for entry in &raw.sandbox.allow_paths {
         match expand_allow_path("allow_paths", entry, exp)? {
             Some(p) => allow_paths.push(p),
-            None => crate::diag::warn(&not_binding(entry)),
+            None => unplaced.push(not_binding(entry)),
         }
     }
     let mut mask_paths = Vec::with_capacity(raw.sandbox.mask_paths.len());
@@ -1808,12 +1849,13 @@ pub(crate) fn gains_of(
 
 /// The plugin installed at `dest`, or `None` where there is none whose manifest can be read.
 fn installed_at(dest: &Path, exp: &Expansion) -> Option<Plugin> {
-    load_one(dest, exp).ok().flatten()
+    load_one(dest, exp, &mut Vec::new()).ok().flatten()
 }
 
-/// The plugin at `source`, which is about to be installed, or why it is none.
+/// The plugin at `source`, which is about to be installed, or why it is none. What it would be
+/// loaded without is told of the copy that is placed.
 fn load_source(source: &Path, exp: &Expansion) -> Result<Plugin, String> {
-    load_one(source, exp)
+    load_one(source, exp, &mut Vec::new())
         .map_err(|e| {
             format!(
                 "{} is not a usable plugin: {e}",
@@ -2186,7 +2228,8 @@ fn install_inner(
     }
     // The staged copy is the real artifact: validate it, not just the source, and hold it to the
     // identity every check above was run against.
-    let staged = load_one(&stage, &exp)
+    let mut unplaced = Vec::new();
+    let staged = load_one(&stage, &exp, &mut unplaced)
         .map_err(|e| format!("the staged plugin failed validation: {e}"))
         .and_then(|opt| opt.ok_or_else(|| "the staged plugin lost its manifest".to_string()))
         .and_then(|p| {
@@ -2292,11 +2335,15 @@ fn install_inner(
     // Emptied by a first install, holding the plugin a replacement took out, or the staged copy
     // nothing took: whichever it is, no longer needed, and removed with the lock let go.
     tidy(&staging);
+    let gains = placed?;
+    for line in &unplaced {
+        crate::diag::warn(line);
+    }
     Ok(Installed {
         name,
         scheme: probe.scheme().map(str::to_string),
         kind: probe.kind(),
-        gains: placed?,
+        gains,
     })
 }
 
@@ -3112,6 +3159,30 @@ mod tests {
         let mut warnings = Vec::new();
         let reg = PluginRegistry::load_with(root, &exp, &mut warnings);
         (reg, warnings)
+    }
+
+    /// What a plugin is loaded without is kept under the name of its directory, apart from what is
+    /// wrong with the tree, and a plugin that is refused leaves none: it is loaded with nothing.
+    #[test]
+    fn what_a_plugin_is_loaded_without_is_kept_under_its_directory() {
+        let root = crate::testutil::TmpDir::new();
+        let manifest = |more: &str| {
+            format!(
+                "name=\"kp\"\ntype=\"resolver\"\nscheme=\"kp\"\nexec=\"resolve\"\n[sandbox]\n\
+                 allow_paths=[\"~/one\", \"/etc/two\", \"$XDG_RUNTIME_DIR/three\"]\n{more}"
+            )
+        };
+        write_plugin(root.path(), "placed\u{1}by hand", &manifest(""));
+        write_plugin(root.path(), "refused", &manifest("allow_env=[\"1X\"]\n"));
+        let mut warnings = Vec::new();
+        let registry = PluginRegistry::load_with(root.path(), &Expansion::default(), &mut warnings);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("ignoring `refused`"), "{warnings:?}");
+        assert_eq!(
+            registry.unplaced_of(registry.resolver("kp").unwrap().dir_name()),
+            [not_binding("~/one"), not_binding("$XDG_RUNTIME_DIR/three")]
+        );
+        assert_eq!(registry.unplaced_of("refused"), [""; 0]);
     }
 
     /// No grant path may name sbx's own control plane, whatever kind declares it.
@@ -5582,7 +5653,7 @@ mod tests {
         let exp = Expansion::default();
         let loaded = |dir: &str, manifest: &str| {
             write_plugin(root.path(), dir, manifest);
-            load_one(&root.path().join(dir), &exp)
+            load_one(&root.path().join(dir), &exp, &mut Vec::new())
                 .expect("a valid manifest")
                 .expect("a plugin")
         };

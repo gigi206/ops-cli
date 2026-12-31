@@ -205,7 +205,7 @@ mod tests {
             runtime: Some("/run/user/1000".into()),
         };
         let raw = toml::from_str(&format!("name = \"p\"\nexec = \"run\"\n{lines}")).unwrap();
-        admit_manifest(Path::new("/plugins/p"), raw, &exp).unwrap()
+        admit_manifest(Path::new("/plugins/p"), raw, &exp, &mut Vec::new()).unwrap()
     }
 
     fn told(before: &str, after: &str) -> Vec<String> {
