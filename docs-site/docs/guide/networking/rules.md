@@ -532,7 +532,8 @@ Key properties of a raw splice:
   there is no path, no method, no Host/SNI anti-fronting.
 - An **exact host** carrying both an inspected rule and a `tcp://` rule with overlapping
   ports is warned about at load when both stand in the baseline `[network]` (a config warning,
-  never enforcement): the layer split decides, but the overlap is usually a mistake. The rules
+  never enforcement): the layer split decides, but the overlap is usually a mistake. A `deny`
+  that names no path is not one: it suppresses the splice. The rules
   of an app's own `[network]`, of a bundle and of a one-shot override are not checked, and
   `*.domain` and `re:` hosts are never flagged, since their overlap is not decidable.
 - The [credential machinery is bypassed](../secrets/injection) wholesale on a
@@ -542,12 +543,13 @@ Key properties of a raw splice:
   credential target and a raw-splice target (the secret-target validator rejects a
   `tcp://` destination).
 
-Because a splice is uninspected, an L7 *path*/method deny on a host that *also*
-carries a `tcp://` allow cannot apply: raw has no HTTP to match. To suppress a
-splice, use a **host-level** deny: `deny evil.com:*` (or a port-agnostic
-`re:^https://evil\.com`) sends the connection to the inspected path instead, where
-it is refused. `udp://` is not supported; any other scheme in a rule is rejected
-with a pointer.
+Because a splice is uninspected, an L7 *path* deny on a host that *also* carries a
+`tcp://` allow cannot apply: raw has no HTTP to match. To suppress a splice, use a
+**host-level** deny: `deny evil.com:*` (or a port-agnostic `re:^https://evil\.com`) sends
+the connection to the inspected path instead, where it is refused. A deny of some methods
+of the host, `deny {POST} evil.com`, suppresses it too, for every method: which one a raw
+stream carries is not known, so the inspected path decides. `udp://` is not supported; any
+other scheme in a rule is rejected with a pointer.
 
 A **deny wins across layers**: a host-level deny (`deny evil.com:80`, or a
 port-agnostic `deny evil.com:*`) suppresses a matching `http://` allow, just as it

@@ -258,6 +258,9 @@ two shapes of `deny` therefore do not reach one:
 Neither is a gap in a plain filtering posture: both need a `tcp://` allow rule for the same
 host to be reachable at all, and that rule is opt-in.
 
+A `deny` of some methods, `deny = ["{POST} evil.com"]`, does reach one, and suppresses it for
+every method: which one a raw stream carries is not known.
+
 ### Which of the two filtering forms to prefer
 
 The posture is the readable one: `network = "allow"` in a file, `--net allow` for one

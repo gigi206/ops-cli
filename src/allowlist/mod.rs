@@ -2807,13 +2807,19 @@ impl EgressPolicy {
     /// construction: it flags only an **exact-host** overlap (`Ip`/`Host`/`Url` kinds, whose host is
     /// one concrete name) with intersecting port sets; a `*.domain` or `re:` host — whose overlap is
     /// not decidable here — is not flagged, so the check yields a missed warning rather than a false
-    /// one. Each host is reported once.
+    /// one. A `deny` that names no path closes the splice on the ports it names
+    /// ([`Self::l4_decision`]): it does apply, and is not flagged. Each host is reported once.
     pub(crate) fn l4_l7_conflicts(&self) -> Vec<String> {
+        let root = canonical_segments("/");
+        let closes = |r: &&Rule| match &r.kind {
+            RuleKind::Url { path, subtree, .. } => path_matches(&root, path, *subtree),
+            _ => true,
+        };
         let l7: Vec<(String, &Ports)> = self
             .allow
             .rules
             .iter()
-            .chain(self.deny.iter())
+            .chain(self.deny.iter().filter(|r| !closes(r)))
             .filter(|r| r.layer.inspected())
             .filter_map(|r| exact_host_ports(&r.kind))
             .collect();

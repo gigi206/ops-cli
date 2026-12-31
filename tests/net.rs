@@ -815,6 +815,18 @@ fn a_host_with_both_a_tcp_and_an_l7_rule_warns() {
         "a host with both an L4 and an L7 rule must warn that the splice bypasses inspection:\n{stderr}"
     );
 
+    // A deny of the host closes the splice, as the guide says to do it: nothing to warn of.
+    fx.write_project(
+        "[network]\nmode = \"deny\"\nallow = [\"tcp://api.example.com:443\"]\ndeny = [\"api.example.com:*\"]\n",
+    );
+    assert!(fx.run(&["trust", "--yes", ".sbx.toml"]).status.success());
+    let closed = fx.run_ok(&["net", "rules"]);
+    assert!(
+        !String::from_utf8_lossy(&closed.stderr).contains("splice is uninspected"),
+        "a deny that closes the splice must not be told to be without effect:\n{}",
+        String::from_utf8_lossy(&closed.stderr)
+    );
+
     // A host reached by only one layer does not warn (no false positive).
     fx.write_project(
         "[network]\nmode = \"deny\"\nallow = [\"tcp://ssh.example.com:22\", \"api.example.com\"]\n",

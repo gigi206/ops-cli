@@ -2812,6 +2812,41 @@ fn l4_l7_conflicts_flags_an_overlapping_host_conservatively() {
     assert_eq!(t.l4_l7_conflicts(), vec!["h.example".to_string()]);
 }
 
+/// An inspected rule is told to be without effect on a splice exactly where it is. A `deny` that
+/// names no path closes the splice, whatever methods it names, since a splice has none: it is
+/// flagged only where the connection goes through all the same.
+#[test]
+fn a_deny_that_closes_a_splice_is_not_told_to_be_without_effect() {
+    for (deny, flagged) in [
+        ("h.test", false),
+        ("h.test:*", false),
+        ("h.test:400-500", false),
+        ("{POST} h.test", false),
+        ("h.test/*", false),
+        ("h.test/secret", true),
+        ("h.test/secret/*", true),
+        ("{POST} h.test/secret", true),
+    ] {
+        let p = EgressPolicy::new(vec![rule("tcp://h.test:443")], vec![rule(deny)]);
+        assert_eq!(!p.l4_l7_conflicts().is_empty(), flagged, "deny {deny}");
+        let spliced = matches!(p.l4_decision("h.test", 443), L4Decision::Splice(_));
+        assert_eq!(spliced, flagged, "deny {deny}");
+    }
+    // It is only of the ports it names that a `deny` says anything.
+    let elsewhere = EgressPolicy::new(vec![rule("tcp://h.test:22")], vec![rule("h.test")]);
+    assert!(elsewhere.l4_l7_conflicts().is_empty());
+    assert!(matches!(
+        elsewhere.l4_decision("h.test", 22),
+        L4Decision::Splice(_)
+    ));
+    // An `allow` beside the splice is still without effect on it.
+    let both = EgressPolicy::new(
+        vec![rule("tcp://h.test:443"), rule("h.test")],
+        vec![rule("h.test:80")],
+    );
+    assert_eq!(both.l4_l7_conflicts(), ["h.test"]);
+}
+
 #[test]
 fn a_secret_to_rule_is_l7_by_construction() {
     // a `tcp://` rule is host-level only and `host_port_rule` (the ask-remembered rule) is L7 —
