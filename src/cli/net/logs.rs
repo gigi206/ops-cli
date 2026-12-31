@@ -200,7 +200,7 @@ fn filtered_log_events<'a>(
 /// The path as displayed: the query string is dropped by default (a token can ride in a query, and
 /// the terminal scrollback is itself "at rest"), kept only under `--with-query` — where it is
 /// already secret-redacted, since the proxy masks configured needles before the event enters the ring.
-fn display_log_path(path: &str, with_query: bool) -> &str {
+pub(crate) fn display_log_path(path: &str, with_query: bool) -> &str {
     if with_query {
         path
     } else {

@@ -976,11 +976,14 @@ fn record_signer_rows(path: &Path) -> std::io::Result<RecordRows> {
 ///
 /// The decision's row ends with what arrived after it was made and is known by the time of this
 /// read: the upstream status, then the program that held the connection. A finished session's
-/// record is read through this view alone, so what it carries is shown here or nowhere.
+/// record is read through this view alone, so what it carries is shown here or nowhere. The query
+/// of the URL is the one part left out, as `sbx net logs` leaves it out unless it is asked for
+/// ([`super::net::display_log_path`]); the event the row is about keeps it.
 fn net_rows(e: crate::sandbox::control::LogEvent) -> Vec<Row> {
     let destination = format!("{}:{}", e.host, e.port);
     let mut subject = destination.clone();
     if let (Some(method), Some(path)) = (&e.method, &e.path) {
+        let path = super::net::display_log_path(path, false);
         subject.push_str(&format!("  {method} {path}"));
     }
     // The reason is a stable category token, never a rule's text or a secret's name — and it is the
@@ -1919,7 +1922,7 @@ mod tests {
         ring.set_status(chat.seq, 101);
         ring.set_caller(chat.seq, "/usr/bin/node");
         ring.secret_seen(&mut chat, "demo token", SecretWay::Out);
-        push("b.test", "GET", "/x", LogVerdict::Deny, "no-rule");
+        push("b.test", "GET", "/x?token=abc", LogVerdict::Deny, "no-rule");
 
         let record = crate::sandbox::lens::records_in(dir.path());
         let read = record_net_rows(&record[0].path).expect("the record reads back");
@@ -1946,6 +1949,11 @@ mod tests {
             ]
         );
         assert!(!truncated);
+        // The event itself keeps the query, which a `re:` rule may match.
+        let Some(About::Request(of)) = &rows[2].about else {
+            panic!("the row of a request is about it");
+        };
+        assert_eq!(of.path.as_deref(), Some("/x?token=abc"));
         // The ring answers with the same rows, so a session reads alike before and after it ends.
         let live = ring.snapshot(None, None, false).events;
         let live: Vec<_> = live.into_iter().flat_map(net_rows).collect();

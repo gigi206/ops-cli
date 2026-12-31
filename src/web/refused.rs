@@ -1279,6 +1279,23 @@ mod tests {
         assert!(item["rule"]["rule"].is_null(), "{said}");
     }
 
+    /// The rules are read against the whole address, its query with it, which a `re:` rule may
+    /// match. What is offered names the destination alone: a query can hold a token, and a rule is
+    /// kept.
+    #[test]
+    fn the_query_of_an_address_is_judged_and_is_not_written_in_a_rule() {
+        let desk = Desk::new();
+        desk.approved("[network]\nmode = \"deny\"\ndeny = [\"re:held=1\"]\n");
+        let of = |path| denied("api.test", 443, "GET", path, "denied-default");
+        let said = desk.refused(None, &of("/x?token=abc"));
+        assert_eq!(said["rule"]["rule"], "api.test", "{said}");
+        assert_eq!(said["session"], "api.test", "{said}");
+        assert!(!said.to_string().contains("token"), "{said}");
+        let said = desk.refused(None, &of("/x?token=abc&held=1"));
+        assert_eq!(said["rule"]["by"], "re:held=1", "{said}");
+        assert!(!said.to_string().contains("token"), "{said}");
+    }
+
     /// Nothing is written to a config nobody approved, and the session can still be given its rules.
     #[test]
     fn refusals_of_a_project_nobody_approved_are_for_its_session_alone() {

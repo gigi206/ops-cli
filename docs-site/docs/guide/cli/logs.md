@@ -73,6 +73,13 @@ console, a secret that crosses after that request's line was shown has no line o
 request has left the live log since: [`sbx net logs --follow`](net#sbx-net-logs) shows each as it
 crosses, and a finished session's record holds them all.
 
+The address on a `net` line stops at its query: the `?` and what follows it are left out, in text,
+in `--json` and in the web console's journal, because a token can ride in one.
+[`sbx net logs --with-query`](net#sbx-net-logs) shows it while the session runs. The record of a
+finished session keeps it on disk. In the console, the buttons of a line show the whole address,
+which the rules are read against, since a `re:` rule may match the query. The rule they offer
+names the destination alone.
+
 ### The two plugin feeds
 
 `broker` and `signer` carry text a plugin wrote, and they are framed so that what `sbx` observed
