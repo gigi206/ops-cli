@@ -1384,9 +1384,12 @@ async function tellSaved(draft, outcome, done) {
   draft.saved = { text: outcome.text, asText, value };
   const why = await readAgain(async () => {
     await draft.load();
-    $("textarea", $(".ink-pane"))?.remove();
-    await readOverview();
-    if (asText !== undefined) await drawRoute();
+    // The history leads to another page while this one waits.
+    if (currentDraft() === draft) $("textarea", $(".ink-pane"))?.remove();
+    const moved = await readOverview();
+    if (currentDraft() !== draft) {
+      if (moved && STANDING.includes(route.page)) await drawPage(true);
+    } else if (asText !== undefined) await drawRoute();
     else await drawSaved();
   });
   if (why) {

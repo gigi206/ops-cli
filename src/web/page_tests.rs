@@ -760,6 +760,50 @@ fn an_approval_is_told_when_the_page_cannot_be_read_after_it() {
     assert_eq!(stage.browser.wrong(), Vec::<String>::new());
 }
 
+/// A page left through the history while its change is saved is not looked for after it, and the
+/// one it led to tells how things are then.
+#[test]
+fn a_page_left_while_its_change_is_saved_is_not_drawn_after_it() {
+    let Some(mut stage) = Stage::open(|desk| desk.approved("timezone = \"UTC\"\n")) else {
+        return;
+    };
+    let (paris, rome) = ("Europe/Paris", "Europe/Rome");
+    let stops = "Saved. A launch stops until you approve it.";
+    for (call, button, zone, says, offers) in [
+        (
+            "document",
+            "Save and trust",
+            paris,
+            "Saved and trusted",
+            "Take back your approval",
+        ),
+        ("apply", "Save only", rome, stops, "Trust these contents"),
+    ] {
+        stage.browser.goes("#/trust");
+        stage.browser.goes("#/edit/project/-/environment");
+        stage.browser.fills("Time zone", zone);
+        stage
+            .browser
+            .until(&format!("!sbx.named({button:?})?.disabled"));
+        let real = "globalThis.fetched = fetch, globalThis.answers = undefined";
+        stage.browser.tells(real);
+        holds_back(&mut stage.browser, call);
+        stage.browser.presses(button);
+        stage.browser.until("globalThis.answers");
+        stage
+            .browser
+            .tells("history.back(), globalThis.fetch = fetched");
+        stage
+            .browser
+            .until("sbx.text('h1') === 'Trust' && sbx.named('Take back your approval')");
+        stage.browser.tells("answers()");
+        stage.browser.reads(says);
+        assert_eq!(stage.browser.tells("sbx.text('dialog')"), "");
+        stage.browser.until(&format!("sbx.named({offers:?})"));
+    }
+    assert_eq!(stage.browser.wrong(), Vec::<String>::new());
+}
+
 /// The page that says the session ended has nothing told over it, and one that a person comes back
 /// to stays as it was when it cannot be read again.
 #[test]
