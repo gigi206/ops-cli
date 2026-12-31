@@ -1335,7 +1335,8 @@ mod tests {
             "flakes.helper = { flake = \"{ outputs = _: {}; }\" }\n",
             "open = { helper = [\"/bin/true\"] }\n",
             "service = { db = [\"/bin/true\"] }\n",
-            "tarball.helper = { resolve = [\"/bin/true\"] }\n",
+            "tarball.helper = { resolve = [\"/bin/true\"], libs = [\"zlib\", \"curl\"], ",
+            "main = \"bin/helper\" }\n",
             "deb.helper = { resolve = [\"/bin/true\"] }\n",
             "appimage.helper = { resolve = [\"/bin/true\"] }\n",
             "binary.helper = { resolve = [\"/bin/true\"] }\n",
@@ -1351,44 +1352,76 @@ mod tests {
             "{:?}",
             grants_of(&full)
         );
-        // And the listing the import warning sends the reader to shows it: describing a section is
-        // a promise that this view accounts for it, so dropping it out of the catch-all without a
-        // line here would replace a clumsy mention with none at all.
+        // And the listing the import warning sends the reader to shows it, whole: describing a
+        // section is a promise that this view accounts for it, so dropping it out of the catch-all
+        // without a line here would replace a clumsy mention with none at all.
         let name = "full".to_string();
-        let listed = render_bundles(&[(&name, &full)], false, &style::Palette::plain());
-        assert!(
-            listed.contains("api.example.com, app.example.com"),
-            "the listing must name the hosts a group covers: {listed}"
+        assert_eq!(
+            render_bundles(&[(&name, &full)], false, &style::Palette::plain()),
+            "\
+full
+  package  helper = nix:helper
+  env      HELPER_QUIET
+  allow    {*} https://api.example.com
+  deny     https://blocked.example.com
+  mute     https://noisy.example.com
+  shared   api.example.com, app.example.com (one service for a credential the app signs in for)
+  reserve  codeload.example.com (only for git)
+  secret   api.example.com (injected host-side)
+  default  order = [\"sops\"] (where a `key` is read, the app's own credentials included)
+  default  sops = { file = \"s.yaml\" } (where a `key` is read, the app's own credentials included)
+  default  type = \"raw\" (for the credentials here that set none)
+  install  /bin/true (runs once, before the app's own command)
+  fresh    helper (accepted with no cooling-off period)
+  flake    helper (inline flake source)
+  resolve  helper (tarball: where an upgrade looks for a new release)
+  libs     helper (tarball: 2 extra nixpkgs attribute(s) the build patches against)
+  main     helper (tarball: `bin/helper` is the program inside the artefact)
+  resolve  helper (deb: where an upgrade looks for a new release)
+  resolve  helper (appimage: where an upgrade looks for a new release)
+  resolve  helper (binary: where an upgrade looks for a new release)
+  open     helper: (URI handler, run in the cage)
+  service  db (started with the cage, beside the app)
+  task     deploy (a declared operation the caged agent can invoke)
+"
         );
-        assert!(!listed.contains("section  ["), "{listed}");
         // And the machine-readable half, which is where an audit reads instead of the listing.
         // Describing a section silences the catch-all in BOTH, so a section named nowhere else
         // would leave `--json` with no trace of it at all.
-        let as_json = bundle_json("full", &full).to_string();
-        assert!(
-            as_json.contains("\"shared_credential\":[[\"api.example.com\",\"app.example.com\"]]"),
-            "{as_json}"
+        assert_eq!(
+            bundle_json("full", &full),
+            serde_json::json!({
+                "name": "full",
+                "packages": { "helper": "nix:helper" },
+                "env": ["HELPER_QUIET"],
+                "allow": ["{*} https://api.example.com"],
+                "deny": ["https://blocked.example.com"],
+                "mute": ["https://noisy.example.com"],
+                "shared_credential": [["api.example.com", "app.example.com"]],
+                "reserve": { "codeload.example.com": ["git"] },
+                "secrets": 1,
+                "secret_defaults": {
+                    "order": ["sops"],
+                    "sops": { "file": "s.yaml" },
+                    "type": "raw",
+                },
+                "provision": true,
+                "tasks": ["deploy"],
+                "services": ["db"],
+                "open": ["helper"],
+                "flakes": ["helper"],
+                "resolvers": {
+                    "tarball": ["helper"],
+                    "deb": ["helper"],
+                    "appimage": ["helper"],
+                    "binary": ["helper"],
+                },
+                "libs": { "tarball": ["helper"], "deb": [], "appimage": [], "binary": [] },
+                "main": { "tarball": ["helper"], "deb": [], "appimage": [], "binary": [] },
+                "accepts_fresh_releases": ["helper"],
+                "undescribed": [],
+            })
         );
-        assert!(
-            as_json.contains("\"reserve\":{\"codeload.example.com\":[\"git\"]}"),
-            "{as_json}"
-        );
-        assert!(
-            listed.contains("reserve  codeload.example.com (only for git)"),
-            "{listed}"
-        );
-        for line in [
-            "default  order = [\"sops\"] (where a `key` is read, the app's own credentials included)",
-            "default  sops = { file = \"s.yaml\" } (where a `key` is read",
-            "default  type = \"raw\" (for the credentials here that set none)",
-        ] {
-            assert!(listed.contains(line), "`{line}` is not in: {listed}");
-        }
-        assert!(
-            as_json.contains("\"order\":[\"sops\"]") && as_json.contains("\"file\":\"s.yaml\""),
-            "{as_json}"
-        );
-        assert!(!as_json.contains("\"undescribed\":[\""), "{as_json}");
     }
 
     /// A bundle's `[secret.defaults]` decides where an app that sets none reads its own credentials,

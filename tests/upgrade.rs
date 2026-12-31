@@ -768,6 +768,70 @@ esac
     nix
 }
 
+/// The tools a project's mise file names through nix are looked up by a roll, on the host and on
+/// the network, once the project is trusted, and not before: a repository just cloned chooses
+/// neither what is asked nor what is locked. The same project, approved, is the control that they
+/// are.
+#[test]
+fn a_projects_nix_tools_are_rolled_only_once_it_is_trusted() {
+    let (bin, home, config, data, state, proj) = (
+        TmpDir::new("upg"),
+        TmpDir::new("upg"),
+        TmpDir::new("upg"),
+        TmpDir::new("upg"),
+        TmpDir::new("upg"),
+        TmpDir::new("upg"),
+    );
+    let nix = resolving_nix(bin.path());
+    let log = bin.path().join("nix.log");
+    // A mise file is read beside a project config alone, which may be empty.
+    std::fs::write(proj.path().join(".sbx.toml"), "").unwrap();
+    std::fs::write(
+        proj.path().join("mise.toml"),
+        "[tools]\n\"nix:jq\" = \"latest\"\n",
+    )
+    .unwrap();
+    let sbx = |args: &[&str]| {
+        let _ = std::fs::remove_file(&log);
+        let out = sbx()
+            .args(args)
+            .current_dir(proj.path())
+            .env("HOME", home.path())
+            .env("XDG_CONFIG_HOME", config.path())
+            .env("XDG_DATA_HOME", data.path())
+            .env("XDG_STATE_HOME", state.path())
+            .env("SBX_NIX_BIN", &nix)
+            .env("FAKE_NIX_LOG", &log)
+            .output()
+            .expect("spawn sbx");
+        let asked = std::fs::read_to_string(&log).unwrap_or_default();
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stderr),
+            String::from_utf8_lossy(&out.stdout)
+        );
+        (out.status.code(), said, asked)
+    };
+    let looked_up = |asked: &str| asked.contains("/v2/pkg?name=jq");
+    let locked = || {
+        locks_under(data.path())
+            .into_keys()
+            .any(|name| name.ends_with("tools.lock"))
+    };
+
+    let (code, said, asked) = sbx(&["upgrade", "mise"]);
+    assert_eq!(code, Some(0), "{said}");
+    assert!(said.contains("its `nix:` tools are not rolled"), "{said}");
+    assert!(!looked_up(&asked), "{asked}");
+    assert!(!locked(), "{:?}", locks_under(data.path()));
+
+    let (code, said, _) = sbx(&["trust", "--yes"]);
+    assert_eq!(code, Some(0), "{said}");
+    // The stand-in answers no package, so the lookup is all there is to see of the roll.
+    let (_, said, asked) = sbx(&["upgrade", "mise"]);
+    assert!(looked_up(&asked), "{asked}\n{said}");
+}
+
 /// Every lock under `data`, by its path there and the source its first line names.
 fn locks_under(data: &Path) -> std::collections::BTreeMap<String, String> {
     let mut found = std::collections::BTreeMap::new();

@@ -4155,20 +4155,17 @@ mod tests {
             rules: vec!["a".to_string(), "b".to_string()],
             notes: Vec::new(),
         };
-        let code = finish_learn(
-            "demo-app",
-            &synth,
-            &LearnWrite {
-                label: "net-learn",
-                refused: "was refused nothing",
-                noun: "egress",
-                gran: "domain",
-                dry_run: false,
-                target: "the project config".to_string(),
-                also: None,
-                persist: &persist,
-            },
-        );
+        let write = LearnWrite {
+            label: "net-learn",
+            refused: "was refused nothing",
+            noun: "egress",
+            gran: "domain",
+            dry_run: false,
+            target: "the project config".to_string(),
+            also: None,
+            persist: &persist,
+        };
+        let code = finish_learn("demo-app", &synth, &write);
         assert_eq!(format!("{code:?}"), format!("{:?}", ExitCode::FAILURE));
         // The whole list reached the writer in one call, so what it wrote before a failure part way,
         // and what it left, are its own to name.
@@ -4192,6 +4189,46 @@ mod tests {
         );
         assert_eq!(format!("{code:?}"), format!("{:?}", ExitCode::SUCCESS));
         assert!(seen.borrow().is_empty(), "a dry run must not write");
+
+        // And what the operator reads, on the streams of a process that does nothing else.
+        let entry = "a_write_that_fails_part_way_as_it_is_read";
+        let ran = crate::testutil::run_alone(&format!("{}::{entry}", module_path!()));
+        let read = format!("{}: {}{}", ran.status, ran.stdout, ran.stderr);
+        assert!(ran.ended_well(), "{read}");
+        assert!(
+            ran.stdout.contains("added allow a to the project config\n"),
+            "{read}"
+        );
+        assert!(
+            ran.stderr.contains("sbx net-learn: could not write b"),
+            "{read}"
+        );
+    }
+
+    #[test]
+    #[ignore = "run alone, in a process of the test that reads what it writes"]
+    fn a_write_that_fails_part_way_as_it_is_read() {
+        crate::testutil::when_run_alone(|_| {
+            let synth = sandbox::Synthesis {
+                rules: vec!["a".to_string(), "b".to_string()],
+                notes: Vec::new(),
+            };
+            let write = LearnWrite {
+                label: "net-learn",
+                refused: "was refused nothing",
+                noun: "egress",
+                gran: "domain",
+                dry_run: false,
+                target: "the project config".to_string(),
+                also: None,
+                persist: &|_| Written {
+                    lines: vec!["added allow a to the project config".to_string()],
+                    failure: Some("could not write b".to_string()),
+                },
+            };
+            let _ = finish_learn("demo-app", &synth, &write);
+            Ok(())
+        });
     }
 
     /// A run that writes no rule is told as one that lacked nothing only when it left nothing out:

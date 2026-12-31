@@ -1608,6 +1608,9 @@ mod tests {
         let _env = env_lock();
         let data = TmpDir::new();
         let _dir = EnvVar::set("SBX_DATA_DIR", data.path());
+        // Two of the drains save to the global config, looked at before anything is drained.
+        let config = TmpDir::new();
+        let _config = EnvVar::set("XDG_CONFIG_HOME", config.path());
         assert!(
             crate::store::Layout::from_env().is_some(),
             "the data directory is one sbx accepts"

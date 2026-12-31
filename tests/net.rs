@@ -574,6 +574,56 @@ fn a_time_is_refused_where_no_session_holds_the_rule_for_it() {
     assert_eq!(out.status.code(), Some(1), "{out:?}");
 }
 
+/// A session that already holds a rule until it ends keeps it so when it is given again for a time,
+/// and says it. The command then succeeds, since the rule is in force, and warns that the rule will
+/// outlast the time asked for: nothing else says it.
+#[test]
+fn a_rule_held_until_the_session_ends_is_told_when_it_is_asked_for_a_time() {
+    for (plane, args, reply, asked_for) in [
+        (
+            "egress",
+            &["net", "allow", "a.test", "--session", "--for", "1h"][..],
+            &b"ok kept\n"[..],
+            "REMEMBER FOR 3600 ALLOW a.test",
+        ),
+        (
+            "proc",
+            &["proc", "allow", "curl", "--session", "--for", "1h"],
+            b"ok kept\n",
+            "REMEMBER FOR 3600 ALLOW curl",
+        ),
+        (
+            "egress",
+            &["net", "pending", "allow", "ID", "--session", "--for", "1h"],
+            b"ok host=a.test count=1 session\n",
+            "ALLOW 1 for=3600",
+        ),
+    ] {
+        let fx = Project::new("net");
+        let pid = std::process::id();
+        let here = fx.proj.path().canonicalize().unwrap();
+        common::write_session_record(fx.data_home.path(), pid, "project", &here);
+        let session = StandIn::serve_on(&fx, plane, pid, &[Reply::Bytes(reply)]);
+        let id = format!("{pid}.1");
+        let args: Vec<&str> = args
+            .iter()
+            .map(|arg| if *arg == "ID" { &id } else { *arg })
+            .collect();
+        let out = fx.run(&args);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{args:?}: {err}");
+        assert!(
+            err.contains(&format!(
+                "session(s) {pid} already hold this allow rule until they end, so --for changed \
+                 nothing there"
+            )),
+            "{args:?}: {err}"
+        );
+        let asked = session.asked();
+        assert!(asked[0].starts_with(asked_for), "{args:?}: {asked:?}");
+    }
+}
+
 /// `--session` takes a rule back from the running sessions and touches no file: with none in scope
 /// it fails and leaves the config as it is, and what only fits the other form is refused with it.
 #[test]
@@ -3052,9 +3102,10 @@ fn net_pending_all_save_local_drains_this_project_and_writes_its_config() {
 }
 
 /// A command that acts on this project's sessions, or on one app's, reaches no other: what it does
-/// there cannot be taken back, a parked request answered or a live rule loaded. Three sessions stand
-/// out of reach beside the one in scope: one of the same app in another project, one of another app
-/// in this project, and one the registry does not know. Each row names those it must leave alone.
+/// there cannot be taken back, a parked request answered or a live rule loaded or let go. Three
+/// sessions stand out of reach beside the one in scope: one of the same app in another project, one
+/// of another app in this project, and one the registry does not know. Each row names those it must
+/// leave alone.
 #[test]
 fn a_command_scoped_to_some_sessions_asks_the_others_nothing() {
     const DRAINED: &str = "answered host=blocked.example\nok\n";
@@ -3111,6 +3162,41 @@ fn a_command_scoped_to_some_sessions_asks_the_others_nothing() {
             with(&load("allow"), &APP),
             "ok\n",
             "REMEMBER ALLOW",
+            vec![elsewhere, other_app, unknown],
+        ),
+        (
+            "egress",
+            load("unallow"),
+            "ok\n",
+            "FORGET ALLOW",
+            vec![elsewhere, unknown],
+        ),
+        (
+            "egress",
+            load("undeny"),
+            "ok\n",
+            "FORGET DENY",
+            vec![elsewhere, unknown],
+        ),
+        (
+            "egress",
+            with(&load("unmute"), &APP),
+            "ok\n",
+            "FORGET MUTE",
+            vec![elsewhere, other_app, unknown],
+        ),
+        (
+            "proc",
+            vec!["proc", "unallow", "curl", "--session"],
+            "ok\n",
+            "FORGET ALLOW",
+            vec![elsewhere, unknown],
+        ),
+        (
+            "proc",
+            with(&["proc", "undeny", "curl", "--session"], &APP),
+            "ok\n",
+            "FORGET DENY",
             vec![elsewhere, other_app, unknown],
         ),
         (
