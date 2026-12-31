@@ -1804,8 +1804,8 @@ mod tests {
     /// process that kept the ctty can read the user's keystrokes from it — an exposure seccomp does
     /// not close, since it refuses `TIOCSTI` and this needs no ioctl at all.
     ///
-    /// Pinned against the source because the defect is an arm that does *nothing*: there is no
-    /// call to observe from a test, only the absence of one, and an empty arm reads as deliberate.
+    /// Pinned against the source, where no cage is needed to see it. What a joined command finds of
+    /// its session is read from inside a real one by the attach trials of `tests/run.rs`.
     #[test]
     fn both_tty_arms_leave_the_launching_session() {
         // The production half only: this test quotes the shapes it looks for.
@@ -1891,7 +1891,10 @@ mod tests {
     /// drops succeed on every host that runs it, and the exposure — a file-capability binary in
     /// the cage gaining privilege across the entered shell's `execve` — appears only on a host
     /// where one of them does not. So the shape is pinned against the source.
-
+    ///
+    /// Nor would a command joined to a real cage show it: the ambient set sbx is started with is
+    /// empty unless whoever starts it raised one, and the kernel itself takes the rest from an
+    /// ordinary user's program as it starts.
     #[test]
     fn the_capability_drops_the_join_makes_necessary_are_checked_not_attempted() {
         // The production half only: this test quotes the shapes it looks for, and would otherwise
@@ -1901,6 +1904,14 @@ mod tests {
             source.contains("if libc::prctl(libc::PR_CAPBSET_DROP"),
             "the bounding-set drop bounds `X` in `pP' = X & fP`: its return decides whether the \
              entered shell may still gain file capabilities, so it cannot be discarded"
+        );
+        let (_, ambient) = source
+            .split_once("if libc::prctl(\n            libc::PR_CAP_AMBIENT,\n")
+            .expect("the ambient set is emptied, and the answer read");
+        assert!(
+            ambient
+                .trim_start()
+                .starts_with("libc::PR_CAP_AMBIENT_CLEAR_ALL")
         );
         assert_eq!(
             source.matches("if !drop_all_capabilities()").count(),

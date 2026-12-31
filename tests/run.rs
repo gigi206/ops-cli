@@ -12110,6 +12110,21 @@ fn process_tree_report(root: u32) -> String {
     out
 }
 
+/// What a joined command finds of its own confinement, read by [`READ_CONFINEMENT`]: the seccomp
+/// mode and its three filters (every denylist loaded, not just one), `NoNewPrivs`, the four sets of
+/// capabilities it could use or gain, all empty, and a session that is the cage's. Assembled in the
+/// cage from `/proc`, so it never comes from the text of the command that is run.
+const CONFINE: &str = "CONFINE=2-3-1-0000000000000000-0000000000000000-0000000000000000-\
+                       0000000000000000-own";
+
+/// The `awk` program that prints [`CONFINE`] from the `status` and the `stat` of its own process.
+/// The kernel numbers a session as the reader's pid namespace does, and one led from outside it,
+/// which is that of whoever ran `sbx session attach` with its terminal, as 0.
+const READ_CONFINEMENT: &str = "/^Seccomp:/{s=$2}/^Seccomp_filters:/{f=$2}/^NoNewPrivs:/{n=$2}\
+     /^CapPrm:/{p=$2}/^CapEff:/{e=$2}/^CapBnd:/{b=$2}/^CapAmb:/{a=$2}\
+     FILENAME~/stat$/{o=($6>0)?\"own\":\"foreign\"}\
+     END{print \"CONFINE=\" s \"-\" f \"-\" n \"-\" p \"-\" e \"-\" b \"-\" a \"-\" o}";
+
 /// `sbx session attach <id>` joins a **running** cage and opens a shell *inside* it — the real thing, not a
 /// fresh cage that merely shares the home. Driven through a pty against a live background session,
 /// with two teeth:
@@ -12120,7 +12135,7 @@ fn process_tree_report(root: u32) -> String {
 ///    cage's confinement, so the joined shell must re-apply it. `/proc/self/status` shows
 ///    `Seccomp: 2` with **every** filter loaded (`Seccomp_filters: 3` — the EPERM, the ENOSYS *and*
 ///    the EAFNOSUPPORT denylist, so a regression installing fewer is caught even though the mode
-///    would still read 2), `NoNewPrivs: 1`, and an empty `CapEff` — a regression that skipped the
+///    would still read 2), `NoNewPrivs: 1`, and no capability — a regression that skipped the
 ///    re-application would read `Seccomp: 0` / `NoNewPrivs: 0` and fail.
 ///
 /// This proves the confinement is **present and active**, not that it *blocks* a given syscall: no
@@ -12136,10 +12151,6 @@ fn sbx_attach_joins_the_live_cage_with_the_confinement_reapplied() {
     // A distinctive token the agent writes into the cage /tmp; it appears in the joined shell's
     // output only if that shell truly shares the agent's live tmpfs.
     const MARKER: &str = "ATTACH-LIVE-9c3f1a7e";
-    // Assembled at runtime from /proc inside the joined shell, so it can never leak in from the
-    // echoed command text — the assertion has real teeth on the re-applied confinement. The trailing
-    // `3` is `Seccomp_filters` (every denylist loaded, not just one).
-    const CONFINE: &str = "CONFINE=2-1-0000000000000000-3";
 
     let project = TmpDir::prefixed("r", "attach-proj");
     let data = TmpDir::prefixed("r", "attach-data");
@@ -12194,11 +12205,11 @@ fn sbx_attach_joins_the_live_cage_with_the_confinement_reapplied() {
     );
     pty.release_slave();
 
-    // Read the agent's live marker; assemble the confinement triple from /proc (so it cannot come
+    // Read the agent's live marker; assemble the confinement line from /proc (so it cannot come
     // from the echoed command); then leave. `awk` and `cat` are in the cage's base toolset.
-    let script = b"cat /tmp/attach-marker\n\
-        awk '/^Seccomp:/{s=$2}/^Seccomp_filters:/{f=$2}/^NoNewPrivs:/{n=$2}/^CapEff:/{c=$2}END{print \"CONFINE=\" s \"-\" n \"-\" c \"-\" f}' /proc/self/status\n\
-        exit\n";
+    let script = format!(
+        "cat /tmp/attach-marker\nawk '{READ_CONFINEMENT}' /proc/self/status /proc/self/stat\nexit\n"
+    );
 
     // Send the script once the cage prompt appears, then read until the session ends (master EIO)
     // or a deadline — the same wait-for-prompt pattern the shell test uses. What counts as a
@@ -12207,7 +12218,7 @@ fn sbx_attach_joins_the_live_cage_with_the_confinement_reapplied() {
     let mut out = Vec::new();
     let read_deadline = Instant::now() + Duration::from_secs(30);
     if pty.read_until(&mut out, read_deadline, common::shell_prompt_seen) {
-        pty.send(script);
+        pty.send(script.as_bytes());
         pty.read_until(&mut out, read_deadline, |_| false);
     }
     drop(pty);
@@ -12224,8 +12235,8 @@ fn sbx_attach_joins_the_live_cage_with_the_confinement_reapplied() {
     assert!(
         text.contains(CONFINE),
         "the joined shell's confinement was not re-applied — want Seccomp 2 (3 filters) / \
-         NoNewPrivs 1 / empty CapEff ({CONFINE}); a shell entered without re-applying it reads \
-         Seccomp 0 / NoNewPrivs 0:\n{text}"
+         NoNewPrivs 1 / no capability / a session of the cage's ({CONFINE}); a shell entered without \
+         re-applying it reads Seccomp 0 / NoNewPrivs 0:\n{text}"
     );
 }
 
@@ -12238,7 +12249,7 @@ fn sbx_attach_joins_the_live_cage_with_the_confinement_reapplied() {
 ///    and a pty would have translated the bytes.
 ///  - **status propagation:** `-- sh -c 'exit 7'` makes sbx exit 7 (a plain command's status is sbx's).
 ///  - **confinement re-applied on the direct path (the security ship-gate):** `-- awk …/proc/self/status`
-///    reads `Seccomp: 2` with every filter, `NoNewPrivs: 1`, empty `CapEff` — the same `CONFINE` the
+///    reads `Seccomp: 2` with every filter, `NoNewPrivs: 1`, no capability — the same `CONFINE` the
 ///    pty attach asserts, proving the non-pty path re-applies the cage's confinement just as tightly.
 ///
 /// Skips (never fails) where the host cannot sandbox.
@@ -12247,8 +12258,6 @@ fn sbx_attach_runs_a_command_inheriting_stdio_and_propagating_status() {
     use std::process::Stdio;
 
     const MARKER: &str = "ATTACH-CMD-4b81de20";
-    // Assembled at runtime from /proc inside the joined command, so it cannot leak in from the argv.
-    const CONFINE: &str = "CONFINE=2-1-0000000000000000-3";
 
     let project = TmpDir::prefixed("r", "attachcmd-proj");
     let data = TmpDir::prefixed("r", "attachcmd-data");
@@ -12317,13 +12326,17 @@ fn sbx_attach_runs_a_command_inheriting_stdio_and_propagating_status() {
         .status()
         .expect("run attach -- 'exit 7'");
 
-    // C) Confinement re-applied on the direct path — the same triple the pty attach asserts.
+    // C) Confinement re-applied on the direct path — the same line the pty attach asserts.
     let confine = sbx()
         .args([
-            "session", "attach", &session_pid.to_string(), "--",
+            "session",
+            "attach",
+            &session_pid.to_string(),
+            "--",
             "awk",
-            "/^Seccomp:/{s=$2}/^Seccomp_filters:/{f=$2}/^NoNewPrivs:/{n=$2}/^CapEff:/{c=$2}END{print \"CONFINE=\" s \"-\" n \"-\" c \"-\" f}",
+            READ_CONFINEMENT,
             "/proc/self/status",
+            "/proc/self/stat",
         ])
         .current_dir(project.path())
         .env("XDG_DATA_HOME", data.path())
@@ -12350,7 +12363,7 @@ fn sbx_attach_runs_a_command_inheriting_stdio_and_propagating_status() {
     assert!(
         confine_out.contains(CONFINE),
         "the command's confinement was not re-applied on the direct (non-pty) path — want Seccomp 2 \
-         (3 filters) / NoNewPrivs 1 / empty CapEff ({CONFINE}):\n{confine_out}"
+         (3 filters) / NoNewPrivs 1 / no capability ({CONFINE}):\n{confine_out}"
     );
 }
 
