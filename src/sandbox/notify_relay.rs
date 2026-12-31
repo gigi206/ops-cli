@@ -1073,7 +1073,7 @@ impl Served {
         // included. The one-line fields are folded to one line, so none can forge a second line in
         // the daemon's rendering or its journal; the body keeps its line breaks.
         let app_name = diag::one_line(&self.redacted(app_name));
-        let app_icon = self.redacted(app_icon);
+        let app_icon = diag::one_line(&self.redacted(app_icon));
         // Cut before the markup is ruled on, so a tag the cut went through is not one any more.
         let body = bounded(without_controls(&self.redacted(body)), BODY_MAX);
         let body = self.relayed_body(body).await;
@@ -2153,7 +2153,7 @@ mod tests {
         zbus::block_on(served(&host).notify(
             "app\nFAKE".to_string(),
             0,
-            String::new(),
+            "icon\nFAKE".to_string(),
             "first\nsecond\u{1b}[31m\u{202e}".to_string(),
             "line one\nline two\r\u{1b}".to_string(),
             vec!["id\n1".to_string(), "la\nbel".to_string()],
@@ -2164,6 +2164,7 @@ mod tests {
         let calls = locked(&host.calls);
         let call = calls.first().expect("one forwarded call");
         assert!(!call.app_name.contains('\n'), "{:?}", call.app_name);
+        assert_eq!(call.app_icon, "icon FAKE");
         assert_eq!(call.summary, "first second [31m");
         assert_eq!(call.body, "line one\nline two  ");
         assert_eq!(
@@ -3012,18 +3013,32 @@ mod tests {
         );
         drop(calls);
 
-        // `0` is the specification's "never expires", and becomes the daemon's own default.
-        assert_eq!(relayed_expire_timeout(0), -1);
-        assert_eq!(relayed_expire_timeout(-1), -1);
-        for ordinary in [5000, EXPIRY_MAX] {
-            assert_eq!(
-                relayed_expire_timeout(ordinary),
-                ordinary,
-                "a finite lifetime the app chose is the ordinary case, and goes through"
-            );
-        }
-        for pinned in [EXPIRY_MAX + 1, i32::MAX] {
-            assert_eq!(relayed_expire_timeout(pinned), -1, "{pinned}");
+        // `0` is the specification's "never expires", and becomes the daemon's own default, as a
+        // lifetime past the ceiling does. A finite one the app chose is the ordinary case, and goes
+        // through.
+        for (asked, relayed) in [
+            (0, -1),
+            (-1, -1),
+            (5000, 5000),
+            (EXPIRY_MAX, EXPIRY_MAX),
+            (EXPIRY_MAX + 1, -1),
+            (i32::MAX, -1),
+        ] {
+            let text = |of: &str| of.to_string();
+            zbus::block_on(served.notify(
+                text("Slack"),
+                0,
+                text(""),
+                text("summary"),
+                text("body"),
+                Vec::new(),
+                HashMap::new(),
+                asked,
+            ))
+            .expect("the recording host accepts the call");
+            let calls = locked(&host.calls);
+            let call = calls.last().expect("a forwarded call");
+            assert_eq!(call.expire_timeout, relayed, "{asked}");
         }
     }
 
@@ -3035,31 +3050,26 @@ mod tests {
     /// which must pass through unchanged.
     #[test]
     fn a_cage_chosen_app_name_and_icon_are_bounded_like_the_rest() {
-        let long = "n".repeat(APP_IDENTITY_MAX * 4);
-        let relayed = bounded(relayed_app_name(&long), APP_IDENTITY_MAX);
-        assert_eq!(relayed.chars().count(), APP_IDENTITY_MAX);
+        let host = FakeHost::default();
+        let served = served(&host);
+        let relays = |name: &str, icon: &str| {
+            notify_as(&served, name, 0, icon, HashMap::new());
+            let calls = locked(&host.calls);
+            let call = calls.last().expect("a forwarded call");
+            (call.app_name.clone(), call.app_icon.clone())
+        };
+        let long = |letter: &str| letter.repeat(APP_IDENTITY_MAX * 4);
+        let (name, icon) = relays(&long("n"), &long("i"));
+        assert_eq!(name.chars().count(), APP_IDENTITY_MAX);
         assert!(
-            relayed.starts_with(RELAYED_BY),
-            "and the supervisor's own prefix survives the cut: {relayed}"
+            name.starts_with(RELAYED_BY) && name.ends_with('n'),
+            "and the supervisor's own prefix survives the cut: {name}"
         );
-
-        let icon = bounded(
-            theme_name(&"i".repeat(APP_IDENTITY_MAX * 4)).to_string(),
-            APP_IDENTITY_MAX,
-        );
-        assert_eq!(icon.chars().count(), APP_IDENTITY_MAX);
+        assert_eq!(icon, "i".repeat(APP_IDENTITY_MAX));
 
         for (name, icon) in [("Claude", "dialog-information"), ("", "")] {
-            assert_eq!(
-                bounded(relayed_app_name(name), APP_IDENTITY_MAX),
-                relayed_app_name(name),
-                "an ordinary app name is untouched"
-            );
-            assert_eq!(
-                bounded(theme_name(icon).to_string(), APP_IDENTITY_MAX),
-                theme_name(icon),
-                "and so is a theme name"
-            );
+            let whole = (relayed_app_name(name), icon.to_string());
+            assert_eq!(relays(name, icon), whole, "an ordinary call is untouched");
         }
     }
 
