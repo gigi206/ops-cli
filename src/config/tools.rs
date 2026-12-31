@@ -270,67 +270,14 @@ pub(super) fn apply_tools(
     // a real backend locator: pull each out of the ordinary packages before `apply_packages` (which
     // would reject the bare prefix) and hand the names to `apply_resolvers`, which binds each to its
     // `[tarball.<name>]` / `[deb.<name>]` / `[appimage.<name>]` table.
-    let collect_sentinel =
-        |packages: &BTreeMap<String, String>, sentinel: &str| -> BTreeSet<String> {
-            packages
-                .iter()
-                .filter(|(_, v)| v.as_str() == sentinel)
-                .map(|(k, _)| k.clone())
-                .collect()
-        };
-    // One row per prebuilt backend, rather than each of the steps below fanned out four times: a
-    // fifth backend is a row here, and the three things it needs — its sentinel, its table label,
-    // and the `Backend` a `resolve` command builds — cannot be added to one step and forgotten in
-    // another. A sentinel missing from the `retain` below is the sharpest of those: it would reach
-    // `apply_packages`, which rejects the bare prefix and warns about a package the user declared
-    // correctly. The constructors are bound as `fn` pointers first because the array needs one
-    // element type and each closure has its own.
-    let tarball_resolve: fn(Vec<String>) -> Backend = |command| Backend::TarballResolve { command };
-    let deb_resolve: fn(Vec<String>) -> Backend = |command| Backend::DebResolve { command };
-    let appimage_resolve: fn(Vec<String>) -> Backend =
-        |command| Backend::AppImageResolve { command };
-    let binary_resolve: fn(Vec<String>) -> Backend = |command| Backend::BinaryResolve { command };
-    let tarball_field: load::ResolverTable = load::Folded::Tarball;
-    let backends = [
-        (
-            tarball,
-            TARBALL_RESOLVE_SENTINEL,
-            "tarball",
-            tarball_resolve,
-            tarball_field,
-        ),
-        (
-            deb,
-            DEB_RESOLVE_SENTINEL,
-            "deb",
-            deb_resolve,
-            load::Folded::Deb,
-        ),
-        (
-            appimage,
-            APPIMAGE_RESOLVE_SENTINEL,
-            "appimage",
-            appimage_resolve,
-            load::Folded::AppImage,
-        ),
-        (
-            binary,
-            BINARY_RESOLVE_SENTINEL,
-            "binary",
-            binary_resolve,
-            load::Folded::Binary,
-        ),
-    ];
+    let prebuilt = PREBUILT.iter().zip([tarball, deb, appimage, binary]);
+    let backends: Vec<(&Prebuilt, BTreeMap<String, RawResolve>)> = prebuilt.collect();
     let declared: BTreeSet<String> = packages.keys().chain(flakes.keys()).cloned().collect();
     let mut resolve_names: Vec<BTreeSet<String>> = backends
         .iter()
-        .map(|(_, sentinel, _, _, _)| collect_sentinel(&packages, sentinel))
+        .map(|(backend, _)| backend.resolved(&packages))
         .collect();
-    packages.retain(|_, v| {
-        !backends
-            .iter()
-            .any(|(_, sentinel, _, _, _)| v.as_str() == *sentinel)
-    });
+    packages.retain(|_, value| !is_resolve_sentinel(value));
 
     // The collision is read from every name the layer declared under `[packages]`, the sentinel
     // entries the `retain` above just pulled out included: a `<name> = "<backend>:resolve"` is a
@@ -338,12 +285,8 @@ pub(super) fn apply_tools(
     // unreported because this loop ran over what was left.
     for name in packages.keys().chain(resolve_names.iter().flatten()) {
         if flakes.contains_key(name) {
-            let origin = folded.label(source, load::Folded::Package, name);
-            let source: &str = &origin;
-            warnings.push(format!(
-                "{source}: `{name}` is declared as both a [packages] entry and a [flakes] table; \
-                 the [flakes] inline source is used"
-            ));
+            let source = folded.label(source, load::Folded::Package, name);
+            warnings.push(displaced_by_flake(&source, name));
         }
     }
     // And the name is withheld from the resolver pass, which runs after `apply_flakes` and would
@@ -375,24 +318,12 @@ pub(super) fn apply_tools(
     apply_flakes(out, warnings, source, folded, flakes, state);
     // Each table is cloned rather than moved: `apply_resolvers` consumes it, and the `libs` pass
     // below reads the same table after every package is in `out`.
-    for (((tables, sentinel, label, make_backend, field), names), colliding) in
+    for (((backend, tables), names), colliding) in
         backends.iter().zip(&resolve_names).zip(&withheld)
     {
         let mut tables = tables.clone();
         tables.retain(|name, _| !colliding.contains(name));
-        apply_resolvers(
-            out,
-            warnings,
-            source,
-            folded,
-            tables,
-            names,
-            state,
-            sentinel,
-            label,
-            *field,
-            *make_backend,
-        );
+        apply_resolvers(out, warnings, source, folded, tables, names, state, backend);
     }
     // A second pass, after the packages exist, since the table's fields decorate a package rather
     // than declaring one: the table they come from may pair with either declaration form, so both
@@ -406,11 +337,165 @@ pub(super) fn apply_tools(
     // withholding it drops the only word the author gets that their field was ignored. It also
     // reads alike for both declaration forms, where withholding covered the sentinel alone.
     let mut out = Folding::onto(out);
-    for (tables, _, label, _, field) in &backends {
+    for (backend, tables) in &backends {
         apply_prebuilt_decor(
-            &mut out, warnings, source, folded, tables, &declared, label, *field, state,
+            &mut out, warnings, source, folded, tables, &declared, backend, state,
         );
     }
+}
+
+/// What the load reads one prebuilt backend by. One row each ([`PREBUILT`]), rather than each step
+/// fanned out four times: a fifth backend is a row there, and what it needs cannot be added to one
+/// step and forgotten in another.
+pub(super) struct Prebuilt {
+    /// The `[packages]` value that says the command that finds it is in a table of its own.
+    sentinel: &'static str,
+    /// What its table is written under, `[<label>.<name>]`, and its locators start with.
+    label: &'static str,
+    /// Its table among what a bundle folds into an app.
+    field: load::ResolverTable,
+    /// The backend a `resolve` command builds.
+    from_command: fn(Vec<String>) -> Backend,
+}
+
+impl Prebuilt {
+    /// The names `packages` declares by the sentinel.
+    fn resolved(&self, packages: &BTreeMap<String, String>) -> BTreeSet<String> {
+        let resolved = packages.iter().filter(|(_, value)| *value == self.sentinel);
+        resolved.map(|(name, _)| name.clone()).collect()
+    }
+}
+
+/// The prebuilt backends, in the order their tables are given to [`apply_tools`].
+pub(super) const PREBUILT: [Prebuilt; 4] = [
+    Prebuilt {
+        sentinel: TARBALL_RESOLVE_SENTINEL,
+        label: "tarball",
+        field: load::Folded::Tarball,
+        from_command: |command| Backend::TarballResolve { command },
+    },
+    Prebuilt {
+        sentinel: DEB_RESOLVE_SENTINEL,
+        label: "deb",
+        field: load::Folded::Deb,
+        from_command: |command| Backend::DebResolve { command },
+    },
+    Prebuilt {
+        sentinel: APPIMAGE_RESOLVE_SENTINEL,
+        label: "appimage",
+        field: load::Folded::AppImage,
+        from_command: |command| Backend::AppImageResolve { command },
+    },
+    Prebuilt {
+        sentinel: BINARY_RESOLVE_SENTINEL,
+        label: "binary",
+        field: load::Folded::Binary,
+        from_command: |command| Backend::BinaryResolve { command },
+    },
+];
+
+/// The tables of the prebuilt backends, by the label each is written under, in the order of
+/// [`PREBUILT`].
+pub(super) type PrebuiltTables<'a> = [(&'static str, &'a BTreeMap<String, RawResolve>); 4];
+
+/// The [`PrebuiltTables`] of `$raw`, a layer, an app or a bundle: each spells them alike.
+macro_rules! prebuilt_tables {
+    ($raw:expr) => {
+        [
+            ("tarball", &$raw.tarball),
+            ("deb", &$raw.deb),
+            ("appimage", &$raw.appimage),
+            ("binary", &$raw.binary),
+        ]
+    };
+}
+pub(super) use prebuilt_tables;
+
+/// The warning for a `[packages]` entry a `[flakes]` table of its name takes the place of.
+fn displaced_by_flake(source: &str, name: &str) -> String {
+    format!(
+        "{source}: `{name}` is declared as both a [packages] entry and a [flakes] table; the \
+         [flakes] inline source is used"
+    )
+}
+
+/// The warnings of the load for the `[flakes]` tables it drops, through [`apply_flakes`] itself:
+/// what a write is refused for.
+pub(super) fn flakes_dropped(flakes: &BTreeMap<String, RawInlineFlake>) -> Vec<String> {
+    let mut dropped = Vec::new();
+    let none = &load::FoldOrigin::NONE;
+    let (flakes, trusted) = (flakes.clone(), TrustState::Trusted);
+    apply_flakes(&mut Vec::new(), &mut dropped, "", none, flakes, trusted);
+    dropped
+}
+
+/// The warnings of the load for what it ignores of the `[<label>.<name>]` tables of a prebuilt
+/// backend whatever package they stand beside, through [`apply_tools`] itself: what a write is
+/// refused for. Each is read beside the `<label>:resolve` of its name, and beside a command when it
+/// has none yet: which of the two is missing is a note's to say ([`tools_left_out`]), and whether a
+/// package of another layer is the one a `libs` or a `main` speaks of is the load's.
+pub(super) fn prebuilt_dropped(label: &str, tables: &BTreeMap<String, RawResolve>) -> Vec<String> {
+    let mut whole = tables.clone();
+    for table in whole.values_mut().filter(|t| t.resolve.is_empty()) {
+        table.resolve.push("program".to_string());
+    }
+    let named = |name: &String| (name.clone(), format!("{label}:resolve"));
+    let packages = whole.keys().map(named).collect();
+    let mut of = |backend: &Prebuilt| match backend.label == label {
+        true => std::mem::take(&mut whole),
+        false => BTreeMap::new(),
+    };
+    let [tarball, deb, appimage, binary] = PREBUILT.each_ref().map(&mut of);
+    let mut dropped = Vec::new();
+    apply_tools(
+        &mut Vec::new(),
+        &mut dropped,
+        "",
+        &load::FoldOrigin::NONE,
+        packages,
+        BTreeMap::new(),
+        tarball,
+        deb,
+        appimage,
+        binary,
+        TrustState::Trusted,
+        true,
+    );
+    dropped
+}
+
+/// The warnings of the load for the tools of `source` it leaves out over what stands beside them
+/// in the layer: a `<backend>:resolve` with no command, a command with no such package, and a
+/// package a flake takes the place of. What a write that leaves the layer so is told, since each is
+/// written one key at a time. A table that only decorates is not among them: the package can be
+/// another layer's.
+pub(super) fn tools_left_out(
+    source: &str,
+    packages: &BTreeMap<String, String>,
+    flakes: &BTreeMap<String, RawInlineFlake>,
+    prebuilt: &PrebuiltTables<'_>,
+) -> Vec<String> {
+    let displaced = packages.keys().filter(|name| flakes.contains_key(*name));
+    let mut left_out: Vec<String> = displaced
+        .map(|name| displaced_by_flake(source, name))
+        .collect();
+    for (backend, (_, tables)) in PREBUILT.iter().zip(prebuilt) {
+        let mut names = backend.resolved(packages);
+        names.retain(|name| !flakes.contains_key(name));
+        let mut tables = (*tables).clone();
+        tables.retain(|name, _| !(packages.contains_key(name) && flakes.contains_key(name)));
+        apply_resolvers(
+            &mut Vec::new(),
+            &mut left_out,
+            source,
+            &load::FoldOrigin::NONE,
+            tables,
+            &names,
+            TrustState::Trusted,
+            backend,
+        );
+    }
+    left_out
 }
 
 /// Attach a `[<label>.<name>]` table's decoration to the package it names: `libs`, the extra nixpkgs
@@ -436,10 +521,10 @@ fn apply_prebuilt_decor(
     folded: &load::FoldOrigin,
     tables: &BTreeMap<String, RawResolve>,
     declared: &BTreeSet<String>,
-    label: &str,
-    field: load::ResolverTable,
+    backend: &Prebuilt,
     state: TrustState,
 ) {
+    let (label, field) = (backend.label, backend.field);
     for (name, raw) in tables {
         if raw.libs.is_empty() && raw.main.is_empty() {
             continue;
@@ -566,14 +651,14 @@ fn is_safe_archive_path(path: &str) -> bool {
 }
 
 /// Bind each `<name> = "<label>:resolve"` sentinel to its `[<label>.<name>]` table, folding it into
-/// `out` as the backend `make_backend` builds from the command. Shared by the `tarball:resolve` and
-/// `deb:resolve` forms (the two differ only in the sentinel, the table label, and the backend built).
-/// Modelled on [`apply_flakes`]: a malformed name, an empty `resolve` command, or an untrusted
-/// override of a trusted tool is dropped with a warning (fail-closed). Both mismatch directions
-/// are warned loudly so a half-declared package never silently vanishes: a `[<label>.<name>]` table
-/// with no matching sentinel is ignored (the sentinel is the opt-in that keeps `[packages]` the
-/// canonical tool list), and a sentinel with no table cannot resolve. Trust is *recorded*, not enforced
-/// here — the launcher withholds an untrusted resolver package and **never runs its command**.
+/// `out` as what `backend` builds from the command. Shared by the four forms, which differ only in
+/// what a [`Prebuilt`] says. Modelled on [`apply_flakes`]: a malformed name, an empty `resolve`
+/// command, or an untrusted override of a trusted tool is dropped with a warning (fail-closed).
+/// Both mismatch directions are warned loudly so a half-declared package never silently vanishes: a
+/// `[<label>.<name>]` table with no matching sentinel is ignored (the sentinel is the opt-in that
+/// keeps `[packages]` the canonical tool list), and a sentinel with no table cannot resolve. Trust
+/// is *recorded*, not enforced here — the launcher withholds an untrusted resolver package and
+/// **never runs its command**.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn apply_resolvers(
     out: &mut Vec<Package>,
@@ -583,11 +668,9 @@ pub(super) fn apply_resolvers(
     tables: BTreeMap<String, RawResolve>,
     resolve_names: &BTreeSet<String>,
     state: TrustState,
-    sentinel: &str,
-    label: &str,
-    field: load::ResolverTable,
-    make_backend: fn(Vec<String>) -> Backend,
+    backend: &Prebuilt,
 ) {
+    let (label, sentinel, field) = (backend.label, backend.sentinel, backend.field);
     // Which sentinels actually have a `[<label>.<name>]` table (valid or not) — so the no-table
     // warning below fires only for a truly-orphan sentinel, never a second time for one whose table
     // was present but rejected above.
@@ -646,7 +729,7 @@ pub(super) fn apply_resolvers(
         }
         out.upsert(
             name,
-            make_backend(raw.resolve),
+            (backend.from_command)(raw.resolve),
             state,
             Decoration::default(),
         );
@@ -870,13 +953,7 @@ const BINARY_RESOLVE_SENTINEL: &str = "binary:resolve";
 /// Whether a `[packages]` value says that the table of its name holds the command that finds it,
 /// rather than naming a source itself.
 pub(super) fn is_resolve_sentinel(value: &str) -> bool {
-    [
-        TARBALL_RESOLVE_SENTINEL,
-        DEB_RESOLVE_SENTINEL,
-        APPIMAGE_RESOLVE_SENTINEL,
-        BINARY_RESOLVE_SENTINEL,
-    ]
-    .contains(&value)
+    PREBUILT.iter().any(|backend| backend.sentinel == value)
 }
 
 /// Whether a `[packages]` value names a source of the backend `label`, its `<label>:resolve` form

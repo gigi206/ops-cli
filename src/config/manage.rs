@@ -2172,7 +2172,11 @@ fn dropped_path(notice: &str) -> &str {
 /// named, a host that is not a host, a credential group naming one host and no wildcard, a name no
 /// package can carry, a relative bind, a source with no backend. Each is checked through the
 /// resolver's own function, whose warning already names the entry and the reason, so no copy of
-/// those rules lives here either.
+/// those rules lives here either. So is what else a layer, an app and a bundle declare for what
+/// runs ([`supply_faults`]): a variable of `[env]`, a `[flakes.<name>]`, a `[tarball.<name>]` and
+/// the tables of the other prebuilt backends, a `[secret.defaults.resolver.<scheme>]`; and, in a
+/// project's config, an entry of `mise_files`. Without it, `sbx config set tarball.t.main /bin/t`
+/// would answer `set` and the package would be built around the program found without it.
 ///
 /// The values the resolver reads out of a fixed set or by a fixed form are the sixth
 /// ([`known_value_faults`]): a `network`, `proc`, `gui` or `notify` posture, the `[limits]`, the
@@ -2220,14 +2224,17 @@ fn dropped_path(notice: &str) -> &str {
 /// What the list does not yet reach, so that the next field added is added knowingly rather than
 /// assumed covered: a host secret whose `header` or `type` no layer gives, or whose key, scheme or
 /// signer nothing answers, is left to the load that reads the other layers and the plugins
-/// ([`super::secrets::validate_host_secret`]); a bundle's `shared_credential` group is judged on
-/// the file alone, so one that overlaps a group of an app that names the bundle is left to the load
-/// that unites them; and what one field of a task owes another (a `cmd` at all, a parameter and the
-/// placeholder that uses it, an `inject` and the `network` that reaches its host) is left to
-/// [`super::tasks::validate_task`], since a task written one key at a time owes it until its last
-/// key, and a write that leaves one so is told that the loader drops it ([`table_notes`]). Each of
-/// those writes but the task's reports success and changes nothing, which is what a check here
-/// would end.
+/// ([`super::secrets::validate_host_secret`]), and so are a `[secret.defaults.resolver.<scheme>]`
+/// no installed plugin claims, the `libs` or `main` of a package this file does not declare, and an
+/// entry of `mise_files` that leads out of the project through a link; a bundle's
+/// `shared_credential` group is judged on the file alone, so one that overlaps a group of an app
+/// that names the bundle is left to the load that unites them; and what one field of a task owes
+/// another (a `cmd` at all, a parameter and the placeholder that uses it, an `inject` and the
+/// `network` that reaches its host) is left to [`super::tasks::validate_task`], since a task
+/// written one key at a time owes it until its last key, and a write that leaves one so is told
+/// that the loader drops it ([`table_notes`]), as is one that leaves a package without the command
+/// that finds it. Each of those writes but these two reports success and changes nothing, which is
+/// what a check here would end.
 ///
 /// A table the loader ignores whole is not judged, since no value in it costs a load anything and a
 /// refusal over one would hold every other key of the file: an inline `[bundle.<name>]` anywhere,
@@ -2317,6 +2324,9 @@ fn rule_faults(
         let apps = raw.app.iter();
         faults.extend(apps.flat_map(|(name, app)| app_value_faults(&["app", name], app)));
     }
+    if shape == ConfigShape::Layer {
+        faults.extend(mise_file_faults(&raw.mise_files));
+    }
     // Read from a project's config alone, and ignored whole in the global one.
     let shared = raw.apps.iter().filter(|_| shape == ConfigShape::Layer);
     for table in shared.filter_map(|apps| apps.network.as_ref()) {
@@ -2351,8 +2361,7 @@ fn rule_faults(
                 &bundle.deny,
                 groups,
             ));
-            faults.extend(fresh_release_faults(&[], &bundle.accepts_fresh_releases));
-            faults.extend(package_faults(&[], &bundle.packages));
+            faults.extend(supply_faults(&[], &supply!(bundle)));
         }
         ReadAs::Group(group) => faults.extend(group_entry_faults(group)),
         ReadAs::App(app) => faults.extend(app_value_faults(&[], app)),
@@ -2642,7 +2651,8 @@ fn unknown_notes(
 /// [`unknown_notes`] reads it: a layer's ([`super::ignored_table_notes`]), a profile's
 /// ([`super::ignored_app_table_notes`]) or a bundle's tasks ([`super::tasks::tasks_left_out`]),
 /// `[open]` ([`super::validate::open_left_out`]) and `[service]`
-/// ([`super::validate::service_left_out`]). A group holds none.
+/// ([`super::validate::service_left_out`]). A group holds none, and a bundle's packages are not
+/// noted: the command that finds one can be in the app that names the bundle.
 fn table_notes(path: &Path, before: &str, doc: &DocumentMut, shape: ConfigShape) -> Vec<String> {
     let file = crate::diag::visible_path(path);
     match read_layer(before, doc, shape) {
@@ -3387,6 +3397,32 @@ enum Secrets<'a> {
     Credentials(&'a BTreeMap<String, super::schema::RawTaskSecret>),
 }
 
+/// What a config layer, an app and a bundle all declare for what runs: its environment, its
+/// packages with the tables beside them, and the bindings its secrets are found by.
+struct Supply<'a> {
+    env: &'a BTreeMap<String, String>,
+    packages: &'a BTreeMap<String, String>,
+    accepts_fresh_releases: &'a [String],
+    flakes: &'a BTreeMap<String, super::schema::RawInlineFlake>,
+    prebuilt: super::tools::PrebuiltTables<'a>,
+    secret: Option<&'a super::schema::RawSecretSection>,
+}
+
+/// The [`Supply`] of `$raw`, a layer, an app or a bundle: the three spell every field alike.
+macro_rules! supply {
+    ($raw:expr) => {
+        Supply {
+            env: &$raw.env,
+            packages: &$raw.packages,
+            accepts_fresh_releases: &$raw.accepts_fresh_releases,
+            flakes: &$raw.flakes,
+            prebuilt: super::tools::prebuilt_tables!($raw),
+            secret: $raw.secret.as_ref(),
+        }
+    };
+}
+use supply;
+
 /// The fields a config layer and each of its apps both hold, at the key path of the table they are
 /// written in. The loader reads those of each through the same functions, so the gate walks every
 /// [`Place`] of a file ([`places`]) and names the one a fault is in.
@@ -3403,8 +3439,7 @@ struct Place<'a> {
     ssh_agent: Option<&'a super::schema::RawSshAgent>,
     forward: &'a [super::schema::RawForward],
     binds: &'a [super::schema::RawBind],
-    packages: &'a BTreeMap<String, String>,
-    accepts_fresh_releases: &'a [String],
+    supply: Supply<'a>,
     open: &'a BTreeMap<String, super::schema::RawOpen>,
     service: &'a BTreeMap<String, super::schema::RawService>,
     secret: Option<&'a super::schema::RawSecretSection>,
@@ -3428,8 +3463,7 @@ macro_rules! place {
             ssh_agent: $raw.ssh_agent.as_ref(),
             forward: $raw.forward.as_deref().unwrap_or_default(),
             binds: &$raw.binds,
-            packages: &$raw.packages,
-            accepts_fresh_releases: &$raw.accepts_fresh_releases,
+            supply: supply!($raw),
             open: &$raw.open,
             service: &$raw.service,
             secret: $raw.secret.as_ref(),
@@ -3776,6 +3810,107 @@ fn package_faults(at: &[&str], packages: &BTreeMap<String, String>) -> Vec<Strin
     held.collect()
 }
 
+/// The variables of the `[env]` of the table at `at`, each held to what the load drops one for by
+/// its name ([`super::apply_env`]).
+fn env_faults(at: &[&str], env: &BTreeMap<String, String>) -> Vec<String> {
+    let held = alone(env).flat_map(|(name, variable)| {
+        let dropped = dropped_by(|dropped| {
+            let written = &super::load::FoldOrigin::NONE;
+            super::apply_env(&mut Vec::new(), None, dropped, "", written, variable, None);
+        });
+        under_key(at, &["env", name], dropped)
+    });
+    held.collect()
+}
+
+/// The `[flakes]` tables of the table at `at`, each held to what the load drops one for
+/// ([`super::tools::flakes_dropped`]). One dropped for its `attr` alone is led by that key, which
+/// repairs it.
+fn flake_faults(
+    at: &[&str],
+    flakes: &BTreeMap<String, super::schema::RawInlineFlake>,
+) -> Vec<String> {
+    let held = alone(flakes).flat_map(|(name, mut flake)| {
+        let dropped = super::tools::flakes_dropped(&flake);
+        flake.values_mut().for_each(|flake| flake.attr = None);
+        let faults = dropped_faults(&dropped).collect();
+        match super::tools::flakes_dropped(&flake).is_empty() {
+            true => under_key(at, &["flakes", name, "attr"], faults),
+            false => under_key(at, &["flakes", name], faults),
+        }
+    });
+    held.collect()
+}
+
+/// The `[<label>.<name>]` tables of the prebuilt backends in the table at `at`, each held to what
+/// the load ignores of one ([`super::tools::prebuilt_dropped`]): the whole of it for its name, then
+/// each of its fields by itself.
+fn prebuilt_faults(at: &[&str], prebuilt: &super::tools::PrebuiltTables<'_>) -> Vec<String> {
+    use super::schema::RawResolve;
+    let mut faults = Vec::new();
+    for (label, name, table) in prebuilt
+        .iter()
+        .flat_map(|(label, tables)| tables.iter().map(move |(name, table)| (label, name, table)))
+    {
+        let mut hold = |key: &[&str], held: RawResolve| {
+            let held = BTreeMap::from([(name.clone(), held)]);
+            let dropped = super::tools::prebuilt_dropped(label, &held);
+            let key = [&[*label, name.as_str()], key].concat();
+            faults.extend(under_key(at, &key, dropped_faults(&dropped).collect()));
+            dropped.is_empty()
+        };
+        if !hold(&[], RawResolve::default()) {
+            continue;
+        }
+        let RawResolve {
+            resolve,
+            libs,
+            main,
+            ..
+        } = table.clone();
+        let of = RawResolve::default;
+        hold(&["resolve"], RawResolve { resolve, ..of() });
+        hold(&["libs"], RawResolve { libs, ..of() });
+        hold(&["main"], RawResolve { main, ..of() });
+    }
+    faults
+}
+
+/// The `[secret.defaults.resolver.<scheme>]` tables of the table at `at` the load ignores for their
+/// scheme ([`super::secrets::bound_elsewhere`]). One no installed plugin claims is left to the
+/// load, which reads the plugins.
+fn binding_faults(at: &[&str], secret: Option<&super::schema::RawSecretSection>) -> Vec<String> {
+    let bound = secret.and_then(|section| section.defaults.as_ref());
+    let held = bound.iter().flat_map(|defaults| defaults.resolver.keys());
+    held.filter_map(|scheme| {
+        let why = dropped_fault(&super::secrets::bound_elsewhere(scheme)?);
+        let key = ["secret", "defaults", "resolver", scheme];
+        Some(under_key(at, &key, vec![why]))
+    })
+    .flatten()
+    .collect()
+}
+
+/// Everything of `supply`, in the table at `at`, that the load drops by its own value.
+fn supply_faults(at: &[&str], supply: &Supply<'_>) -> Vec<String> {
+    let mut faults = fresh_release_faults(at, supply.accepts_fresh_releases);
+    faults.extend(package_faults(at, supply.packages));
+    faults.extend(env_faults(at, supply.env));
+    faults.extend(flake_faults(at, supply.flakes));
+    faults.extend(prebuilt_faults(at, &supply.prebuilt));
+    faults.extend(binding_faults(at, supply.secret));
+    faults
+}
+
+/// The entries of a project's `mise_files` its load ignores by their name
+/// ([`crate::trust::usable_mise_files`]). One that leads out of the project through a link is left
+/// to the load, which reads the directory.
+fn mise_file_faults(names: &[String]) -> Vec<String> {
+    let (_, ignored) = crate::trust::usable_mise_files(names);
+    let faults = dropped_faults(&ignored).collect();
+    under_key(&[], &[crate::trust::MISE_FILES_KEY], faults)
+}
+
 /// The entries of the `[open]` and the `[service]` of `place`, each held to what the load drops one
 /// for by one of its values alone ([`super::validate::open_dropped`],
 /// [`super::validate::service_dropped`]).
@@ -3974,8 +4109,7 @@ fn entry_faults(place: &Place<'_>) -> Vec<String> {
         };
         hold(&["fs", "scan_max_kb"], ceiling.into_iter().collect());
     }
-    faults.extend(fresh_release_faults(at, place.accepts_fresh_releases));
-    faults.extend(package_faults(at, place.packages));
+    faults.extend(supply_faults(at, &place.supply));
     faults
 }
 
@@ -8175,6 +8309,363 @@ mod tests {
             ] {
                 let key = format!("{table}.a");
                 set(path, &key, good).unwrap_or_else(|e| panic!("{key} = {good}: {e}"));
+            }
+        }
+    }
+
+    /// A variable, a flake, a table of a prebuilt backend or a binding the load drops for its name
+    /// or its value is refused at the write with the load's own reason, in a layer, an inline app,
+    /// a profile and a bundle, whatever package the table stands beside. A file already holding one
+    /// is refused every other write, by the key that takes it out, and that key repairs it.
+    #[test]
+    fn a_tool_table_or_a_variable_the_load_would_drop_is_refused_at_the_write() {
+        use crate::testutil::{EnvVar, TmpDir, env_lock};
+        let _lock = env_lock();
+        let home = TmpDir::new();
+        let _config = EnvVar::set("XDG_CONFIG_HOME", home.path());
+        let layer = home.path().join(".sbx.toml");
+        let profile = home.path().join("sbx/apps/p.toml");
+        let bundle = home.path().join("sbx/bundles/b.toml");
+        for path in [&profile, &bundle] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        }
+        // The key and its value as the file holds it, what the refusal says, and the key that takes
+        // the fault out, where that is not the first.
+        let own = |key: &str, value: &str, why: &str| {
+            (key.to_string(), value.to_string(), why.to_string(), None)
+        };
+        let mut cases = vec![
+            own("env.\"A=B\"", "\"x\"", "malformed env key `A=B`"),
+            own(
+                "env.MISE_ENV",
+                "\"ci\"",
+                "env key `MISE_ENV`: the cage's mise reads",
+            ),
+            own("flakes.z.attr", "\"a b\"", "invalid output attribute `a b`"),
+        ];
+        let mut of_table = |table: &str, key: &str, value: &str, why: &str| {
+            let (key, value) = (format!("{table}.{key}"), value.to_string());
+            cases.push((key, value, why.to_string(), Some(table.to_string())));
+        };
+        of_table("flakes.y", "flake", "\" \"", "the `flake` field is empty");
+        of_table(
+            "flakes.\"a b\"",
+            "flake",
+            "\"{ }\"",
+            "malformed flake name `a b`",
+        );
+        for scheme in ["env", "file", "sops"] {
+            let table = format!("secret.defaults.resolver.{scheme}");
+            of_table(
+                &table,
+                "locator",
+                "\"{key}\"",
+                "is a built-in resolver, bound by",
+            );
+        }
+        for label in ["tarball", "deb", "appimage", "binary"] {
+            let table = format!("{label}.\"a b\"");
+            let malformed = format!("malformed {label} name `a b`");
+            for (key, value) in [("resolve", "[\"x\"]"), ("libs", "[\"gtk3\"]")] {
+                of_table(&table, key, value, &malformed);
+            }
+        }
+        for label in ["tarball", "deb", "appimage", "binary"] {
+            let main = match label {
+                "binary" => "download is the program",
+                _ => "is not a plain relative path",
+            };
+            for (key, value, why) in [
+                ("resolve", "[\" \"]", "the `resolve` command is empty"),
+                (
+                    "libs",
+                    "[\"gtk3\", \"a b\"]",
+                    "invalid library attribute `a b`",
+                ),
+                ("libs", "[\"gtk+\"]", "library attribute `gtk+`"),
+                ("main", "\"/bin/t\"", main),
+            ] {
+                cases.push(own(&format!("{label}.t.{key}"), value, why));
+            }
+        }
+        for (path, at, head) in [
+            (&layer, "", ""),
+            (&layer, "app.my.", "app.my.cmd = \"x\"\n"),
+            (&profile, "", "cmd = \"x\"\n"),
+            (&bundle, "", "allow = [\"a.test\"]\n"),
+        ] {
+            let head = format!("{head}{at}flakes.z.flake = \"{{ }}\"\n");
+            for (key, bad, why, table) in &cases {
+                let (key, beside) = (format!("{at}{key}"), format!("{at}packages.other"));
+                let given = bad.strip_prefix('"').and_then(|bad| bad.strip_suffix('"'));
+                std::fs::write(path, &head).unwrap();
+                let said = set(path, &key, given.unwrap_or(bad)).expect_err(&key);
+                let said = said.to_string();
+                assert!(
+                    said.contains(why.as_str()) && said.contains("dropped at load"),
+                    "{key}: {said}"
+                );
+                assert_eq!(std::fs::read_to_string(path).unwrap(), head, "{key}");
+
+                let held = format!("{head}{key} = {bad}\n");
+                std::fs::write(path, &held).unwrap();
+                let shape = super::super::load::config_shape(path);
+                let faults = layer_faults("", &held.parse().unwrap(), shape);
+                assert_eq!(faults.len(), 1, "{key}: {faults:?}");
+                let mend = table.as_ref().map(|table| format!("{at}{table}"));
+                let mend = mend.unwrap_or(key.clone());
+                let said = set(path, &beside, "nix:jq").expect_err(&key).to_string();
+                assert!(said.contains(&format!("(`{mend}`: ")), "{key}: {said}");
+                assert_eq!(std::fs::read_to_string(path).unwrap(), held, "{key}");
+                unset(path, &mend).unwrap_or_else(|e| panic!("{mend} taken out: {e}"));
+                set(path, &beside, "nix:jq").unwrap_or_else(|e| panic!("{mend} is out: {e}"));
+            }
+            // What another key, another layer or a plugin settles is not the write's to refuse.
+            std::fs::write(path, &head).unwrap();
+            for (key, good) in [
+                ("env.MISE_JOBS", "1"),
+                ("flakes.z.attr", "packages.x86_64-linux.default"),
+                ("tarball.t.libs", "[\"gtk3\", \"xorg.libX11\"]"),
+                ("tarball.t.main", "usr/bin/t"),
+                ("deb.t.resolve", "[\"sh\", \" \"]"),
+                ("deb.u.resolve", "[]"),
+                ("binary.t.libs", "[\"gtk3\"]"),
+                ("secret.defaults.resolver.vault.locator", "{key}"),
+            ] {
+                let key = format!("{at}{key}");
+                set(path, &key, good).unwrap_or_else(|e| panic!("{key} = {good}: {e}"));
+            }
+        }
+    }
+
+    /// What the gate refuses of a variable, a flake, a prebuilt table and a binding, the load drops
+    /// for the same reason wherever the file is read: the global config, a project's, an inline
+    /// app, a profile and a bundle an app names. And the load pairs a package with its command
+    /// within one of them, never across a profile and the project's table for its app, which is
+    /// what the note of a write that leaves one without the other says.
+    #[test]
+    fn the_load_drops_in_every_file_what_the_gate_refuses_of_a_tool_table() {
+        use crate::testutil::{EnvVar, TmpDir, env_lock};
+        let _lock = env_lock();
+        let (home, data) = (TmpDir::new(), TmpDir::new());
+        let _config = EnvVar::set("XDG_CONFIG_HOME", home.path());
+        let _data = EnvVar::set("SBX_DATA_DIR", data.path());
+        let _state = EnvVar::set("XDG_STATE_HOME", data.path());
+        let layer = home.path().join(".sbx.toml");
+        let global = home.path().join("sbx/sbx.toml");
+        let profile = home.path().join("sbx/apps/p.toml");
+        let bundle = home.path().join("sbx/bundles/b.toml");
+        for path in [&profile, &bundle] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        }
+        let held = [
+            ("env.\"A=B\" = \"x\"", "malformed env key `A=B`"),
+            (
+                "env.MISE_ENV = \"ci\"",
+                "env key `MISE_ENV`: the cage's mise",
+            ),
+            ("flakes.y.flake = \" \"", "`y`: the `flake` field is empty"),
+            (
+                "flakes.\"a b\".flake = \"{ }\"",
+                "malformed flake name `a b`",
+            ),
+            (
+                "flakes.z = { flake = \"{ }\", attr = \"a b\" }",
+                "invalid output attribute `a b`",
+            ),
+            (
+                "tarball.t.resolve = [\" \"]",
+                "[tarball.t]: the `resolve` command is empty",
+            ),
+            (
+                "deb.d.libs = [\"a b\"]",
+                "invalid library attribute `a b` in [deb.d]",
+            ),
+            (
+                "appimage.i.main = \"/bin/t\"",
+                "`main` in [appimage.i] — `/bin/t`",
+            ),
+            (
+                "binary.b.main = \"b\"",
+                "`main` in [binary.b] — a `binary:` download",
+            ),
+            (
+                "secret.defaults.resolver.env.locator = \"{key}\"",
+                "`env` is a built-in resolver",
+            ),
+            (
+                "secret.defaults.resolver.file.locator = \"{key}\"",
+                "`file` is a built-in resolver",
+            ),
+            (
+                "secret.defaults.resolver.sops.locator = \"{key}\"",
+                "`sops` is a built-in resolver",
+            ),
+        ];
+        let paired = "packages = { t = \"tarball:resolve\", d = \"deb:resolve\", \
+                      i = \"appimage:resolve\", b = \"binary:resolve\" }\n\
+                      deb.d.resolve = [\"x\"]\nappimage.i.resolve = [\"x\"]\n\
+                      binary.b.resolve = [\"x\"]";
+        let emptied = || {
+            for path in [&layer, &global] {
+                std::fs::write(path, "").unwrap();
+            }
+            std::fs::write(&profile, "cmd = \"x\"\nuse = [\"b\"]\n").unwrap();
+            std::fs::write(&bundle, "allow = [\"a.test\"]\n").unwrap();
+        };
+        for (path, at, head) in [
+            (&global, "", ""),
+            (&layer, "", ""),
+            (&layer, "app.my.", "app.my.cmd = \"x\"\n"),
+            (&profile, "", "cmd = \"x\"\n"),
+            (&bundle, "", "allow = [\"a.test\"]\n"),
+        ] {
+            emptied();
+            let lines = held.iter().map(|(line, _)| *line).chain(paired.lines());
+            let text: String = lines.map(|line| format!("{at}{line}\n")).collect();
+            let text = format!("{head}{text}");
+            std::fs::write(path, &text).unwrap();
+            let shape = super::super::load::config_shape(path);
+            let refused = layer_faults("", &text.parse().unwrap(), shape);
+            let dropped = crate::cli::config::checked(home.path());
+            for (line, why) in held {
+                for (who, said) in [("gate", &refused), ("load", &dropped)] {
+                    let named = said.iter().filter(|said| said.contains(why)).count();
+                    assert_eq!(named, 1, "{path:?}, {at}{line}, the {who}: {said:#?}");
+                }
+            }
+            assert_eq!(refused.len(), held.len(), "{path:?} {at}: {refused:#?}");
+        }
+
+        let (package, command) = (
+            "packages.z = \"tarball:resolve\"",
+            "tarball.z.resolve = [\"x\"]",
+        );
+        for (own, over) in [(package, command), (command, package)] {
+            emptied();
+            std::fs::write(&profile, format!("cmd = \"x\"\n{own}\n")).unwrap();
+            std::fs::write(&layer, format!("app.p.{over}\n")).unwrap();
+            let said = crate::cli::config::checked(home.path());
+            for (file, line) in [("apps/p.toml", own), (".sbx.toml [app.p]", over)] {
+                let why = match line == package {
+                    true => "ignoring package `z`: `tarball:resolve` needs a `[tarball.z]` table",
+                    false => "ignoring [tarball.z] — no matching `z = \"tarball:resolve\"`",
+                };
+                let told = |said: &&String| said.contains(&format!("{file}: {why}"));
+                assert_eq!(
+                    said.iter().filter(told).count(),
+                    1,
+                    "{file}: {why}: {said:#?}"
+                );
+            }
+        }
+    }
+
+    /// An entry of a project's `mise_files` its load ignores is refused at the write, whether it is
+    /// the whole list or one more, and taking it out repairs the file. No other config's list is
+    /// judged: the load reads a project's alone.
+    #[test]
+    fn a_mise_file_the_load_would_ignore_is_refused_in_a_projects_config() {
+        use crate::testutil::{EnvVar, TmpDir, env_lock};
+        let _lock = env_lock();
+        let home = TmpDir::new();
+        let _config = EnvVar::set("XDG_CONFIG_HOME", home.path());
+        std::fs::create_dir_all(home.path().join("sbx")).unwrap();
+        let project = home.path().join(".sbx.toml");
+        let good = "mise_files = [\"mise.dev.toml\"]\n";
+        std::fs::write(&project, good).unwrap();
+        for said in [
+            set(&project, "mise_files", "[\"../a.toml\"]").map(|_| ()),
+            add(&project, "mise_files", "../a.toml").map(|_| ()),
+        ] {
+            let said = said.unwrap_err().to_string();
+            let entry = "`mise_files` entry `../a.toml` ignored: ";
+            assert!(
+                said.contains(entry) && said.contains("dropped at load"),
+                "{said}"
+            );
+            assert_eq!(std::fs::read_to_string(&project).unwrap(), good);
+        }
+        add(&project, "mise_files", "mise.ci.toml").unwrap();
+        std::fs::write(&project, "mise_files = [\"../a.toml\"]\n").unwrap();
+        assert!(set(&project, "gpu", "true").is_err());
+        remove(&project, "mise_files", "../a.toml").unwrap();
+        set(&project, "gpu", "true").unwrap();
+
+        let global = home.path().join("sbx/sbx.toml");
+        set(&global, "mise_files", "[\"../a.toml\"]").unwrap();
+    }
+
+    /// A package and the command that finds it are written one key at a time, in either order, so
+    /// the write that leaves one without the other says so with the load's own warning, and so does
+    /// one whose package a flake displaces. The write that settles it says nothing. Nor is anything
+    /// said where the other half can be elsewhere: of a table that only decorates, in an app that
+    /// names a bundle, and in a bundle.
+    #[test]
+    fn a_package_without_the_command_that_finds_it_is_noted_not_refused() {
+        use crate::testutil::{EnvVar, TmpDir, env_lock};
+        let _lock = env_lock();
+        let home = TmpDir::new();
+        let _config = EnvVar::set("XDG_CONFIG_HOME", home.path());
+        let layer = home.path().join(".sbx.toml");
+        let profile = home.path().join("sbx/apps/p.toml");
+        let bundle = home.path().join("sbx/bundles/b.toml");
+        for path in [&profile, &bundle] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        }
+        for (path, at, head, told) in [
+            (&layer, "", "gpu = true\n", true),
+            (&layer, "app.my.", "[app.my]\ncmd = \"x\"\n", true),
+            (&layer, "app.my.", "[app.my]\nuse = [\"b\"]\n", false),
+            (&profile, "", "cmd = \"x\"\n", true),
+            (&profile, "", "cmd = \"x\"\nuse = [\"b\"]\n", false),
+            (&bundle, "", "allow = [\"a.test\"]\n", false),
+        ] {
+            for label in ["tarball", "deb", "appimage", "binary"] {
+                let (package, sentinel) = ("packages.z", format!("{label}:resolve"));
+                let command = format!("{label}.z.resolve");
+                let lone = format!("ignoring [{label}.z] — no matching `z = \"{sentinel}\"`");
+                let wants = format!("package `z`: `{sentinel}` needs a `[{label}.z]` table");
+                let empty = format!("ignoring [{label}.z]: the `resolve` command is empty");
+                let beside = format!("ignoring `resolve` in [{label}.z] — no matching");
+                let (z, libs) = (format!("{label}.z.libs"), "[\"gtk3\"]");
+                let flake = "`z` is declared as both a [packages] entry and a [flakes] table";
+                for writes in [
+                    vec![
+                        (package, sentinel.as_str(), Some(&wants)),
+                        (&command, "[\"x\"]", None),
+                    ],
+                    vec![
+                        (&command, "[\"x\"]", Some(&lone)),
+                        (package, &sentinel, None),
+                    ],
+                    vec![(&z, libs, None), (package, &sentinel, Some(&empty))],
+                    vec![(&z, libs, None), (&command, "[\"x\"]", Some(&beside))],
+                    vec![
+                        ("flakes.z.flake", "{ }", None),
+                        (package, &sentinel, Some(&flake.to_string())),
+                        (&command, "[\"x\"]", None),
+                    ],
+                    vec![
+                        ("flakes.z.flake", "{ }", None),
+                        (package, "nix:jq", Some(&flake.to_string())),
+                    ],
+                ] {
+                    std::fs::write(path, head).unwrap();
+                    for (key, value, why) in writes {
+                        let key = format!("{at}{key}");
+                        let written = set(path, &key, value);
+                        let written = written.unwrap_or_else(|e| panic!("{key} = {value}: {e}"));
+                        let notes = written.notes;
+                        match why.filter(|_| told) {
+                            Some(why) => assert!(
+                                notes.len() == 1 && notes[0].contains(why.as_str()),
+                                "{head:?}, {key} = {value}: {why}: {notes:?}"
+                            ),
+                            None => assert!(notes.is_empty(), "{head:?}, {key}: {notes:?}"),
+                        }
+                    }
+                }
             }
         }
     }

@@ -90,9 +90,9 @@ use tools::{apply_fresh_releases, apply_packages, apply_tools, warn_mise_nix_pac
 // and the locator grammar a layer below the resolution engine that normally calls them.
 #[cfg(test)]
 use tools::{
-    APPIMAGE_RESOLVE_SENTINEL, DEB_RESOLVE_SENTINEL, TARBALL_RESOLVE_SENTINEL, apply_flakes,
-    apply_resolvers, is_valid_deb_apt_locator, is_valid_deb_github_locator, is_valid_mise_token,
-    is_valid_package_name, parse_backend,
+    APPIMAGE_RESOLVE_SENTINEL, DEB_RESOLVE_SENTINEL, PREBUILT, TARBALL_RESOLVE_SENTINEL,
+    apply_flakes, apply_resolvers, is_valid_deb_apt_locator, is_valid_deb_github_locator,
+    is_valid_mise_token, is_valid_package_name, parse_backend,
 };
 // Consumed by the resolution engine that stays in this file (and `global_path` by `manage`).
 use load::{canonicalize_binds, global_path, place_bind, read_global};
@@ -4529,7 +4529,8 @@ fn unknown_key_notes(mut raw: schema::RawConfig, file: &str, global: bool) -> Ve
 /// The notes the loader prints for a table of a config labelled `file` that it leaves out whole
 /// over what the table holds, or over what stands beside it: each task whose fields owe one another
 /// something ([`tasks::tasks_left_out`]), a `[distro]` that names no single base
-/// ([`validate::distro_table_ignored`]), each `[open]` or `[service]` entry that has no `cmd` or
+/// ([`validate::distro_table_ignored`]), each package that is without the command that finds it, or
+/// the reverse ([`tools::tools_left_out`]), each `[open]` or `[service]` entry that has no `cmd` or
 /// that another one displaces ([`validate::open_left_out`], [`validate::service_left_out`]), each
 /// `[broker.<name>]` of the `global` config with no `socket` ([`broker_without_socket`]; a
 /// project's is never read with one), and each inline app's tables ([`ignored_app_table_notes`]).
@@ -4544,6 +4545,9 @@ fn ignored_table_notes(raw: &schema::RawConfig, file: &str, global: bool) -> Vec
     if let Some(schema::DistroField::Table(distro)) = &raw.distro {
         notes.extend(validate::distro_table_ignored(file, distro));
     }
+    let tables = tools::prebuilt_tables!(raw);
+    let tools = tools::tools_left_out(file, &raw.packages, &raw.flakes, &tables);
+    notes.extend(tools);
     notes.extend(validate::open_left_out(file, &raw.open));
     notes.extend(validate::service_left_out(file, &raw.service));
     if global {
@@ -4563,11 +4567,18 @@ fn ignored_table_notes(raw: &schema::RawConfig, file: &str, global: bool) -> Vec
 }
 
 /// [`ignored_table_notes`] for one app labelled `source`, inline in a config or a profile: its
-/// `contract` ([`apps::contract_ignored`]), its tasks, and its `[open]` and `[service]` entries.
+/// `contract` ([`apps::contract_ignored`]), its tasks, its packages when it names no bundle, and
+/// its `[open]` and `[service]` entries.
 fn ignored_app_table_notes(app: &schema::RawApp, source: &str) -> Vec<String> {
     let mut notes: Vec<String> = apps::contract_ignored(app, source).into_iter().collect();
     if let Some(section) = &app.task {
         notes.extend(tasks::tasks_left_out(source, section));
+    }
+    // The bundles an app names are folded into it, so one of them can hold the other half.
+    if app.uses.is_empty() {
+        let tables = tools::prebuilt_tables!(app);
+        let tools = tools::tools_left_out(source, &app.packages, &app.flakes, &tables);
+        notes.extend(tools);
     }
     notes.extend(validate::open_left_out(source, &app.open));
     notes.extend(validate::service_left_out(source, &app.service));

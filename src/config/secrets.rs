@@ -724,13 +724,8 @@ pub(super) fn warn_resolver_bindings(
 ) {
     for (scheme, binding) in &raw.resolver {
         let source = super::load::entry_source(source, binding.from_bundle.as_deref());
-        // A built-in has a binding table of its own, with a shape this one cannot express. Two
-        // mechanisms for one expansion is the ambiguity; say which table is the real one.
-        if matches!(scheme.as_str(), "env" | "file" | "sops") {
-            warnings.push(format!(
-                "{source}: ignoring `[secret.defaults.resolver.{scheme}]` — `{scheme}` is a \
-                 built-in resolver, bound by `[secret.defaults.{scheme}]`"
-            ));
+        if let Some(why) = bound_elsewhere(scheme) {
+            warnings.push(format!("{source}: ignoring {why}"));
         } else if plugins.resolver(scheme).is_none() {
             warnings.push(format!(
                 "{source}: `{}`: no installed resolver plugin claims `{scheme}://` — check the \
@@ -739,6 +734,18 @@ pub(super) fn warn_resolver_bindings(
             ));
         }
     }
+}
+
+/// Why a `[secret.defaults.resolver.<scheme>]` table is ignored whatever it holds, when it is: a
+/// built-in resolver has a binding table of its own, with a shape this one cannot express. Two
+/// mechanisms for one expansion is the ambiguity, so what is said names the table that is read.
+pub(super) fn bound_elsewhere(scheme: &str) -> Option<String> {
+    matches!(scheme, "env" | "file" | "sops").then(|| {
+        format!(
+            "`[secret.defaults.resolver.{scheme}]` — `{scheme}` is a built-in resolver, bound by \
+             `[secret.defaults.{scheme}]`"
+        )
+    })
 }
 
 /// The `[secret.defaults.resolver.<scheme>]` tables as templates, a scheme that set no `locator`

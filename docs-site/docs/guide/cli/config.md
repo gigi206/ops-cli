@@ -274,15 +274,16 @@ Most values the loader would drop are refused here instead, so that a write that
 success is one the next launch honours. That covers the egress and `proc` rule lists,
 `forward` remaps, the `[fs]` entries and patterns, `[devices] allow`, `[ssh_agent] allow`,
 the `[network]` table's `http2` and `shared_credential` lists, a `binds` path, an `[open]`
-key, a `[packages]` name, and `[seccomp] allow`: a name that is not in sbx's denylist is
-refused at the write rather than committed and dropped, since a
-config claiming a syscall is reopened and a kernel that still denies it is the worst of
-the two outcomes. It also covers the values read out of a fixed set: a `network`, `proc`,
-`gui` or `notify` posture and an app's `home_scope`, so `set network.mode bogus` is
-refused rather than written for the next launch to stop on. A write to a global app's
-profile (`--app <name> -g`) is also held to how the loader reads a profile, one app whole or
-not at all, so a value that would make it drop the profile, such as a malformed
-`contract`, is refused instead of costing you the app.
+key, the entries of `[packages]` and of the tables beside it (`[flakes]`, `[tarball]`,
+`[deb]`, `[appimage]` and `[binary]`), an `[env]` variable, an entry of a project's
+`mise_files`, and `[seccomp] allow`: a name that is not in sbx's denylist is refused at the
+write rather than committed and dropped, since a config claiming a syscall is reopened and a
+kernel that still denies it is the worst of the two outcomes. It also covers the values read
+out of a fixed set: a `network`, `proc`, `gui` or `notify` posture and an app's
+`home_scope`, so `set network.mode bogus` is refused rather than written for the next launch
+to stop on. A write to a global app's profile (`--app <name> -g`) is also held to how the
+loader reads a profile, one app whole or not at all, so a value that would make it drop the
+profile, such as a malformed `contract`, is refused instead of costing you the app.
 
 `add` and `rm` are the safe half: they never restate a list, so nothing is lost by
 omission. Adding an entry already present, or removing one that is not there, changes

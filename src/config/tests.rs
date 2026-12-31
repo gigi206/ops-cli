@@ -7861,10 +7861,7 @@ fn apply_tarball_resolvers_refuses_an_untrusted_override_of_a_trusted_tool() {
         tarball,
         &names,
         TrustState::Untrusted,
-        TARBALL_RESOLVE_SENTINEL,
-        "tarball",
-        load::Folded::Tarball,
-        |command| Backend::TarballResolve { command },
+        &PREBUILT[0],
     );
     // The trusted tool is untouched; the new one is added (untrusted, withheld at launch).
     assert_eq!(
