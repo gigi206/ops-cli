@@ -677,7 +677,6 @@ fn migrate(args: Vec<OsString>) -> ExitCode {
     // The data directory as every refusal below names it: `$XDG_DATA_HOME`'s or `$SBX_DATA_DIR`'s
     // to spell, so a line break in it is written out rather than starting a line of its own.
     let shown = diag::visible_path(&dir);
-    let pal = style::Palette::for_stream(std::io::stdout().is_terminal());
 
     if let Some(read) = store::data_dir_override() {
         return fail(overridden_migration(&dir, &read));
@@ -716,9 +715,7 @@ fn migrate(args: Vec<OsString>) -> ExitCode {
         Ok(p) => p,
         Err(e) => return fail(e),
     };
-    // The pointer stays behind in the source directory; it is what is written at the end.
-    let skip = [storage::POINTER];
-    if let Err(stopped) = copy_over(&dir, &image, &mount_point, &skip, opts.force) {
+    if let Err(stopped) = copy_over(&dir, &image, &mount_point, STAYS_BEHIND, opts.force) {
         let mut why = stopped.why;
         match stopped.volume {
             // A volume this call mounted is not left up behind a migration that did not happen:
@@ -734,25 +731,36 @@ fn migrate(args: Vec<OsString>) -> ExitCode {
         return fail(why);
     }
 
+    switch_over(&dir, &image, &mount_point)
+}
+
+/// What a migration neither copies nor sets aside: the pointer, which it writes at the end.
+const STAYS_BEHIND: &[&str] = &[storage::POINTER];
+
+/// Have sbx use the volume of `image`, mounted at `mount_point`, in the place of the data directory
+/// `dir`, which was copied into it: the end of a migration. The pointer is written first and the
+/// original set aside after, so a switch that cannot be recorded leaves everything where it was.
+fn switch_over(dir: &Path, image: &Path, mount_point: &Path) -> ExitCode {
+    let pal = style::Palette::for_stream(std::io::stdout().is_terminal());
     // The switch. A single atomic write: before it the old directory is authoritative, after
     // it the volume is, and there is no moment in between.
-    if let Err(e) = storage::write_pointer(&dir, &image) {
+    if let Err(e) = storage::write_pointer(dir, image) {
         return fail(format!(
             "cannot record the volume: {e}\n       the copy is in place but unused; \
              {} is still authoritative",
-            shown
+            diag::visible_path(dir)
         ));
     }
 
     // Only now is the original moved aside — never deleted. Anything that fails from here is
     // cosmetic: sbx is already reading from the volume.
-    match set_aside(&dir, &skip) {
+    match set_aside(dir, STAYS_BEHIND) {
         Ok(Some(old)) => {
             outln!(
                 "\n{}sbx now uses{} {}",
                 pal.ok,
                 pal.reset,
-                shown_path(&mount_point)
+                shown_path(mount_point)
             );
             outln!("{}", kept_at_lines(&old));
         }
@@ -760,23 +768,23 @@ fn migrate(args: Vec<OsString>) -> ExitCode {
             "\n{}sbx now uses{} {}",
             pal.ok,
             pal.reset,
-            shown_path(&mount_point)
+            shown_path(mount_point)
         ),
         Err(e) => {
             outln!(
                 "\n{}sbx now uses{} {}",
                 pal.ok,
                 pal.reset,
-                shown_path(&mount_point)
+                shown_path(mount_point)
             );
             diag::error(&format!(
                 "sbx storage: could not set the previous data aside: {e}"
             ));
-            diag::hint(&left_in_place_line(&dir));
+            diag::hint(&left_in_place_line(dir));
         }
     }
     // After the set-aside, which takes everything but the pointer with it, the record included.
-    decided_by_hand(&dir);
+    decided_by_hand(dir);
     ExitCode::SUCCESS
 }
 
@@ -3569,6 +3577,107 @@ mod tests {
             panic!("{command}: {}", stopped.why);
         }
         assert!(volume.join("projects/p/home/one again").is_file());
+    }
+
+    /// A migration ends with sbx following the volume, which holds all the data but the pointer,
+    /// and with the original beside the data directory, for its owner alone whatever the umask
+    /// gives.
+    #[test]
+    fn a_migration_copies_then_switches_then_sets_the_original_aside() {
+        let entry = "migrated_under_an_open_umask";
+        let ran = crate::testutil::run_alone(&format!("{}::{entry}", module_path!()));
+        assert!(ran.ended_well(), "{ran:?}");
+    }
+
+    /// The body [`a_migration_copies_then_switches_then_sets_the_original_aside`] runs alone, with
+    /// a umask of its own to set; anywhere else it does nothing.
+    #[test]
+    #[ignore = "run alone, in a process whose umask is its own"]
+    fn migrated_under_an_open_umask() {
+        use std::os::unix::fs::PermissionsExt as _;
+        crate::testutil::when_run_alone(|base| {
+            // SAFETY: `umask` is a per-process scalar syscall, and this process runs nothing else.
+            unsafe { libc::umask(0) };
+            let base = Path::new(base);
+            let (dir, volume, image) = (base.join("sbx"), base.join("vol"), base.join("v.btrfs"));
+            std::fs::create_dir_all(dir.join("projects/p"))?;
+            std::fs::create_dir(&volume)?;
+            std::fs::write(&image, b"")?;
+            std::fs::write(dir.join("projects/p/file"), b"kept")?;
+            let stale = base.join("stale.btrfs");
+            storage::write_pointer(&dir, &stale)?;
+            if let Err(stopped) = copy_over(&dir, &image, &volume, STAYS_BEHIND, false) {
+                panic!("{}", stopped.why);
+            }
+            // Nothing is switched by the copy.
+            assert_eq!(storage::read_pointer(&dir).unwrap(), Some(stale));
+            let code = switch_over(&dir, &image, &volume);
+            assert_eq!(format!("{code:?}"), format!("{:?}", ExitCode::SUCCESS));
+
+            assert_eq!(storage::read_pointer(&dir).unwrap(), Some(image));
+            assert_eq!(std::fs::read(volume.join("projects/p/file"))?, b"kept");
+            assert!(!volume.join(storage::POINTER).exists());
+            assert!(!dir.join("projects").exists());
+            let aside: Vec<_> = std::fs::read_dir(base)?
+                .filter_map(|entry| Some(entry.ok()?.path()))
+                .filter(|path| path.to_string_lossy().contains("/sbx.old-"))
+                .collect();
+            let [aside] = &aside[..] else {
+                panic!("one directory is set aside: {aside:?}");
+            };
+            assert_eq!(std::fs::read(aside.join("projects/p/file"))?, b"kept");
+            let mode = std::fs::metadata(aside)?.permissions().mode() & 0o7777;
+            assert_eq!(mode, 0o700);
+            Ok(())
+        });
+    }
+
+    /// A switch that cannot be recorded sets nothing aside: the data directory is still the one sbx
+    /// reads.
+    #[test]
+    fn a_switch_that_cannot_be_recorded_leaves_the_data_where_it_is() {
+        let base = crate::testutil::TmpDir::new();
+        let (dir, volume) = (base.join("sbx"), base.join("vol"));
+        std::fs::create_dir_all(dir.join("store")).unwrap();
+        // A directory in the pointer's place, which no rename of a file replaces.
+        std::fs::create_dir(dir.join(storage::POINTER)).unwrap();
+        let image = base.join("v.btrfs");
+        let code = switch_over(&dir, &image, &volume);
+        assert_eq!(format!("{code:?}"), format!("{:?}", ExitCode::FAILURE));
+        assert!(dir.join("store").is_dir());
+        assert_eq!(std::fs::read_dir(base.path()).unwrap().count(), 1);
+    }
+
+    /// A sandbox started from the data directory while it is copied stops the migration before the
+    /// switch, and the copy is taken out of the volume: what it wrote meanwhile may not be in it.
+    #[test]
+    fn a_sandbox_started_during_the_copy_stops_the_migration() {
+        use crate::session::{Kind, Registry, Session, SessionRuntime};
+        let base = crate::testutil::TmpDir::new();
+        let (dir, volume) = (base.join("sbx"), base.join("vol"));
+        std::fs::create_dir_all(dir.join("projects")).unwrap();
+        std::fs::create_dir(&volume).unwrap();
+        let image = base.join("v.btrfs");
+        std::fs::write(&image, b"").unwrap();
+        let me = Session::current(PathBuf::from("/test"), Kind::Run, SessionRuntime::Project)
+            .expect("read this process's session identity");
+        Registry::at(&dir).register(&me).expect("register");
+        // The registry leads to where the copy puts the record, so the session is there to be read
+        // once the copy is made and not before.
+        std::fs::rename(dir.join("sessions"), dir.join("later")).unwrap();
+        std::os::unix::fs::symlink(volume.join("later"), dir.join("sessions")).unwrap();
+        assert_eq!(live_sessions_under(&dir), Ok(0), "calibration");
+
+        let stopped = copy_over(&dir, &image, &volume, STAYS_BEHIND, false)
+            .expect_err("a sandbox runs from what was copied");
+        let why = stopped.why;
+        // The refusal of a session of the data directory, not of one of the volume.
+        let from = diag::visible_path(&dir);
+        let running = format!("1 session(s) are still running from {from} ");
+        assert!(why.contains(&running), "{why}");
+        assert!(why.contains("nothing was switched over"), "{why}");
+        assert_eq!(stopped.volume, Volume::Clear, "{why}");
+        assert_eq!(std::fs::read_dir(&volume).unwrap().count(), 0, "{why}");
     }
 
     /// The files a migration cannot read are counted whole and named up to a few: a cage can leave
