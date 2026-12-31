@@ -532,6 +532,10 @@ half for a typical store, so `--force` waives the second check. The data's size 
 declare, since a copy may write out what a sparse file leaves empty: when that is what is missing, the
 refusal says so and names the file that declares the most, which a sandbox may have left in its home.
 
+Files that cannot be read are looked for before the copy too, since it would stop at the first one:
+a sandbox may have left some in its home. The refusal counts them, names the first ones, and gives
+the command that makes them readable again.
+
 Once copied, everything is written to the disk and counted again in the volume, against the original,
 before anything is switched. A disk that filled up on the way, or an entry that did not land, stops
 the migration there. The message names the file or the directory in the way when there is one.

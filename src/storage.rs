@@ -1329,6 +1329,22 @@ pub(crate) struct Census {
 }
 
 impl Census {
+    /// Count an entry a [`walk`] met, `first_name` being whether no other name of its inode was.
+    fn count(&mut self, meta: &std::fs::Metadata, first_name: bool) {
+        if meta.is_symlink() {
+            self.symlinks += 1;
+        } else if meta.is_dir() {
+            self.dirs += 1;
+        } else if meta.is_file() {
+            self.files += 1;
+            if first_name {
+                self.add_inode(meta.len());
+            }
+        } else {
+            self.special += 1;
+        }
+    }
+
     /// Count the first name of a file of `len` bytes. A cage declares any length it likes, for as
     /// many files as it likes: a sum past what the type holds stays at its largest value, which no
     /// room covers.
@@ -1390,21 +1406,49 @@ fn walk(
 /// Walk a tree ([`walk`]) and tally it.
 pub(crate) fn census(root: &Path, skip: &[&str]) -> io::Result<Census> {
     let mut c = Census::default();
-    walk(root, skip, |_, meta, first_name| {
-        if meta.is_symlink() {
-            c.symlinks += 1;
-        } else if meta.is_dir() {
-            c.dirs += 1;
-        } else if meta.is_file() {
-            c.files += 1;
-            if first_name {
-                c.add_inode(meta.len());
+    walk(root, skip, |_, meta, first_name| c.count(meta, first_name))?;
+    Ok(c)
+}
+
+/// The files of a tree that cannot be read, each inode once.
+#[derive(Debug, Default)]
+pub(crate) struct Unreadable {
+    pub(crate) files: u64,
+    /// The first met of them, [`Self::NAMED`] at most.
+    pub(crate) first: Vec<PathBuf>,
+}
+
+impl Unreadable {
+    /// How many of them are kept by name.
+    const NAMED: usize = 5;
+}
+
+/// [`census`] of a tree about to be copied, with the files of it that cannot be read: a copy stops
+/// at the first of them, whatever it wrote before, and says nothing of the next. Told in one walk,
+/// since the tree holds hundreds of thousands of entries.
+pub(crate) fn census_to_copy(root: &Path, skip: &[&str]) -> io::Result<(Census, Unreadable)> {
+    let mut c = Census::default();
+    let mut unreadable = Unreadable::default();
+    // SAFETY: `getuid` only reads the caller's identity.
+    let me = unsafe { libc::getuid() };
+    walk(root, skip, |path, meta, first_name| {
+        c.count(meta, first_name);
+        if meta.is_file() && first_name && !may_read(path, meta, me) {
+            unreadable.files += 1;
+            if unreadable.first.len() < Unreadable::NAMED {
+                unreadable.first.push(path.to_path_buf());
             }
-        } else {
-            c.special += 1;
         }
     })?;
-    Ok(c)
+    Ok((c, unreadable))
+}
+
+/// Whether the user `me`, who runs this process, may read the file at `path`. The owner's bit is
+/// enough for a file of theirs that has it, and spares a system call for nearly every file of a
+/// store; the kernel answers for the others, of the same user: `access` weighs the real one.
+fn may_read(path: &Path, meta: &std::fs::Metadata, me: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    (meta.uid() == me && meta.mode() & 0o400 != 0) || crate::pathfind::access_ok(path, libc::R_OK)
 }
 
 /// What the files of a tree declare beyond what they occupy: a [`Census`] counts it, since a copy
@@ -4798,6 +4842,25 @@ this line has no separator at all
         };
         let got = flush(&read_only).map_err(|e| e.raw_os_error());
         assert_eq!(got, Err(Some(libc::EROFS)), "{}", read_only.display());
+    }
+
+    /// A file of another user is read or not as the kernel says: its owner's permission is not this
+    /// process's.
+    #[test]
+    fn whether_a_file_of_another_user_can_be_read_is_the_kernels_answer() {
+        // SAFETY: `getuid` only reads the caller's identity.
+        let me = unsafe { libc::getuid() };
+        let (open, closed) = (Path::new("/etc/passwd"), Path::new("/etc/shadow"));
+        let (Ok(of_open), Ok(of_closed)) = (open.metadata(), closed.metadata()) else {
+            skip_incapable!("skipping: this host has no {}", closed.display());
+            return;
+        };
+        if std::fs::File::open(closed).is_ok() {
+            skip_incapable!("skipping: this process reads {}", closed.display());
+            return;
+        }
+        assert!(may_read(open, &of_open, me));
+        assert!(!may_read(closed, &of_closed, me));
     }
 
     /// An entry that cannot be read is named by the walk that met it, whether it counts or copies:

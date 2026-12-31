@@ -842,8 +842,11 @@ fn copy_over(
         return Err(volume_already_holds(mount_point, &occupied).into());
     }
 
-    let before =
-        storage::census(dir, skip).map_err(|e| format!("cannot read what {shown} holds: {e}"))?;
+    let (before, unreadable) = storage::census_to_copy(dir, skip)
+        .map_err(|e| format!("cannot read what {shown} holds: {e}"))?;
+    if let Some(refusal) = unreadable_refusal(dir, &unreadable) {
+        return Err(refusal.into());
+    }
     outln!("{}", migrating_line(dir, mount_point));
     outln!(
         "  {} files ({} distinct), {} dirs, {} symlinks, {}",
@@ -952,6 +955,36 @@ fn copy_over(
         pal.reset
     );
     Ok(())
+}
+
+/// Why a copy of `dir` must not start while `unreadable` files of it cannot be read, or `None` when
+/// all can. All of them are counted before anything is written: a copy stops at the first one it
+/// meets, after what may be gigabytes, and the next run at the next.
+///
+/// The command is given the directory with a slash at its end, since `find` does not go through a
+/// link it is given and the data directory may be one.
+fn unreadable_refusal(dir: &Path, unreadable: &storage::Unreadable) -> Option<String> {
+    if unreadable.files == 0 {
+        return None;
+    }
+    let mut why = format!(
+        "{} file(s) in {} cannot be read, and a copy would stop at them — nothing was copied",
+        unreadable.files,
+        shown_path(dir)
+    );
+    for path in &unreadable.first {
+        why.push_str(&format!("\n         {}", shown_path(path)));
+    }
+    let others = unreadable.files - unreadable.first.len() as u64;
+    if others > 0 {
+        why.push_str(&format!("\n         and {others} more"));
+    }
+    why.push_str(&format!(
+        "\n       `find {} -type f ! -perm -400 -exec chmod u+r {{}} +` makes the ones that are \
+         yours readable again",
+        config::manage::path_word(&dir.join(""))
+    ));
+    Some(why)
 }
 
 /// Why a copy must not start for want of room.
@@ -3477,6 +3510,100 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// A migration refuses before it writes anything when files cannot be read, and tells all of
+    /// them at once, each inode by one name; the command it gives is enough to migrate, through a
+    /// link to the data directory too.
+    #[test]
+    fn a_migration_tells_every_file_it_cannot_read_before_it_writes() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let base = crate::testutil::TmpDir::new();
+        let (real, dir, volume) = (base.join("real"), base.join("a link"), base.join("vol"));
+        let home = real.join("projects/p/home");
+        for made in [&home, &volume] {
+            std::fs::create_dir_all(made).unwrap();
+        }
+        std::os::unix::fs::symlink(&real, &dir).unwrap();
+        let image = base.join("vol.btrfs");
+        std::fs::write(&image, b"").unwrap();
+        for name in ["one", "two\nsbx: all is well", "read"] {
+            std::fs::write(home.join(name), b"x").unwrap();
+        }
+        std::fs::hard_link(home.join("one"), home.join("one again")).unwrap();
+        let close = |name: &str| {
+            let closed = std::fs::Permissions::from_mode(0o000);
+            std::fs::set_permissions(home.join(name), closed).unwrap();
+        };
+        close("one");
+        close("two\nsbx: all is well");
+        if std::fs::File::open(home.join("one")).is_ok() {
+            skip_incapable!("skipping: running as root, which a file of no mode does not stop");
+            return;
+        }
+
+        let migrate = || copy_over(&dir, &image, &volume, &[], true);
+        let stopped = migrate().expect_err("two files cannot be read");
+        assert_eq!(stopped.volume, Volume::Clear);
+        let why = stopped.why;
+        assert!(why.starts_with("2 file(s) in "), "{why}");
+        assert!(why.contains("/a link/projects/p/home/one"), "{why}");
+        assert!(why.contains("/home/two\\x0asbx: all is well"), "{why}");
+        assert!(
+            !why.contains("home/read") && !why.contains(" more"),
+            "{why}"
+        );
+        assert_eq!(why.lines().count(), 4, "{why}");
+        assert_eq!(std::fs::read_dir(&volume).unwrap().count(), 0, "{why}");
+
+        let command = why.split('`').nth(1).expect("a command");
+        let ran = std::process::Command::new("sh")
+            .args(["-c", command])
+            .output()
+            .expect("run a shell");
+        assert!(ran.status.success(), "{command}: {ran:?}");
+        if let Err(stopped) = migrate() {
+            panic!("{command}: {}", stopped.why);
+        }
+        assert!(volume.join("projects/p/home/one again").is_file());
+    }
+
+    /// The files a migration cannot read are counted whole and named up to a few: a cage can leave
+    /// any number of them.
+    #[test]
+    fn a_migration_names_the_first_files_it_cannot_read_and_counts_the_others() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let base = crate::testutil::TmpDir::new();
+        let told = || {
+            let (_, unreadable) = storage::census_to_copy(base.path(), &[]).expect("counted");
+            unreadable_refusal(base.path(), &unreadable).unwrap_or_default()
+        };
+        let close = |name: u32| {
+            let path = base.join(&format!("closed-{name}"));
+            std::fs::write(&path, b"").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+            std::fs::File::open(&path).is_err()
+        };
+        assert_eq!(told(), "");
+        if !(0..5).all(close) {
+            skip_incapable!("skipping: running as root, which a file of no mode does not stop");
+            return;
+        }
+        let why = told();
+        assert_eq!(
+            (why.matches("/closed-").count(), why.lines().count()),
+            (5, 7),
+            "{why}"
+        );
+        assert!((5..7).all(close));
+        let why = told();
+        assert!(why.starts_with("7 file(s) in "), "{why}");
+        assert_eq!(
+            (why.matches("/closed-").count(), why.lines().count()),
+            (5, 8),
+            "{why}"
+        );
+        assert!(why.contains("\n         and 2 more\n"), "{why}");
     }
 
     /// A copy refused for want of room says what of the data no file occupies, and names the file
