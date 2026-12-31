@@ -120,16 +120,15 @@ const NAMESPACES: [(&str, libc::c_int); 7] = [
 /// opened can never be entered by mistake.
 ///
 /// After it is opened, and that is the whole of what a pidfd promises. [`find_cage_target`] chose this
-/// pid a moment earlier, and the doc here used to say the pin covered that moment too — it does not:
-/// a pid recycled between the choice and the open is pinned as confidently as the right one. So the
-/// discriminating predicate is asked again on the pinned pid, and it is the one that separates this
-/// session's cage from everything else on the host: does that process's mount namespace carry the
-/// project. A pid recycled into an unrelated process fails it, and a `sbx session attach` that would
-/// otherwise have entered whatever now holds the number is refused instead.
+/// pid a moment earlier, and the pin does not cover that moment: a pid recycled between the choice
+/// and the open is pinned as confidently as the right one. So the two questions that separate this
+/// session's cage from everything else on the host are asked again on the pinned pid
+/// ([`still_in_the_cage`]). A pid recycled into an unrelated process fails them, and an attach that
+/// would otherwise have entered whatever now holds the number is refused instead.
 ///
 /// The window it does not close is the one strictly between the choice and this re-check, which
-/// needs the recycled process to satisfy the predicate as well — that is, to be another process in
-/// this same session's cage, which is not a wrong place to attach. Closing it outright would mean
+/// needs the recycled process to satisfy both as well — that is, to be another process in a cage on
+/// this same project, which is not a wrong place to attach. Closing it outright would mean
 /// verifying identity *through* the descriptor rather than through `/proc/<pid>`, which the kernel
 /// gives no way to do for the question being asked here.
 pub(super) fn open_cage_handle(pid: u32, project: &Path) -> io::Result<CageHandle> {
@@ -140,7 +139,7 @@ pub(super) fn open_cage_handle(pid: u32, project: &Path) -> io::Result<CageHandl
     }
     // SAFETY: `fd` is a fresh owned descriptor from `pidfd_open`, wrapped exactly once.
     let pidfd = unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) };
-    if !in_session_cage(pid, project) {
+    if !still_in_the_cage(pid, project) {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             "the process chosen for this session is no longer in the session's cage",
@@ -424,15 +423,20 @@ pub(super) fn cage_mounts(
         return Ok(None);
     };
     // One is enough: what is asked is the cage's, not a process's.
-    let Some(&pid) = pids.first() else {
-        return Ok(None);
-    };
+    match pids.first() {
+        Some(&pid) => mounts_of(pid, project),
+        None => Ok(None),
+    }
+}
+
+/// The two files of [`cage_mounts`], of the process `pid` that was chosen in the cage on `project`.
+fn mounts_of(pid: u32, project: &Path) -> io::Result<Option<(std::fs::File, std::fs::File)>> {
     let open = |name: &str| std::fs::File::open(format!("/proc/{pid}/{name}"));
     match open("ns/mnt").and_then(|ns| Ok((ns, open("mountinfo")?))) {
-        Ok(files) if in_session_cage(pid, project) => Ok(Some(files)),
+        Ok(files) if still_in_the_cage(pid, project) => Ok(Some(files)),
         // An error is only one of a process that is still there: what one that is ending answers
         // depends on how far it has gone.
-        Err(e) if in_session_cage(pid, project) => Err(e),
+        Err(e) if still_in_the_cage(pid, project) => Err(e),
         _ => Ok(None),
     }
 }
@@ -474,6 +478,18 @@ fn in_session_cage(pid: u32, project: &Path) -> bool {
         return false;
     };
     project_inside(pid, project).is_some_and(|inside| inside == (host.dev(), host.ino()))
+}
+
+/// Whether `pid`, chosen a moment ago as a process of the cage on `project`, is one still. A
+/// process of the host sees the project at its path too, so the mark of [`in_session_cage`] alone
+/// would take one the host gave the number to since: a cage's is in a user namespace of its own, as
+/// when it was chosen ([`choose_cage_pids`]).
+fn still_in_the_cage(pid: u32, project: &Path) -> bool {
+    let (Some(host), Some(theirs)) = (ns_link(std::process::id(), "user"), ns_link(pid, "user"))
+    else {
+        return false;
+    };
+    theirs != host && in_session_cage(pid, project)
 }
 
 /// Whether the session `pid` belongs to runs its command under the filter of `[proc]` or `[fs]
@@ -1195,6 +1211,24 @@ mod tests {
         let named = crate::testutil::Named::cut_mid_letter();
         assert_eq!(read_ppid(named.pid), Some(std::process::id()));
         assert!(comm(named.pid).is_some());
+    }
+
+    /// A process of the host is no process of a cage, though it sees the project at its path: what
+    /// the host gave a cage's number to is refused, rather than joined.
+    #[test]
+    fn a_process_of_the_host_is_not_taken_for_one_of_the_cage() {
+        let project = crate::testutil::TmpDir::new();
+        let project = project.path().canonicalize().unwrap();
+        let me = std::process::id();
+        assert!(in_session_cage(me, &project), "calibration");
+        let why = open_cage_handle(me, &project)
+            .err()
+            .expect("this process is in no cage");
+        assert!(
+            why.to_string().contains("no longer in the session's cage"),
+            "{why}"
+        );
+        assert!(mounts_of(me, &project).unwrap().is_none());
     }
 
     /// A clock that moves only when [`again_while_moving`] pauses, and the tries made before each
