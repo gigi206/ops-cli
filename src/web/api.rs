@@ -658,7 +658,7 @@ fn not_gone(
     dirs: Vec<PathBuf>,
     is_there: impl Fn(&Path) -> bool + Send + 'static,
 ) -> Vec<PathBuf> {
-    let there = look_at(looks, dirs.clone(), is_there);
+    let there = look_at(looks, dirs.clone().into_iter(), is_there);
     let told = dirs.into_iter().zip(there);
     told.filter(|(_, there)| *there != Some(false))
         .map(|(dir, _)| dir)
@@ -668,7 +668,7 @@ fn not_gone(
 /// The real path of each of `dirs`, in their order: `None` for one that was not told in time, and
 /// `Some(None)` for one that has none.
 pub(super) fn real_paths(dirs: Vec<PathBuf>) -> Vec<Option<Option<PathBuf>>> {
-    look_at(&LOOKS, dirs, |dir| dir.canonicalize().ok())
+    look_at(&LOOKS, dirs.into_iter(), |dir| dir.canonicalize().ok())
 }
 
 /// What `look` tells of each of `dirs`, in their order, or `None` for one it did not tell of within
@@ -676,7 +676,7 @@ pub(super) fn real_paths(dirs: Vec<PathBuf>) -> Vec<Option<Option<PathBuf>>> {
 /// `looks`: when [`LOOKS_AT_ONCE`] have not ended, none is begun.
 fn look_at<T: Send + 'static>(
     looks: &'static AtomicUsize,
-    dirs: Vec<PathBuf>,
+    dirs: impl ExactSizeIterator<Item = PathBuf> + Send + 'static,
     look: impl Fn(&Path) -> T + Send + 'static,
 ) -> Vec<Option<T>> {
     let asked = dirs.len();
@@ -705,12 +705,12 @@ fn look_at<T: Send + 'static>(
         let left = by.saturating_duration_since(Instant::now());
         told.recv_timeout(left).ok()
     };
+    // Read past the last one asked for, until the channel closes: only then is the place given
+    // back.
+    let mut seen: Vec<Option<T>> = std::iter::from_fn(in_time).map(Some).collect();
     // They come in the order of `dirs`, so those that are missing are the last ones.
-    std::iter::from_fn(in_time)
-        .map(Some)
-        .chain(std::iter::repeat_with(|| None))
-        .take(asked)
-        .collect()
+    seen.resize_with(asked, || None);
+    seen
 }
 
 /// One config file: its text, and its values for the forms.
@@ -1170,15 +1170,31 @@ pub(super) mod tests {
         assert_eq!(begun.load(Ordering::SeqCst), LOOKS_AT_ONCE);
     }
 
-    /// One that ends leaves its place.
+    /// One that ends has left its place by the time its answer is given, however late it ends after
+    /// the last directory it tells of.
     #[test]
     fn looks_that_end_are_not_counted() {
         static LOOKS: AtomicUsize = AtomicUsize::new(0);
+        /// Directories that are slow to say there is no other.
+        struct Late(std::vec::IntoIter<PathBuf>);
+        impl Iterator for Late {
+            type Item = PathBuf;
+            fn next(&mut self) -> Option<PathBuf> {
+                let next = self.0.next();
+                if next.is_none() {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                next
+            }
+            fn size_hint(&self) -> (usize, Option<usize>) {
+                self.0.size_hint()
+            }
+        }
+        impl ExactSizeIterator for Late {}
         for _ in 0..LOOKS_AT_ONCE * 3 {
-            let left = not_gone(&LOOKS, vec!["/a".into(), "/gone".into()], |dir| {
-                !dir.ends_with("gone")
-            });
-            assert_eq!(left, [PathBuf::from("/a")]);
+            let dirs = Late(vec!["/a".into(), "/gone".into()].into_iter());
+            let told = look_at(&LOOKS, dirs, |dir| !dir.ends_with("gone"));
+            assert_eq!(told, [Some(true), Some(false)]);
             assert_eq!(LOOKS.load(Ordering::SeqCst), 0);
         }
     }
