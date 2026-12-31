@@ -452,7 +452,7 @@ impl Asked {
             }
         }
         .map_err(|e| e.to_string())?;
-        Ok(doc.to_string())
+        Ok(crate::config::comments::rendered(&doc))
     }
 
     /// Whether a launch under `policy` answers all of this by itself, and as the person did.
@@ -809,6 +809,17 @@ mod tests {
         }
         let text = std::fs::read_to_string(desk.config()).unwrap();
         assert!(text.contains("# kept"), "{text}");
+    }
+
+    /// The table a rule makes of a posture goes below the comments that ended the file, as the verb
+    /// that writes the same rule puts it.
+    #[test]
+    fn the_table_a_rule_makes_goes_below_the_comments_that_ended_the_file() {
+        let desk = Desk::new();
+        desk.approved("network = \"ask\"\n# gpu = true\n");
+        let plan = desk.plan(None, true, &request(443, &["GET"]));
+        let table = "[network]\nmode = \"ask\"\nallow = [\"api.test\"]\n";
+        assert_eq!(plan["text"], format!("# gpu = true\n\n{table}"), "{plan}");
     }
 
     /// The addresses sbx opens by itself are open to a launch whatever its config lists, until a `deny`

@@ -17,6 +17,7 @@
 mod apps;
 mod below;
 mod ceiling;
+pub(crate) mod comments;
 pub(crate) mod fspolicy;
 mod gate;
 mod grants;

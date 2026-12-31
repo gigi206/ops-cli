@@ -67,7 +67,7 @@ pub(super) fn reconcile(before: &str, want: &Object) -> Result<String, String> {
     let (opening, rest) = held.split_at(opening_comment(&held));
     let mut doc = read(rest)?;
     into_table(doc.as_table_mut(), want, &mut Vec::new())?;
-    let text = doc.to_string();
+    let text = crate::config::comments::rendered(&doc);
     // The key that opened the file may have left the blank line after it.
     let text = match opening {
         "" => text.as_str(),
@@ -480,6 +480,19 @@ type = "bearer"
         });
         assert!(text.starts_with("# My project.\n\n[network]\n"), "{text}");
         assert!(!text.contains("Keep in step"), "{text}");
+    }
+
+    /// The comments a file ends with stay under the table they were written in, whatever tables a
+    /// form adds after it.
+    #[test]
+    fn the_comments_a_file_ends_with_stay_under_their_table() {
+        let before = "# My project.\n\n[env]\nA = \"1\"\n# B = \"2\"\n";
+        let text = edited(before, |v| {
+            v["network"] = json!({ "mode": "deny" });
+            v["proc"] = json!({ "mode": "ask" });
+        });
+        let added = "\n[network]\nmode = \"deny\"\n\n[proc]\nmode = \"ask\"\n";
+        assert_eq!(text, format!("{before}{added}"));
     }
 
     /// Whatever the first key becomes: one written before it, one where there was none, or one in a

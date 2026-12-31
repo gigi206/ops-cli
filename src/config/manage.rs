@@ -21,6 +21,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use super::comments::set_apart;
 use super::load::ConfigShape;
 
 use toml_edit::{Array, DocumentMut, InlineTable, Item, RawString, Table, TableLike, Value, value};
@@ -5396,20 +5397,6 @@ fn put_above(parent: &mut dyn TableLike, name: &str, text: &str) {
     }
 }
 
-/// How much of `above`, what stands before a key, a blank line sets apart from it. The spaces the
-/// key is indented by end it, and are no line.
-fn set_apart(above: &str) -> usize {
-    let mut apart = 0;
-    let mut end = 0;
-    for line in above.split_inclusive('\n') {
-        end += line.len();
-        if line.ends_with('\n') && line.trim().is_empty() {
-            apart = end;
-        }
-    }
-    apart
-}
-
 /// Take `leaf` out of the table at `parents`, with the comments that touch it. Returns whether it
 /// was there.
 ///
@@ -5905,12 +5892,13 @@ fn held_to_blessing(path: &Path, text: &str) -> Result<(), ManageError> {
 /// A fresh file is written owner-only (`0600`), independent of the caller's umask, so sbx's own
 /// write always passes its safety gate (a world-writable config is later refused); an existing
 /// regular file keeps its mode ([`write_text`]), its line endings and its byte-order mark
-/// ([`written_like`]). The temp name carries the pid so two concurrent
+/// ([`written_like`]), and what was added goes below the comments of what comes before it
+/// ([`super::comments::rendered`]). The temp name carries the pid so two concurrent
 /// writers do not collide. Returns the exact text written, so a caller that must then attest to the
 /// file's *content* can hash what it composed instead of reading the path back — see [`Written`].
 fn write_doc(path: &Path, doc: &DocumentMut) -> Result<String, ManageError> {
     let held = super::safety::read_safe_bytes(path).unwrap_or_default();
-    let text = written_like(&held, doc.to_string());
+    let text = written_like(&held, super::comments::rendered(doc));
     held_to_blessing(path, &text)?;
     write_text(path, &text, Some(0o600))?;
     Ok(text)

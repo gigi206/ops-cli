@@ -240,6 +240,10 @@ A key that `unset` removes goes with the comment written right above it. One tha
 apart, such as the header of the file, stays in place. The same holds for a list that loses its last
 entry to `sbx net unallow`, `sbx proc unallow` or their siblings, and goes with it.
 
+What a verb adds goes below the comments of what comes before it: under the header of the file, and
+under a setting kept in reserve at the end of a table, such as `# B = "2"` in `[env]`, which stays
+in that table. A comment that touches the next header stays above that header.
+
 ```sh
 sbx config set gpu true                        # boolean, written as one
 sbx config set limits.tasks_max 4096           # integer
