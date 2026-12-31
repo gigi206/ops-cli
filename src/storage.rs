@@ -301,6 +301,23 @@ pub(crate) fn mark_offered(default_data_dir: &Path) {
     let _ = std::fs::write(default_data_dir.join(OFFERED_MARKER), b"");
 }
 
+/// A volume that is mounted, and that a store can run from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Up {
+    /// Where.
+    pub(crate) at: PathBuf,
+    /// Whether it takes no write ([`read_only_line`]).
+    pub(crate) read_only: bool,
+}
+
+/// The volume mounted at `mount_point` with `options`, or why sbx must not use it.
+fn usable(mount_point: PathBuf, options: &str) -> Result<Up, String> {
+    Ok(Up {
+        at: refuse_noexec(mount_point, options)?,
+        read_only: is_read_only(options),
+    })
+}
+
 /// Why [`ensure_mounted`] has no mount point to return.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum NotUp {
@@ -337,7 +354,10 @@ pub(crate) fn until_the_image_is_back(image: &Path) -> String {
 
 /// Make sure the volume is mounted, and return where. Idempotent, and cheap when it already
 /// is: the check reads two kernel tables and starts no process.
-pub(crate) fn ensure_mounted(image: &Path) -> Result<PathBuf, NotUp> {
+///
+/// One that takes no write is returned all the same, and not a word is said of it: the commands
+/// that only read work on it, and it is for whoever asked to say or to refuse.
+pub(crate) fn ensure_mounted(image: &Path) -> Result<Up, NotUp> {
     mounted_or(image, state(image), || up(image))
 }
 
@@ -345,8 +365,8 @@ pub(crate) fn ensure_mounted(image: &Path) -> Result<PathBuf, NotUp> {
 fn mounted_or(
     image: &Path,
     now: io::Result<State>,
-    up: impl FnOnce() -> Result<PathBuf, String>,
-) -> Result<PathBuf, NotUp> {
+    up: impl FnOnce() -> Result<Up, String>,
+) -> Result<Up, NotUp> {
     match now {
         Ok(State::Mounted {
             mount_point,
@@ -356,7 +376,7 @@ fn mounted_or(
             // Every launch that follows a volume comes through here, mounted or not.
             narrow_image(image);
             // Checked on the way out, not only where the mount is made — see [`refuse_noexec`].
-            refuse_noexec(mount_point, &options)
+            usable(mount_point, &options)
         }
         // Answered before the lock `up` takes, whose file is beside the image: there may be no
         // directory left to make it in, and one that is there is left as it is.
@@ -496,7 +516,7 @@ pub(crate) fn mount_of(device: &str, mountinfo: &[u8]) -> Option<(PathBuf, Strin
             continue;
         };
         if source == device.as_bytes() {
-            // The options are flags the kernel spells in ASCII, read only for `noexec`.
+            // The options are flags the kernel spells in ASCII, read for `noexec` and `ro`.
             let options = String::from_utf8_lossy(options);
             let super_opts = String::from_utf8_lossy(tail.next().unwrap_or_default());
             let found = (
@@ -524,6 +544,35 @@ pub(crate) fn mount_of(device: &str, mountinfo: &[u8]) -> Option<(PathBuf, Strin
 /// string [`mount_of`] returns.
 fn mount_is_noexec(options: &str) -> bool {
     options.split(',').any(|o| o == "noexec")
+}
+
+/// Whether a mount with `options` takes no write, matched as [`mount_is_noexec`] is. [`mount_of`]
+/// puts the options of the mount before those of the filesystem, and `ro` in either is enough: a
+/// filesystem that stopped taking writes by itself says so in its own, and its mount stays `rw`.
+pub(crate) fn is_read_only(options: &str) -> bool {
+    options.split(',').any(|o| o == "ro")
+}
+
+/// What to say of the volume of `image` once it takes no write ([`is_read_only`]), and what brings
+/// it back.
+pub(crate) fn read_only_line(image: &Path) -> String {
+    read_only_told(image, free_bytes(image))
+}
+
+/// [`read_only_line`], the disk that holds `image` having `free` bytes left, where that is known.
+/// Room is not said to be the cause: btrfs turns read-only on any error it cannot write past.
+fn read_only_told(image: &Path, free: Option<u64>) -> String {
+    let word = crate::config::manage::path_word(image);
+    format!(
+        "the volume {} has turned read-only, so nothing can be written to it: btrfs does so when \
+         the disk under it is full{}, or on an error the kernel's log tells — once that is dealt \
+         with, `sbx storage down --image {word}` then `sbx storage up --image {word}` bring it back",
+        crate::diag::visible_path(image),
+        match free {
+            Some(free) => format!(" ({} free there now)", crate::sandbox::human_bytes(free)),
+            None => String::new(),
+        }
+    )
 }
 
 /// Refuse a mount point whose options say `noexec`, or pass it through.
@@ -2272,7 +2321,7 @@ fn compression_refused(mount_point: &Path, e: &io::Error) -> String {
 
 /// Attach and mount the volume, and return where it landed. Idempotent: an already-mounted
 /// volume is reported, not mounted twice.
-pub(crate) fn up(image: &Path) -> Result<PathBuf, String> {
+pub(crate) fn up(image: &Path) -> Result<Up, String> {
     let lock = lock_image(image)
         .map_err(|e| format!("cannot lock {}: {e}", crate::diag::visible_path(image)))?;
     // Before anything else, so a mount that goes on to fail leaves the image narrowed all the same.
@@ -2301,7 +2350,7 @@ fn bring_up(
     udisks: &dyn Fn(&[&std::ffi::OsStr]) -> Result<String, String>,
     mounts: &dyn Fn() -> io::Result<Vec<u8>>,
     undo: impl FnOnce(),
-) -> Result<PathBuf, String> {
+) -> Result<Up, String> {
     let on = |verb: &str, dev: &str| udisks(&[verb.as_ref(), "-b".as_ref(), dev.as_ref()]);
 
     // Whether this call attached the loop device, and so is the one to release it if the mount
@@ -2317,7 +2366,7 @@ fn bring_up(
             mount_point,
             options,
             ..
-        } => return refuse_noexec(mount_point, &options),
+        } => return usable(mount_point, &options),
         State::Attached { loop_dev } => (loop_dev, false),
         State::Detached => {
             let out = udisks(&["loop-setup".as_ref(), "-f".as_ref(), image.as_os_str()])?;
@@ -2385,16 +2434,19 @@ fn bring_up(
             return Err(e);
         }
     };
-    if mount_is_noexec(&options) {
-        undo();
-        return refuse_noexec(mount_point, &options);
-    }
+    let up = match usable(mount_point, &options) {
+        Ok(up) => up,
+        Err(refused) => {
+            undo();
+            return Err(refused);
+        }
+    };
 
     // Best-effort: an uncompressed volume is a working volume, just a larger one.
-    if let Err(e) = set_compression(&mount_point, "zstd") {
-        crate::diag::error(&compression_refused(&mount_point, &e));
+    if let Err(e) = set_compression(&up.at, "zstd") {
+        crate::diag::error(&compression_refused(&up.at, &e));
     }
-    Ok(mount_point)
+    Ok(up)
 }
 
 /// Unmount the volume and release its loop device.
@@ -5319,7 +5371,7 @@ this line has no separator at all
             &|| Ok(table.as_bytes().to_vec()),
             || undone.set(true),
         );
-        (got, asked.into_inner(), undone.get())
+        (got.map(|up| up.at), asked.into_inner(), undone.get())
     }
 
     /// The mount table once `/dev/loop4` is mounted with `options`.
@@ -5343,6 +5395,7 @@ this line has no separator at all
             mounted_or(Path::new("/images/vol"), Ok(up_with(options)), || {
                 panic!("a volume that is up is brought up")
             })
+            .map(|up| up.at)
         };
         let here = PathBuf::from("/mnt/vol");
         assert_eq!(launch("rw"), Ok(here.clone()));
@@ -5356,10 +5409,77 @@ this line has no separator at all
         // Any other state is not a launch's to read: what brings the volume up reads it again,
         // under the lock.
         for now in [Ok(State::Detached), Err(io::Error::other("no table"))] {
-            let up = || Ok(PathBuf::from("/brought/up"));
+            let brought = Up {
+                at: PathBuf::from("/brought/up"),
+                read_only: true,
+            };
+            let up = || Ok(brought.clone());
             let got = mounted_or(Path::new("/images/vol"), now, up);
-            assert_eq!(got, Ok(PathBuf::from("/brought/up")));
+            assert_eq!(got, Ok(brought));
         }
+    }
+
+    /// A filesystem that stopped taking writes says so in its own options, its mount still `rw`,
+    /// and the volume is handed back as read-only wherever it is: already up, or just mounted.
+    #[test]
+    fn a_volume_that_takes_no_write_is_handed_back_as_read_only() {
+        let line = |mount: &str, own: &str| {
+            format!("36 35 0:50 / /mnt/vol {mount} - btrfs /dev/loop4 {own}\n")
+        };
+        for (mount, own, read_only) in [
+            ("rw,nosuid", "rw,compress=zstd:3", false),
+            ("rw,nosuid", "ro,compress=zstd:3", true),
+            ("ro,nosuid", "rw,compress=zstd:3", true),
+            ("rw,errors=ro", "rw,rofoo,foo.ro", false),
+        ] {
+            let table = line(mount, own);
+            let (mount_point, options) = mount_of("/dev/loop4", table.as_bytes()).unwrap();
+            let mounted = State::Mounted {
+                loop_dev: "/dev/loop4".into(),
+                mount_point,
+                options,
+            };
+            let image = Path::new("/images/vol");
+            let launch = mounted_or(image, Ok(mounted.clone()), || panic!("brought up"));
+            let brought = |now: &dyn Fn() -> io::Result<State>| {
+                bring_up(
+                    image,
+                    now,
+                    &|_| Ok("Mounted /dev/loop4 at /mnt/vol".into()),
+                    &|| Ok(table.clone().into_bytes()),
+                    || {},
+                )
+            };
+            let attached = || {
+                Ok(State::Attached {
+                    loop_dev: "/dev/loop4".into(),
+                })
+            };
+            for (way, up) in [
+                ("launch", launch.map_err(|e| e.to_string())),
+                ("already up", brought(&|| Ok(mounted.clone()))),
+                ("just mounted", brought(&attached)),
+            ] {
+                let up = up.expect("a volume that is mounted");
+                assert_eq!(up.read_only, read_only, "{way}: {mount} - {own}");
+            }
+        }
+    }
+
+    /// What is said of a volume that takes no write names the image as one word to a shell, the way
+    /// back, and the room left where that is known.
+    #[test]
+    fn a_read_only_volume_is_told_with_the_way_back() {
+        let image = Path::new("/disk/my vol\nsbx: note: forged");
+        let told = read_only_told(image, Some(3 << 20));
+        assert!(told.contains("(3.0 MiB free there now)"), "{told}");
+        assert_eq!(told.lines().count(), 1, "{told}");
+        let word = crate::config::manage::path_word(image);
+        for verb in ["down", "up"] {
+            let command = format!("`sbx storage {verb} --image {word}`");
+            assert!(told.contains(&command), "{told}");
+        }
+        assert!(!read_only_told(image, None).contains("free there"));
     }
 
     /// An image that is not there is told before anything is brought up, and so is a directory that

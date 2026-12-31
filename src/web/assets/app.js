@@ -5409,7 +5409,7 @@ async function drawStorage() {
           volume && [h("dt", {}, "On the disk"), h("dd", {}, `${size(volume.host_bytes)}, in a volume that can grow to ${size(volume.capacity_bytes)}${volume.compression ? ` (compressed, ${volume.compression})` : ""}`),
             h("dt", {}, "Volume"), h("dd", { class: "mono" }, image)],
           free !== null && [h("dt", {}, "Free"), h("dd", {}, `${size(free)} on that disk`)]),
-        unread(place.unread),
+        unread(place.unread ?? place.read_only),
         trim && h("p", { class: "hint" }, `The volume holds ${size(volume.reclaimable_bytes)} on the disk that nothing in it uses any more. `, h("code", {}, trim), " in a terminal gives it back."),
         h("div", { class: "row section-title" }, again), status,
         parts.whole,

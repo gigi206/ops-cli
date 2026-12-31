@@ -432,12 +432,15 @@ fn up(args: Vec<OsString>) -> ExitCode {
     if let Err(e) = ensure_mountable(&image) {
         return fail(e);
     }
-    let mount_point = match storage::up(&image) {
-        Ok(p) => p,
+    let up = match storage::up(&image) {
+        Ok(up) => up,
         Err(e) => return fail(e),
     };
     let pal = style::Palette::for_stream(std::io::stdout().is_terminal());
-    outln!("mounted at {}", shown_path(&mount_point));
+    outln!("mounted at {}", shown_path(&up.at));
+    if up.read_only {
+        diag::warn(&storage::read_only_line(&image));
+    }
     // Mounting is not adopting. Say what the remaining step is, unless it is already done —
     // in which case `up` was only a manual nudge and there is nothing to suggest.
     let adopted = default_dir()
@@ -709,7 +712,7 @@ fn migrate(args: Vec<OsString>) -> ExitCode {
     }
 
     let was_mounted = matches!(storage::state(&image), Ok(storage::State::Mounted { .. }));
-    let mount_point = match storage::ensure_mounted(&image) {
+    let mount_point = match mounted_writable(&image, was_mounted) {
         Ok(p) => p,
         Err(e) => return fail(e),
     };
@@ -1517,6 +1520,9 @@ pub(crate) struct StatusView {
     /// punched out of the image, as the sibling `discard_bytes_saved` counter records. Live: a
     /// queue of 1 178 042 368 preceded a return of 838 860 800.
     discard_queued: bool,
+    /// Whether it is mounted and takes no write, which the filesystem turns to by itself on a full
+    /// disk or an error.
+    read_only: bool,
     /// Whether sbx is set to follow this volume — the pointer names it — whether or not it is
     /// mounted right now. A volume adopted before a reboot is `adopted` but not mounted.
     adopted: bool,
@@ -1537,6 +1543,17 @@ impl StatusView {
     /// The image, a file of the host.
     pub(crate) fn image(&self) -> &Path {
         &self.image
+    }
+
+    /// The state, as the page tells it.
+    fn state_words(&self) -> String {
+        let read_only = if self.read_only { ", read-only" } else { "" };
+        format!("{}{read_only}", self.state)
+    }
+
+    /// What to say of a volume that takes no write, and what brings it back.
+    pub(crate) fn read_only_line(&self) -> Option<String> {
+        self.read_only.then(|| storage::read_only_line(&self.image))
     }
 
     /// The command that returns to the host what the image holds beyond its live data, when that is
@@ -1601,6 +1618,7 @@ pub(crate) fn status_view(image: Option<PathBuf>) -> Result<StatusView, String> 
         used_bytes: None,
         reclaimable_bytes: None,
         discard_queued: false,
+        read_only: false,
         adopted: is_adopted,
         in_use: false,
         overridden_by: overridden,
@@ -1641,6 +1659,7 @@ pub(crate) fn status_view(image: Option<PathBuf>) -> Result<StatusView, String> 
                     .and_then(|host| storage::reclaimable_bytes(host, sp.used, may_compress));
             }
             view.discard_queued = storage::discard_queue(loop_dev).is_some();
+            view.read_only = storage::is_read_only(options);
         }
         _ => {}
     }
@@ -1771,7 +1790,7 @@ fn render(v: &StatusView) {
     let (h, r, dim) = (pal.head, pal.reset, pal.dim);
     outln!("{h}sbx storage{r} — {}", shown_path(&v.image));
     outln!("  type        {}", v.kind);
-    outln!("  state       {}", v.state);
+    outln!("  state       {}", v.state_words());
     if !v.exists {
         outln!(
             "\n{}",
@@ -1829,6 +1848,10 @@ fn render(v: &StatusView) {
                 outln!("              {dim}some of it queued for automatic return{r}");
             }
         }
+    }
+
+    if let Some(line) = v.read_only_line() {
+        outln!("\n  {}", style::prose(&line, &pal));
     }
 
     // The next step always names `use` — the verb that makes sbx *use* the volume (mount and
@@ -2120,8 +2143,27 @@ fn mount_and_point(
             let _ = storage::down(image);
         }
     };
-    let mount = || storage::ensure_mounted(image).map_err(|e| e.to_string());
+    let mount = || mounted_writable(image, was_mounted);
     point_once_mounted(default_dir, image, mount, refusal, undo)
+}
+
+/// Mount `image` for sbx's data to be put in it, which one that takes no write is refused for. The
+/// volume is not left up by the refusal, unless it `was_mounted`.
+fn mounted_writable(image: &Path, was_mounted: bool) -> Result<PathBuf, String> {
+    let up = storage::ensure_mounted(image).map_err(|e| e.to_string())?;
+    taking_writes(image, up).inspect_err(|_| {
+        if !was_mounted {
+            let _ = storage::down(image);
+        }
+    })
+}
+
+/// Where the volume of `image` is `up`, or why nothing can be put in it.
+fn taking_writes(image: &Path, up: storage::Up) -> Result<PathBuf, String> {
+    if up.read_only {
+        return Err(storage::read_only_line(image));
+    }
+    Ok(up.at)
 }
 
 /// The order [`mount_and_point`] goes by, with the mounting and its undoing passed in. `refusal` is
@@ -2857,11 +2899,9 @@ mod tests {
         ));
     }
 
-    /// The command that trims a volume names its mount point as one word: a label another tool wrote
-    /// can hold a space.
-    #[test]
-    fn the_command_that_trims_a_volume_names_one_mount_point() {
-        let mut view = StatusView {
+    /// A mounted volume, as `status` reads it.
+    fn mounted_view() -> StatusView {
+        StatusView {
             image: PathBuf::from("/vol/a.btrfs"),
             kind: String::new(),
             exists: true,
@@ -2875,10 +2915,41 @@ mod tests {
             used_bytes: None,
             reclaimable_bytes: Some(2 << 30),
             discard_queued: false,
+            read_only: false,
             adopted: false,
             in_use: false,
             overridden_by: None,
+        }
+    }
+
+    /// A volume that takes no write is told so, with the way back, and none of sbx's data is put in
+    /// it.
+    #[test]
+    fn a_volume_that_takes_no_write_is_told_by_status_and_given_nothing() {
+        let mut view = mounted_view();
+        assert_eq!(view.state_words(), "mounted");
+        assert_eq!(view.read_only_line(), None);
+        view.read_only = true;
+        assert_eq!(view.state_words(), "mounted, read-only");
+        let told = view.read_only_line().expect("a line");
+        assert!(
+            told.contains("`sbx storage up --image /vol/a.btrfs`"),
+            "{told}"
+        );
+        let up = |read_only| storage::Up {
+            at: PathBuf::from("/mnt/vol"),
+            read_only,
         };
+        let taking = |read_only| taking_writes(&view.image, up(read_only));
+        assert_eq!(taking(false), Ok(PathBuf::from("/mnt/vol")));
+        assert_eq!(taking(true), Err(told));
+    }
+
+    /// The command that trims a volume names its mount point as one word: a label another tool
+    /// wrote can hold a space.
+    #[test]
+    fn the_command_that_trims_a_volume_names_one_mount_point() {
+        let mut view = mounted_view();
         assert_eq!(
             view.trim_command().as_deref(),
             Some("sudo fstrim '/run/media/u/my vol'")
@@ -2976,6 +3047,64 @@ mod tests {
             assert!(!note.contains("next command"), "{note}");
         }
         assert!(still_set_note(None).contains("the next command will mount it again"));
+    }
+
+    /// A volume that takes no write is still taken down, which is the way to bring it back: whether
+    /// a sandbox runs from it is read all the same, past the record of one that ended, which can no
+    /// longer be removed.
+    #[test]
+    fn a_read_only_volume_can_be_taken_down() {
+        let tmp = crate::testutil::TmpDir::new();
+        if let Err(why) = crate::testutil::alone_with_mounts(
+            concat!(module_path!(), "::taken_down_while_read_only"),
+            tmp.path(),
+            "a volume that takes no write",
+        ) {
+            skip_incapable!("skipping: {why}");
+        }
+    }
+
+    /// The body [`a_read_only_volume_can_be_taken_down`] runs alone, with mounts of its own to
+    /// make; anywhere else it does nothing.
+    #[test]
+    #[ignore = "run alone, in a user and mount namespace of the test that runs it"]
+    fn taken_down_while_read_only() {
+        use crate::session::{Kind, Registry, Session, SessionRuntime};
+        crate::testutil::when_run_alone(|dir| {
+            let mount = |args: &[&str], on: &Path| {
+                let done = std::process::Command::new("mount")
+                    .args(args)
+                    .arg(on)
+                    .status()?;
+                match done.success() {
+                    true => Ok(()),
+                    false => Err(std::io::Error::other(format!("mount: {done}"))),
+                }
+            };
+            let mut ended =
+                Session::current(PathBuf::from("/test"), Kind::Run, SessionRuntime::Project)?;
+            let running = ended.clone();
+            ended.start_ticks += 1;
+            let mut refusals = Vec::new();
+            for (name, sessions) in [("ended", vec![&ended]), ("runs", vec![&ended, &running])] {
+                let volume = Path::new(dir).join(name);
+                std::fs::create_dir(&volume)?;
+                mount(&["-t", "tmpfs", "tmpfs"], &volume)?;
+                for session in sessions {
+                    Registry::at(&volume).register(session)?;
+                }
+                mount(&["-o", "remount,ro,bind"], &volume)?;
+                assert!(std::fs::write(volume.join("x"), b"").is_err());
+                refusals.push(down_refusal("/dev/loop7", &volume));
+            }
+            assert_eq!(refusals[0], None);
+            let refused = refusals[1].as_deref().unwrap_or_default();
+            assert!(
+                refused.contains("1 session(s) are still running"),
+                "{refused}"
+            );
+            Ok(())
+        });
     }
 
     /// A volume whose session registry cannot be read is refused like any other, with the way to

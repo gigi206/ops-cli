@@ -230,6 +230,17 @@ generously and forget it: the number costs nothing until you fill it.
 
 Nothing is reserved on the disk either. The room a volume shows is its own ceiling: when the disk
 under the image fills up first, writes into the volume fail, and its filesystem turns read-only.
+It stays so once there is room again, until it is unmounted. Every command that follows the volume
+warns of it, as do [`status`](#status) and [`sbx doctor`](doctor), and what only reads still works:
+
+```sh
+sbx session stop --all            # nothing may run from the volume
+sbx storage down
+sbx storage up
+```
+
+A filesystem turns read-only on an error it cannot write past too, which the kernel's log tells.
+`use` and `migrate` refuse a volume in that state.
 
 ```console
 $ sbx storage init --size 500G     # or 1T, or a plain byte count
@@ -364,6 +375,9 @@ encapsulated volume, or `local (<fs>)` when it sits directly on a host filesyste
 [`sbx doctor`](doctor) leads with). A filesystem that cannot be identified reads `unknown`. `status`
 mounts nothing, so an adopted volume that is not mounted yet, after a reboot for instance, reads
 `local` until another command mounts it, and the closing line says it is adopted.
+
+A volume that takes no write any more reads `mounted, read-only`, with
+[what brings it back](#choosing-the-size) below; `--json` says it as `read_only`.
 
 `$SBX_DATA_DIR` is read in place of the pointer, and `--json` carries the directory it names as
 `overridden_by` whenever it is set. A volume holding that directory is the one in use, adopted or

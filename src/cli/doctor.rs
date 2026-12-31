@@ -565,6 +565,24 @@ fn report_storage(rep: &mut Report<'_>) {
     report_storage_in(rep, &default_dir);
 }
 
+/// The lines about the volume of `image`, mounted at `mount_point` with `options`.
+fn mounted_volume_lines(rep: &mut Report<'_>, image: &Path, mount_point: &Path, options: &str) {
+    let fs = storage::fs_kind(mount_point)
+        .map(|k| k.name())
+        .unwrap_or_else(|| "btrfs".to_string());
+    let comp = storage::compression(mount_point).unwrap_or_else(|| "off".to_string());
+    let detail = format!("type: volume ({fs}) at {}", mount_point.display());
+    if storage::is_read_only(options) {
+        rep.check("warn", "storage", &detail);
+        rep.note(&storage::read_only_line(image));
+    } else {
+        rep.check("ok", "storage", &detail);
+    }
+    rep.note(&format!(
+        "compression {comp}; the data directory costs the host a single inode"
+    ));
+}
+
 /// [`report_storage`] for the default data directory `default_dir`.
 fn report_storage_in(rep: &mut Report<'_>, default_dir: &Path) {
     // Set to follow a volume? Read the pointer directly, so the answer stands even when the
@@ -591,19 +609,12 @@ fn report_storage_in(rep: &mut Report<'_>, default_dir: &Path) {
     };
     if let Some(image) = pointer {
         match storage::state(&image) {
-            Ok(storage::State::Mounted { mount_point, .. }) => {
-                let fs = storage::fs_kind(&mount_point)
-                    .map(|k| k.name())
-                    .unwrap_or_else(|| "btrfs".to_string());
-                let comp = storage::compression(&mount_point).unwrap_or_else(|| "off".to_string());
-                rep.check(
-                    "ok",
-                    "storage",
-                    &format!("type: volume ({fs}) at {}", mount_point.display()),
-                );
-                rep.note(&format!(
-                    "compression {comp}; the data directory costs the host a single inode"
-                ));
+            Ok(storage::State::Mounted {
+                mount_point,
+                options,
+                ..
+            }) => {
+                mounted_volume_lines(rep, &image, &mount_point, &options);
             }
             Ok(storage::State::Absent) => rep.check(
                 "warn",
@@ -956,6 +967,26 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// A volume that takes no write is a warning, with the way back, and any other a good line.
+    #[test]
+    fn a_mounted_volume_that_takes_no_write_is_a_warning() {
+        let base = crate::testutil::TmpDir::new();
+        for (options, status) in [("rw,rw", "ok"), ("rw,ro", "warn")] {
+            let pal = style::Palette::plain();
+            let mut rep = Report::new(true, &pal);
+            let image = Path::new("/images/vol.btrfs");
+            mounted_volume_lines(&mut rep, image, base.path(), options);
+            let check = rep.checks.last().expect("the storage line");
+            assert_eq!((check.name.as_str(), check.status), ("storage", status));
+            let told = check.notes.join("\n");
+            assert_eq!(
+                told.contains("`sbx storage up --image /images/vol.btrfs`"),
+                status == "warn",
+                "{told}"
+            );
+        }
     }
 
     /// The profile names the binary's own path, and a path that would change what the profile

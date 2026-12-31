@@ -58,6 +58,7 @@ pub(super) fn place(data_dir: &Path, kept: &Kept) -> Answer {
         "volume": volume,
         "image": volume.as_ref().map(|volume| shown(volume.image())),
         "trim": volume.as_ref().and_then(|volume| volume.trim_command()),
+        "read_only": volume.as_ref().and_then(|volume| volume.read_only_line()),
         "unread": unread,
         "volumes": kept.offered(),
     }))
@@ -105,6 +106,14 @@ mod tests {
             assert_eq!(made[name]["said"], json!([]));
             assert!(made[name]["age"].is_u64() && made[name]["took"].is_u64());
         }
+    }
+
+    /// What the page reads to tell a volume that takes no write is in the answer, and tells nothing
+    /// of a plain folder.
+    #[test]
+    fn the_answer_says_whether_the_data_takes_no_write() {
+        let (code, told) = Bench::new(ECHO).call("storage", json!({}));
+        assert_eq!((code, told.get("read_only")), (200, Some(&Json::Null)));
     }
 
     /// What was measured first may be from before what the person asks it again for.

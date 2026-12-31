@@ -5361,6 +5361,30 @@ fn an_empty_folder_gives_way_to_a_volume_that_exists() {
     page.reads(&format!("asked: use --image {image}"));
 }
 
+/// A volume that takes no write is told at the top of the page of what it holds, the commands that
+/// bring it back as such.
+#[test]
+fn a_volume_that_takes_no_write_is_told_on_the_storage_page() {
+    let Some(mut stage) = Stage::open(keeps_records) else {
+        return;
+    };
+    let page = &mut stage.browser;
+    page.tells(
+        "(() => { const real = fetch; globalThis.fetch = async (address, asked) => { \
+         const answer = await real(address, asked); \
+         if (!address.endsWith('/storage')) return answer; \
+         const place = { ...await answer.json(), read_only: 'it takes no write: `sbx storage up`' }; \
+         return new Response(JSON.stringify(place)); }; })()",
+    );
+    page.goes("#/storage");
+    page.reads("it takes no write: sbx storage up");
+    assert_eq!(
+        page.tells("document.querySelector('.notice.bad code').innerText"),
+        "sbx storage up"
+    );
+    assert_eq!(page.wrong(), Vec::<String>::new());
+}
+
 #[test]
 fn a_volume_is_detached_mounted_again_and_left_from_the_page() {
     let Some(mut stage) = Stage::on(|desk| {

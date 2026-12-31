@@ -29,7 +29,8 @@ That line is always informational, never a failure: a volume is never a prerequi
 thing no volume would fix: a data directory on a **tmpfs**, where nothing survives a
 reboot. And it flags a volume pointer (`storage.toml`) that cannot be read, which every launch
 refuses on, rather than reporting the data directory as local, and an image the pointer names that
-is gone or whose state cannot be read, rather than calling it unmounted.
+is gone or whose state cannot be read, rather than calling it unmounted. A volume that has turned
+read-only is flagged with [what brings it back](storage#choosing-the-size).
 
 | Option | Meaning |
 |---|---|

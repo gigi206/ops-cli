@@ -11,7 +11,7 @@
 //! The leaf of `store`: nothing here reaches into the other children, and all three of them read
 //! it.
 
-use crate::storage::NotUp;
+use crate::storage::{NotUp, Up};
 use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -339,7 +339,8 @@ fn follow_volume(default_dir: &Path) -> Option<Result<PathBuf, VolumeMiss>> {
     let answer = match crate::storage::read_pointer(default_dir) {
         Ok(None) => None,
         Ok(Some(image)) => {
-            Some(crate::storage::ensure_mounted(&image).map_err(VolumeMiss::Unmounted))
+            let up = crate::storage::ensure_mounted(&image);
+            Some(volume_followed(&image, up, crate::diag::warn))
         }
         // A pointer that cannot be read is not an absent one. Answering `None` here would send
         // the layout to the default directory and provision a fresh, empty store there while
@@ -349,6 +350,21 @@ fn follow_volume(default_dir: &Path) -> Option<Result<PathBuf, VolumeMiss>> {
     };
     *resolved = Some((default_dir.to_path_buf(), answer.clone()));
     answer
+}
+
+/// Where the volume of `image` is mounted once it is `up`. One that takes no write is followed all
+/// the same, since a session is still stopped and a log still read from it, and `say` tells it: the
+/// first write would fail with an error that names neither the volume nor the way back.
+fn volume_followed(
+    image: &Path,
+    up: Result<Up, NotUp>,
+    say: impl FnOnce(&str),
+) -> Result<PathBuf, VolumeMiss> {
+    let up = up.map_err(VolumeMiss::Unmounted)?;
+    if up.read_only {
+        say(&crate::storage::read_only_line(image));
+    }
+    Ok(up.at)
 }
 
 /// Follow a volume pointer **only as far as reading it**: the mount point when the volume is
@@ -1067,6 +1083,27 @@ mod tests {
             way_out.contains("`sbx storage unuse`") && !way_out.contains("doctor"),
             "{way_out}"
         );
+    }
+
+    /// A volume that takes no write is followed, and said to be one; any other is followed in
+    /// silence.
+    #[test]
+    fn a_volume_that_takes_no_write_is_followed_and_told() {
+        let image = Path::new("/images/vol.btrfs");
+        for read_only in [true, false] {
+            let up = Up {
+                at: PathBuf::from("/mnt/vol"),
+                read_only,
+            };
+            let mut said = Vec::new();
+            let at = volume_followed(image, Ok(up), |line| said.push(line.to_string()));
+            assert_eq!(at, Ok(PathBuf::from("/mnt/vol")));
+            assert_eq!(said.len(), usize::from(read_only), "{said:?}");
+            assert!(
+                said.iter().all(|line| line.contains("/images/vol.btrfs")),
+                "{said:?}"
+            );
+        }
     }
 
     #[test]
