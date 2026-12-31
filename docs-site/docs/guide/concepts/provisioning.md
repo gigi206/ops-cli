@@ -115,7 +115,8 @@ The per-project directory also holds that project's resolution locks: `nixpkgs.l
 channel pin), `nixpkgs-override.lock` (what a
 [one-shot `--nixpkgs`](../configuration/nixpkgs#one-shot-override) last resolved there), `tools.lock` (resolved `nix:` mise tools), `flake-packages.lock` (pinned `flake:`
 packages), one `<backend>-packages.lock` per prebuilt backend (`deb`, `appimage`, `tarball`,
-`binary`), and `distro.lock` (the project's own [`distro`](../configuration/distro) image). See
+`binary`), and `distro.lock` (the project's own [`distro`](../configuration/distro) image), with
+`distro-base.lock` beside it when the image has `run` commands. See
 [Directory layout](../concepts/directory-layout).
 
 ## nix and mise in the cage: the agent self-equips

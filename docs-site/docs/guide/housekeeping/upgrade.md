@@ -27,6 +27,8 @@ A project's base userland and tools are pinned by **locks** in the data director
 - `<data>/projects/<id>/tarball-packages.lock`, pinned `tarball:` packages (declared source → content hash, plus the resolved download URL for a `tarball:resolve` package).
 - `<data>/projects/<id>/binary-packages.lock`, pinned `binary:` packages (declared source → content hash, plus the resolved download URL for a `binary:resolve` package).
 - `<data>/distro.lock` or `<data>/projects/<id>/distro.lock`: the digest of the [`distro`](../configuration/distro) image declared globally or by the project.
+  With `run` commands, it is the key of what they build on that image, and an upgrade writes the
+  image's digest to `distro-base.lock` beside it, so the next launch builds on the one it named.
 
 A launch reads these locks; it does not re-resolve. So updating the `sbx` binary leaves
 your versions exactly where they were. `sbx upgrade` is the one place that rewrites a

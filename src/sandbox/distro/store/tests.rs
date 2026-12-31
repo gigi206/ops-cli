@@ -575,6 +575,83 @@ fn an_unreadable_base_is_an_error_and_a_missing_one_is_not() {
     assert_eq!(rolled.previous_base, None);
 }
 
+/// A roll of an image with a `run` list builds nothing, so it leaves the base it resolved beside
+/// the key it locks: the launch that follows builds on that base, a second roll names it, and a dry
+/// run leaves nothing. What is left speaks for its own key alone.
+#[test]
+fn a_roll_leaves_the_base_the_next_launch_builds_on() {
+    let tmp = crate::testutil::TmpDir::new();
+    let layout = layout_under(&tmp.join("data"));
+    let lock = tmp.join("distro.lock");
+    let run = ["apt-get install -y git".to_string()];
+    let image = |hex: &str| {
+        let base = format!("sha256:{}", hex.repeat(64));
+        (format!("oci:docker.io/library/debian@{base}"), base)
+    };
+    let roll = |locator: &str, mode| refresh(&layout, locator, &run, &lock, None, mode).unwrap();
+    let based = |locator: &str| locked_base(&layout, &lock, locator).unwrap();
+    use crate::sandbox::RollMode::{Apply, DryRun};
+
+    let (first, base) = image("1");
+    roll(&first, DryRun);
+    assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+    let key = roll(&first, Apply).key;
+    assert_eq!(key, derived_key(&base, &run));
+    assert_eq!(based(&first), Some(base.clone()));
+
+    let (second, moved) = image("2");
+    let rolled = roll(&second, Apply);
+    assert_eq!(rolled.previous_base, Some(base));
+    assert_eq!(based(&second), Some(moved));
+
+    // The first key again, as a launch that ran meanwhile writes it: the base beside it is of
+    // another.
+    crate::store::write_lock(&lock, &first, &key).unwrap();
+    assert_eq!(based(&first), None);
+    // One that is no digest names no base.
+    crate::store::write_lock(&lock.with_file_name(DISTRO_BASE_LOCK), &key, "sha256:x").unwrap();
+    assert_eq!(based(&first), None);
+}
+
+/// A launch after a roll takes the base the roll left, and asks no registry what the tag names. So
+/// it does when the `run` list was edited in between: the commands make another tree of the same
+/// base.
+#[test]
+fn a_launch_takes_the_base_a_roll_left() {
+    let tmp = crate::testutil::TmpDir::new();
+    let layout = layout_under(&tmp.join("data"));
+    let tag = "oci:registry.example.test/base:1";
+    let base = format!("sha256:{}", "1".repeat(64));
+    let rolled = ["one".to_string()];
+    for (n, run) in [rolled.clone(), ["two".to_string()]].iter().enumerate() {
+        // Its two files, as a roll of the tag leaves them.
+        let lock = tmp.join(&n.to_string()).join(DISTRO_LOCK);
+        let key = derived_key(&base, &rolled);
+        crate::store::write_lock(&lock.with_file_name(DISTRO_BASE_LOCK), &key, &base).unwrap();
+        crate::store::write_lock(&lock, tag, &key).unwrap();
+        let rootfs = image_dir(&layout, &derived_key(&base, run)).join("rootfs");
+        supply_dangling(&rootfs);
+
+        let nowhere = Path::new("/nonexistent");
+        let build = crate::sandbox::distro::build::Context {
+            commands: run,
+            bwrap: nowhere,
+            ca_bundle: nowhere,
+            network: &crate::config::NetworkPolicy::Shared,
+            layout: &layout,
+            project_root: nowhere,
+            nix_store: nowhere,
+            socat: nowhere,
+            shell: nowhere,
+            limits: &Default::default(),
+            slug: "demo-app",
+        };
+        let ask = || Err(io::Error::other("the registry was asked"));
+        let found = provision(&layout, nowhere, tag, &lock, "p1", &ask, Some(&build));
+        assert_eq!(found.expect("no registry is asked"), rootfs);
+    }
+}
+
 /// The lock a note names and the `base` a refusal names sit under the data directory, which the
 /// environment places, so each is written out: a line break in the directory's name would start a
 /// line that reads as sbx's own.
@@ -592,6 +669,12 @@ fn the_lock_and_the_base_a_note_names_are_written_out() {
     let refused = locked_base(&layout, &lock, locator)
         .expect_err("a directory is not a base")
         .to_string();
+    // Where no tree answers, what a roll left beside the lock does.
+    std::fs::remove_dir_all(image_dir(&layout, &key)).unwrap();
+    std::fs::create_dir(lock.with_file_name(DISTRO_BASE_LOCK)).unwrap();
+    let beside = locked_base(&layout, &lock, locator)
+        .expect_err("a directory is not a lock")
+        .to_string();
 
     let mut failed = Vec::new();
     for (shown, phrase) in [
@@ -604,6 +687,7 @@ fn the_lock_and_the_base_a_note_names_are_written_out() {
             "recorded a tree whose base cannot be read",
         ),
         (refused, "cannot read `"),
+        (beside, DISTRO_BASE_LOCK),
     ] {
         if !shown.contains(phrase) || shown.lines().any(|line| line.starts_with(forged)) {
             failed.push(shown);

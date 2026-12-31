@@ -85,14 +85,15 @@ The important subtrees:
 | `apt-keys/` | signing keys pinned for [`deb:apt:` repositories](../configuration/packages#signed-apt-indexes), one per repository |
 | `nixpkgs.lock` | the global base channel revision (see [Upgrading](../housekeeping/upgrade)) |
 | `mise-engine.lock` | the mise engine revision, independent of the base channel |
-| `distro.lock` | the digest of a globally declared [`distro`](../configuration/distro) image |
+| `distro.lock` | the digest of a globally declared [`distro`](../configuration/distro) image, or the key of the userland its `run` commands build on it; `distro-base.lock` beside it has the digest the last `sbx upgrade distro` resolved for that key |
 
 The **per-project** directory `projects/<id>/` holds the project's own writable nix
 store (seeded from the shared store) plus its resolution locks: `nixpkgs.lock` (a project pin),
 `nixpkgs-override.lock` (what a [one-shot `--nixpkgs`](../configuration/nixpkgs#one-shot-override)
 last resolved there), `tools.lock` (resolved `nix:` mise tools), `flake-packages.lock` (pinned `flake:` packages), one
 `<backend>-packages.lock` per prebuilt backend (`deb`, `appimage`, `tarball`, `binary`), and
-`distro.lock` (the project's own [`distro`](../configuration/distro) image). It also holds, under `apps/<name>/mise/`, a
+`distro.lock` with its `distro-base.lock` (the project's own [`distro`](../configuration/distro)
+image). It also holds, under `apps/<name>/mise/`, a
 global app's [per-project mise pool](../apps/home#two-mise-pools-keep-a-global-apps-self-equips-aligned)
 (its `nix:`-via-mise self-equips, kept aligned with this project's store). Beside the store,
 `store.lock` has a launch of the project and its

@@ -37,6 +37,15 @@ use std::path::{Path, PathBuf};
 /// project's pinned state is one directory rather than two mechanisms.
 pub(crate) const DISTRO_LOCK: &str = "distro.lock";
 
+/// The file beside the lock that says which base a derived key stands for, when a roll wrote that
+/// key: the key, then the base digest, in the lock's own two lines.
+///
+/// A derived key is a hash and does not give its base back. The tree it names records it
+/// ([`BASE_FILE`]), and a roll builds no tree: without this, the launch that follows one would ask
+/// the registry again, and could build on another base than the one the roll announced. It speaks
+/// only for the key it names, so one left beside a lock that has moved on says nothing.
+const DISTRO_BASE_LOCK: &str = "distro-base.lock";
+
 /// The prefix a derived userland's key carries, ahead of the `sha256:` its content hashes to.
 ///
 /// A **distinct** form rather than a widened digest: `sha256:<hex>` is the grammar of a *registry*
@@ -366,15 +375,16 @@ pub(crate) fn refresh(
     let previous = crate::store::read_lock_lines(lock_path)?.and_then(|(_, key)| key);
     // Only reported, so a base that cannot be read is said and left out rather than failing the
     // roll: what the roll writes does not depend on it.
-    let previous_base = previous
-        .as_deref()
-        .and_then(|key| match recorded_base(layout, key) {
-            Ok(base) => base,
-            Err(e) => {
-                crate::diag::note(&unread_base_note(lock_path, &e));
-                None
-            }
-        });
+    let previous_base =
+        previous
+            .as_deref()
+            .and_then(|key| match recorded_base(layout, lock_path, key) {
+                Ok(base) => base,
+                Err(e) => {
+                    crate::diag::note(&unread_base_note(lock_path, &e));
+                    None
+                }
+            });
     let base = match &image.reference {
         Reference::Digest(digest) => digest.clone(),
         Reference::Tag(_) => {
@@ -393,6 +403,10 @@ pub(crate) fn refresh(
             lock_path,
             &crate::store::waiting_for_writer("the image lock"),
         )?;
+        // Ahead of the lock: cut short between the two, a roll leaves the lock on what it said.
+        if key != base {
+            crate::store::write_lock(&lock_path.with_file_name(DISTRO_BASE_LOCK), &key, &base)?;
+        }
         crate::store::write_lock(lock_path, locator, &key)?;
     }
     Ok(Rolled {
@@ -435,13 +449,14 @@ fn valid_key(key: &str) -> bool {
                 .is_some())
 }
 
-/// The base digest behind `key`: the key itself when it is a registry digest, and the [`BASE_FILE`]
-/// of the tree it names when it is derived.
+/// The base digest behind `key`, which the lock at `lock_path` records: the key itself when it is a
+/// registry digest, and when it is derived the [`BASE_FILE`] of the tree it names, or what the roll
+/// that wrote the key left beside the lock ([`DISTRO_BASE_LOCK`]) while no launch has built it.
 ///
-/// `Ok(None)` for a key in neither form, and for a derived tree that is gone or predates the file,
-/// which callers read as "re-resolve". A file that is there and cannot be read is an error naming
-/// it: read as absent, it sent every launch back to the registry without a word.
-fn recorded_base(layout: &Layout, key: &str) -> io::Result<Option<String>> {
+/// `Ok(None)` for a key in neither form, and for a derived one neither place answers for, which
+/// callers read as "re-resolve". A file that is there and cannot be read is an error naming it:
+/// read as absent, it would send every launch back to the registry without a word.
+fn recorded_base(layout: &Layout, lock_path: &Path, key: &str) -> io::Result<Option<String>> {
     if !valid_key(key) {
         return Ok(None);
     }
@@ -451,7 +466,13 @@ fn recorded_base(layout: &Layout, key: &str) -> io::Result<Option<String>> {
     let path = image_dir(layout, key).join(BASE_FILE);
     match std::fs::read_to_string(&path) {
         Ok(recorded) => Ok(reference::valid_digest(recorded.trim()).map(str::to_string)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let beside = lock_path.with_file_name(DISTRO_BASE_LOCK);
+            Ok(crate::store::read_lock_lines(&beside)?
+                .filter(|(of, _)| of == key)
+                .and_then(|(_, base)| base)
+                .filter(|base| reference::valid_digest(base).is_some()))
+        }
         Err(e) => Err(io::Error::new(
             e.kind(),
             // Under the data directory, which the environment places, so its name is written out.
@@ -461,15 +482,15 @@ fn recorded_base(layout: &Layout, key: &str) -> io::Result<Option<String>> {
 }
 
 /// The **base** digest this lock stands for: the key itself when the image is taken as published,
-/// and the `base` file of the tree the key names when it is derived.
+/// and what [`recorded_base`] finds for it when it is derived.
 ///
 /// The indirection is what a derived key costs: it is a hash of the base digest, so the lock alone
-/// cannot say which base it stands for. A tree that is gone, or one from before this file existed,
+/// cannot say which base it stands for. A tree that is gone, and that no roll has named since,
 /// yields `None` and the launch re-resolves — the same safe failure a lock recording another image
-/// gets. A `base` file that is there and cannot be read is an error ([`recorded_base`]).
+/// gets. A record that is there and cannot be read is an error.
 fn locked_base(layout: &Layout, lock_path: &Path, locator: &str) -> io::Result<Option<String>> {
     match locked_key(lock_path, locator)? {
-        Some(key) => recorded_base(layout, &key),
+        Some(key) => recorded_base(layout, lock_path, &key),
         None => Ok(None),
     }
 }
