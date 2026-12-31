@@ -1968,6 +1968,83 @@ fn verify_says_when_the_plugins_directory_cannot_be_read() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// What could be read is listed, and the listing fails when not all could: the plugins directory,
+/// or the manifest of one plugin. A key nothing answers is then not called unknown, and one that a
+/// plugin answers is detailed as ever. A manifest that is read and refused is known not to answer.
+#[test]
+fn the_plugins_that_cannot_be_read_are_not_said_to_be_absent() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = TmpDir::new("plugins");
+    let plugins = home.path().join("sbx/plugins");
+    let mode = |dir: &Path, mode| {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let told = |of: &str, all_read: bool| {
+        let list = run_both(&["plugins", "list"], home.path());
+        let (code, out, err) = run_both(&["plugins", "list", "--json"], home.path());
+        let document: serde_json::Value =
+            serde_json::from_str(&out).unwrap_or_else(|e| panic!("{of}: {e}: {out}{err}"));
+        let info = run_both(&["plugins", "info", "absent"], home.path());
+        assert_eq!(document["all_read"], all_read, "{of}: {document:#}");
+        let (fails, unknown) = if all_read { (0, 2) } else { (1, 1) };
+        assert_eq!(
+            (list.0, code, info.0),
+            (fails, fails, unknown),
+            "{of}: {list:?} {info:?}"
+        );
+        assert_eq!(
+            info.2.contains("`absent` is installed cannot be told"),
+            !all_read,
+            "{of}: {info:?}"
+        );
+        assert_eq!(
+            info.2.contains("nothing installed answers"),
+            all_read,
+            "{of}: {info:?}"
+        );
+        (list.1, document)
+    };
+    let (none, unknown) = (
+        "plugins: (none)",
+        "plugins: (cannot be told: not every plugin",
+    );
+
+    let (list, _) = told("no directory yet", true);
+    assert!(list.contains(none), "{list}");
+    let refused = local_plugin(&plugins, "refused", "refused");
+    std::fs::write(refused.join("plugin.toml"), "not a manifest").unwrap();
+    let (list, _) = told("a manifest that is refused", true);
+    assert!(list.contains(none), "{list}");
+
+    // A link is never followed to a manifest, whatever this process may read.
+    let linked = local_plugin(&plugins, "linked", "linked");
+    std::fs::rename(linked.join("plugin.toml"), linked.join("elsewhere")).unwrap();
+    std::os::unix::fs::symlink("elsewhere", linked.join("plugin.toml")).unwrap();
+    let (list, _) = told("a manifest that is a link", false);
+    assert!(list.contains(unknown) && !list.contains(none), "{list}");
+    local_plugin(&plugins, "kept", "kept");
+    let (list, document) = told("one beside it", false);
+    assert!(list.contains("kept://"), "{list}");
+    assert_eq!(document["resolvers"][0]["name"], "kept", "{document:#}");
+    run(&["plugins", "info", "kept"], home.path());
+    std::fs::remove_dir_all(linked).unwrap();
+    told("all of them read", true);
+
+    // The mode is restored before anything can fail for it: the directory is swept at the end.
+    mode(&plugins, 0o000);
+    if std::fs::read_dir(&plugins).is_ok() {
+        mode(&plugins, 0o700);
+        skip_incapable!("skipping: this process reads a directory without a read bit");
+        return;
+    }
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        told("a directory that cannot be read", false)
+    }));
+    mode(&plugins, 0o700);
+    let (list, _) = outcome.unwrap_or_else(|e| std::panic::resume_unwind(e));
+    assert!(list.contains(unknown) && !list.contains(none), "{list}");
+}
+
 /// A plugin is managed by its directory name, so a tree whose name is not UTF-8 is neither loaded
 /// nor passed over in silence: the listing names it rather than listing it as resolving under its
 /// manifest name, and `verify`, which reads the directory itself, says it left it out. A file of

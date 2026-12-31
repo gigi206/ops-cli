@@ -4984,6 +4984,37 @@ fn an_answer_does_not_bring_back_a_page_that_was_left() {
     stays_elsewhere(&mut stage.browser);
 }
 
+/// A folder of a plugin that could not be read is not taken for one that is not there: the page
+/// says that there may be others, and does not say that there is none.
+#[test]
+fn the_plugins_that_could_not_be_read_are_not_said_to_be_absent() {
+    const SCRIPT: &str = r#"case "$*" in
+  "list --json") echo "{\"resolvers\": [], \"brokers\": [], \"signers\": [], \"conflicts\": [], \"name_conflicts\": [], \"warnings\": [], \"all_read\": $(cat whole)}"; grep -q true whole ;;
+  "store list --json") echo '{"stores": []}' ;;
+esac"#;
+    let Some(mut stage) = Stage::open(|desk| {
+        std::fs::write(desk.project().join("plugins"), SCRIPT).unwrap();
+        std::fs::write(desk.project().join("whole"), "false").unwrap();
+    }) else {
+        return;
+    };
+    let whole = stage.desk.project().join("whole");
+    let page = &mut stage.browser;
+    let (none, some) = (
+        "No plugin is installed yet",
+        "there may be plugins that are not shown",
+    );
+    page.goes("#/plugins");
+    page.reads(some);
+    page.until(&format!("!sbx.text('.page').includes({none:?})"));
+    std::fs::write(whole, "true").unwrap();
+    page.goes("#/");
+    page.goes("#/plugins");
+    page.reads(none);
+    page.until(&format!("!sbx.text('.page').includes({some:?})"));
+    assert_eq!(page.wrong(), Vec::<String>::new());
+}
+
 /// The key of a store, and what a signature makes of a folder, are shown before anything is run: it
 /// is run as it was shown, or not at all.
 #[test]
@@ -4991,7 +5022,7 @@ fn what_a_store_is_known_by_is_shown_before_it_changes() {
     const OLD: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
     let script = format!(
         r#"case "$*" in
-  "list --json") echo '{{"resolvers": [], "brokers": [], "signers": [], "conflicts": [], "name_conflicts": [], "builtin_schemes": [], "warnings": []}}' ;;
+  "list --json") echo '{{"resolvers": [], "brokers": [], "signers": [], "conflicts": [], "name_conflicts": [], "builtin_schemes": [], "warnings": [], "all_read": true}}' ;;
   "store list --json") echo '{{"stores": [{{"name": "mine", "url": "https://example.org/x", "key": "{OLD}", "locked_rev": 3, "key_unconfirmed": false, "catalogue_readable": true, "plugins": []}}]}}' ;;
   *) echo "asked: $*" ;;
 esac"#

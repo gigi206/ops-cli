@@ -5773,7 +5773,7 @@ async function drawPlugins() {
   ];
 }
 
-function drawInstalled({ resolvers, brokers, signers, conflicts, name_conflicts: names }, stores) {
+function drawInstalled({ resolvers, brokers, signers, conflicts, name_conflicts: names, all_read: whole }, stores) {
   const listed = (plugin) => plugin.origin.kind === "store" && stores.find(({ name }) => name === plugin.origin.store)?.plugins.find(({ name }) => name === plugin.dir);
   const other = (plugin) => { const entry = listed(plugin); return entry && entry.state === "other-build" && entry; };
   const all = [["resolver", resolvers], ["broker", brokers], ["signer", signers]].flatMap(([kind, plugins]) => plugins.map((plugin) => ({ kind, ...plugin })));
@@ -5811,7 +5811,9 @@ function drawInstalled({ resolvers, brokers, signers, conflicts, name_conflicts:
     h("h2", { class: "section-title" }, "Installed"),
     ...conflicts.map(({ scheme, plugins }) => contested(`${scheme}://`, plugins)),
     ...names.map(({ name, plugins }) => contested(name, plugins)),
-    all.length ? h("div", { class: "entries" }, all.map(card)) : h("p", { class: "lead" }, `No plugin is installed yet. ${stores.length ? "Install one that a store lists." : "Add a store, then install one it lists."}`),
+    all.length > 0 && h("div", { class: "entries" }, all.map(card)),
+    !whole && unread("Not every folder of a plugin could be read: there may be plugins that are not shown here."),
+    whole && !all.length && h("p", { class: "lead" }, `No plugin is installed yet. ${stores.length ? "Install one that a store lists." : "Add a store, then install one it lists."}`),
     moved.length > 1 && h("div", { class: "row more-of" }, acts(`Take the version the store lists for all ${moved.length}…`, { what: "upgrade", plugin: null }, { title: `Change ${moved.length} plugins?`, text: ["Each becomes the version its store lists, which can be an earlier one. What it kept stays.", ...moved.map(other).filter(({ gains }) => gains?.length).map(({ name, gains }) => [h("b", {}, name), " may then: ", coded(gains.join("; ")), "."])], yes: "Change them" })),
   ];
 }

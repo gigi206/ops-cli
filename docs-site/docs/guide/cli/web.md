@@ -748,7 +748,8 @@ detached, mounting it is enough, unless this console was started while it was de
 stores](../plugins/stores) they come from. They are kept for all your projects, in the directory the
 page names.
 
-**Installed** has a card for each. It says when its files changed since they were installed, when it
+**Installed** has a card for each, and says when a folder could not be read, since there may then be
+plugins it does not show. A card says when its files changed since they were installed, when it
 cannot run, and when its store lists another version. Opened, it tells where the plugin comes from
 and all it may reach: the network, the programs it runs, the files and the variables it reads, and,
 for a [broker](../plugins/broker) or a [signer](../plugins/signer), what it sees and whether it is

@@ -3983,7 +3983,9 @@ pub(super) const PAGES: &[Page] = &[
             \n\
             A key claimed by more than one plugin resolves to nothing: every claimant is\n\
             listed as disabled, and stays so until all but one are removed. That holds for a\n\
-            scheme and for a plugin name alike.",
+            scheme and for a plugin name alike.\n\
+            \n\
+            Exits 1 when a plugin directory could not be read, having listed the others.",
     },
     Page {
         path: &["plugins", "info"],
@@ -4007,7 +4009,7 @@ pub(super) const PAGES: &[Page] = &[
             A built-in scheme is reported as such; a scheme several plugins claim is a\n\
             non-zero miss that names every claimant (all disabled until one remains); any\n\
             other miss re-emits the load warnings, so a plugin dropped as malformed explains\n\
-            itself.",
+            itself, and exits 1 rather than 2 when a plugin directory could not be read.",
     },
     Page {
         path: &["plugins", "install"],

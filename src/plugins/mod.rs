@@ -732,6 +732,10 @@ pub(crate) struct PluginRegistry {
     /// map for both, because they are one namespace: a name is how a config names a plugin, so two
     /// plugins answering to one name are ambiguous whether or not they are the same type.
     name_conflicts: BTreeMap<String, Vec<String>>,
+    /// Whether the plugins directory, an entry of it or the manifest of one could not be read. A
+    /// plugin may then be installed that is in none of the maps above: a key missing from them is
+    /// not one nothing claims.
+    unread: bool,
 }
 
 /// What the claim rule needs of a plugin: the token `sbx plugins rm` takes for it.
@@ -836,14 +840,19 @@ impl PluginRegistry {
                 warnings.push(format!(
                     "plugins: cannot read {shown_dir} ({e}) — no plugin is loaded from it"
                 ));
-                return Self::default();
+                return Self {
+                    unread: true,
+                    ..Self::default()
+                };
             }
         };
+        let mut unread = false;
         let mut dirs: Vec<(PathBuf, bool)> = Vec::new();
         for entry in entries {
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(e) => {
+                    unread = true;
                     warnings.push(format!(
                         "plugins: cannot read an entry of {shown_dir} ({e}) — it is not loaded"
                     ));
@@ -853,6 +862,7 @@ impl PluginRegistry {
             let ft = match entry.file_type() {
                 Ok(ft) => ft,
                 Err(e) => {
+                    unread = true;
                     warnings.push(format!(
                         "plugins: ignoring `{}` — its type cannot be read ({e})",
                         shown_name(&entry.file_name())
@@ -884,7 +894,17 @@ impl PluginRegistry {
                 ));
                 continue;
             }
-            let plugin = match load_one(&dir, exp) {
+            let manifest = match read_manifest(&dir) {
+                Ok(Some(manifest)) => manifest,
+                // Not a plugin directory (no manifest) — skip quietly.
+                Ok(None) => continue,
+                Err(e) => {
+                    unread = true;
+                    warnings.push(format!("plugins: ignoring `{shown}` — {e}"));
+                    continue;
+                }
+            };
+            let plugin = match parse_manifest(&dir, &manifest, exp) {
                 // A plugin is managed by its directory name: `sbx plugins rm`, `verify` and
                 // `upgrade` take it as their argument, and its origin record is filed under it.
                 // A name that is not UTF-8 cannot be written as any of those, so a plugin loaded
@@ -892,7 +912,7 @@ impl PluginRegistry {
                 // see it. It is refused here, where it would otherwise become live.
                 // The name is quoted with its bytes escaped, so the directory to rename can be
                 // told from another that renders alike and typed back into a shell.
-                Ok(Some(_)) if dir.file_name().and_then(OsStr::to_str).is_none() => {
+                Ok(_) if dir.file_name().and_then(OsStr::to_str).is_none() => {
                     let raw = dir.file_name().unwrap_or_default();
                     warnings.push(format!(
                         "plugins: ignoring {raw:?} — its directory name is not UTF-8, and a \
@@ -900,9 +920,7 @@ impl PluginRegistry {
                     ));
                     continue;
                 }
-                Ok(Some(plugin)) => plugin,
-                // Not a plugin directory (no manifest) — skip quietly.
-                Ok(None) => continue,
+                Ok(plugin) => plugin,
                 Err(e) => {
                     warnings.push(format!("plugins: ignoring `{shown}` — {e}"));
                     continue;
@@ -1005,7 +1023,14 @@ impl PluginRegistry {
             signers,
             conflicts,
             name_conflicts,
+            unread,
         }
+    }
+
+    /// Whether everything in the plugins directory could be read, so that a key nothing here
+    /// answers is one no installed plugin claims.
+    pub(crate) fn all_read(&self) -> bool {
+        !self.unread
     }
 
     /// The resolver claiming `scheme`, if any. A scheme claimed by more than one plugin has no
@@ -1259,16 +1284,24 @@ impl Plugin {
 /// `plugin.toml` (skip it); `Ok(Some)` for a valid plugin; `Err` (with a reason) for a
 /// present-but-invalid manifest, which the registry turns into a warning and an install into a
 /// refusal.
-///
-/// The manifest is read as a plain file of a bounded size: an install reads it from the source
-/// before anything else judges that tree, which may be a project a cage writes, and a FIFO or a
-/// link to a file without end would hold the command or fill its memory.
 fn load_one(dir: &Path, exp: &Expansion) -> Result<Option<Plugin>, String> {
-    let read = stores::read_plain_file_if_present(&dir.join("plugin.toml"), "plugin.toml")?;
-    let Some(bytes) = read else {
-        return Ok(None);
-    };
-    let text = std::str::from_utf8(&bytes).map_err(|_| "plugin.toml is not valid UTF-8")?;
+    read_manifest(dir)?
+        .map(|manifest| parse_manifest(dir, &manifest, exp))
+        .transpose()
+}
+
+/// The manifest of a plugin directory, as it is written, or `None` where there is none.
+///
+/// It is read as a plain file of a bounded size: an install reads it from the source before
+/// anything else judges that tree, which may be a project a cage writes, and a FIFO or a link to a
+/// file without end would hold the command or fill its memory.
+fn read_manifest(dir: &Path) -> Result<Option<Vec<u8>>, String> {
+    stores::read_plain_file_if_present(&dir.join("plugin.toml"), "plugin.toml")
+}
+
+/// The plugin the `manifest` of `dir` declares, or the reason it is refused.
+fn parse_manifest(dir: &Path, manifest: &[u8], exp: &Expansion) -> Result<Plugin, String> {
+    let text = std::str::from_utf8(manifest).map_err(|_| "plugin.toml is not valid UTF-8")?;
     // A refusal quotes the value it refuses, and a manifest is text sbx did not write: a store's
     // plugin carries the publisher's. An install prints the refusal through `diag::error`, which
     // escapes what would drive the terminal but keeps line breaks, so the refusal is written the
@@ -1284,9 +1317,7 @@ fn load_one(dir: &Path, exp: &Expansion) -> Result<Option<Plugin>, String> {
             crate::diag::visible_lines(&e.to_string().replace(said, &crate::diag::visible(said)))
         )
     })?;
-    admit_manifest(dir, raw, exp)
-        .map(Some)
-        .map_err(|e| crate::diag::visible(&e))
+    admit_manifest(dir, raw, exp).map_err(|e| crate::diag::visible(&e))
 }
 
 /// A parsed manifest held to the rules of its type: the plugin it declares, or the reason it is

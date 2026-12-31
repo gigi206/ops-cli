@@ -195,11 +195,12 @@ pub(super) fn act(runs: &Runs, args: &Act) -> Answer {
 /// What is installed, what the stores list, and the directory the plugins are in.
 pub(super) fn known(data_dir: &Path, exe: &Path, args: &OnProject) -> Answer {
     let project = project_dir(&args.project)?;
-    let told = |line: &[&str]| told_in(&project, exe, line);
+    let told = |line: &[&str], form| told_in(&project, exe, line, form);
     Ok(json!({
         "dir": shown(&data_dir.join("plugins")),
-        "installed": told(&["plugins", "list", "--json"]),
-        "stores": told(&["plugins", "store", "list", "--json"]),
+        // The document of what could be read comes with a failure when not all could.
+        "installed": told(&["plugins", "list", "--json"], Form::Verdict),
+        "stores": told(&["plugins", "store", "list", "--json"], Form::Document),
     }))
 }
 
@@ -222,15 +223,15 @@ pub(super) fn detail(exe: &Path, args: &Detail) -> Answer {
         &project,
         exe,
         &["plugins", "info", &args.key, "--json"],
+        Form::Document,
     ))
 }
 
-/// What the `sbx` at `exe` tells when it is run with `line` in `project`.
-fn told_in(project: &Path, exe: &Path, line: &[&str]) -> Json {
+/// What the `sbx` at `exe` tells, in this `form`, when it is run with `line` in `project`.
+fn told_in(project: &Path, exe: &Path, line: &[&str], form: Form) -> Json {
     let mut command = super::sbx_in(exe, project);
     command.args(line);
-    told_by(command, Form::Document, &AtomicBool::new(false))
-        .map_or(Json::Null, |told| told.document())
+    told_by(command, form, &AtomicBool::new(false)).map_or(Json::Null, |told| told.document())
 }
 
 #[cfg(test)]
@@ -447,10 +448,12 @@ mod tests {
         assert_eq!(bench.acted()["run"]["came"]["code"], 0);
     }
 
+    /// What could be read is told with the failure that says not all could.
     #[test]
     fn what_is_there_is_what_the_commands_answer() {
         let bench = Bench::new(
-            "case \"$1\" in list) echo 'a plugin was left out' >&2; echo '{\"resolvers\": []}';; \
+            "case \"$1\" in list) echo 'a plugin was left out' >&2; echo '{\"resolvers\": []}'; \
+             exit 1;; \
              store) echo 'cannot read the stores' >&2; exit 1;; \
              info) echo \"{\\\"asked\\\": \\\"$2 $3\\\"}\";; esac",
         );

@@ -580,11 +580,7 @@ impl InstalledIndex {
             diag::error(&format!("sbx: no installed plugin named `{name}`"));
             return ExitCode::from(2);
         }
-        diag::error(&format!(
-            "sbx: whether a plugin named `{name}` is installed cannot be told: not every plugin \
-             directory could be read"
-        ));
-        ExitCode::FAILURE
+        cannot_be_told(&name)
     }
 
     /// Whether the installed plugin of this name came from *this* store — the single fact behind
@@ -698,16 +694,32 @@ impl InstalledIndex {
     }
 }
 
+/// Say that whether a plugin answers to `name`, as it is shown, is not known since not all that is
+/// installed could be read. That is a failure, where a name nothing answers is a usage error.
+fn cannot_be_told(name: &str) -> ExitCode {
+    diag::error(&format!(
+        "sbx: whether a plugin named `{name}` is installed cannot be told: not every plugin \
+         directory could be read"
+    ));
+    ExitCode::FAILURE
+}
+
 /// `sbx plugins list`: the reserved built-in schemes (never claimable by a plugin) and every
-/// installed resolver plugin — its scheme, name, version, network grant, and one-line
-/// description. A plugin whose executable would be refused at launch (not owner-only, not a
-/// regular file) is flagged here, using the very check the runner enforces, so the gap between
-/// "discovered" and "runnable" is visible. Discovery warnings (a malformed manifest, an ambiguous
-/// scheme) go to stderr. No nix, no network, no launch.
+/// installed resolver plugin — its scheme, name, version, network grant, and one-line description.
+/// A plugin whose executable would be refused at launch (not owner-only, not a regular file) is
+/// flagged here, using the very check the runner enforces, so the gap between "discovered" and
+/// "runnable" is visible. Discovery warnings (a malformed manifest, an ambiguous scheme) go to
+/// stderr. What could be read is listed, and the command fails when not all could: the listing may
+/// then lack a plugin that is installed. No nix, no network, no launch.
 fn plugins_list(json: bool) -> ExitCode {
     let (layout, registry, warnings) = match load_plugin_registry() {
         Ok(loaded) => loaded,
         Err(code) => return code,
+    };
+    let code = if registry.all_read() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
     };
 
     if json {
@@ -765,11 +777,12 @@ fn plugins_list(json: bool) -> ExitCode {
                 .map(|(name, names)| serde_json::json!({ "name": name, "plugins": names }))
                 .collect::<Vec<_>>(),
             "warnings": warnings,
+            "all_read": registry.all_read(),
         });
         if let Err(code) = crate::print_json("plugins list", &doc) {
             return code;
         }
-        return ExitCode::SUCCESS;
+        return code;
     }
 
     let pal = style::Palette::for_stream(std::io::stdout().is_terminal());
@@ -785,6 +798,8 @@ fn plugins_list(json: bool) -> ExitCode {
         // malformed, which is a different reason reported on a different stream.
         let why = if registry.conflicts().next().is_some() {
             " (none resolving — see the scheme conflicts below)"
+        } else if !registry.all_read() {
+            " (cannot be told: not every plugin directory could be read)"
         } else {
             " (none)"
         };
@@ -865,7 +880,7 @@ fn plugins_list(json: bool) -> ExitCode {
     for w in &warnings {
         diag::warn_config(w);
     }
-    ExitCode::SUCCESS
+    code
 }
 
 /// The two markers that say something is wrong with an installed plugin, printed at the end of its
@@ -3104,6 +3119,9 @@ fn plugins_info(key: Option<&str>, json: bool) -> ExitCode {
         }
         for w in &warnings {
             diag::warn_config(w);
+        }
+        if !registry.all_read() {
+            return cannot_be_told(&diag::visible(key));
         }
         diag::error(&nothing_answers(key));
         diag::hint("       `sbx plugins list` shows every installed plugin.");
