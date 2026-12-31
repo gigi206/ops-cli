@@ -845,7 +845,14 @@ struct RawStoreToml {
 /// Whether a store is configured under `name`: the question [`read_configured`] and [`remove`] ask
 /// first, answered alone so a caller can tell a name that names no store from a store that failed.
 pub(crate) fn is_configured(layout: &crate::store::Layout, name: &str) -> bool {
-    crate::plugins::validate_install_name(name).is_ok() && layout.store_path(name).exists()
+    crate::plugins::validate_install_name(name).is_ok() && is_there(layout, name)
+}
+
+/// Whether something is kept under the store `name`. A directory of stores that cannot be searched
+/// answers that there is, since it does not tell that there is not: what is asked of the store next
+/// then fails saying why, where a store called missing would be added again.
+fn is_there(layout: &crate::store::Layout, name: &str) -> bool {
+    layout.store_path(name).try_exists().unwrap_or(true)
 }
 
 /// Read a configured store's origin, pinned key, and accepted revision from its cache. The
@@ -862,7 +869,7 @@ pub(crate) fn read_configured(
 ) -> Result<Configured, String> {
     crate::plugins::validate_install_name(name)?;
     let dir = layout.store_path(name);
-    if !dir.exists() {
+    if !is_there(layout, name) {
         return Err(format!("no store named `{name}` is configured"));
     }
 
@@ -1070,7 +1077,7 @@ fn verified_entry(
     plugin_name: &str,
 ) -> Result<(crate::plugins::catalogue::CatalogueEntry, PathBuf), String> {
     crate::plugins::validate_install_name(store_name)?;
-    if !layout.store_path(store_name).exists() {
+    if !is_there(layout, store_name) {
         return Err(format!(
             "no store named `{store_name}` is configured \
              (configure one with `sbx plugins store add`)"
@@ -1375,7 +1382,7 @@ fn replace_store(
 pub(crate) fn remove(layout: &crate::store::Layout, name: &str) -> Result<(), String> {
     crate::plugins::validate_install_name(name)?;
     let dir = layout.store_path(name);
-    if !dir.exists() {
+    if !is_there(layout, name) {
         return Err(format!("no store named `{name}` is configured"));
     }
     let held = super::hold(layout, super::Tree::Stores)?;

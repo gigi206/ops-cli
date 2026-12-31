@@ -773,7 +773,7 @@ asks for.
 - A store is asked for its versions when you press the button, and not when the page opens.
 - A plugin becomes the version its store lists, which can be an earlier one than yours.
 - Removing a plugin also removes what it kept, such as the login of one that signs in to a service.
-  Removing a store leaves the plugins installed from it.
+  Removing a store leaves the plugins installed from it, without new versions until it is back.
 - When two plugins claim the same scheme or the same name, none of them is used. The page names
   them, and you remove the one you do not want.
 - The console does one of these at a time, and not while a session is being started, an upgrade is

@@ -4085,7 +4085,7 @@ pub(super) const PAGES: &[Page] = &[
             \n\
             Exit 1 means an upgrade or a build failed, or that a plugin could not be read or\n\
             compared: the catalogue of its store cannot be read or, for the one named, its store no\n\
-            longer lists it or no digest was recorded when it was installed.",
+            longer lists it or was removed, or no digest was recorded when it was installed.",
     },
     Page {
         path: &["plugins", "verify"],

@@ -626,6 +626,82 @@ fn upgrading_follows_the_digest_and_keeps_what_is_installed_when_it_cannot() {
     }
 }
 
+/// The plugins of a store stay when it is removed, and an upgrade of them all goes on without it,
+/// saying why it leaves them. That is a failure for the one asked for by name. A store that is
+/// there and cannot be read is a failure for both.
+#[test]
+fn an_upgrade_goes_on_without_a_store_that_was_removed() {
+    use std::os::unix::fs::PermissionsExt;
+    if !common::git_works() {
+        skip_incapable!("skipping: no working git on PATH");
+        return;
+    }
+    let home = TmpDir::new("plugins");
+    let repo = TmpDir::new("plugins");
+    versioned_plugin(&repo.path().join("plugins"), "kp", "kp", "1.0.0", "one");
+    let key = home.path().join("signing-key");
+    let (url, pubkey) = signed_store(home.path(), repo.path(), &key, None);
+    let add = [
+        "plugins", "store", "add", "--name", "mine", "--url", &url, "--key", &pubkey,
+    ];
+    run(&add, home.path());
+    run(&["plugins", "store", "install", "mine", "kp"], home.path());
+
+    let stores = home.path().join("sbx/stores");
+    let ends = |says: &str, bare: i32| {
+        for (args, exit) in [
+            (&["plugins", "upgrade"][..], bare),
+            (&["plugins", "upgrade", "--dry-run"], bare),
+            (&["plugins", "upgrade", "kp"], 1),
+        ] {
+            let (code, out, err) = run_both(args, home.path());
+            assert_eq!(code, exit, "{args:?}: {out}{err}");
+            assert!(out.contains(says), "{args:?}: {out}{err}");
+        }
+    };
+    let gone = "store 'mine' is no longer configured — `sbx plugins store add` adds it again";
+    let mode = |mode| {
+        std::fs::set_permissions(&stores, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let cached = stores.join("mine/checkout/catalogue.toml");
+    let kept = std::fs::read(&cached).unwrap();
+    std::fs::remove_file(&cached).unwrap();
+    ends("its store's catalogue cannot be read", 1);
+    std::fs::write(&cached, kept).unwrap();
+
+    run(&["plugins", "store", "rm", "mine"], home.path());
+    ends(gone, 0);
+    let verified = run(&["plugins", "verify"], home.path());
+    assert!(verified.contains("unchanged since install"), "{verified}");
+
+    // A directory of stores that cannot be searched does not tell that the store is gone.
+    run(&add, home.path());
+    mode(0o000);
+    if std::fs::read_dir(&stores).is_ok() {
+        mode(0o700);
+        skip_incapable!("skipping: this process reads a directory without a read bit");
+        return;
+    }
+    let shut = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        ends("its store's catalogue cannot be read", 1);
+        for args in [
+            &["info", "mine"][..],
+            &["update", "mine"],
+            &["install", "mine", "kp"],
+            &["rm", "mine"],
+        ] {
+            let args = [&["plugins", "store"], args].concat();
+            let (code, out, err) = run_both(&args, home.path());
+            assert_eq!(code, 1, "{args:?}: {out}{err}");
+            assert!(!err.contains("no store named"), "{args:?}: {out}{err}");
+        }
+    }));
+    mode(0o700);
+    if let Err(why) = shut {
+        std::panic::resume_unwind(why);
+    }
+}
+
 /// A store removed and another added under its name is not the one a plugin came from. A listing
 /// says that the build it offers is signed by another key, and an upgrade of every plugin leaves
 /// that one as it is: it takes the plugin only by name, which then belongs to the new store. A

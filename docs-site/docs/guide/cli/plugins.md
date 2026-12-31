@@ -52,8 +52,8 @@ The cached catalogue of a store that cannot be read exits 1 as well for `store i
 list --installed`, and for an `upgrade` of a plugin that came from it, since what the store lists is
 not known; `store list` says it and exits 0. A store whose own configuration cannot be read is left
 out the same way, and `store list --installed` exits 1 for it. A plugin its store no longer lists,
-or one with no recorded digest, cannot be compared either: `upgrade <name>` exits 1 for it, and an
-`upgrade` of them all names it and goes on.
+one whose store was removed, or one with no recorded digest, cannot be compared either: `upgrade
+<name>` exits 1 for it, and an `upgrade` of them all names it and goes on.
 
 `info` and `verify` write what a manifest and the host's config chose as text, as
 [`sbx config show`](config) writes a config: a control character, a character that reorders a

@@ -2671,6 +2671,16 @@ fn store_verdict(
             unread,
         })
     };
+    // A store that was removed leaves its plugins in place, so this is known of the plugin and is
+    // not a catalogue that could not be read.
+    if !stores::is_configured(layout, name) {
+        let why = format!(
+            "store '{}' is no longer configured — `sbx plugins store add` adds it again, for new \
+             versions",
+            diag::visible(name)
+        );
+        return unknown(why, false);
+    }
     let catalogue = match stores::cached_catalogue(layout, name) {
         Ok(c) => c,
         Err(why) => {
