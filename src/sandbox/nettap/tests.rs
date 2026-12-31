@@ -7,7 +7,7 @@
 //! bytes rather than asserted about in prose.
 
 use super::*;
-use crate::testutil::{TmpDir, run_alone, when_run_alone};
+use crate::testutil::{TmpDir, Trickle, run_alone, when_run_alone};
 use std::io::{BufRead, BufReader};
 use std::net::TcpListener;
 use std::os::unix::net::{UnixDatagram, UnixListener};
@@ -487,6 +487,19 @@ fn a_proxy_that_never_answers_is_given_up_on() {
         }
     );
     assert!(echoed.is_empty());
+}
+
+/// The answer to a connection that waits for a person comes after minutes, and a session stopped
+/// and continued meanwhile has the wait for it interrupted. What follows the head stays unread.
+#[test]
+fn an_interrupted_wait_for_the_proxys_answer_goes_on() {
+    let head = b"HTTP/1.1 200 Connection established\r\n\r\n";
+    let sent = [&head[..], b"next"].concat();
+    let mut proxy = Trickle::new(&sent, vec![1], vec![true, false]);
+    assert_eq!(read_head(&mut proxy).expect("a head"), head);
+    let mut next = String::new();
+    proxy.read_to_string(&mut next).unwrap();
+    assert_eq!(next, "next");
 }
 
 /// The time the proxy has to answer in is not the tunnel's: one that stays silent for longer than

@@ -7214,6 +7214,22 @@ fn read_head_buffered_bounds_a_line_with_no_terminator() {
     assert!(read_head_buffered(&mut ok, 16 * 1024, far_deadline()).is_ok());
 }
 
+/// A session stopped and continued has the reads that wait with a limit interrupted. The head is
+/// then read on, by the reader of a connection's first head as by that of the ones after it.
+#[test]
+fn an_interrupted_read_of_a_head_goes_on() {
+    let head = b"GET / HTTP/1.1\r\nHost: x\r\n\r\n";
+    let client = || crate::testutil::Trickle::new(head, vec![1], vec![true, false]);
+    let mut got = Vec::new();
+    read_head_raw(&mut client(), HEAD_MAX, far_deadline(), &mut got).expect("a head");
+    assert_eq!(got, head);
+    let mut buffered = io::BufReader::new(client());
+    assert_eq!(
+        read_head_buffered(&mut buffered, HEAD_MAX, far_deadline()).expect("a head"),
+        head
+    );
+}
+
 /// A client that sends its head one byte at a time, each byte inside the socket's read timeout, is
 /// bounded by the head's own wall-clock budget rather than by `HEAD_MAX`.
 ///

@@ -817,17 +817,16 @@ pub(crate) fn head_is_success(head: &[u8]) -> bool {
 
 /// Read a response head, stopping at the blank line that ends it. Bounded by [`HEAD_MAX`] and by
 /// the socket's read timeout, so neither a silent proxy nor an endless one holds the thread.
-fn read_head(stream: &mut UnixStream) -> io::Result<Vec<u8>> {
+fn read_head(stream: &mut impl Read) -> io::Result<Vec<u8>> {
     let mut head = Vec::with_capacity(128);
-    let mut byte = [0u8; 1];
     while head.len() < HEAD_MAX {
-        if stream.read(&mut byte)? == 0 {
+        let Some(byte) = super::deadline::next_byte(stream)? else {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "proxy closed before answering CONNECT",
             ));
-        }
-        head.push(byte[0]);
+        };
+        head.push(byte);
         if head.ends_with(b"\r\n\r\n") || head.ends_with(b"\n\n") {
             return Ok(head);
         }

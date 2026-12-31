@@ -99,6 +99,22 @@ impl<W: Write> Write for Deadlined<'_, W> {
     }
 }
 
+/// The next byte of `r`, or `None` at its end: how a head is read when what follows it on the same
+/// connection must stay there. An interrupted read is taken up again, as the readers of the
+/// standard library do: one that waits with a limit is interrupted when the process is stopped and
+/// continued.
+pub(crate) fn next_byte(r: &mut impl Read) -> io::Result<Option<u8>> {
+    let mut one = [0u8; 1];
+    loop {
+        match r.read(&mut one) {
+            Ok(0) => return Ok(None),
+            Ok(_) => return Ok(Some(one[0])),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

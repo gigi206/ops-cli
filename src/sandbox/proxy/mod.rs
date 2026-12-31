@@ -1352,14 +1352,13 @@ fn read_head_raw<R: Read>(
     buf: &mut Vec<u8>,
 ) -> io::Result<()> {
     let mut r = Deadlined::new(r, deadline);
-    let mut one = [0u8; 1];
     loop {
-        if r.read(&mut one)? == 0 {
+        let Some(byte) = super::deadline::next_byte(&mut r)? else {
             return Err(invalid(
                 "connection closed before the end of the request head",
             ));
-        }
-        buf.push(one[0]);
+        };
+        buf.push(byte);
         if head_terminated(buf) {
             return Ok(());
         }
