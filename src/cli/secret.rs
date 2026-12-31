@@ -3,7 +3,8 @@
 //! [`mod@check`] resolves them and says which do. The rest of this file is `list`, the inventory. It
 //! answers "which credentials does this configuration carry, and what are they for" from the
 //! resolved config: the wire-injected ones (`[secret."host"]`, brokered into a request by the egress
-//! proxy) and the ones a declared operation reads from its environment (`[task.<name>.secret]`).
+//! proxy), the ones a declared operation reads from its environment (`[task.<name>.secret]`), and
+//! the ones sbx itself uses on the host ([`HostSide`]).
 //!
 //! The inventory never reads a value, and it never resolves a source: one that had to decrypt a sops
 //! file to list a name would be a way to make sbx decrypt on demand. What it prints is the
@@ -30,6 +31,50 @@ pub(crate) fn secret_cmd(args: &[OsString]) -> ExitCode {
         // The bare verb prints the page, and a word that names no subcommand, UTF-8 or not, is
         // refused by name.
         _ => crate::cli::unknown_subcommand(&["secret"], args),
+    }
+}
+
+/// A credential neither a request nor an operation is given: sbx reads it for something it does on
+/// the host.
+struct HostSide<'a> {
+    name: &'a str,
+    kind: &'static str,
+    /// What declares it.
+    scope: String,
+    /// The name the resolution's errors use, the one a launch gives it.
+    label: &'a str,
+    sources: &'a [config::SecretSource],
+}
+
+/// Those `resolved` declares: what each `[broker.<name>]` places, then what the registry of the
+/// `[distro]` image asks for.
+fn host_side(resolved: &config::Resolved) -> Vec<HostSide<'_>> {
+    let brokers = resolved.brokers.iter().map(|broker| HostSide {
+        name: &broker.name,
+        kind: "broker",
+        scope: format!("broker {}", broker.name),
+        label: &broker.name,
+        sources: &broker.secret,
+    });
+    let registry = resolved.distro_auth.as_ref().map(|source| HostSide {
+        name: "auth",
+        kind: "registry",
+        scope: "distro".to_string(),
+        label: crate::sandbox::distro::CREDENTIAL,
+        sources: std::slice::from_ref(source),
+    });
+    brokers
+        .chain(registry)
+        .filter(|credential| !credential.sources.is_empty())
+        .collect()
+}
+
+/// What a line says a [`HostSide`] credential of this `kind` is for, and nothing for another kind.
+fn host_side_use(kind: &str) -> Option<&'static str> {
+    match kind {
+        "broker" => Some("  the credential this broker places"),
+        "registry" => Some("  the credential of the `[distro]` registry"),
+        _ => None,
     }
 }
 
@@ -132,6 +177,15 @@ fn secret_list(args: &[OsString]) -> ExitCode {
                 out.push(wire(inj, &format!("task {}", task.name)));
             }
         }
+        out.extend(host_side(&resolved).iter().map(|credential| {
+            serde_json::json!({
+                "name": credential.name,
+                "kind": credential.kind,
+                "scope": credential.scope,
+                "sources": chain(credential.sources),
+                "description": null,
+            })
+        }));
         if let Err(code) =
             crate::print_json("secret list", &serde_json::json!({ "credentials": out }))
         {
@@ -151,15 +205,7 @@ fn secret_list(args: &[OsString]) -> ExitCode {
             any = true;
             let mut rest = format!("  env of task `{}` ({})", task.name, secret.encode.as_str());
             if sources {
-                rest.push_str(&format!(
-                    "  from {}",
-                    secret
-                        .sources
-                        .iter()
-                        .map(config::SecretSource::describe)
-                        .collect::<Vec<_>>()
-                        .join(", then ")
-                ));
+                rest.push_str(&read_from(&secret.sources));
             }
             if let Some(desc) = &secret.description {
                 rest.push_str(&format!("  — {desc}"));
@@ -172,10 +218,25 @@ fn secret_list(args: &[OsString]) -> ExitCode {
             outln!("{}", wire_line(injection, &scope, sources, &palette));
         }
     }
+    for credential in host_side(&resolved) {
+        any = true;
+        let mut rest = host_side_use(credential.kind)
+            .unwrap_or_default()
+            .to_string();
+        if sources {
+            rest.push_str(&read_from(credential.sources));
+        }
+        outln!("{}", inventory_line(credential.name, &rest, &palette));
+    }
     if !any {
         outln!("no credentials are declared for this project");
     }
     ExitCode::SUCCESS
+}
+
+/// What `--sources` adds to a line: the chain the value would be read from, by locator.
+fn read_from(sources: &[config::SecretSource]) -> String {
+    format!("  from {}", config::SecretSource::describe_chain(sources))
 }
 
 /// One inventory line for a credential injected on the wire: its name, where `scope` says it is
@@ -198,7 +259,7 @@ fn wire_line(
         secret.headers().join(", ")
     );
     if sources {
-        rest.push_str(&format!("  from {}", secret.describe_sources()));
+        rest.push_str(&read_from(&secret.sources));
     }
     if let Some(desc) = &secret.description {
         rest.push_str(&format!("  — {desc}"));

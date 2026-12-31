@@ -162,9 +162,8 @@ pub(super) fn secret_check(args: &[OsString]) -> ExitCode {
     }
 }
 
-/// Every credential a launch under `resolved` resolves: the ones `sbx secret list` inventories, in
-/// its order, then those of the brokers and of the image's registry, which are read host-side the
-/// same way and stop a launch the same way.
+/// Every credential a launch under `resolved` resolves, the ones `sbx secret list` inventories, in
+/// its order.
 fn declared(resolved: &Resolved) -> Vec<Declared<'_>> {
     fn wire(secret: &HeaderSecret, scope: String) -> Declared<'_> {
         Declared {
@@ -198,31 +197,19 @@ fn declared(resolved: &Resolved) -> Vec<Declared<'_>> {
         out.extend(task.injections.iter().map(|s| wire(s, scope.clone())));
     }
     out.extend(
-        resolved
-            .brokers
-            .iter()
-            .filter(|broker| !broker.secret.is_empty())
-            .map(|broker| Declared {
-                name: &broker.name,
-                kind: "broker",
-                scope: Some(format!("broker {}", broker.name)),
+        super::host_side(resolved)
+            .into_iter()
+            .map(|credential| Declared {
+                name: credential.name,
+                kind: credential.kind,
+                scope: Some(credential.scope),
                 to: None,
                 optional: false,
-                label: &broker.name,
-                sources: &broker.secret,
+                label: credential.label,
+                sources: credential.sources,
                 brokered: Brokered::No,
             }),
     );
-    out.extend(resolved.distro_auth.as_ref().map(|source| Declared {
-        name: "auth",
-        kind: "registry",
-        scope: Some("distro".to_string()),
-        to: None,
-        optional: false,
-        label: crate::sandbox::distro::CREDENTIAL,
-        sources: std::slice::from_ref(source),
-        brokered: Brokered::No,
-    }));
     out
 }
 
@@ -291,8 +278,8 @@ fn render(report: &Report, pal: &style::Palette) -> String {
     out
 }
 
-/// Where a credential goes, in the words `sbx secret list` has for the two kinds it lists. Empty for
-/// a reference typed on the command line, whose name is all there is to say.
+/// Where a credential goes, in the words `sbx secret list` has for it. Empty for a reference typed
+/// on the command line, whose name is all there is to say.
 fn place(credential: &Checked) -> String {
     let scope = credential.scope.as_deref().unwrap_or_default();
     let of_task = scope.strip_prefix("task ");
@@ -300,8 +287,6 @@ fn place(credential: &Checked) -> String {
         ("wire", Some(to), None) => format!("  wire -> {to}"),
         ("wire", Some(to), Some(task)) => format!("  wire of task `{task}` -> {to}"),
         ("task-env", _, Some(task)) => format!("  env of task `{task}`"),
-        ("broker", ..) => "  the credential this broker places".to_string(),
-        ("registry", ..) => "  the credential of the `[distro]` registry".to_string(),
-        _ => String::new(),
+        (kind, ..) => super::host_side_use(kind).unwrap_or_default().to_string(),
     }
 }

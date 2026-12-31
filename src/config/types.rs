@@ -447,14 +447,9 @@ impl HeaderSecret {
         }
     }
     /// A human label for `sbx config` — the resolver chain by locator (a variable name or file
-    /// path), never a value. A single source reads as itself; a fallback chain is joined with
-    /// `, then ` so the precedence is visible.
+    /// path), never a value.
     pub(crate) fn describe_sources(&self) -> String {
-        self.sources
-            .iter()
-            .map(SecretSource::describe)
-            .collect::<Vec<_>>()
-            .join(", then ")
+        SecretSource::describe_chain(&self.sources)
     }
 }
 
@@ -493,6 +488,13 @@ impl SecretSource {
             SecretSource::Sops { file, key: None } => format!("sops {}", file.display()),
             SecretSource::Plugin { plugin, locator } => format!("{} {locator}", plugin.scheme),
         }
+    }
+
+    /// The label of a whole chain. A single source reads as itself; a fallback chain is joined with
+    /// `, then ` so the precedence is visible.
+    pub(crate) fn describe_chain(chain: &[SecretSource]) -> String {
+        let labels: Vec<String> = chain.iter().map(SecretSource::describe).collect();
+        labels.join(", then ")
     }
 }
 

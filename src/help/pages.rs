@@ -1107,9 +1107,11 @@ pub(super) const PAGES: &[Page] = &[
             Both answer for the configuration a launch from the same shell would have, the `SBX_*`\n\
             variables included.\n\
             \n\
-            Two kinds appear: the wire-injected ones (`[secret.\"host\"]`, brokered into a request by\n\
-            the egress proxy, so the value never enters the cage) and the ones a declared operation\n\
-            reads from its environment (`[task.<name>.secret]`). `sbx secrets` is an alias.",
+            The wire-injected ones (`[secret.\"host\"]`) are brokered into a request by the egress\n\
+            proxy, so the value never enters the cage. The ones of a declared operation\n\
+            (`[task.<name>.secret]`) are read from its environment. The one a `[broker.<name>]`\n\
+            places and the one of the `[distro]` registry are read by sbx, on the host.\n\
+            `sbx secrets` is an alias.",
     },
     Page {
         path: &["secret", "list"],
@@ -1130,7 +1132,8 @@ pub(super) const PAGES: &[Page] = &[
             ),
         ],
         details: "One line per credential: its name, where it goes (a destination host for a wire\n\
-            injection, the operation and variable for a task credential), and its description.\n\
+            injection, the operation for a task credential, or that a broker places it or the\n\
+            `[distro]` registry asks for it), and its description.\n\
             \n\
             Set `name` and `description` on a `[secret.\"host\"]` entry to make this listing legible —\n\
             a credential with no name is listed under its destination host. A name is also what a\n\
@@ -1159,9 +1162,6 @@ pub(super) const PAGES: &[Page] = &[
         ],
         details: "Reads the source of each credential the way a launch reads it, and prints one line per\n\
             credential: the source that answered, or why none did, never the value.\n\
-            \n\
-            Beyond what `sbx secret list` names, the credential of each `[broker.<name>]` and of the\n\
-            `[distro]` registry is checked too, since a launch needs them.\n\
             \n\
             With <ref>, a `scheme://locator` such as `env://GH_TOKEN` or `sops://secrets.yaml#token`,\n\
             that reference alone is resolved, declared or not: a way to try one before writing it as\n\

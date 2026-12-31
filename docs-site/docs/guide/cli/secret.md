@@ -59,7 +59,7 @@ gh_token  wire -> https://api.github.com (Authorization)  from sops secrets.enc.
 PGPASSWORD  env of task `db-query` (raw)  from env DEMO_DB_PASSWORD  — staging database password
 ```
 
-Two kinds appear:
+What a line says after the name is what the credential is for:
 
 - **wire**, a [`[secret."host"]`](../configuration/secret) credential, injected into a matching
   request by the egress proxy. The value never enters the cage at all.
@@ -68,6 +68,10 @@ Two kinds appear:
   A task's wire-injected credential shows as **wire of task `<name>`**, carrying the same columns
   as a launch-wide one: its destination, every header it sets, and under `--sources` the locator
   chain it would be read from.
+- **the credential this broker places**, of a [`[broker.<name>]`](../configuration/broker), and
+  **the credential of the `[distro]` registry**, the one a
+  [private registry](../configuration/distro#a-private-registry) asks for. sbx reads both on the
+  host and hands them to nothing in the cage. They carry no description.
 
 Set `name` and `description` on a `[secret."host"]` entry to make this listing legible: a credential
 with no name is listed under its destination host. The name is also what a substituted value is
@@ -109,10 +113,6 @@ A line that resolved names the source that answered, which for a
 
 The exit code is 1 when there is a `[FAIL]` and 0 otherwise. An unknown app and a `<ref>` that is no
 reference exit 2.
-
-Beyond what `list` names, two more credentials are checked, because a launch reads them the same
-way: the one a [`[broker.<name>]`](../configuration/broker) places, and the one the
-[`[distro]`](../configuration/distro#a-private-registry) registry asks for.
 
 ### What it runs, and what it does not
 
@@ -169,8 +169,8 @@ without being repeated, since it may be the secret itself, typed where its refer
 ```
 
 `ok` at the top is the exit code's answer: true when every credential resolved or is optional. `kind`
-is `wire` or `task-env` as in a listing, `broker`, `registry`, or `reference` for a `<ref>`, which has
-no `scope`.
+is `wire`, `task-env`, `broker` or `registry`, as in a listing, or `reference` for a `<ref>`, which
+has no `scope`.
 
 ## The declaration behind a listing
 

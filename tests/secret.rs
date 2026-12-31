@@ -169,6 +169,53 @@ fn secret_check_covers_every_credential_a_launch_reads() {
         "{stderr}"
     );
 
+    // One that does not resolve is named as a launch names it.
+    for (table, why) in [
+        (
+            "[broker.fence]\nsocket = \"/dev/null\"\nsecret = \"env://SCK_UNSET\"\n",
+            "the secret for `fence`",
+        ),
+        (
+            "distro = { image = \"oci:registry.example.test/base:1\", auth = \"env://SCK_UNSET\" }\n",
+            "the secret for `the distribution registry`",
+        ),
+    ] {
+        let alone = Project::new("secret");
+        alone.write_global(table);
+        let (exit, stdout, stderr) = check(&alone, &[]);
+        assert_eq!(exit, Some(1), "{stdout}{stderr}");
+        assert!(stdout.contains(why), "{stdout}");
+    }
+
+    // The inventory names the same ones, in the same order.
+    let listed = common::json_of(&fx.run_ok(&["secret", "list", "--json"]));
+    let named = |report: &serde_json::Value| -> Vec<[String; 3]> {
+        let all = report["credentials"].as_array().expect("credentials");
+        all.iter()
+            .map(|c| ["name", "kind", "scope"].map(|key| c[key].as_str().unwrap().to_string()))
+            .collect()
+    };
+    assert_eq!(named(&listed), named(&report));
+    let sources: Vec<_> = listed["credentials"].as_array().unwrap()[3..]
+        .iter()
+        .map(|c| c["sources"].clone())
+        .collect();
+    assert_eq!(
+        sources,
+        [
+            serde_json::json!(["env SCK_SET"]),
+            serde_json::json!(["env SCK_SET"])
+        ]
+    );
+    let listed = String::from_utf8(fx.run_ok(&["secret", "list", "--sources"]).stdout).unwrap();
+    assert!(
+        listed.ends_with(
+            "\nfence  the credential this broker places  from env SCK_SET\n\
+             auth  the credential of the `[distro]` registry  from env SCK_SET\n"
+        ),
+        "{listed}"
+    );
+
     let (_, stdout, _) = check(&fx, &[]);
     for line in [
         "  [ ok ] token  wire -> https://api.example.test  from env SCK_SET\n",
@@ -179,6 +226,32 @@ fn secret_check_covers_every_credential_a_launch_reads() {
         "\n4 of 5 credentials resolved\n",
     ] {
         assert!(stdout.contains(line), "`{line}` in:\n{stdout}");
+    }
+}
+
+/// A credential sbx uses on the host is a declared one: a configuration whose only one is a
+/// broker's or the registry's is not said to have none. A broker with no `secret` declares none.
+#[test]
+fn secret_list_names_a_credential_only_sbx_reads() {
+    let fx = Project::new("secret");
+    for (table, line) in [
+        (
+            "[broker.fence]\nsocket = \"/dev/null\"\nsecret = \"env://SCK_SET\"\n",
+            "fence  the credential this broker places\n",
+        ),
+        (
+            "distro = { image = \"oci:registry.example.test/base:1\", auth = \"env://SCK_SET\" }\n",
+            "auth  the credential of the `[distro]` registry\n",
+        ),
+        (
+            "[broker.fence]\nsocket = \"/dev/null\"\n",
+            "no credentials are declared for this project\n",
+        ),
+    ] {
+        fx.write_global(table);
+        let out = fx.run_ok(&["secret", "list"]);
+        let (_, stdout, stderr) = answered(&out);
+        assert_eq!(stdout, line, "{table}{stderr}");
     }
 }
 
