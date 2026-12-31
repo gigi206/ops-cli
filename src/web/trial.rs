@@ -6,7 +6,7 @@
 //! compared: it may have run under other rules, or a person may have answered for them.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Value as Json, json};
 
@@ -22,6 +22,7 @@ use crate::sandbox::control::{
 };
 use crate::sandbox::netlearn::decision;
 use crate::sandbox::{lens, rule_destination};
+use crate::session::Session;
 
 /// The most changes one answer lists, those that touch the most requests.
 const CHANGES_MAX: usize = 200;
@@ -220,11 +221,9 @@ pub(super) fn trial(data_dir: &Path, args: &Edit) -> Answer {
         .map(|record| (record.pid, record.ticks))
         .collect();
     let mut running = live_sessions(data_dir)?;
-    running.retain(|s| {
-        // A session is registered under the path it was started from.
-        let here = s.project.canonicalize().is_ok_and(|at| at == project);
-        here && !recorded.contains(&(s.pid, s.start_ticks))
-    });
+    running.retain(|s| !recorded.contains(&(s.pid, s.start_ticks)));
+    let (running, untold) = those_of(&project, running, api::real_paths);
+    silent.extend(untold);
     let logs = at_once(&running, |s| {
         let socket = control_socket(data_dir, s.pid);
         read_log_within(&socket, None, None, true, false, None, SAYS_WITHIN)
@@ -242,6 +241,35 @@ pub(super) fn trial(data_dir: &Path, args: &Edit) -> Answer {
         }
     }
     Ok(told(tried, silent, cut))
+}
+
+/// The sessions of `running` that are of `project`, and why it is not known of the others. A
+/// session is registered under the path it was started from, which may be a link to the project.
+/// `real` gives what each path leads to, or `None` for one whose disk does not answer: only the
+/// paths that are not the project's own are looked at, since any of them can be on such a disk.
+fn those_of(
+    project: &Path,
+    running: Vec<Session>,
+    real: impl FnOnce(Vec<PathBuf>) -> Vec<Option<Option<PathBuf>>>,
+) -> (Vec<Session>, Vec<String>) {
+    let (mut here, others): (Vec<_>, Vec<_>) =
+        running.into_iter().partition(|s| s.project == project);
+    let leads = real(others.iter().map(|s| s.project.clone()).collect());
+    let mut untold = Vec::new();
+    for (session, leads) in others.into_iter().zip(leads) {
+        match leads {
+            Some(at) if at.as_deref() == Some(project) => here.push(session),
+            Some(_) => {}
+            None => {
+                let folder = diag::visible(&session.project.to_string_lossy());
+                let pid = session.pid;
+                untold.push(format!(
+                    "{pid}: its folder, {folder}, was not looked at in time"
+                ));
+            }
+        }
+    }
+    (here, untold)
 }
 
 /// The answer the page shows, the changes that touch the most requests first.
@@ -282,6 +310,7 @@ mod tests {
     use super::super::live::tests::Machine;
     use super::*;
     use crate::sandbox::control::{HttpVer, LogRing, RpcKind};
+    use crate::session::{Kind, SessionRuntime};
 
     /// Record a request of `method` to `host` on `proto`, which `plane` asked for.
     fn asked(log: &LogRing, method: &str, host: &str, proto: Proto, plane: Plane) {
@@ -534,6 +563,30 @@ mod tests {
             Plane::Agent,
         );
         assert_eq!(tried(&desk, &elsewhere, SAVED).0["requests"], 0);
+    }
+
+    /// The folder of a session can be on a share whose server is gone, where a look never ends. The
+    /// sessions whose folder needs none are tried, and the others are told as left out.
+    #[test]
+    fn a_folder_not_looked_at_in_time_is_told_and_keeps_no_other_from_being_tried() {
+        let of = |project: &str| {
+            let runtime = SessionRuntime::Project;
+            Session::current(project.into(), Kind::Run, runtime).unwrap()
+        };
+        let running = || vec![of("/work/shop"), of("/share/far"), of("/gone")];
+        let sorted = |real: fn(&Path) -> Option<Option<PathBuf>>| {
+            let looked = |dirs: Vec<PathBuf>| dirs.iter().map(|dir| real(dir)).collect();
+            let (here, untold) = those_of(Path::new("/work/shop"), running(), looked);
+            let here: Vec<_> = here.into_iter().map(|s| s.project).collect();
+            (here, untold.join("\n"))
+        };
+        let [shop, far] = ["/work/shop", "/share/far"].map(PathBuf::from);
+        let me = std::process::id();
+        let silent = ["/share/far", "/gone"]
+            .map(|dir| format!("{me}: its folder, {dir}, was not looked at in time"));
+        assert_eq!(sorted(|_| None), (vec![shop.clone()], silent.join("\n")));
+        let leads = |dir: &Path| Some(dir.ends_with("far").then(|| "/work/shop".into()));
+        assert_eq!(sorted(leads), (vec![shop, far], String::new()));
     }
 
     /// Settings no launch reads yet are no base to compare with: each request would seem to change,

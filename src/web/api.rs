@@ -652,24 +652,43 @@ fn launched_projects(data_dir: Option<&Path>, current: &Path) -> Vec<String> {
     projects.into_iter().collect()
 }
 
-/// `dirs` without the ones `is_there` says are not, of those it told of within [`LOOKS_WITHIN`]. A
-/// look that does not end is left behind with its thread, and counted in `looks`: when
-/// [`LOOKS_AT_ONCE`] have not ended, `dirs` are all kept.
+/// `dirs` without the ones `is_there` says are not. The ones it did not tell of are kept.
 fn not_gone(
     looks: &'static AtomicUsize,
-    mut dirs: Vec<PathBuf>,
+    dirs: Vec<PathBuf>,
     is_there: impl Fn(&Path) -> bool + Send + 'static,
 ) -> Vec<PathBuf> {
+    let there = look_at(looks, dirs.clone(), is_there);
+    let told = dirs.into_iter().zip(there);
+    told.filter(|(_, there)| *there != Some(false))
+        .map(|(dir, _)| dir)
+        .collect()
+}
+
+/// The real path of each of `dirs`, in their order: `None` for one that was not told in time, and
+/// `Some(None)` for one that has none.
+pub(super) fn real_paths(dirs: Vec<PathBuf>) -> Vec<Option<Option<PathBuf>>> {
+    look_at(&LOOKS, dirs, |dir| dir.canonicalize().ok())
+}
+
+/// What `look` tells of each of `dirs`, in their order, or `None` for one it did not tell of within
+/// [`LOOKS_WITHIN`]. A look that does not end is left behind with its thread, and counted in
+/// `looks`: when [`LOOKS_AT_ONCE`] have not ended, none is begun.
+fn look_at<T: Send + 'static>(
+    looks: &'static AtomicUsize,
+    dirs: Vec<PathBuf>,
+    look: impl Fn(&Path) -> T + Send + 'static,
+) -> Vec<Option<T>> {
+    let asked = dirs.len();
+    let none = || std::iter::repeat_with(|| None).take(asked).collect();
     if looks.fetch_add(1, Ordering::SeqCst) >= LOOKS_AT_ONCE {
         looks.fetch_sub(1, Ordering::SeqCst);
-        return dirs;
+        return none();
     }
     let (tells, told) = std::sync::mpsc::channel();
-    let asked = dirs.clone();
-    let look = move || {
-        for dir in asked {
-            let there = is_there(&dir);
-            if tells.send((dir, there)).is_err() {
+    let looking = move || {
+        for dir in dirs {
+            if tells.send(look(&dir)).is_err() {
                 break;
             }
         }
@@ -677,19 +696,21 @@ fn not_gone(
         looks.fetch_sub(1, Ordering::SeqCst);
         drop(tells);
     };
-    if std::thread::Builder::new().spawn(look).is_err() {
+    if std::thread::Builder::new().spawn(looking).is_err() {
         looks.fetch_sub(1, Ordering::SeqCst);
-        return dirs;
+        return none();
     }
     let by = Instant::now() + LOOKS_WITHIN;
-    let mut gone = std::collections::BTreeSet::new();
-    while let Ok((dir, there)) = told.recv_timeout(by.saturating_duration_since(Instant::now())) {
-        if !there {
-            gone.insert(dir);
-        }
-    }
-    dirs.retain(|dir| !gone.contains(dir));
-    dirs
+    let in_time = || {
+        let left = by.saturating_duration_since(Instant::now());
+        told.recv_timeout(left).ok()
+    };
+    // They come in the order of `dirs`, so those that are missing are the last ones.
+    std::iter::from_fn(in_time)
+        .map(Some)
+        .chain(std::iter::repeat_with(|| None))
+        .take(asked)
+        .collect()
 }
 
 /// One config file: its text, and its values for the forms.
