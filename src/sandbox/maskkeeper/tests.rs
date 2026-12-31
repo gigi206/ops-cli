@@ -454,16 +454,26 @@ fn a_session_without_its_keeper_says_so() {
 
 /// A keeper still looking for the cage when the session ends kept nothing, and the end says so. One
 /// that joined it, one whose cage ran for less time than finding it may take, and one that was
-/// never given a cage say nothing.
+/// never given a cage say nothing. One that ended before the cage kept nothing from then on, though
+/// it had joined it, and the end says that.
 #[test]
 fn a_keeper_that_never_found_the_cage_says_so() {
-    let ended = |followed: Option<Duration>, says: &'static str| {
+    let ended = |followed: Option<Duration>, says: &'static str, early: bool| {
         // A process that is still there at the end, as a keeper that is looking is.
         let mut child = Command::new("sleep")
             .arg("60")
             .stdin(Stdio::piped())
             .spawn()
             .unwrap();
+        if early {
+            child.kill().unwrap();
+            // Seen to have ended, and left for `end` to reap.
+            let ended = crate::session::open_pidfd(child.id()).expect("a pidfd of the child");
+            assert!(crate::session::wait_for_exit(
+                ended,
+                Duration::from_secs(10)
+            ));
+        }
         let running = Running {
             order: child.stdin.take(),
             child,
@@ -480,13 +490,20 @@ fn a_keeper_that_never_found_the_cage_says_so() {
         keeper.findings()
     };
     let long = Some(LOOK_CLOSELY + Duration::from_secs(1));
-    let said = ended(long, "");
+    let said = ended(long, "joined\n", true);
+    assert!(
+        said.len() == 1
+            && said[0].contains("the process that does it ended before the cage")
+            && said[0].contains("open to the cage"),
+        "{said:?}"
+    );
+    let said = ended(long, "", false);
     assert!(
         said.len() == 1 && said[0].contains(NOT_FOUND) && said[0].contains("open to the cage"),
         "{said:?}"
     );
     for (followed, says) in [(long, "joined\n"), (Some(Duration::ZERO), ""), (None, "")] {
-        let said = ended(followed, says);
+        let said = ended(followed, says, false);
         assert!(said.is_empty(), "{followed:?} {says:?}: {said:?}");
     }
 }
