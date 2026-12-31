@@ -1420,7 +1420,8 @@ pub(super) const PAGES: &[Page] = &[
             held nowhere this can reach, so their absence is structural rather than a filter; what is\n\
             shown is their names, which is what a substituted value is reported as anyway.\n\
             \n\
-            A field with nothing to say is left out rather than printed blank.",
+            A field with nothing to say is left out rather than printed blank, and a value longer\n\
+            than 65,536 characters is cut there and ends in `…`.",
     },
     Page {
         path: &["task", "stop"],

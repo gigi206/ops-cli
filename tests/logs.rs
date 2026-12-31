@@ -2287,6 +2287,44 @@ fn what_a_task_verb_names_is_written_out() {
     assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
 }
 
+/// `task show` prints a field to its end: the session bounds what it sends, and nothing on this
+/// side cuts it again.
+#[test]
+fn a_task_show_prints_the_end_of_a_long_field() {
+    fn described(_: &str) -> String {
+        let hosts: Vec<String> = (0..60)
+            .map(|n| format!("db-{n}.staging.internal"))
+            .collect();
+        format!(
+            "field operation\tdump\nfield network\t{}\nok\n",
+            hosts.join(", ")
+        )
+    }
+    let dir = TmpDir::new("l");
+    let data = dir.path();
+    let standin = Standin::new();
+    serve_task_socket(data, standin.pid(), "log.sock", described);
+    let out = run_view(
+        common::isolated_sbx("")
+            .args([
+                "task",
+                "show",
+                "dump",
+                "--session",
+                &standin.pid().to_string(),
+            ])
+            .env("XDG_DATA_HOME", data)
+            .env_remove("SBX_TASK_SOCKET"),
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let network = stdout.lines().find(|line| line.starts_with("network"));
+    assert!(
+        network.is_some_and(|line| line.ends_with(", db-59.staging.internal")),
+        "{stdout}"
+    );
+}
+
 /// A `task run` whose answer stopped early once the plane had read the whole request says the
 /// operation may have run, in the words the cage's own client uses, and not that the plane could
 /// not be reached, which reads as an invitation to run it again; a detached one says it may have

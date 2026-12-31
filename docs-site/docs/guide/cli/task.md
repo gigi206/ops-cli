@@ -478,9 +478,10 @@ then the same declaration, because an invocation *is* its declaration plus what 
 Naming an operation rather than an id gives the declaration alone.
 
 A field the declaration leaves out has no line, and neither has an empty one, but for `spawn = []`:
-it confines the command to itself, so it reads `(nothing beside the command)`. A line per parameter
-says what its value must satisfy. The variables the declaration fixes in `env` are shown by name
-(`env names`), never with their value.
+it confines the command to itself, so it reads `(nothing beside the command)`. A value longer than
+65,536 characters is cut there and ends in `…`, and the reason of a refused invocation is the one
+the log kept, cut at 512. A line per parameter says what its value must satisfy. The variables the
+declaration fixes in `env` are shown by name (`env names`), never with their value.
 
 A [detached](#--detach) invocation reads as `state detached` while it runs, and once it is over its
 state is how it *ended* (`finished`, `stopped`, `timed out`) with a separate `detached yes` line, detaching is orthogonal to how an invocation ends, and that line is what says its result went to

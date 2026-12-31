@@ -400,6 +400,12 @@ pub(crate) fn epoch_ms(value: u128) -> u128 {
     }
 }
 
+/// The most characters `INFO` sends of one field; a longer one ends in
+/// [`CUT`](super::lens::CUT). Wide enough for the lists a declaration writes, and a bound all the
+/// same: the command of an invocation carries the parameters its caller chose, up to
+/// [`MAX_PAYLOAD_BYTES`] of them each.
+const FIELD_CHARS: usize = 64 * 1024;
+
 /// Flatten a value into one safe log field.
 ///
 /// [`super::sanitize`] itself — the crate's one answer to a value the cage chooses. It maps control
@@ -1683,7 +1689,14 @@ fn serve_host(
             return writeln!(writer, "err nothing here is called `{}`", sanitize(target));
         };
         for (key, value) in fields {
-            writeln!(writer, "field {key}\t{}", sanitize(&value))?;
+            // One line, like every value here, and longer than the others may be: it is the whole
+            // of what was asked for, and no other verb gives the rest of a list cut short.
+            let value = super::observe_feed::blank(&value);
+            writeln!(
+                writer,
+                "field {key}\t{}",
+                super::lens::cut(&value, FIELD_CHARS)
+            )?;
         }
         return writeln!(writer, "ok");
     }

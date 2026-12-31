@@ -2685,6 +2685,53 @@ fn the_listing_says_where_an_operation_writes() {
     );
 }
 
+/// What is shown of one operation is shown whole: a list written on one line is what was asked for,
+/// and no other verb gives the rest of it. Up to a bound, whose end says so.
+#[test]
+fn an_operation_is_described_to_the_end_of_its_longest_field() {
+    let hosts: Vec<String> = (0..40)
+        .map(|n| format!("tcp://db-{n}.staging.internal:5432"))
+        .collect();
+    let mut wide = probe_task();
+    wide.network = hosts
+        .iter()
+        .map(|host| crate::allowlist::classify(host).unwrap())
+        .collect();
+    // Nothing a value holds can end its line and write another, however long it is.
+    let forged = "x\nfield forged\tyes\nok\n\u{202e}y";
+    wide.description = Some(forged.repeat(60));
+    let mut endless = probe_task();
+    endless.name = "endless".into();
+    endless.description = Some("é".repeat(FIELD_CHARS + 1));
+    let Some((_data, plane, _script)) = plane_and_client(vec![wide, endless]) else {
+        skip_incapable!("skipping: bash, socat or head is not on PATH");
+        return;
+    };
+    let field = |target: &str, key: &str| {
+        let fields = read_info(&plane.log_socket, target)
+            .expect("info")
+            .expect("a record");
+        let values: Vec<&String> = fields
+            .iter()
+            .filter(|(k, _)| k == key)
+            .map(|(_, v)| v)
+            .collect();
+        assert!(values.len() <= 1, "one `{key}` alone: {fields:?}");
+        values.first().map(|value| value.to_string())
+    };
+    assert_eq!(field("probe", "network"), Some(hosts.join(", ")));
+    assert_eq!(field("probe", "forged"), None);
+    assert_eq!(
+        field("probe", "description"),
+        Some("x field forged yes ok  y".repeat(60))
+    );
+    let cut = field("endless", "description").unwrap();
+    assert_eq!(
+        (cut.chars().count(), cut.chars().last()),
+        (FIELD_CHARS, Some(crate::sandbox::lens::CUT))
+    );
+}
+
 // What a declaration chose reaches the inventory as text that drives nothing. A mise token is held
 // to no whitespace and no control character, and a `to` path to what `allowlist::classify`
 // refuses, which is control characters: a character that reorders a line passes both. The client
