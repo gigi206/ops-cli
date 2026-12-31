@@ -1841,7 +1841,7 @@ fn plugins_store_info(name: Option<&str>) -> ExitCode {
             print_listed(
                 &listed_from_catalogue(&cat),
                 name,
-                Some(&installed),
+                &installed,
                 false,
                 "    ",
                 &pal,
@@ -2148,8 +2148,8 @@ struct Listed<'a> {
 
 impl Listed<'_> {
     /// Whether the entry is in place from `store`: what `--installed` keeps.
-    fn in_place_from(&self, store: &str, installed: Option<&InstalledIndex>) -> bool {
-        installed.is_some_and(|index| index.installed_from(self.name, store))
+    fn in_place_from(&self, store: &str, installed: &InstalledIndex) -> bool {
+        installed.installed_from(self.name, store)
     }
 }
 
@@ -2160,7 +2160,7 @@ impl Listed<'_> {
 fn print_listed(
     entries: &[Listed],
     store: &str,
-    installed: Option<&InstalledIndex>,
+    installed: &InstalledIndex,
     only_installed: bool,
     indent: &str,
     pal: &style::Palette,
@@ -2183,14 +2183,8 @@ fn print_listed(
         if let Some(v) = e.version.filter(|v| !v.is_empty()) {
             out!("  v{v}");
         }
-        if let Some(i) = installed {
-            out!(
-                "{}",
-                i.standing(e.name, e.scheme, e.version, e.sha256, store)
-                    .marker(pal)
-            );
-        }
-        outln!();
+        let standing = installed.standing(e.name, e.scheme, e.version, e.sha256, store);
+        outln!("{}", standing.marker(pal));
         if let Some(d) = e.description.filter(|d| !d.is_empty()) {
             outln!("{indent}  {dim}{d}{r}");
         }
@@ -2248,13 +2242,15 @@ fn listed_from_catalogue(cat: &catalogue::Catalogue) -> Vec<Listed<'_>> {
 /// offer. The sources themselves are still all shown: a store with nothing installed says so,
 /// rather than vanishing and leaving the user unsure whether it is configured at all.
 fn plugins_store_list(only_installed: bool, only_store: Option<&str>, json: bool) -> ExitCode {
-    let layout = store::Layout::from_env();
-    // Without a data directory nothing is installed as far as this listing can tell, so every entry
-    // renders unmarked rather than the command failing on an inspection verb.
-    let installed = layout.as_ref().map(InstalledIndex::scan);
+    // The stores are in the data directory, so without one the answer is not that there are none.
+    let layout = match layout_or_fail() {
+        Ok(l) => l,
+        Err(code) => return code,
+    };
+    let installed = InstalledIndex::scan(&layout);
     // What is installed is the whole of what `--installed` asks, so the command fails when that
     // could not all be read. Without the flag the listing still answers what the stores offer.
-    let untold = installed.as_ref().is_some_and(|i| !i.whole);
+    let untold = !installed.whole;
     let code = if untold && only_installed {
         ExitCode::FAILURE
     } else {
@@ -2269,8 +2265,8 @@ fn plugins_store_list(only_installed: bool, only_store: Option<&str>, json: bool
     // The store names are the answer this command gives, so a stores directory that cannot be read
     // fails it: rendering the listing anyway would print "no remote stores are configured" under
     // the warning that says they could not be read.
-    let mut names = match layout.as_ref().map(stores::list).transpose() {
-        Ok(names) => names.unwrap_or_default(),
+    let mut names = match stores::list(&layout) {
+        Ok(names) => names,
         Err(why) => {
             diag::error(&format!("sbx: cannot list the configured stores: {why}"));
             return ExitCode::FAILURE;
@@ -2295,9 +2291,8 @@ fn plugins_store_list(only_installed: bool, only_store: Option<&str>, json: bool
     // The two "nothing to list" exits come before the human listing and after the JSON one: a
     // consumer asking for a document must get one whether or not there are stores, or it has to
     // tell an empty result from a command that printed prose. The human reader wants the opposite —
-    // the line that says how to add a store. Without a data directory `names` is empty, so a
-    // listing with something in it always has the layout it reads.
-    let Some(layout) = layout.as_ref().filter(|_| !names.is_empty()) else {
+    // the line that says how to add a store.
+    if names.is_empty() {
         if json {
             if let Err(code) = crate::print_json(
                 "plugins store list",
@@ -2313,7 +2308,7 @@ fn plugins_store_list(only_installed: bool, only_store: Option<&str>, json: bool
              --key <hex>){r}"
         );
         return ExitCode::SUCCESS;
-    };
+    }
     if json {
         let mut stores_out: Vec<serde_json::Value> = Vec::new();
         for name in &names {
@@ -2321,29 +2316,29 @@ fn plugins_store_list(only_installed: bool, only_store: Option<&str>, json: bool
             // without a word reads as one that is not configured. The name is a directory of
             // `<data>/stores` as `stores::list` found it, which is what was just refused, so it is
             // written out.
-            let cfg = match stores::read_configured(layout, name) {
+            let cfg = match stores::read_configured(&layout, name) {
                 Ok(cfg) => cfg,
                 Err(why) => {
                     diag::warn(&format!("store '{}': {why}", diag::visible(name)));
                     continue;
                 }
             };
-            let catalogue = stores::cached_catalogue(layout, name);
+            let catalogue = stores::cached_catalogue(&layout, name);
             let entries: Vec<serde_json::Value> = match &catalogue {
                 Ok(cat) => listed_from_catalogue(cat)
                     .iter()
-                    .filter(|e| !only_installed || e.in_place_from(name, installed.as_ref()))
+                    .filter(|e| !only_installed || e.in_place_from(name, &installed))
                     .map(|e| {
                         // An entry nothing known stands in the way of may still be held by a plugin
                         // that could not be read.
-                        let standing = installed
-                            .as_ref()
-                            .map(|i| i.standing(e.name, e.scheme, e.version, e.sha256, name))
-                            .filter(|standing| !(untold && matches!(standing, Standing::Free)));
+                        let standing =
+                            installed.standing(e.name, e.scheme, e.version, e.sha256, name);
+                        let standing =
+                            (!(untold && standing == Standing::Free)).then_some(standing);
                         let told = standing.as_ref().map(Standing::told);
                         let other = matches!(standing, Some(Standing::OtherBuild(_)));
-                        let gains = other.then(|| stores::gains_ahead(layout, name, e.name));
-                        let held = installed.as_ref().and_then(|i| i.by_name.get(e.name));
+                        let gains = other.then(|| stores::gains_ahead(&layout, name, e.name));
+                        let held = installed.by_name.get(e.name);
                         let other_key = other.then(|| held.is_some_and(|held| held.other_key));
                         serde_json::json!({
                             "name": e.name,
@@ -2387,14 +2382,14 @@ fn plugins_store_list(only_installed: bool, only_store: Option<&str>, json: bool
     for name in &names {
         // A name refused here is a directory of `<data>/stores` held to nothing yet: written out,
         // as the JSON listing writes it.
-        let cfg = match stores::read_configured(layout, name) {
+        let cfg = match stores::read_configured(&layout, name) {
             Ok(cfg) => cfg,
             Err(why) => {
                 diag::warn(&format!("store '{}': {why}", diag::visible(name)));
                 continue;
             }
         };
-        let catalogue = stores::cached_catalogue(layout, name);
+        let catalogue = stores::cached_catalogue(&layout, name);
         let detail = match &catalogue {
             Ok(cat) => {
                 let count = cat.plugins.len();
@@ -2426,7 +2421,7 @@ fn plugins_store_list(only_installed: bool, only_store: Option<&str>, json: bool
                 let shown = print_listed(
                     &listed_from_catalogue(cat),
                     name,
-                    installed.as_ref(),
+                    &installed,
                     only_installed,
                     "    ",
                     &pal,

@@ -556,25 +556,39 @@ fn doctor_reports_a_refused_data_directory_as_refused_not_unset() {
 fn a_verb_stopped_by_a_refused_data_directory_points_at_the_refusal() {
     let data = TmpDir::new("dr");
     let long = data.path().join("d".repeat(120));
-    let out = sbx()
-        .arg("store")
-        .env("XDG_DATA_HOME", &long)
-        .output()
-        .expect("spawn sbx store");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(out.status.code(), Some(1), "stderr was:\n{stderr}");
-    assert!(
-        stderr.contains("sbx's data directory is"),
-        "the refusal names the directory; stderr was:\n{stderr}"
-    );
-    assert!(
-        stderr.contains("the data directory refused above"),
-        "the verb points at the refusal; stderr was:\n{stderr}"
-    );
-    assert!(
-        !stderr.contains("no $SBX_DATA_DIR"),
-        "a refusal is not an unset environment; stderr was:\n{stderr}"
-    );
+    // The stores a listing is asked for are in that directory, so it does not answer that there are
+    // none.
+    for args in [
+        &["store"][..],
+        &["plugins", "store", "list"],
+        &["plugins", "store", "list", "--json"],
+        &["plugins", "store", "list", "--installed", "--json"],
+    ] {
+        let out = sbx()
+            .args(args)
+            .env("XDG_DATA_HOME", &long)
+            .output()
+            .expect("spawn sbx");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{args:?}; stderr was:\n{stderr}"
+        );
+        assert!(out.stdout.is_empty(), "{args:?} answers: {:?}", out.stdout);
+        assert!(
+            stderr.contains("sbx's data directory is"),
+            "the refusal names the directory; {args:?}; stderr was:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("the data directory refused above"),
+            "the verb points at the refusal; {args:?}; stderr was:\n{stderr}"
+        );
+        assert!(
+            !stderr.contains("no $SBX_DATA_DIR"),
+            "a refusal is not an unset environment; {args:?}; stderr was:\n{stderr}"
+        );
+    }
 }
 
 /// The data directory `sbx store` cannot list is named written out. The environment places it, so a
