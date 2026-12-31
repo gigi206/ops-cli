@@ -2189,6 +2189,9 @@ fn what_was_let_through_is_denied_from_its_line() {
     let machine = machine.unwrap();
     request(&machine, LogVerdict::Allow, Proto::Https);
     machine.execs.push_verdict(1, "", "/usr/bin/jq", "allow");
+    machine
+        .execs
+        .push_verdict(1, "", "/tmp/a`is.sbx`b", "allow");
     within(
         &mut stage.browser,
         std::process::id(),
@@ -2240,6 +2243,21 @@ fn what_was_let_through_is_denied_from_its_line() {
     stage.browser.clicks(button);
     stage.browser.reads("The settings deny it as they are.");
     stage.browser.presses("Close");
+
+    // A name is no more than one, whatever it holds.
+    stage
+        .browser
+        .clicks("document.querySelector('.journal [aria-label^=\"Deny /tmp/a\"]')");
+    stage.browser.reads("names every program called");
+    assert_eq!(
+        stage.browser.tells(
+            "[...document.querySelectorAll('dialog p')].find((el) => el.textContent.startsWith('The rule names')) \
+             .querySelector('code').textContent"
+        ),
+        "a`is.sbx`b"
+    );
+    stage.browser.presses("Close");
+    stage.browser.until("!document.querySelector('dialog')");
 
     // A program goes on, and its next start is refused.
     stage

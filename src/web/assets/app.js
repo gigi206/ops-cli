@@ -2521,7 +2521,7 @@ const showAllowed = (row, about, of) => {
     title: (to) => `Deny ${to}?`,
     says: ({ rule, session, running, program, alone }) => [
       h("p", {}, alone ? "The rule names this file alone: the same program in another folder still starts. A program is looked for in one folder after the other, with a line for each: where it was not found, this rule closes nothing."
-        : program ? session && coded(`The rule names every program called \`${session}\`, wherever its file is. A copy under another name still starts.`)
+        : program ? session && ["The rule names every program called ", h("code", {}, session), ", wherever its file is. A copy under another name still starts."]
         : "A rule for it covers the whole address on this port, whatever the method or the path."),
       session && running && h("p", {}, `Its session denies the next ${program ? "start" : "request"}, and what is already ${program ? "running" : "open"} goes on. The rule can be taken back on the Sessions page.`),
       h("p", {}, later(rule)),
