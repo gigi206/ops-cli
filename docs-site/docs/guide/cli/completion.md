@@ -99,15 +99,16 @@ A value is offered as many times as the page takes it. Each id of `sbx session s
 completes like the first, while nothing is offered once a verb has all it takes:
 `sbx projects list` takes no operand, and `sbx proc pending allow` takes a single id.
 
-A **removal verb completes what it can remove**. `sbx net unallow <TAB>` offers the allow
-rules already written, `undeny` the deny rules, `unmute` the mute rules,
-`sbx proc unallow`/`undeny` their `[proc]` twins, and `sbx fs undeny`/`unreadonly` the path masks
-of `[fs]`. `--app <name>` moves the offer to that
-app's own profile, the file the removal would edit. With `--session` before the rule, `sbx net` and
-`sbx proc` offer the rules the project's running sessions were given, or those of every session with
-`--all`. The add verbs deliberately offer none of them: `sbx net allow` takes precisely a rule that is
-*not* in the list yet. A rule is inserted quoted, so `*.example.com` and `{GET,HEAD}api.test` reach the command as the rules
-they are, not as the files a glob matches or as two words. A rule that holds a space, such as
+A **removal verb completes what it can remove**. `sbx net unallow <TAB>` offers the allow rules
+already written, `undeny` the deny rules, `unmute` the mute rules, `sbx proc unallow`/`undeny` their
+`[proc]` twins, and `sbx fs undeny`/`unreadonly` the path masks of `[fs]`. They are those of the one
+file the removal would edit, which the flags typed before the rule name: the project's `.sbx.toml`,
+the global config with `-g`, and with `--app <name>` that app's table in the first or its own
+profile with `-g`. With `--session` before the rule, `sbx net` and `sbx proc` offer the rules the
+project's running sessions were given, or those of every session with `--all`. The add verbs
+deliberately offer none of them: `sbx net allow` takes precisely a rule that is *not* in the list
+yet. A rule is inserted quoted, so `*.example.com` and `{GET,HEAD}api.test` reach the command as the
+rules they are, not as the files a glob matches or as two words. A rule that holds a space, such as
 `{GET} https://example.com`, or a character a shell acts on, as a `re:` pattern often does, is not
 offered: type it in full, in quotes.
 

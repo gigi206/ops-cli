@@ -122,9 +122,9 @@ pub(crate) fn complete_cmd(args: &[OsString]) -> ExitCode {
 /// `compadd` quotes what `_describe` hands it. `no_page_offers_a_malformed_candidate`
 /// states the requirement this gate holds ("A value candidate is a single word the shell can insert
 /// as typed") and checks it across every help page — but a page is not the only source. The
-/// `rule_values` read takes egress and proc rules straight out of the config files a removal would
-/// edit, and one of those is the **project** file, which may have been authored by whoever wrote
-/// the repository the user cloned.
+/// `rule_values` read takes egress and proc rules straight out of the config file a removal would
+/// edit. That is the **project** file unless the line says otherwise, and it may have been authored
+/// by whoever wrote the repository the user cloned.
 ///
 /// A rule is not a bare word by construction: `re:<regex>` admits `(`, `)`, `|`, and `$`. So a
 /// project could put `re:$(…)` on the user's command line, where nothing evaluates it until they
@@ -340,8 +340,8 @@ enum ValueKind {
     /// A rule already written to a config file, for the verb that takes one back out.
     Rules {
         which: RuleList,
-        /// The app the line names, whose overlay the removal would edit.
-        app: Option<String>,
+        /// The words typed before the rule, whose scope flags name the file.
+        line: Vec<String>,
     },
     /// A rule the running sessions in scope were given, for the verb that has them let go of one
     /// (`--session`).
@@ -388,37 +388,34 @@ fn removal_list(path: &[&str]) -> Option<RuleList> {
     })
 }
 
-/// The rules a removal could take out, read from the files it would edit.
-fn rule_values(which: RuleList, app: Option<&str>) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    for (path, key) in rule_files(app) {
-        let found = match which {
-            RuleList::Egress(list) => config::manage::egress_rules_in(&path, key, list),
-            RuleList::Proc(list) => config::manage::proc_rules_in(&path, key, list),
-            RuleList::Fs(list) => config::manage::fs_masks_in(&path, key, list),
-        };
-        out.extend(found.into_iter().map(|rule| (rule, String::new())));
-    }
-    out
-}
-
-/// The config files a rule removal would edit, each with the in-file app key to read under,
-/// resolved the way the write path resolves its target: a named app is the project file's
-/// `[app.<name>]` overlay plus its own global profile, and the baseline is the project and
-/// global files themselves.
-fn rule_files(app: Option<&str>) -> Vec<(PathBuf, Option<&str>)> {
-    let mut out: Vec<(PathBuf, Option<&str>)> = Vec::new();
-    if let Some(path) = project_config_file() {
-        out.push((path, app));
-    }
-    let global = match app {
-        Some(name) => config::profile_path(name),
-        None => global_config_file(),
+/// The rules a removal could take out: those of the one file it would edit, which the line's scope
+/// flags name as [`crate::split_scope`] reads them, and the write path resolves
+/// ([`crate::egress_write_target`]). A rule another file holds is not offered, since the removal
+/// would answer that it is not there and change nothing. Neither is any on a line the verb refuses:
+/// one whose flags it cannot read, a `-c <file>`, a name no app can have.
+fn rule_values(which: RuleList, line: &[String], cwd: &Path) -> Vec<(String, String)> {
+    let words: Vec<OsString> = line.iter().map(OsString::from).collect();
+    let Ok(flags) = crate::split_scope_without_trust(&words) else {
+        return Vec::new();
     };
-    if let Some(path) = global {
-        out.push((path, None));
+    let app = flags.app.as_deref();
+    if matches!(flags.scope, config::manage::Scope::File(_))
+        || app.is_some_and(|name| !config::is_valid_app_name(name))
+    {
+        return Vec::new();
     }
-    out
+    let Ok((path, key, _)) = crate::egress_write_target(&flags.scope, app, cwd) else {
+        return Vec::new();
+    };
+    let found = match which {
+        RuleList::Egress(list) => config::manage::egress_rules_in(&path, key, list),
+        RuleList::Proc(list) => config::manage::proc_rules_in(&path, key, list),
+        RuleList::Fs(list) => config::manage::fs_masks_in(&path, key, list),
+    };
+    found
+        .into_iter()
+        .map(|rule| (rule, String::new()))
+        .collect()
 }
 
 /// The rules the running sessions in scope were given, each asked on a glance budget: the ones
@@ -480,7 +477,9 @@ fn value_candidates(kind: &ValueKind, prefix: &str) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = match kind {
         Literal(words) => words.iter().map(|w| (w.clone(), String::new())).collect(),
         // Read from the config files rather than a registry, so no data directory is needed.
-        Rules { which, app } => rule_values(*which, app.as_deref()),
+        Rules { which, line } => std::env::current_dir()
+            .map(|cwd| rule_values(*which, line, &cwd))
+            .unwrap_or_default(),
         ConfigKeys { verb, line } => std::env::current_dir()
             .map(|cwd| config_key_values(*verb, line, &cwd, prefix))
             .unwrap_or_default(),
@@ -1020,7 +1019,10 @@ fn kind_of_metavar(name: &str, path: &[&str]) -> Option<ValueKind> {
     if (name == "rule" || name == "path")
         && let Some(which) = removal_list(path)
     {
-        return Some(ValueKind::Rules { which, app: None });
+        return Some(ValueKind::Rules {
+            which,
+            line: Vec::new(),
+        });
     }
     // Page-context overrides: the same metavariable means a different registry page
     // by page.
@@ -1265,8 +1267,8 @@ fn cursor_value_kind(path: &[&str], before: &[String]) -> Option<ValueKind> {
     // `the_forms_that_meet_at_a_position_agree_on_what_it_takes` holds across the table.
     let name = value?;
     let kind = kind_of_metavar(name, path);
-    // A removal reads the rules of the scope it would edit, which the line's `--app` names, or the
-    // ones the running sessions hold with `--session`.
+    // A removal reads the rules of the file it would edit, which the line's scope flags name, or
+    // the ones the running sessions hold with `--session`.
     if let Some(ValueKind::Rules { which, .. }) = kind {
         let flags = before.split(|word| word == "--").next().unwrap_or_default();
         let given = |flag: &str| flags.iter().any(|word| word == flag);
@@ -1276,7 +1278,10 @@ fn cursor_value_kind(path: &[&str], before: &[String]) -> Option<ValueKind> {
                 app,
                 all: given("--all"),
             },
-            _ => ValueKind::Rules { which, app },
+            _ => ValueKind::Rules {
+                which,
+                line: before.to_vec(),
+            },
         });
     }
     // A `config` verb reads its keys in the file its scope flags name.
@@ -2427,29 +2432,68 @@ mod tests {
 
         // The rule a removal could take out is the only argument it accepts, so that is
         // what the position offers — and each verb offers only its own list.
-        assert!(names_at(&["net", "unallow"], "").contains(&"api.example.com".to_string()));
-        assert!(names_at(&["net", "undeny"], "").contains(&"evil.example.com".to_string()));
-        assert!(names_at(&["proc", "unallow"], "").contains(&"/usr/bin/git".to_string()));
+        let global = |path: &[&str]| names_at_with(path, &["-g"], "");
+        assert_eq!(global(&["net", "unallow"]), ["api.example.com"]);
+        assert_eq!(global(&["net", "undeny"]), ["evil.example.com"]);
+        assert_eq!(global(&["proc", "unallow"]), ["/usr/bin/git"]);
         // A mask is matched against what the file holds and not against the tree, so the files the
         // shell would offer are not what these take.
         for (verb, mask) in [("undeny", "keys/*.pem"), ("unreadonly", "vendor")] {
-            assert_eq!(names_at(&["fs", verb], ""), [mask]);
+            assert_eq!(global(&["fs", verb]), [mask]);
         }
         assert_eq!(names_at(&["fs", "deny"], ""), [FILES]);
-        assert!(
-            !names_at(&["net", "unallow"], "").contains(&"evil.example.com".to_string()),
-            "`unallow` must not offer a rule from the deny list"
-        );
-        // `--app` moves the scope to that app's own profile, which is the file the removal
-        // would edit.
-        let scoped = names_at_with(&["net", "unallow"], &["--app", "demo-app"], "");
-        assert!(scoped.contains(&"only.the.app".to_string()), "{scoped:?}");
-        assert!(
-            !scoped.contains(&"api.example.com".to_string()),
-            "an app-scoped removal must not offer the baseline's rules: {scoped:?}"
-        );
+        // With `-g`, `--app` moves the scope to that app's own profile, which is the file the
+        // removal would edit.
+        let scoped = names_at_with(&["net", "unallow"], &["-g", "--app", "demo-app"], "");
+        assert_eq!(scoped, ["only.the.app"]);
         // The add verb takes a rule that is *not* there yet, so it offers none of them.
-        assert!(!names_at(&["net", "allow"], "").contains(&"api.example.com".to_string()));
+        let added = names_at_with(&["net", "allow"], &["-g"], "");
+        assert!(!added.contains(&"api.example.com".to_string()), "{added:?}");
+    }
+
+    /// The rules offered are those of the one file the line names, the project's unless it says
+    /// otherwise: a rule of another file is one the verb would answer is not there.
+    #[test]
+    fn the_rules_offered_are_those_of_the_file_the_line_names() {
+        let _lock = env_lock();
+        let home = TmpDir::new();
+        let project = TmpDir::new();
+        let table = |rule: &str| format!("[network]\nmode = \"deny\"\nallow = [\"{rule}\"]\n");
+        std::fs::create_dir_all(home.join("sbx/apps")).unwrap();
+        std::fs::write(home.join("sbx/sbx.toml"), table("global.test")).unwrap();
+        std::fs::write(home.join("sbx/apps/demo.toml"), table("profile.test")).unwrap();
+        let inline = |app: &str, rule: &str| {
+            table(rule).replace("[network]", &format!("[app.{app}.network]"))
+        };
+        let own = [
+            table("project.test"),
+            inline("demo", "overlay.test"),
+            inline("\"a/b\"", "misnamed.test"),
+        ];
+        std::fs::write(project.join(".sbx.toml"), own.concat()).unwrap();
+        std::fs::write(project.join("other.toml"), table("other.test")).unwrap();
+        let _config_home = EnvVar::set("XDG_CONFIG_HOME", home.path());
+        let other = project.join("other.toml").display().to_string();
+        let egress = RuleList::Egress(config::manage::EgressList::Allow);
+        for (line, offers) in [
+            (&[][..], &["project.test"][..]),
+            (&["-l"], &["project.test"]),
+            (&["-g"], &["global.test"]),
+            // The last one given is the scope, as the verb reads it.
+            (&["-g", "--local"], &["project.test"]),
+            (&["-a", "demo"], &["overlay.test"]),
+            (&["-a", "demo", "--global"], &["profile.test"]),
+            (&["--"], &["project.test"]),
+            // What the verb refuses has nothing to take out.
+            (&["-c", &other], &[]),
+            (&["-g", "-a", "../sbx"], &[]),
+            (&["-a", "a/b"], &[]),
+            (&["--trust"], &[]),
+        ] {
+            let found = rule_values(egress, &words(line), project.path());
+            let found: Vec<_> = found.iter().map(|(rule, _)| rule.as_str()).collect();
+            assert_eq!(found, offers, "{line:?}");
+        }
     }
 
     /// With `--session`, a removal offers the rules the running sessions hold, each verb those of its
@@ -2509,9 +2553,8 @@ mod tests {
                 all: false,
             })
         );
-        let written = names_at(&["net", "unallow"], "");
-        assert!(written.contains(&"written.test".to_string()), "{written:?}");
-        assert!(!written.contains(&"https://given.test".to_string()));
+        let written = names_at_with(&["net", "unallow"], &["-g"], "");
+        assert_eq!(written, ["written.test"]);
     }
 
     /// `net pending allow|deny <TAB>` offers the network requests parked for an answer, read from

@@ -938,8 +938,8 @@ fn every_command_path_completes_in_a_real_zsh() {
 
 /// The oracle never reads a file outside the profiles directory, whatever `--app` spells.
 ///
-/// A removal verb offers the rules it would take out, read from the files it would edit — the
-/// project config and the named app's profile. The profile is `apps/<name>.toml`, so the name is a
+/// A removal verb offers the rules it would take out, read from the file it would edit: with `-g`
+/// and an app, that app's profile. The profile is `apps/<name>.toml`, so the name is a
 /// path component, and nothing in the completion path could refuse one: every verb that *writes*
 /// through the same derivation validates the name and says so, while the oracle prints candidates
 /// and nothing else. `--app ../../evil` therefore read the file beside the profiles directory and
@@ -969,7 +969,7 @@ fn the_oracle_offers_no_rule_from_outside_the_profiles_directory() {
     // And the oracle must have answered, in silence: a failed one offers nothing, which would pass
     // the traversal assertion below for the wrong reason.
     let ask = |app: &str| -> String {
-        let out = sbx_command(&["__complete", "--", "net", "unallow", "--app", app, ""])
+        let out = sbx_command(&["__complete", "--", "net", "unallow", "-g", "--app", app, ""])
             .current_dir(dir.path())
             .env("XDG_CONFIG_HOME", dir.path())
             .env("XDG_DATA_HOME", dir.join("data"))
