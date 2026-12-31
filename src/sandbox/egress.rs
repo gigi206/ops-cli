@@ -2173,46 +2173,6 @@ fn classify_value(raw: &str, header: &str, label: &str) -> io::Result<Option<Str
 
 #[cfg(test)]
 mod tests {
-
-    /// Dropping the guard ends its serve threads, instead of leaving them parked forever.
-    ///
-    /// A session stands up one proxy, but a *task invocation* stands up its own and drops it when
-    /// the invocation finishes — so without this each invocation left two threads blocked in
-    /// `accept` on two sockets nothing would connect to again. Asserted by the observable
-    /// consequence rather than by counting threads: once the guard is gone the socket must be
-    /// unbound, which only happens because the loop returned and dropped its listener.
-    #[test]
-    fn dropping_the_guard_ends_the_threads_holding_its_sockets() {
-        let dir = crate::testutil::TmpDir::new();
-        let sock = dir.path().join("probe.sock");
-        let listener = UnixListener::bind(&sock).expect("bind");
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let serving = stop.clone();
-        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let flag = done.clone();
-        let handle = std::thread::spawn(move || {
-            // The same shape both real serve loops have: block in `accept`, and read the flag the
-            // moment it returns, whether it returned a connection or an error.
-            for stream in listener.incoming() {
-                if serving.load(std::sync::atomic::Ordering::SeqCst) {
-                    break;
-                }
-                drop(stream);
-            }
-            flag.store(true, std::sync::atomic::Ordering::SeqCst);
-        });
-
-        // The flag alone cannot be enough — the thread is inside `accept` and will not look at it
-        // until something arrives. This is the poke `Drop` makes.
-        stop.store(true, std::sync::atomic::Ordering::SeqCst);
-        let _ = std::os::unix::net::UnixStream::connect(&sock);
-
-        handle.join().expect("the serve thread must end");
-        assert!(
-            done.load(std::sync::atomic::Ordering::SeqCst),
-            "the loop returned without running to its end"
-        );
-    }
     use super::*;
     use crate::sandbox::control::Plane;
     use crate::testutil::{EnvVar, TmpDir, env_lock};
@@ -3828,81 +3788,77 @@ mod tests {
         );
     }
 
+    /// A proxy with nothing to allow and no app, as `layout` places it; `stats` keeps its counters,
+    /// and `instance` tells it from another of this process.
+    fn bare_proxy(layout: &Layout, stats: bool, instance: &str) -> Egress {
+        std::fs::create_dir_all(layout.data_dir()).unwrap();
+        let (guard, _wiring) = start(
+            layout,
+            EgressPolicy::default(),
+            &[],
+            Path::new("/"),
+            Path::new(UNUSED_BWRAP),
+            None,
+            stats,
+            None,
+            instance,
+            None,
+            crate::sandbox::redact::MIN_LEN_DEFAULT,
+            &[],
+            None,
+            Plane::Agent,
+            None,
+            Unresolved::Abort,
+            None,
+            None,
+        )
+        .expect("start a proxy");
+        guard
+    }
+
+    /// The counters are written as the guard goes, unless they are turned off, and each proxy of a
+    /// process has a file of its own: with one name for two, the last to end is the only one
+    /// counted.
     #[test]
-    fn the_stats_toggle_controls_whether_a_session_file_is_written() {
-        // Whether any per-session stats file (`stats-<pid>-<ticks>`) was written under the dir.
-        let has_stats_file = |layout: &Layout| {
-            std::fs::read_dir(layout.data_dir().join("egress"))
-                .map(|entries| {
-                    entries.flatten().any(|e| {
-                        e.file_name()
-                            .to_str()
-                            .is_some_and(|n| n.starts_with("stats-") && !n.contains(".tmp."))
-                    })
-                })
-                .unwrap_or(false)
+    fn each_proxy_writes_a_file_of_its_own_unless_counters_are_off() {
+        for (stats, instances, files) in [
+            (false, &["-3"][..], 0),
+            (true, &["-4"], 1),
+            (true, &["-5", "-6"], 2),
+        ] {
+            let data = TmpDir::new();
+            let layout = Layout::under(data.path());
+            let standing = instances.iter().map(|i| bare_proxy(&layout, stats, i));
+            drop(standing.collect::<Vec<_>>());
+            let written: Vec<_> = std::fs::read_dir(layout.data_dir().join("egress"))
+                .expect("the proxies' directory")
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .filter(|name| name.starts_with("stats-") && !name.contains(".tmp."))
+                .collect();
+            assert_eq!(written.len(), files, "{instances:?}: {written:?}");
+        }
+    }
+
+    /// Dropping the guard ends the thread that serves its control socket, instead of leaving it
+    /// parked in `accept` on a socket nothing connects to again. A session stands up one proxy, and
+    /// each invocation of a task its own. Read in the kernel's own list, where the socket stands
+    /// for as long as it is held: a connection of the test's would wake the thread it looks for.
+    #[test]
+    fn dropping_the_guard_ends_the_thread_holding_its_control_socket() {
+        let data = TmpDir::new();
+        let guard = bare_proxy(&Layout::under(data.path()), false, "-7");
+        let control = guard.control_uds.clone().expect("a control socket");
+        let control = control.to_str().expect("a fixture path").to_string();
+        let listens = || {
+            let sockets = std::fs::read_to_string("/proc/net/unix").expect("the kernel's list");
+            sockets.lines().any(|line| line.ends_with(&control))
         };
-
-        // stats OFF → no session file, even after the guard's final flush on drop.
-        let off = TmpDir::new();
-        let layout = Layout::under(off.path());
-        std::fs::create_dir_all(layout.data_dir()).unwrap();
-        let (guard, _w) = start(
-            &layout,
-            EgressPolicy::default(),
-            &[],
-            Path::new("/"),
-            Path::new(UNUSED_BWRAP),
-            None,
-            false,
-            None,
-            "-3",
-            None,
-            crate::sandbox::redact::MIN_LEN_DEFAULT,
-            &[],
-            None,
-            Plane::Agent,
-            None,
-            Unresolved::Abort,
-            None,
-            None,
-        )
-        .expect("start with stats off");
+        assert!(listens(), "it is served while the guard stands");
         drop(guard);
+        crate::testutil::once_forks_let_go(|| !listens());
         assert!(
-            !has_stats_file(&layout),
-            "stats off must write no session file"
-        );
-
-        // stats ON → the guard's final flush writes the session file (a separate data dir).
-        let on = TmpDir::new();
-        let layout = Layout::under(on.path());
-        std::fs::create_dir_all(layout.data_dir()).unwrap();
-        let (guard, _w) = start(
-            &layout,
-            EgressPolicy::default(),
-            &[],
-            Path::new("/"),
-            Path::new(UNUSED_BWRAP),
-            None,
-            true,
-            None,
-            "-4",
-            None,
-            crate::sandbox::redact::MIN_LEN_DEFAULT,
-            &[],
-            None,
-            Plane::Agent,
-            None,
-            Unresolved::Abort,
-            None,
-            None,
-        )
-        .expect("start with stats on");
-        drop(guard);
-        assert!(
-            has_stats_file(&layout),
-            "stats on must write a session file"
+            !listens(),
+            "the thread still listens once the guard is gone"
         );
     }
 
@@ -4320,7 +4276,38 @@ mod tests {
         let file = dir.join("prod.enc.yaml");
         std::fs::write(&file, "anything").unwrap();
         let err = run_sops_retrying_spawn(&sops, &file, None, "Authorization").unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::Other);
+        assert!(
+            err.to_string().contains("contains a control character"),
+            "{err}"
+        );
+    }
+
+    /// The copy handed to `sops` is out of the cage's reach and closed to other users, wherever
+    /// `TMPDIR` leads. In a process of its own, for the variable the other tests read.
+    #[test]
+    fn a_private_copy_stands_under_tmp_and_is_its_owners_alone() {
+        let ran = crate::testutil::run_alone(concat!(
+            module_path!(),
+            "::a_copy_made_with_tmpdir_in_the_project"
+        ));
+        let said = format!("{}: {}{}", ran.status, ran.stdout, ran.stderr);
+        assert!(ran.ended_well(), "{said}");
+    }
+
+    #[test]
+    #[ignore = "run alone by a_private_copy_stands_under_tmp_and_is_its_owners_alone"]
+    fn a_copy_made_with_tmpdir_in_the_project() {
+        crate::testutil::when_run_alone(|project| {
+            let _env = env_lock();
+            let _tmp = EnvVar::set("TMPDIR", project);
+            let copy = PrivateCopy::new(&Path::new(project).join("prod.enc.yaml"), b"sops: {}\n")?;
+            assert!(copy.dir.starts_with("/tmp"), "{:?}", copy.dir);
+            for (path, mode) in [(&copy.dir, 0o700), (&copy.file, 0o600)] {
+                let has = std::fs::metadata(path)?.permissions().mode() & 0o777;
+                assert_eq!(has, mode, "{path:?}: {has:o}");
+            }
+            Ok(())
+        });
     }
 
     /// A fake `sops` that records the file it was handed, that file's contents and its own working

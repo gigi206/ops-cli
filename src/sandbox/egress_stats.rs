@@ -1097,8 +1097,10 @@ mod tests {
         // An incarnation that cannot be this one is finished, with or without a sequence.
         assert!(is_finished("stats-1-11"));
         assert!(is_finished("stats-1-11-3"));
-        // And a name carrying no incarnation is still kept rather than guessed at.
+        // And a name carrying no incarnation is still kept rather than guessed at, the one a proxy
+        // takes when its own start cannot be read among them.
         assert!(!is_finished("stats-nonsense"));
+        assert!(!is_finished("stats-1-live-0"));
     }
 
     use super::*;
@@ -1824,6 +1826,29 @@ mod tests {
             !path.exists(),
             "a trailing write with nothing to say writes nothing"
         );
+    }
+
+    /// The end of a burst reaches the file once the traffic stops, with nothing more decided and
+    /// the launch still running.
+    #[test]
+    fn the_end_of_a_burst_is_written_while_the_session_is_quiet() {
+        let dir = TmpDir::new();
+        let path = dir.path().join("stats-1");
+        let stats = Arc::new(EgressStats::new(path.clone(), Path::new("/p"), None));
+        start_flusher(&stats);
+        for _ in 0..1000 {
+            stats.record("a.test", StatKind::Allow);
+        }
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let written = parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            let allowed = written.tally.hosts["a.test"].allow;
+            if allowed == 1000 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{allowed} of 1000 are written");
+            std::thread::sleep(FLUSH_INTERVAL);
+        }
     }
 
     /// Past the cap a destination gets no row, and its requests are still counted.
