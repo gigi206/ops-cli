@@ -24,9 +24,13 @@
 //! waits, so one `write` of a large buffer to a peer that drains it steadily runs for as long as the
 //! draining takes. The adapter therefore hands the socket at most [`WRITE_CHUNK`] per call, and asks
 //! the budget again between calls.
+//!
+//! A thread is waited for the same way when a session ends ([`settle`]): what it does last may wait
+//! on something outside this process, and the end of the session waits for it for a bounded time.
 
 use std::io::{self, BufRead, Read, Write};
-use std::time::Instant;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 /// What a read that ran out of its wall-clock budget is reported as. One sentence for every plane
 /// that reads a bounded message, so an operator reading a log line and a caller reading a refusal
@@ -115,6 +119,32 @@ pub(crate) fn next_byte(r: &mut impl Read) -> io::Result<Option<u8>> {
     }
 }
 
+/// How a thread waited on for a bounded time ended.
+#[derive(Debug)]
+pub(crate) enum Settled<T> {
+    /// It returned this, and was joined.
+    Finished(T),
+    /// It panicked, and was joined.
+    Panicked,
+    /// It was still running at the deadline. Left to finish on its own once this is dropped.
+    Running(JoinHandle<T>),
+}
+
+/// Wait up to `wait` for `thread` to end, and join it if it did. Never blocks past `wait`.
+pub(crate) fn settle<T>(thread: JoinHandle<T>, wait: Duration) -> Settled<T> {
+    let deadline = Instant::now() + wait;
+    while !thread.is_finished() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    if !thread.is_finished() {
+        return Settled::Running(thread);
+    }
+    match thread.join() {
+        Ok(returned) => Settled::Finished(returned),
+        Err(_) => Settled::Panicked,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -184,5 +214,29 @@ mod tests {
             "ended near the budget, not after a thousand sips: {:?}",
             started.elapsed()
         );
+    }
+
+    /// A bounded wait tells a thread that returned from one that panicked and one still running,
+    /// and never waits past its bound for the last, which can be waited for again.
+    #[test]
+    fn a_settled_thread_is_finished_panicked_or_left_running() {
+        let wait = Duration::from_secs(5);
+        let ended = settle(std::thread::spawn(|| 7), wait);
+        assert!(matches!(ended, Settled::Finished(7)), "{ended:?}");
+        let ended = settle(std::thread::spawn(|| panic!("a thread that panics")), wait);
+        assert!(matches!(ended, Settled::Panicked), "{ended:?}");
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let begun = Instant::now();
+        let waits = std::thread::spawn(move || {
+            let _ = held.recv();
+        });
+        let ended = settle(waits, Duration::from_millis(100));
+        assert!(begun.elapsed() < wait, "{:?}", begun.elapsed());
+        let Settled::Running(waits) = ended else {
+            panic!("it was still held: {ended:?}");
+        };
+        drop(release);
+        let ended = settle(waits, wait);
+        assert!(matches!(ended, Settled::Finished(())), "{ended:?}");
     }
 }

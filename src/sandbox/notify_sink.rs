@@ -38,6 +38,7 @@ use std::time::{Duration, Instant};
 
 use crate::notify::{Block, Coalescer, NotifyPolicy, Speak};
 use crate::sandbox::console_control;
+use crate::sandbox::deadline::{Settled, settle};
 use crate::sandbox::locks::locked;
 use crate::sandbox::notify_relay::{HostNotificationsProxy, HostSignal, signals_of};
 use crate::sandbox::proxy::SecretNeedle;
@@ -110,10 +111,10 @@ const THEME_READ_TIMEOUT: Duration = Duration::from_millis(250);
 /// This is the bound the teardown's `join` inherits, and it is the one the flag on the loop cannot
 /// give: the flag ends the *wait for work*, while a call already in flight is a round trip to
 /// something outside this process — a desktop daemon that accepted the call and does not answer
-/// holds the thread, and with it the `Drop` that joins it. Bounded here, at the send, because this
-/// is where the peer is known; a daemon that misses this window is treated as a failed call, so the
-/// existing reconnect-once path runs and only a second timeout falls back to stderr. Wide enough
-/// that a daemon merely busy still lands (a live call is a sub-millisecond round trip).
+/// holds the thread, and with it the [`Notifier::finish`] that joins it. Bounded here, at the send,
+/// because this is where the peer is known; a daemon that misses this window is treated as a failed
+/// call, so the existing reconnect-once path runs and only a second timeout falls back to stderr.
+/// Wide enough that a daemon merely busy still lands (a live call is a sub-millisecond round trip).
 const DELIVER_DEADLINE: Duration = Duration::from_secs(5);
 
 /// How long the delivery thread goes on draining the queue once teardown has asked it to stop.
@@ -127,11 +128,38 @@ const TEARDOWN_DRAIN: Duration = Duration::from_secs(15);
 
 /// How often the delivery thread wakes to re-check the stop flag while the queue is empty.
 ///
-/// The channel closing is the normal way the thread ends, but a notifier reached through an `Arc`
-/// that some launch path holds a moment longer would keep the sender alive and the join waiting. The
-/// flag makes teardown depend on an explicit signal rather than on drop order — the same arrangement
+/// [`Sent::Over`] is the normal way the thread ends, but a full queue has no room for it. The flag
+/// makes teardown depend on neither that nor who still holds the notifier — the same arrangement
 /// the exec supervisor uses — and a quarter-second tick on an idle thread costs nothing measurable.
 const STOP_POLL: Duration = Duration::from_millis(250);
+
+/// How long the end of a session waits for its last notifications before it says so.
+const SAID_AFTER: Duration = Duration::from_secs(2);
+
+/// How long the end of a session waits for its last notifications in all, from when it said so.
+/// Past every wait the delivery thread can meet one after the other, each of which has a bound of
+/// its own: what this holds is a wait that has none, such as a file written on a share that is
+/// gone.
+const ENDS_WITHIN: Duration = Duration::from_secs(60);
+
+const _: () =
+    assert!(TEARDOWN_DRAIN.as_secs() + 8 * DELIVER_DEADLINE.as_secs() <= ENDS_WITHIN.as_secs());
+
+/// The waits of the delivery thread and of the end of a session: [`WAITS`], but for a test.
+#[derive(Debug, Clone, Copy)]
+struct Waits {
+    tick: Duration,
+    drain: Duration,
+    said: Duration,
+    end: Duration,
+}
+
+const WAITS: Waits = Waits {
+    tick: STOP_POLL,
+    drain: TEARDOWN_DRAIN,
+    said: SAID_AFTER,
+    end: ENDS_WITHIN,
+};
 
 /// `urgency = normal`. A refusal is worth seeing but is not an emergency, and `critical` (2) would
 /// pin the toast on screen until it is dismissed by hand — which, repeated, is what makes a person
@@ -1271,6 +1299,13 @@ struct Queued {
     asked: Option<Standing>,
 }
 
+/// What the delivery thread is sent.
+enum Sent {
+    Announce(Queued),
+    /// The session is over, and nothing sent after this is shown.
+    Over,
+}
+
 /// The launch-held handle a refusal site announces through.
 ///
 /// Cheap to hold and cheap to call: an event whose mode is `off` is dropped in the caller without
@@ -1283,16 +1318,21 @@ struct Queued {
 pub(crate) struct Notifier {
     policy: NotifyPolicy,
     /// `None` when nothing is enabled — [`Notifier::block`] then returns immediately.
-    tx: Option<SyncSender<Queued>>,
-    /// Announcements dropped because the queue was full, reported once at teardown.
+    tx: Option<SyncSender<Sent>>,
+    /// Announcements dropped because the queue was full, or the time to drain it over. Reported
+    /// once at teardown.
     dropped: Arc<AtomicU64>,
-    /// Distinct problems the repeat memory had no room for, and so did not announce. Reported once
-    /// at teardown, beside `dropped` and separately from it: one is a delivery that could not keep
-    /// up, the other a session that has already said as many different things as it remembers.
-    unannounced: Arc<AtomicU64>,
     /// Set at teardown; the delivery thread drains what is queued and then exits.
     stop: Arc<AtomicBool>,
-    handle: Option<JoinHandle<()>>,
+    /// The delivery thread, until [`finish`](Notifier::finish) has waited for it. It ends with how
+    /// many distinct problems the repeat memory had no room for, and so did not announce. Reported
+    /// beside `dropped` and separately from it: one is a delivery that could not keep up, the other
+    /// a session that has already said as many different things as it remembers.
+    thread: Mutex<Option<JoinHandle<u64>>>,
+    /// Whether anything was ever queued. A session with nothing to say waits for nothing at its
+    /// end.
+    announced: AtomicBool,
+    waits: Waits,
 }
 
 impl Notifier {
@@ -1303,9 +1343,10 @@ impl Notifier {
             policy: NotifyPolicy::uniform(crate::notify::NotifyMode::Off),
             tx: None,
             dropped: Arc::new(AtomicU64::new(0)),
-            unannounced: Arc::new(AtomicU64::new(0)),
             stop: Arc::new(AtomicBool::new(false)),
-            handle: None,
+            thread: Mutex::new(None),
+            announced: AtomicBool::new(false),
+            waits: WAITS,
         }
     }
 
@@ -1321,7 +1362,7 @@ impl Notifier {
         if !policy.any_enabled() {
             return Notifier::disabled();
         }
-        Notifier::with_sink(policy, needles, origin.label(), None, TEARDOWN_DRAIN)
+        Notifier::with_sink(policy, needles, origin.label(), None, WAITS)
     }
 
     /// A notifier delivering into `sink` — the seam a test in another module drives to assert what
@@ -1333,7 +1374,7 @@ impl Notifier {
             Arc::new(RwLock::new(Vec::new())),
             String::new(),
             Some(sink),
-            TEARDOWN_DRAIN,
+            WAITS,
         )
     }
 
@@ -1344,20 +1385,16 @@ impl Notifier {
         needles: Needles,
         context: String,
         sink: Option<Box<dyn Sink>>,
-        drain: Duration,
+        waits: Waits,
     ) -> Notifier {
         // The label belongs to the delivery thread alone — it is only ever read while composing a
         // summary, which happens nowhere else.
-        let (tx, rx) = sync_channel::<Queued>(QUEUE_CAP);
+        let (tx, rx) = sync_channel::<Sent>(QUEUE_CAP);
         let dropped = Arc::new(AtomicU64::new(0));
-        // Filled by the delivery thread, which is where the repeat memory lives, and read by
-        // teardown on whichever thread calls it.
-        let unannounced = Arc::new(AtomicU64::new(0));
-        let thread_unannounced = Arc::clone(&unannounced);
         let thread_dropped = Arc::clone(&dropped);
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
-        let handle = std::thread::spawn(move || {
+        let thread = std::thread::spawn(move || {
             // Connecting here, on the delivery thread, keeps the bus handshake off the launch path.
             let mut sink: Box<dyn Sink> = match sink {
                 Some(s) => s,
@@ -1387,17 +1424,14 @@ impl Notifier {
             };
             let mut coalescer = Coalescer::default();
             let mut on_screen = OnScreen::default();
-            // How much of the coalescer's running total has already been handed to the shared
-            // counter. See [`publish_unannounced`] for why the total itself is not what is stored.
-            let mut published_unannounced = 0u64;
             // When the stop flag was first seen with work still queued.
             let mut stopping_since: Option<std::time::Instant> = None;
-            // Ends when the channel closes *or* the stop flag is set and nothing is left queued —
-            // whichever comes first. A refusal that fired in a session's last moments is still
-            // delivered, but teardown never waits on a sender some other path is still holding,
-            // nor on a drain longer than `drain`.
+            // Ends once it is told that the session is over, *or* the stop flag is set and nothing
+            // is left queued — whichever comes first. A refusal that fired in a session's last
+            // moments is still delivered, but teardown never waits on a sender some other path is
+            // still holding, nor on a drain longer than `drain`.
             loop {
-                // Before each wait, so a click and an answer are each seen within [`STOP_POLL`].
+                // Before each wait, so a click and an answer are each seen within `tick`.
                 sink.attend();
                 let back = on_screen.settled(false);
                 if !back.is_empty() {
@@ -1407,24 +1441,20 @@ impl Notifier {
                     block,
                     off_stderr,
                     asked,
-                } = match rx.recv_timeout(STOP_POLL) {
-                    Ok(queued) => queued,
-                    Err(RecvTimeoutError::Timeout) => {
-                        if thread_stop.load(Ordering::Relaxed) {
-                            break;
-                        }
+                } = match rx.recv_timeout(waits.tick) {
+                    Ok(Sent::Announce(queued)) => queued,
+                    Err(RecvTimeoutError::Timeout) if !thread_stop.load(Ordering::Relaxed) => {
                         continue;
                     }
-                    Err(RecvTimeoutError::Disconnected) => break,
+                    Ok(Sent::Over) | Err(_) => break,
                 };
                 if thread_stop.load(Ordering::Relaxed)
                     && stopping_since
                         .get_or_insert_with(std::time::Instant::now)
                         .elapsed()
-                        >= drain
+                        >= waits.drain
                 {
-                    let left = 1 + rx.try_iter().count() as u64;
-                    thread_dropped.fetch_add(left, Ordering::Relaxed);
+                    thread_dropped.fetch_add(1, Ordering::Relaxed);
                     break;
                 }
                 // Answered before its turn came: there is nothing left to say, and announcing it
@@ -1434,11 +1464,6 @@ impl Notifier {
                     continue;
                 }
                 let speak = coalescer.decide(policy, &block, std::time::Instant::now());
-                publish_unannounced(
-                    &thread_unannounced,
-                    &mut published_unannounced,
-                    coalescer.unannounced(),
-                );
                 let Speak::Say { replaces } = speak else {
                     if let Some(asked) = asked {
                         on_screen.join(&block.key(), asked);
@@ -1497,19 +1522,25 @@ impl Notifier {
                     }
                 }
             }
+            let left = rx
+                .try_iter()
+                .filter(|sent| matches!(sent, Sent::Announce(_)));
+            thread_dropped.fetch_add(left.count() as u64, Ordering::Relaxed);
             // What waited waits no more once the session is over.
             let back = on_screen.settled(true);
             if !back.is_empty() {
                 sink.close(&back);
             }
+            coalescer.unannounced()
         });
         Notifier {
             policy,
             tx: Some(tx),
             dropped,
-            unannounced,
             stop,
-            handle: Some(handle),
+            thread: Mutex::new(Some(thread)),
+            announced: AtomicBool::new(false),
+            waits,
         }
     }
 
@@ -1557,13 +1588,13 @@ impl Notifier {
             return;
         }
         let Some(tx) = &self.tx else { return };
-        match tx.try_send(queued) {
-            Ok(()) => {}
+        match tx.try_send(Sent::Announce(queued)) {
+            Ok(()) => self.announced.store(true, Ordering::Relaxed),
             Err(TrySendError::Full(_)) => {
                 self.dropped.fetch_add(1, Ordering::Relaxed);
             }
-            // The delivery thread is gone (it only ends when the channel closes, so this means the
-            // notifier is being torn down). Nothing to report and nothing to do.
+            // The delivery thread is gone: the session is over and its reports are made, or it
+            // ended in a panic, which they say. Nothing to do.
             Err(TrySendError::Disconnected(_)) => {}
         }
     }
@@ -1587,21 +1618,6 @@ fn drop_report(n: u64) -> Option<String> {
     })
 }
 
-/// Hand the coalescer's running `total` of unannounced problems to the shared counter, as the
-/// **delta** since this thread last published, and remember `total` for the next call.
-///
-/// Storing the total instead is what this replaces, and it made the advisory non-idempotent: teardown
-/// reports by swapping the counter to zero, and the delivery thread goes on draining what is queued
-/// after `finish` has set the stop flag — so the next block it handled re-published the whole total
-/// and the `Drop` that followed printed the same advisory a second time. As a delta the counter
-/// behaves like `dropped`: what has been taken is gone, and only what happened since is added.
-fn publish_unannounced(counter: &AtomicU64, published: &mut u64, total: u64) {
-    // `Coalescer::unannounced` only ever grows, so the subtraction cannot wrap; saturating rather
-    // than wrapping keeps that an assumption this function does not depend on.
-    counter.fetch_add(total.saturating_sub(*published), Ordering::Relaxed);
-    *published = total;
-}
-
 /// The teardown advisory for `n` distinct problems the repeat memory had no room to announce, or
 /// `None` when there were none. Pure, like [`drop_report`], and separate from it: a reader told
 /// only that "notifications were dropped" would look for a slow desktop rather than for an agent
@@ -1619,62 +1635,74 @@ fn forget_report(n: u64) -> Option<String> {
 }
 
 impl Notifier {
-    /// Stop delivering, drain what is queued, and report anything the queue could not hold.
+    /// Show what is still queued, take back the questions on screen, and report what was not shown.
+    /// Called again, it does nothing.
     ///
-    /// Called explicitly by the launch rather than left to [`Drop`]: the notifier is reached through
-    /// an `Arc` held by the proxy, the exec supervisor, the agent ring and the task engine, so
-    /// whether `drop` runs at all depends on which of those outlives the launch — and an advisory
-    /// that only fires when the reference graph happens to unwind in the right order is one that
-    /// never fires. Idempotent, so the `Drop` below stays a safety net.
+    /// Called by the launch rather than left to [`Drop`]: the notifier is reached through an `Arc`
+    /// held by the proxy, the exec supervisor, the agent ring and the task engine, some of whose
+    /// threads never end, so whether `drop` runs at all depends on which of those outlives the
+    /// launch. The process ends right after, and with it a delivery nobody waited for.
     pub(crate) fn finish(&self) {
-        self.stop.store(true, Ordering::Relaxed);
-        self.report();
+        let (dropped, unannounced) = self.wind_up();
+        let reports = [drop_report(dropped), forget_report(unannounced)];
+        for report in reports.into_iter().flatten() {
+            crate::diag::warn(&report);
+        }
     }
 
-    /// Both teardown advisories, each swapped to zero so the pair below stays idempotent.
-    fn report(&self) {
-        if let Some(msg) = drop_report(self.dropped.swap(0, Ordering::Relaxed)) {
-            crate::diag::warn(&msg);
+    /// Have the delivery thread end, and wait for it: how many announcements were dropped, and how
+    /// many problems were not announced.
+    ///
+    /// The flag bounds the *loop*, which polls it every [`STOP_POLL`] and is woken by
+    /// [`Sent::Over`]; the delivery already in flight is bounded at the send, by
+    /// [`DELIVER_DEADLINE`], because that is where the peer is known. So the wait this can inherit
+    /// for the call in flight is three windows: a call that times out is reported as a failed one,
+    /// which spends the reconnect — bounded by the same window — and then the retry before the sink
+    /// falls back to stderr. The Windows path costs its session check once, bounded the same way,
+    /// and otherwise nothing: its toast is spawned and never waited for, and its stderr half has
+    /// already landed. What is still queued behind that call is drained for [`TEARDOWN_DRAIN`],
+    /// plus the delivery under way when it runs out. The questions still on screen are then taken
+    /// back together, within one more window. A question asks first whether a console runs, and a
+    /// click made in the last moments is seen to, each for the few seconds [`console_control`]
+    /// spends on the consoles there are. [`ENDS_WITHIN`] is past them all.
+    fn wind_up(&self) -> (u64, u64) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(tx) = &self.tx {
+            // A full queue has no room for it, and a thread with a queue to drain is not waiting.
+            let _ = tx.try_send(Sent::Over);
         }
-        if let Some(msg) = forget_report(self.unannounced.swap(0, Ordering::Relaxed)) {
-            crate::diag::warn(&msg);
-        }
+        let thread = locked(&self.thread).take();
+        // With nothing announced there is nothing to show nor to take back, and the thread may
+        // still be reaching for a desktop that does not answer.
+        let thread = thread.filter(|_| self.announced.load(Ordering::Relaxed));
+        let unannounced = thread.map_or(0, |thread| {
+            let ended = match settle(thread, self.waits.said) {
+                Settled::Running(thread) => {
+                    crate::diag::note(
+                        "waiting for the desktop to show the last notifications of this session",
+                    );
+                    settle(thread, self.waits.end)
+                }
+                ended => ended,
+            };
+            let why = match ended {
+                Settled::Finished(unannounced) => return unannounced,
+                Settled::Panicked => "the notification thread ended in a panic",
+                Settled::Running(_) => "the desktop did not take the last notifications in time",
+            };
+            crate::diag::warn(&format!(
+                "{why} — refusals it had not yet shown were not announced ({WHERE_TO_READ})"
+            ));
+            0
+        });
+        (self.dropped.swap(0, Ordering::Relaxed), unannounced)
     }
 }
 
 impl Drop for Notifier {
+    /// For a path that did not call [`finish`](Notifier::finish).
     fn drop(&mut self) {
-        // Signal, close this notifier's own sender, then wait for the thread to finish what is
-        // queued: a refusal that fired in the last moments of a session is still worth hearing about,
-        // and the flag bounds the wait whatever else is holding the channel open.
-        //
-        // The flag bounds the *loop*, which polls it every `STOP_POLL`; the delivery already in
-        // flight is bounded at the send, by `DELIVER_DEADLINE`, because that is where the peer is
-        // known. Abandoning the thread here instead would drop the announcement the whole path
-        // exists to deliver. So the wait this join can inherit for the call in flight is three
-        // windows: a call that times out is reported as a failed one, which spends the reconnect —
-        // bounded by the same window — and then the retry before the sink falls back to stderr. The
-        // Windows path costs its session check once, bounded the same way, and otherwise nothing:
-        // its toast is spawned and never waited for, and its stderr half has already landed. What
-        // is still queued behind that call is drained for `TEARDOWN_DRAIN`, plus the delivery under
-        // way when it runs out. The questions still on screen are then taken back together, within
-        // one more window. A question asks first whether a console runs, and a click made in the
-        // last moments is seen to, each for the few seconds [`console_control`] spends on the
-        // consoles there are.
-        self.stop.store(true, Ordering::Relaxed);
-        self.tx = None;
-        if let Some(h) = self.handle.take()
-            && h.join().is_err()
-        {
-            crate::diag::warn(&format!(
-                "the notification thread ended in a panic — refusals it had not yet shown were \
-                 not announced ({})",
-                WHERE_TO_READ
-            ));
-        }
-        // A safety net for a path that never called `finish`; `swap` makes the pair idempotent, so
-        // whichever runs second reports nothing rather than repeating the advisory.
-        self.report();
+        self.finish();
     }
 }
 
@@ -1759,7 +1787,10 @@ mod tests {
             Arc::new(RwLock::new(Vec::new())),
             String::new(),
             Some(Box::new(Slow(Arc::clone(&shown)))),
-            Duration::from_millis(300),
+            Waits {
+                drain: Duration::from_millis(300),
+                ..WAITS
+            },
         );
         for i in 0..40 {
             n.block(net_block(
@@ -1770,10 +1801,9 @@ mod tests {
         let dropped = Arc::clone(&n.dropped);
         let started = std::time::Instant::now();
         n.stop.store(true, Ordering::Relaxed);
-        let mut n = n;
-        let handle = n.handle.take().expect("an enabled notifier has a thread");
-        n.tx = None;
-        handle.join().expect("the delivery thread ends");
+        let thread = locked(&n.thread).take();
+        let thread = thread.expect("an enabled notifier has a thread");
+        thread.join().expect("the delivery thread ends");
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "the drain took {:?} for 40 announcements of 100 ms",
@@ -1928,7 +1958,7 @@ mod tests {
                 Arc::new(RwLock::new(needles)),
                 String::new(),
                 Some(Box::new(rec)),
-                TEARDOWN_DRAIN,
+                WAITS,
             );
             for b in blocks {
                 n.block(b);
@@ -2411,7 +2441,7 @@ mod tests {
             Arc::new(RwLock::new(Vec::new())),
             String::new(),
             Some(Box::new(rec)),
-            TEARDOWN_DRAIN,
+            WAITS,
         );
         n.block(net_block("api.example.com:443", "denied-default"));
         // A second sender, alive across the teardown.
@@ -2423,11 +2453,11 @@ mod tests {
             "the queued block was delivered"
         );
         // The sender outlived the notifier; sending on it now simply finds no reader.
-        let _ = held.try_send(Queued {
+        let _ = held.try_send(Sent::Announce(Queued {
             block: net_block("late.example.com:443", "denied-default"),
             off_stderr: false,
             asked: None,
-        });
+        }));
     }
 
     /// A sink whose transport is gone: every delivery reports the transport lost.
@@ -2452,7 +2482,7 @@ mod tests {
                 Arc::new(RwLock::new(Vec::new())),
                 String::new(),
                 Some(Box::new(DeadSink(Arc::clone(&attempts)))),
-                TEARDOWN_DRAIN,
+                WAITS,
             );
             n.block(net_block("a.example.com:443", "denied-default"));
             n.block(net_block("b.example.com:443", "denied-default"));
@@ -2485,37 +2515,174 @@ mod tests {
         assert!(msg.contains(WHERE_TO_READ), "{msg}");
     }
 
+    /// Lenses hold the notifier for as long as the process lives: the end of a session waits for
+    /// what is being shown, and takes back what waited, whoever still has it.
     #[test]
-    fn the_unannounced_count_is_published_as_a_delta_so_teardown_cannot_repeat_it() {
-        let counter = AtomicU64::new(0);
-        let mut published = 0;
-
-        // What the counter must still carry: the problems the repeat memory had no room for.
-        publish_unannounced(&counter, &mut published, 3);
-        assert_eq!(
-            counter.load(Ordering::Relaxed),
-            3,
-            "three problems went unannounced, and teardown has to be able to say so"
+    fn the_end_of_a_session_waits_for_the_desktop_whoever_holds_the_notifier() {
+        let daemon = Daemon::default();
+        let policy = NotifyPolicy::uniform(NotifyMode::Always);
+        let notifier = Arc::new(Notifier::recording(policy, Box::new(daemon.clone())));
+        let held = Arc::clone(&notifier);
+        let busy = daemon.busy.lock().unwrap();
+        let _waiting = notifier.ask(request("a.test:443"));
+        notifier.block(net_block("last.test:443", "denied-default"));
+        daemon.told(1);
+        let said = Arc::clone(&daemon.said);
+        let ending = std::thread::spawn(move || {
+            notifier.finish();
+            said.lock().unwrap().clone()
+        });
+        let until = Instant::now() + Duration::from_millis(200);
+        while !ending.is_finished() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            !ending.is_finished(),
+            "the call under way was not waited for"
         );
+        drop(busy);
+        let wanted = [
+            "1: Waiting: a.test:443",
+            "2: Blocked: last.test:443",
+            "closes 1",
+        ];
+        assert_eq!(ending.join().unwrap(), wanted);
+        // It is over for whoever holds it still, and over once.
+        held.block(net_block("late.test:443", "denied-default"));
+        held.finish();
+        assert_eq!(daemon.told(0), wanted);
+    }
 
-        // `finish` takes the count and prints the advisory. The delivery thread is still draining
-        // what was queued, so it publishes again — and must not re-arm what was just reported.
-        counter.swap(0, Ordering::Relaxed);
-        publish_unannounced(&counter, &mut published, 3);
-        assert_eq!(
-            counter.load(Ordering::Relaxed),
-            0,
-            "the three were already reported; publishing the running total again would make the \
-             Drop after `finish` print the same advisory twice"
-        );
+    /// A notifier of `daemon` under the waits `waits`, that shows everything.
+    fn showing(daemon: &Daemon, waits: Waits) -> Notifier {
+        Notifier::with_sink(
+            NotifyPolicy::uniform(NotifyMode::Always),
+            Arc::new(RwLock::new(Vec::new())),
+            String::new(),
+            Some(Box::new(daemon.clone())),
+            waits,
+        )
+    }
 
-        // And what happens after the report is still reported.
-        publish_unannounced(&counter, &mut published, 5);
-        assert_eq!(
-            counter.load(Ordering::Relaxed),
-            2,
-            "only the two problems forgotten since the last report"
-        );
+    /// End `notifier` on a thread of its own, and tell when it has: whoever waits for it may then
+    /// say that it never did.
+    fn ending(notifier: Notifier) -> std::sync::mpsc::Receiver<()> {
+        let (over, ended) = std::sync::mpsc::channel();
+        let stop = Arc::clone(&notifier.stop);
+        std::thread::spawn(move || {
+            notifier.finish();
+            let _ = over.send(());
+        });
+        while !stop.load(Ordering::Relaxed) {
+            std::thread::yield_now();
+        }
+        ended
+    }
+
+    const NEVER: Duration = Duration::from_secs(3600);
+    const LONG_ENOUGH: Duration = Duration::from_secs(20);
+
+    /// The end wakes a delivery thread that waits for work, and one whose queue has no room to be
+    /// told of it ends all the same once that queue is empty.
+    #[test]
+    fn the_end_of_a_session_waits_for_no_tick_and_no_room() {
+        let tickless = Waits {
+            tick: NEVER,
+            ..WAITS
+        };
+        // The first leaves the queue to be shown.
+        for (waits, queued) in [(tickless, 1), (WAITS, QUEUE_CAP + 1)] {
+            let daemon = Daemon::default();
+            let notifier = showing(&daemon, waits);
+            let busy = daemon.busy.lock().unwrap();
+            for i in 0..queued {
+                notifier.block(net_block(&format!("h{i}.test:443"), "denied-default"));
+                daemon.told(1);
+            }
+            let ended = ending(notifier);
+            // The queue is full until it has been told, or there was no room to tell it.
+            std::thread::sleep(Duration::from_millis(50));
+            drop(busy);
+            let ended = ended.recv_timeout(LONG_ENOUGH);
+            assert!(ended.is_ok(), "{queued} queued: the session did not end");
+            assert_eq!(daemon.told(0).len(), queued);
+        }
+    }
+
+    /// A desktop that never lets go of a call holds the end of a session for its bound and no
+    /// longer, and one that nothing was to be shown on does not hold it at all.
+    #[test]
+    fn the_end_of_a_session_is_not_held_by_a_desktop_that_does_not_answer() {
+        struct Stuck(Arc<Mutex<()>>, std::sync::mpsc::Sender<()>);
+        impl Sink for Stuck {
+            fn deliver(&mut self, _: &str, _: &str, _: Option<u32>) -> Result<Option<u32>, ()> {
+                Ok(None)
+            }
+            fn attend(&mut self) {
+                let _ = self.1.send(());
+                drop(self.0.lock().unwrap());
+            }
+        }
+        let soon = Waits {
+            said: Duration::from_millis(20),
+            end: Duration::from_millis(20),
+            ..WAITS
+        };
+        let far = Waits {
+            end: NEVER,
+            ..WAITS
+        };
+        for (waits, announced) in [(soon, true), (far, false)] {
+            let answers = Arc::new(Mutex::new(()));
+            let held = answers.lock().unwrap();
+            let (reached, there) = std::sync::mpsc::channel();
+            let notifier = Notifier::with_sink(
+                NotifyPolicy::uniform(NotifyMode::Always),
+                Arc::new(RwLock::new(Vec::new())),
+                String::new(),
+                Some(Box::new(Stuck(Arc::clone(&answers), reached))),
+                waits,
+            );
+            there.recv().expect("the delivery thread runs");
+            if announced {
+                notifier.block(net_block("a.test:443", "denied-default"));
+            }
+            let ended = ending(notifier).recv_timeout(LONG_ENOUGH);
+            assert!(ended.is_ok(), "announced {announced}: it was held");
+            drop(held);
+        }
+    }
+
+    /// The end counts what came after it was asked for, and every problem the repeat memory had no
+    /// room for, and tells of each once.
+    #[test]
+    fn the_end_of_a_session_counts_what_was_not_shown() {
+        let daemon = Daemon::default();
+        let notifier = showing(&daemon, WAITS);
+        for i in 0..crate::notify::SEEN_MAX + 3 {
+            notifier.block(net_block(&format!("h{i}.test:443"), "denied-default"));
+            // Within what the queue holds.
+            daemon.told((i + 1).saturating_sub(QUEUE_CAP / 2));
+        }
+        assert_eq!(notifier.wind_up(), (0, 3));
+        assert_eq!(notifier.wind_up(), (0, 0));
+
+        let daemon = Daemon::default();
+        let notifier = showing(&daemon, WAITS);
+        let busy = daemon.busy.lock().unwrap();
+        notifier.block(net_block("a.test:443", "denied-default"));
+        daemon.told(1);
+        let tx = notifier
+            .tx
+            .as_ref()
+            .expect("an enabled notifier has a queue");
+        tx.try_send(Sent::Over).expect("the queue has room");
+        notifier.block(net_block("b.test:443", "denied-default"));
+        notifier.block(net_block("c.test:443", "denied-default"));
+        drop(busy);
+        assert_eq!(notifier.wind_up(), (2, 0));
+        assert_eq!(notifier.wind_up(), (0, 0));
+        assert_eq!(daemon.told(0).len(), 1);
     }
 
     #[test]
@@ -3380,7 +3547,7 @@ mod tests {
     fn a_disabled_notifier_holds_no_thread_and_accepts_blocks() {
         // The common case: nothing enabled, so `block` is a no-op that must not panic or block.
         let n = Notifier::disabled();
-        assert!(n.handle.is_none());
+        assert!(locked(&n.thread).is_none());
         n.block(net_block("api.example.com:443", "denied-default"));
         // And `start` on an all-off policy takes the same path rather than spawning a thread.
         let started = Notifier::start(
@@ -3388,7 +3555,7 @@ mod tests {
             Arc::new(RwLock::new(Vec::new())),
             &crate::notify::Origin::default(),
         );
-        assert!(started.handle.is_none());
+        assert!(locked(&started.thread).is_none());
     }
 
     #[test]

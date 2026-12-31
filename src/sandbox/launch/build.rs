@@ -453,8 +453,9 @@ pub(super) struct LaunchGuard {
     /// the directory (socket and generated config).
     pub(super) portal: Option<crate::sandbox::portal::HostDir>,
     /// The refusal notifier (`[notify]`), held for as long as any lens can still refuse something.
-    /// Dropping the guard stops delivery and reports whatever the queue could not hold — explicitly,
-    /// rather than leaving that to whichever `Arc` happens to fall last.
+    /// Dropping the guard waits for what is still to be shown and reports what could not be —
+    /// explicitly, rather than leaving that to whichever `Arc` happens to fall last. A session that
+    /// has more to say takes it out first ([`put_away`]).
     pub(super) notify_sink: Option<Arc<crate::sandbox::notify_sink::NotifyWiring>>,
     /// The exec-enforcement supervisor (`[proc] mode = enforce|ask`), when one is running. Its
     /// receive loop is a host thread deciding every notified `execve`, so it must outlive the cage;
@@ -505,11 +506,6 @@ impl Drop for LaunchGuard {
         if let Some(task) = self.task.take() {
             drop(task);
         }
-        // Then stop announcing and say what was dropped. Before the lenses below are torn down, so
-        // a refusal decided in the last moments still finds a live delivery thread.
-        if let Some(notify) = self.notify_sink.take() {
-            notify.notifier.finish();
-        }
         if let Some(egress) = self.egress.take() {
             drop(egress);
         }
@@ -548,6 +544,11 @@ impl Drop for LaunchGuard {
         }
         if let Some(proc_enforce) = self.proc_enforce.take() {
             drop(proc_enforce);
+        }
+        // Last, once no lens is left to refuse anything: each of them applies what it still holds
+        // as it goes, and a refusal decided in the last moments finds a live delivery thread.
+        if let Some(notify) = self.notify_sink.take() {
+            notify.notifier.finish();
         }
     }
 }

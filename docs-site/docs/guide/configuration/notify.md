@@ -103,6 +103,11 @@ Falling back to stderr keeps the session, since a terminal has no application li
 sbx: warning: kiro@ops-cli[48213]: Blocked: api.example.com:443: no rule in the network policy allows this host · allow it: sbx net allow api.example.com --app kiro
 ```
 
+The end of a session waits for what it still has to show, so that a refusal of its last moments
+reaches you too. A session that announced nothing waits for nothing. Past two seconds it says that
+it is waiting, and on a desktop that never answers it gives up after about a minute. Ctrl+C ends the
+wait, and so does `sbx session stop` once its time is up: what was not shown by then is lost.
+
 ## Modes
 
 | Mode | What you get |
@@ -231,8 +236,7 @@ asked is to be read whole first.
   killed or interrupted, or when the command of the session ends. One whose time ran out stays: it is
   what tells you, when you come back, that something was asked and refused. A Windows toast and a
   note on a Mac stay until you dismiss them. So does what a session had on screen when it was
-  stopped, with `sbx session stop` for instance, or killed. A click on what is left by a session that
-  is over does nothing.
+  killed. A click on what is left by a session that is over does nothing.
 - **On stderr, a request already has its [notice](../networking/ask)**, which `ask_notice = false`
   silences, so the notification adds no line there: not on a host with no desktop, nor beside a
   Windows toast or a note on a Mac. `ask_notice` does not silence the desktop. A program has no such

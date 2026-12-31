@@ -448,23 +448,38 @@ fn every_path_that_runs_a_cage_reports_what_appeared_in_the_projects_git() {
                 .unwrap_or_else(|| panic!("`{name}` no longer has `{what}`"))
         };
         let (taken, ran) = (at("start_git_watch("), at(runs));
-        let (released, said) = (
-            body.rfind("guard);").expect("the guard is let go of"),
-            at("report_git_watch(git_watch.as_ref())"),
-        );
+        let put_away = body.rfind("guard, beside, git_watch)").filter(|&end| {
+            body[..end].ends_with("put_away(") || body[..end].ends_with("put_away(maybe_")
+        });
         assert!(
-            taken < ran && ran < released && released < said,
-            "`{name}` takes the watch before the cage runs and reports it once the guard is gone"
+            taken < ran && put_away.is_some_and(|put_away| ran < put_away),
+            "`{name}` takes the watch before the cage runs and puts the session away after"
         );
         // And the masks of `[fs]` and the memory are looked after on every one of them, from before
         // the cage runs: a path that does not leaves a file the host replaced open for the rest of
         // its session, and a cage that ran out of memory to end without a word.
-        let (kept, told) = (at("Beside::start("), at("beside.report()"));
         assert!(
-            kept < ran && body[ran..].contains("&mut beside") && ran < told && told < said,
-            "`{name}` starts what looks after the cage, hands it the cage and says what it found"
+            at("Beside::start(") < ran && body[ran..].contains("&mut beside"),
+            "`{name}` starts what looks after the cage and hands it the cage"
         );
     }
+    // What served the cage goes first, then each thing found is said, and what waits for a desktop
+    // is handed back for last: a session whose end is cut short there has said the rest.
+    let body = crate::testutil::function_body(launch, "fn put_away(").expect("it is there");
+    let steps = [
+        "notify_sink.take()",
+        "drop(guard);",
+        "beside.report();",
+        "report_git_watch(git_watch.as_ref());",
+        "\n    last\n",
+    ];
+    let at = steps.map(|step| body.find(step).unwrap_or_else(|| panic!("no `{step}`")));
+    assert!(at.is_sorted(), "{body}");
+    // A run that learns keeps it until its caller has written what was learned.
+    let learns = crate::testutil::function_body(launch, "fn launch_foreground_learning(");
+    let app = crate::testutil::function_body(launch, "pub(crate) fn app(");
+    assert!(learns.is_some_and(|body| body.contains("run.last = Some(put_away(")));
+    assert!(app.is_some_and(|body| body.contains("_last: run.last,")));
 }
 
 /// The predicate is half the fix; the other half is that the two guardless launch paths
@@ -503,7 +518,7 @@ fn the_guardless_launch_paths_ask_the_predicate_and_not_the_observe_flag() {
         // And the git watch the supervised arm exists to report: supervising for it and then
         // saying nothing would read as a session in which nothing appeared.
         assert!(
-            body.contains("report_git_watch(git_watch.as_ref())"),
+            body.contains("put_away(maybe_guard, beside, git_watch)"),
             "`{name}` no longer reports what the git watch found once the cage has exited"
         );
 

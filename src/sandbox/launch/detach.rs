@@ -244,9 +244,7 @@ fn detached_child(
             // sockets would otherwise leak even on a clean exit.
             let code = run_status(&prep.bwrap, &spec, &prep.cfg.limits, &mut beside);
             drop(observer);
-            drop(maybe_guard);
-            beside.report();
-            report_git_watch(git_watch.as_ref());
+            drop(put_away(maybe_guard, beside, git_watch));
             std::process::exit(code);
         }
     }

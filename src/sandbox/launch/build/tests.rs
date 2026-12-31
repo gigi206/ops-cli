@@ -69,6 +69,69 @@ fn the_tasks_of_a_session_end_before_the_records_they_write_to() {
     assert!(!early.exists(), "the record went before the tasks did");
 }
 
+/// The end of a launch waits for what it still has to announce, though a lens that is never torn
+/// down holds its notifier: whether the guard goes with it, or it was taken out to be last. The
+/// guard does so once nothing is left that could refuse anything.
+#[test]
+fn a_launch_ends_once_its_last_refusal_is_announced() {
+    use crate::notify::{NotifyMode, NotifyPolicy};
+    use crate::sandbox::notify_sink::{Notifier, NotifyWiring, Sink};
+    use std::sync::{Arc, Mutex};
+    struct Slow(Arc<Mutex<Vec<String>>>);
+    impl Sink for Slow {
+        fn deliver(&mut self, summary: &str, _: &str, _: Option<u32>) -> Result<Option<u32>, ()> {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            self.0.lock().unwrap().push(summary.to_string());
+            Ok(None)
+        }
+    }
+    let shown = Arc::new(Mutex::new(Vec::new()));
+    let announced = || {
+        let notifier = Arc::new(Notifier::recording(
+            NotifyPolicy::uniform(NotifyMode::Always),
+            Box::new(Slow(Arc::clone(&shown))),
+        ));
+        announce_trust_drops(&notifier, &["withholding nix tool(s) `jq`".to_string()]);
+        Arc::new(NotifyWiring {
+            notifier,
+            needles: Default::default(),
+        })
+    };
+    let wiring = announced();
+    let _held_by_a_lens = Arc::clone(&wiring.notifier);
+    drop(LastNotices(Some(wiring)));
+    assert_eq!(shown.lock().unwrap().len(), 1);
+    let wiring = announced();
+    let _held_by_a_lens = Arc::clone(&wiring.notifier);
+    drop(LaunchGuard {
+        egress: None,
+        ssh_agent: None,
+        brokers: Vec::new(),
+        broker_feed: None,
+        signer_feed: None,
+        forward: None,
+        notify: None,
+        theme: None,
+        portal: None,
+        notify_sink: Some(wiring),
+        proc_enforce: None,
+        task: None,
+    });
+    assert_eq!(shown.lock().unwrap().len(), 2);
+
+    // Each lens applies what it still holds as it goes, which needs one whole to be played.
+    let source = include_str!("../build.rs");
+    let drop_of = &source[source
+        .find("impl Drop for LaunchGuard")
+        .expect("it is there")..];
+    let body = crate::testutil::function_body(drop_of, "fn drop(").expect("it is there");
+    let last = body.rfind("self.").map(|at| &body[at..]);
+    assert!(
+        last.is_some_and(|last| last.starts_with("self.notify_sink.take()")),
+        "a lens goes after the notifier it announces through: {body}"
+    );
+}
+
 /// The zone a cage ends up in, held against a database that really is on disk.
 ///
 /// The config layer already refused the shapes that are not zone names; what only this side can

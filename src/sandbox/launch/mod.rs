@@ -317,6 +317,35 @@ fn start_git_watch(prep: &Prepared) -> Option<crate::sandbox::fsmask::GitWatch> 
     )
 }
 
+/// Put a session away once its cage has ended: let go of what served it, then say what was found
+/// `beside` it and in the project's git. What it still has to show on the desktop is handed back,
+/// for a caller with something left to say or to write to do that first.
+fn put_away(
+    mut guard: Option<LaunchGuard>,
+    beside: Beside,
+    git_watch: Option<crate::sandbox::fsmask::GitWatch>,
+) -> LastNotices {
+    let last = LastNotices(guard.as_mut().and_then(|guard| guard.notify_sink.take()));
+    drop(guard);
+    beside.report();
+    report_git_watch(git_watch.as_ref());
+    last
+}
+
+/// What a session that is over still has to show on the desktop. Letting go of it waits for that
+/// ([`Notifier::finish`](crate::sandbox::notify_sink::Notifier::finish)), so it goes last: a
+/// desktop that answers slowly holds whoever waits for it, and nothing else is lost with a person
+/// who does not, or a `sbx session stop` whose time is up.
+pub(crate) struct LastNotices(Option<Arc<crate::sandbox::notify_sink::NotifyWiring>>);
+
+impl Drop for LastNotices {
+    fn drop(&mut self) {
+        if let Some(notify) = &self.0 {
+            notify.notifier.finish();
+        }
+    }
+}
+
 /// Say what the git watch found once the cage has exited, whatever its exit status: the files git
 /// reads as configuration that appeared during the session, for the user to check before their own
 /// git reads them.
@@ -541,9 +570,7 @@ fn launch_foreground(
             });
             let code = run_supervised(&prep.bwrap, &spec, &prep.cfg.limits, &mut beside);
             drop(observer);
-            drop(maybe_guard);
-            beside.report();
-            report_git_watch(git_watch.as_ref());
+            drop(put_away(maybe_guard, beside, git_watch));
             code
         }
     }
@@ -560,6 +587,9 @@ pub(crate) struct AppOutcome {
     /// undeclared app, a posture it cannot learn under, a build that failed): it learned nothing,
     /// and `code` is the answer.
     pub(crate) learned: Option<Learned>,
+    /// What a learning run still has to show on the desktop, waited for once this is let go of:
+    /// after what it learned is written.
+    _last: Option<LastNotices>,
 }
 
 impl AppOutcome {
@@ -567,6 +597,7 @@ impl AppOutcome {
         AppOutcome {
             code,
             learned: None,
+            _last: None,
         }
     }
 }
@@ -795,6 +826,7 @@ pub(crate) fn app(
         return AppOutcome {
             code,
             learned: Some(Learned { net, proc }),
+            _last: run.last,
         };
     }
 
@@ -895,13 +927,12 @@ fn launch_foreground_learning(
     };
     let setup = report.as_ref().and_then(SetupReport::finished_setup);
 
-    let run = LearningRun {
+    let mut run = LearningRun {
         egress: guard.as_ref().and_then(LaunchGuard::learned_egress),
         execs: guard.as_ref().and_then(LaunchGuard::learned_execs),
+        last: None,
     };
-    drop(guard);
-    beside.report();
-    report_git_watch(git_watch.as_ref());
+    run.last = Some(put_away(guard, beside, git_watch));
     let exit = ExitCode::from(code as u8);
     if !reached_its_command(code, setup, prep.learn_exec, run.execs.as_ref()) {
         crate::diag::error(
@@ -950,6 +981,8 @@ fn reached_its_command(
 struct LearningRun {
     egress: Option<super::netlearn::Record>,
     execs: Option<super::proclearn::Record>,
+    /// Kept until what the run taught is written.
+    last: Option<LastNotices>,
 }
 
 /// A suffix for the "no such app" error: " (available: a, b)" listing the configured app
@@ -1085,9 +1118,7 @@ fn launch_pty_supervised(
     // The guard (egress proxy / forward forwarder threads) is held for the whole pty session. The
     // terminal is the user's again here, so what the watch found is not drawn over by a TUI.
     drop(observer);
-    drop(guard);
-    beside.report();
-    report_git_watch(git_watch.as_ref());
+    let _last = put_away(guard, beside, git_watch);
     match ended {
         Ok(code) => ExitCode::from(code as u8),
         Err(e) => {

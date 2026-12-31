@@ -21,6 +21,7 @@
 //! boundary is the empty namespace plus the host proxy, not socat.
 
 use super::binds::ExtraBind;
+use super::deadline::{Settled, settle};
 use super::proxy::{HeaderInjection, SecretNeedle};
 use crate::allowlist::EgressPolicy;
 use crate::config::{HeaderSecret, SecretSource};
@@ -213,13 +214,13 @@ impl Drop for Egress {
         // said, since the record is where an operator would look for it.
         if let Some(applier) = self.applier.take() {
             match settle(applier, super::proxy::child::STOP_WAIT) {
-                Settled::Finished => {}
+                Settled::Finished(()) => {}
                 Settled::Panicked => crate::diag::warn(
                     "the thread recording this session's egress decisions ended in a panic — \
                      what the proxy decided after it is missing from `sbx net logs` and the \
                      session's egress stats",
                 ),
-                Settled::Running => crate::diag::warn(
+                Settled::Running(_) => crate::diag::warn(
                     "the thread recording this session's egress decisions had not finished when \
                      the session ended — the last decisions may be missing from `sbx net logs` \
                      and the session's egress stats",
@@ -253,33 +254,6 @@ impl Drop for Egress {
         if let Some(stats) = &self.stats {
             stats.flush_final();
         }
-    }
-}
-
-/// How a thread waited on for a bounded time ended.
-#[derive(Debug, PartialEq, Eq)]
-enum Settled {
-    /// It returned, and was joined.
-    Finished,
-    /// It panicked, and was joined.
-    Panicked,
-    /// It was still running at the deadline, and was left to finish on its own.
-    Running,
-}
-
-/// Wait up to `wait` for `thread` to end, and join it if it did. Never blocks past `wait`: a thread
-/// still running then is detached, which is what dropping its handle does.
-fn settle(thread: std::thread::JoinHandle<()>, wait: std::time::Duration) -> Settled {
-    let deadline = std::time::Instant::now() + wait;
-    while !thread.is_finished() && std::time::Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-    if !thread.is_finished() {
-        return Settled::Running;
-    }
-    match thread.join() {
-        Ok(()) => Settled::Finished,
-        Err(_) => Settled::Panicked,
     }
 }
 
@@ -2975,34 +2949,6 @@ mod tests {
             b"NEW",
             "a leftover must be replaced whole"
         );
-    }
-
-    /// A bounded wait tells a thread that returned from one that panicked and one still running,
-    /// and never waits past its bound for the last.
-    #[test]
-    fn a_settled_thread_is_finished_panicked_or_left_running() {
-        let wait = std::time::Duration::from_secs(5);
-        assert_eq!(settle(std::thread::spawn(|| {}), wait), Settled::Finished);
-        assert_eq!(
-            settle(
-                std::thread::spawn(|| panic!("an applier that panics")),
-                wait
-            ),
-            Settled::Panicked
-        );
-        let (release, held) = std::sync::mpsc::channel::<()>();
-        let begun = std::time::Instant::now();
-        assert_eq!(
-            settle(
-                std::thread::spawn(move || {
-                    let _ = held.recv();
-                }),
-                std::time::Duration::from_millis(100)
-            ),
-            Settled::Running
-        );
-        assert!(begun.elapsed() < wait, "{:?}", begun.elapsed());
-        drop(release);
     }
 
     /// Every path this guard owns goes when the launch ends. A path it holds but does not unlink is

@@ -375,9 +375,7 @@ pub(super) fn run_rolled(
     let git_watch = start_git_watch(prep);
     let mut beside = Beside::start(spec);
     let ran = run_captured(&prep.bwrap, spec, &prep.cfg.limits, &mut beside);
-    drop(guard);
-    beside.report();
-    report_git_watch(git_watch.as_ref());
+    drop(put_away(guard, beside, git_watch));
     ran
 }
 
