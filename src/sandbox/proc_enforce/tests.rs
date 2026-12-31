@@ -527,24 +527,35 @@ fn a_creat_is_notified_like_the_open_it_is() {
     );
 
     // The witness: the same call, on a file the pattern does not match, truncates it. Without this
-    // the assertion below would pass on a payload that never issued the syscall at all.
+    // the assertion below would pass on a payload that never issued the syscall at all. Made first
+    // with no supervisor, which alone says what this host can do: under one, it is the scan's own
+    // to let through.
     let plain = dir.join("plain.txt");
-    std::fs::write(&plain, "nothing to see here\n").expect("write the plain fixture");
-    let (_, out) = run_with_open_lens(
-        &[
-            python,
-            "-c",
-            &payload,
-            plain.to_str().expect("utf-8 fixture path"),
-        ],
-        &[PATTERN],
-        &dir.join("."),
-    );
-    let after = std::fs::read(&plain).expect("the plain fixture survives the run");
-    if !after.is_empty() {
-        skip_incapable!("CREAT-LENS: skipping, the witness did not truncate: {out}");
+    let named = plain.to_str().expect("utf-8 fixture path");
+    let emptied = |out: &dyn Fn() -> String| {
+        std::fs::write(&plain, "nothing to see here\n").expect("write the plain fixture");
+        let out = out();
+        let after = std::fs::read(&plain).expect("the plain fixture survives the run");
+        (after.is_empty(), out)
+    };
+    let (alone, out) = emptied(&|| {
+        let ran = std::process::Command::new(python)
+            .args(["-c", &payload, named])
+            .output()
+            .expect("run the interpreter");
+        format!("{ran:?}")
+    });
+    if !alone {
+        skip_incapable!("CREAT-LENS: skipping, the call does not truncate here: {out}");
         return;
     }
+    let (scanned, out) = emptied(&|| {
+        run_with_open_lens(&[python, "-c", &payload, named], &[PATTERN], &dir.join(".")).1
+    });
+    assert!(
+        scanned,
+        "a file that holds no match is opened as asked: {out}"
+    );
 
     // The finding: the same call on a file whose content matches leaves it intact.
     let secret = dir.join("secret.txt");
@@ -1278,16 +1289,16 @@ fn an_accept_that_runs_out_of_a_resource_is_retried_and_no_other_is() {
 /// then held its peace left the supervisor blocked in `recvmsg` forever: `stop` was never read
 /// again, the shim's own handoff was never accepted, and exec supervision was over for the session.
 ///
-/// The assertion is on the clock, because the duration is the whole finding. The silent peer is
-/// held open for the length of the test so the case under test is a peer that never writes, not one
-/// that hung up.
+/// Nor does it end the wait: the shim's own handoff, queued behind it, is the one that is taken.
+///
+/// The silent peer is held open for the length of the test so the case under test is a peer that
+/// never writes, not one that hung up.
 #[test]
-fn a_silent_handoff_connection_does_not_park_the_accept_loop() {
-    use std::os::unix::net::UnixStream;
-    use std::sync::Arc;
-    use std::sync::atomic::AtomicBool;
-
+fn a_silent_handoff_connection_neither_parks_nor_ends_the_wait_for_the_shims() {
+    use std::os::unix::process::CommandExt as _;
+    need_host_programs!("/bin/true");
     let dir = TmpDir::new();
+    let shim = materialized_shim(&dir);
     let path = dir.join("handoff.sock");
     let listener = UnixListener::bind(&path).expect("bind the handoff socket");
     listener
@@ -1296,31 +1307,42 @@ fn a_silent_handoff_connection_does_not_park_the_accept_loop() {
 
     // Connect and never write. Kept in scope, so the peer is silent rather than gone.
     let _mute = UnixStream::connect(&path).expect("connect as a cage process would");
-
-    let stop = Arc::new(AtomicBool::new(false));
-    let flag = Arc::clone(&stop);
-    let (tx, done) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(accept_handoff(&listener, &flag));
+    // A session that is over waits for neither.
+    let over = listener.try_clone().expect("a copy of the listener");
+    let what = "the wait of a session that is over";
+    let got = crate::testutil::returns_within(Duration::from_secs(30), what, move || {
+        accept_handoff(&over, &AtomicBool::new(true))
     });
+    assert!(got.is_none(), "nothing is taken once the session is over");
 
-    // Well past HANDOFF_SILENCE, and far short of forever.
-    std::thread::sleep(std::time::Duration::from_secs(2));
-    stop.store(true, Ordering::Relaxed);
+    let mut cmd = std::process::Command::new(&shim);
+    cmd.arg(&path)
+        .args(["--", "/bin/true"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .process_group(0);
+    let _shim = Reaped(spawn_shim(&mut cmd));
 
-    // Waited for through a channel rather than by joining, so a regression **fails** here instead
-    // of hanging the suite. The defect being pinned is an unbounded block, and `join` would inherit
-    // it: `cargo test` has no per-test deadline, so the whole run would stall with no verdict.
-    match done.recv_timeout(std::time::Duration::from_secs(5)) {
-        Ok(got) => assert!(
-            got.is_none(),
-            "a silent peer hands over no notification listener"
-        ),
-        Err(_) => panic!(
-            "the accept loop did not return within five seconds of `stop`, so it was parked in \
-             the receive rather than polling"
-        ),
-    }
+    let what = "the shim's handoff, behind a peer that says nothing";
+    let got = crate::testutil::returns_within(Duration::from_secs(30), what, move || {
+        accept_handoff(&listener, &AtomicBool::new(false))
+    });
+    let notif = got.expect("a silent peer does not end the wait");
+    assert!(is_notif_listener(notif), "the shim's listener is taken");
+    close_owned(notif);
+}
+
+/// Whether the session is over is read before the connection is, so one that is not saying anything
+/// yet does not hold its end back for as long as a handoff may be silent.
+#[test]
+fn the_end_of_a_session_is_read_before_a_handoff_is() {
+    use std::io::Write as _;
+    use std::os::fd::AsRawFd as _;
+    let (taken, mut peer) = UnixStream::pair().expect("a connection");
+    peer.write_all(b"x").expect("the peer says something");
+    let speaks = |over| handoff_speaks(taken.as_raw_fd(), &AtomicBool::new(over));
+    assert!(speaks(false), "there is something to read");
+    assert!(!speaks(true), "and nobody left to read it for");
 }
 
 /// An `openat2` of this process as its supervisor is notified of it: `how` is the memory it points
@@ -4868,9 +4890,10 @@ fn a_parked_exec_is_answered_after_the_supervisors_own_descriptor_is_gone() {
 }
 
 /// A refusal, given to one program that waits or to all of them, refuses it, and so does the end of
-/// the time it had: the kernel answers its `execve` with `EPERM`, which the shim reports as 126, and
-/// the program is never run. Asked with the commands the control socket takes, beside the answers
-/// that let it run and the ones that name nothing that waits, which leave it waiting.
+/// the time it had: the kernel answers its `execve` with `EPERM`, which the shim reports as 126,
+/// and the program is never run. So does the end of the supervision, which gives what waits then
+/// the same answer. Asked with the commands the control socket takes, beside the answers that let
+/// it run and the ones that name nothing that waits, which leave it waiting.
 #[test]
 fn a_program_that_waits_is_refused_by_a_deny_and_by_the_end_of_its_time() {
     need_host_programs!("/bin/true");
@@ -4946,7 +4969,23 @@ fn a_program_that_waits_is_refused_by_a_deny_and_by_the_end_of_its_time() {
     assert_eq!(ended(1, &one("DENY")), [Some(126)], "refused by its id");
     assert_eq!(ended(2, &all("ALLOW")), [Some(0); 2], "all allowed");
     assert_eq!(ended(2, &all("DENY")), [Some(126); 2], "all refused");
+    // On a copy, as the descriptor it closes is the supervisor's own.
+    let over = |parts: &DecidingParts, _: u64| {
+        let listeners: Vec<libc::c_int> = locked(&parts.pending.inner)
+            .values()
+            .map(|parked| {
+                use std::os::fd::{AsRawFd as _, IntoRawFd as _};
+                let copy = parked.notif_fd.try_clone().expect("a copy of the listener");
+                assert!(is_notif_listener(copy.as_raw_fd()));
+                copy.into_raw_fd()
+            })
+            .collect();
+        for listener in listeners {
+            close_supervision(listener, &parts.pending);
+        }
+    };
     assert_eq!(ended(1, &ran_out), [Some(126)], "its time ran out");
+    assert_eq!(ended(2, &over), [Some(126); 2], "the supervision ended");
 }
 
 /// The load-bearing enforcement proof, host-side (no cage): a `deny` verdict reaches the syscall
@@ -5915,15 +5954,22 @@ fn a_shebang_run_from_a_descriptor_is_decided_too() {
 
     let mut decided = 0;
     for (spelling, code) in [("AT_EMPTY_PATH", &by_fd), ("/proc/self/fd", &by_path)] {
+        // Whether this host runs a script from memory is asked with no supervisor. One that does
+        // and runs it no more under a supervisor has met a refusal nothing asked for.
+        let alone = std::process::Command::new(python)
+            .args(["-c", code])
+            .status()
+            .expect("run the interpreter");
+        if alone.code() != Some(7) {
+            eprintln!("MEMFD-EXEC: skipped for {spelling}, which does not run here: {alone}");
+            continue;
+        }
         // The witness: under a policy denying something else the shell really runs from memory, so
         // a refusal below is the rule rather than the payload failing to pose the question.
         let elsewhere = ProcPolicy::new(ProcMode::Enforce, &[], &["/bin/nonexistent".to_string()]);
         let (ran, _) =
             run_under_supervisor_n(&[python, "-c", code], &elsewhere, &ProcOverlay::new(), 2);
-        if ran != Some(7) {
-            eprintln!("MEMFD-EXEC: skipped for {spelling}, the witness did not run: {ran:?}");
-            continue;
-        }
+        assert_eq!(ran, Some(7), "{spelling}: nothing denies this script");
 
         // The finding: a `deny` on the interpreter stops it, though nothing on any filesystem was
         // named by the syscall.
@@ -7370,8 +7416,8 @@ fn run_in_cage_deciding(
     // Inside single quotes, a quote is the one byte to escape: closed, escaped, reopened.
     let in_quotes = cage.replace('\'', r"'\''");
     let script = format!(
-        "mount -t tmpfs tmpfs '{in_quotes}' || exit {NO_TMPFS}\n{}\nexec {} {} -- '{}'\n",
-        setup.replace("{cage}", &in_quotes),
+        "mount -t tmpfs tmpfs '{in_quotes}' || exit {NO_TMPFS}\n{}exec {} {} -- '{}'\n",
+        prepared(&setup.replace("{cage}", &in_quotes)),
         sh_word(&shim),
         sh_word(&sock_path),
         target.replace("{cage}", &in_quotes),
@@ -7407,6 +7453,19 @@ const NO_NAMESPACE: i32 = 1;
 /// How the script [`run_in_cage_deciding`] starts ends where the cage was refused its tmpfs.
 const NO_TMPFS: i32 = 75;
 
+/// How a cage ends whose preparation, which is a test's own, gives up: a failure of that test,
+/// where the two codes above say what the host cannot do.
+const NOT_PREPARED: i32 = 76;
+
+/// `setup` as a cage's script runs it, ending with [`NOT_PREPARED`] where it gives up with the code
+/// `unshare` has for itself.
+fn prepared(setup: &str) -> String {
+    format!(
+        "trap 's=$?; [ $s -eq {NO_NAMESPACE} ] && s={NOT_PREPARED}; exit $s' EXIT\n{setup}\n\
+         trap - EXIT\n"
+    )
+}
+
 /// A cage the host refuses its tmpfs is no cage, and a shim that ends in one without its handoff is
 /// a failure: taken for the same, a broken shim would skip every test that runs it in a cage.
 #[test]
@@ -7421,19 +7480,28 @@ fn a_cage_without_its_tmpfs_is_told_from_a_shim_that_failed_in_one() {
     });
     assert!(refused.is_none(), "a cage without its tmpfs is no cage");
 
-    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        run_in_cage("rm '{cage}/../notif.sock'", "/bin/true", &policy, |_| {})
-    }));
-    let Err(failed) = failed else {
-        panic!("a shim that never reached its supervisor passed for a host without namespaces");
+    let failed = |build: &dyn Fn()| -> String {
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(build));
+        let Err(failed) = failed else {
+            panic!("a failure of the test's own passed for a host without namespaces");
+        };
+        let said = failed.downcast_ref::<String>();
+        said.expect("a failure says why").clone()
     };
-    let said = failed
-        .downcast_ref::<String>()
-        .map_or("", |said| said.as_str());
-    assert!(
-        said.contains("exit status: 96"),
-        "the failure says how the shim ended: {said:?}"
-    );
+    for (setup, ended) in [
+        ("rm '{cage}/../notif.sock'", "exit status: 96"),
+        ("mount -t none none /nowhere || exit 1", "exit status: 76"),
+    ] {
+        let said = failed(&|| {
+            run_in_cage(setup, "/bin/true", &policy, |_| {});
+        });
+        assert!(said.contains(ended), "{setup}: {said:?}");
+    }
+    let dir = TmpDir::new();
+    let said = failed(&|| {
+        let _ = cage_with_its_own_pids(dir.path(), "false || exit 1");
+    });
+    assert!(said.contains("the setup failed: false"), "{said:?}");
 }
 
 /// A `#!` line behind an absolute symlink the cage planted is read, or the exec is refused.
@@ -8794,7 +8862,8 @@ pub(super) fn cage_with_its_own_pids(
     };
     let ready = dir.join("ready");
     let script = format!(
-        "cd /proc || exit 1\n{setup}\necho up > {}\nexec sleep 30\n",
+        "cd /proc || exit 1\n{}echo up > {}\nexec sleep 30\n",
+        prepared(setup),
         sh_word(&ready)
     );
     let mut cage = std::process::Command::new(unshare)
@@ -8840,7 +8909,12 @@ pub(super) fn cage_with_its_own_pids(
         {
             return Ok((cage, pid));
         }
-        if matches!(cage.0.try_wait(), Ok(Some(_))) {
+        if let Ok(Some(ended)) = cage.0.try_wait() {
+            assert_ne!(
+                ended.code(),
+                Some(NOT_PREPARED),
+                "the setup failed: {setup}"
+            );
             return Err("the cage exited before it came up, so this host cannot host one".into());
         }
         assert!(
@@ -9451,8 +9525,9 @@ fn a_link_the_cage_mounted_over_self_is_followed_where_it_leads() {
     std::fs::write(fake.join("fd/7"), b"what the link leads to\n").expect("write it");
     let link = dir.join("link");
     std::os::unix::fs::symlink(&fake, &link).expect("the link to mount");
+    // Its own code, 8, where this kernel refuses to move a mount over a link: a limit of the host.
     let setup = format!(
-        "{python} -I -c {} {} /proc/self || exit 1\n",
+        "{python} -I -c {} {} /proc/self || exit $?\n",
         sh_word(std::path::Path::new(MOUNT_A_LINK)),
         sh_word(&link)
     );

@@ -60,12 +60,11 @@ fn a_syscall_that_is_not_an_open_is_left_to_the_exec_path() {
 }
 
 #[test]
-fn ending_supervision_denies_what_is_still_parked_before_closing_their_descriptor() {
-    // A parked entry holds the descriptor it will be answered through, and the receive loop can
-    // return with entries still registered — on stop, or when the cage's filter goes away with
-    // a decision outstanding. Closing first left those entries pointing at a number the process
-    // may since have reissued, and left a target parked at teardown with no verdict from sbx at
-    // all. Draining first is the fail-closed order.
+fn ending_supervision_leaves_nothing_parked_and_no_descriptor_open() {
+    // The receive loop can return with entries still registered — on stop, or when the cage's
+    // filter goes away with a decision outstanding — and each holds a descriptor of its own to be
+    // answered through. What the programs behind them are answered is read off real ones, in
+    // `a_program_that_waits_is_refused_by_a_deny_and_by_the_end_of_its_time`.
     let (read_end, write_end) = pipe();
 
     let pending = PendingExec::new();
