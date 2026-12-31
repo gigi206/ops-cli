@@ -1938,11 +1938,13 @@ mod tests {
     }
 
     /// The file a reader will look at: the identity it is attributed by, then one line per event in
-    /// the order they were pushed — the same lines the control wire carries.
+    /// the order they were pushed — the same lines the control wire carries. What an earlier
+    /// session left under the same name is not in it, and no other user reads it.
     #[test]
     fn a_record_is_the_identity_then_one_wire_line_per_event() {
         let dir = crate::testutil::TmpDir::new();
         let path = dir.path().join("record-1-2.log");
+        std::fs::write(&path, "project=/another\nevent seq=9 left\n".repeat(50)).unwrap();
         let record = Recorder::create(&path, "/home/u/proj", Some("demo"), needles(&[])).unwrap();
         let ring = Ring::<TestEvent>::new(10).with_record(Some(record));
         push_tail(&ring, "first");
@@ -1955,6 +1957,12 @@ mod tests {
         assert!(lines[2].starts_with("event seq=1 "), "{}", lines[2]);
         assert!(lines[2].ends_with("tail=first"), "{}", lines[2]);
         assert!(lines[3].ends_with("tail=second"), "{}", lines[3]);
+        assert_eq!(lines.len(), 4, "{body}");
+        let new = dir.path().join("record-1-3.log");
+        Recorder::create(&new, "/p", None, needles(&[])).expect("a record of its own");
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&new).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "{mode:o}");
         // What the ring still holds and what the file holds are the same events, which is the
         // property that lets one reader answer from either.
         assert_eq!(ring.snapshot(None).events.len(), 2);
@@ -1980,12 +1988,15 @@ mod tests {
             "curl -H authorization:sk-abcdefghijklmnop https://api",
         );
 
+        // What was not seen is written by a line of its own, which may name a path of the cage's.
+        ring.gap("`/p/sk-abcdefghijklmnop` could not be watched".to_string());
+
         let body = std::fs::read_to_string(&path).unwrap();
         assert!(
             !body.contains("sk-abcdefghijklmnop"),
             "the credential reached the disk verbatim: {body}"
         );
-        assert!(body.contains("${API_TOKEN}"), "{body}");
+        assert_eq!(body.matches("${API_TOKEN}").count(), 2, "{body}");
         // The ring itself is untouched: it is memory the cage cannot reach, and a reader watching a
         // live session is the launch's own owner.
         assert_eq!(
