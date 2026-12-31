@@ -2395,6 +2395,10 @@ fn ask_host_git(
     let limit = waited.next().map_err(over)?;
     let asked = Instant::now();
     let mut child = command
+        // The pattern of [`GIT_PATH_SETTINGS`] is matched by the C library, whose `.` matches no
+        // byte that is not a character of the locale: git would leave out of its answer an include
+        // it follows, for a condition that is not UTF-8. In this one every byte is a character.
+        .env("LC_ALL", "C")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
@@ -15682,6 +15686,51 @@ mod tests {
             refusal(&[&origin[..], b"\0include.path\n/elsewhere/inc.cfg\0"].concat()),
             None
         );
+    }
+
+    /// git follows an include whatever the bytes of its condition, and leaves it out of the list
+    /// of its settings under a locale those bytes are no text in: the launch refuses under every
+    /// locale, rather than leaving the file open to the cage under most of them.
+    #[test]
+    fn an_include_under_a_condition_that_is_not_utf8_refuses_whatever_the_locale() {
+        use std::io::Write as _;
+        let Some(git) = crate::store::resolve_git() else {
+            skip_incapable!("skipping an include that is not UTF-8: no git on this host");
+            return;
+        };
+        let tmp = TmpDir::new();
+        let root = project(&tmp).canonicalize().unwrap();
+        let made = crate::testutil::git()
+            .args(["init", "-q"])
+            .current_dir(&root)
+            .status();
+        assert!(made.expect("git runs").success());
+        std::fs::write(root.join("inc.cfg"), "").unwrap();
+        let config = root.join(".git/config");
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&config)
+            .unwrap()
+            .write_all(b"[includeIf \"onbranch:a\xffb\"]\n\tpath = ../inc.cfg\n")
+            .unwrap();
+        let listed = |locale: &str| {
+            let asked = std::process::Command::new(&git)
+                .args(["config", "--file"])
+                .arg(&config)
+                .args(GIT_PATH_SETTINGS)
+                .env("LC_ALL", locale)
+                .output();
+            !asked.expect("git runs").stdout.is_empty()
+        };
+        if listed("C.UTF-8") || !listed("C") {
+            skip_incapable!("skipping an include that is not UTF-8: git lists it in this locale");
+            return;
+        }
+        let _env = crate::testutil::env_lock();
+        let _utf8 = crate::testutil::EnvVar::set("LC_ALL", "C.UTF-8");
+        let refused = expand(&root, &FsPolicy::default(), &[], None).refused;
+        let why = refused.expect("an include sbx cannot name refuses the launch");
+        assert!(why.contains("not UTF-8"), "{why}");
     }
 
     /// The origin of an include entry is the path of a config file, which need not be UTF-8. Each
