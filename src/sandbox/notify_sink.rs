@@ -2470,31 +2470,66 @@ mod tests {
         }
     }
 
+    /// The failure this guards: the notification daemon restarts mid-session, every later call on
+    /// the bound connection fails, and the sandbox stops announcing refusals without a word, which
+    /// is indistinguishable from a sandbox that refused nothing. The loss is said once, and every
+    /// refusal from the one it met on is a line of standard error, under the session's name.
     #[test]
     fn a_lost_transport_falls_back_instead_of_going_quiet() {
-        // The failure this guards: the notification daemon restarts mid-session, every later call on
-        // the bound connection fails, and the sandbox simply stops announcing refusals — silently,
-        // which is indistinguishable from a sandbox that refused nothing.
-        let attempts = Arc::new(AtomicU64::new(0));
-        {
-            let n = Notifier::with_sink(
-                NotifyPolicy::uniform(NotifyMode::Always),
-                Arc::new(RwLock::new(Vec::new())),
-                String::new(),
-                Some(Box::new(DeadSink(Arc::clone(&attempts)))),
-                WAITS,
-            );
-            n.block(net_block("a.example.com:443", "denied-default"));
-            n.block(net_block("b.example.com:443", "denied-default"));
-            n.block(net_block("c.example.com:443", "denied-default"));
-        }
-        // Exactly one attempt on the dead transport: it is replaced after the first failure rather
-        // than retried for every later refusal (which would mean one hung call each).
-        assert_eq!(
-            attempts.load(Ordering::Relaxed),
-            1,
-            "the dead sink must be replaced, not retried"
+        let ran = crate::testutil::run_alone(concat!(
+            module_path!(),
+            "::three_refusals_over_a_lost_transport"
+        ));
+        let said = format!("{}: {}{}", ran.status, ran.stdout, ran.stderr);
+        assert!(ran.ended_well(), "{said}");
+        let lines: Vec<_> = ran
+            .stderr
+            .lines()
+            .filter(|line| line.contains("daemon went away") || line.contains(".example.com"))
+            .collect();
+        let [lost, refused @ ..] = &lines[..] else {
+            panic!("nothing was said: {said}");
+        };
+        assert!(
+            lost.contains("reporting on stderr for the rest of this session"),
+            "{lost}"
         );
+        assert_eq!(refused.len(), 3, "{said}");
+        for (line, host) in refused.iter().zip(["a.", "b.", "c."]) {
+            let named = format!("{host}example.com:443");
+            assert!(
+                line.contains("demo@proj[7]: ") && line.contains(&named),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "run alone by a_lost_transport_falls_back_instead_of_going_quiet"]
+    fn three_refusals_over_a_lost_transport() {
+        crate::testutil::when_run_alone(|_| {
+            let attempts = Arc::new(AtomicU64::new(0));
+            {
+                let n = Notifier::with_sink(
+                    NotifyPolicy::uniform(NotifyMode::Always),
+                    Arc::new(RwLock::new(Vec::new())),
+                    "demo@proj[7]".to_string(),
+                    Some(Box::new(DeadSink(Arc::clone(&attempts)))),
+                    WAITS,
+                );
+                n.block(net_block("a.example.com:443", "denied-default"));
+                n.block(net_block("b.example.com:443", "denied-default"));
+                n.block(net_block("c.example.com:443", "denied-default"));
+            }
+            // Replaced after the first failure rather than retried for every later refusal, which
+            // would mean one hung call each.
+            assert_eq!(
+                attempts.load(Ordering::Relaxed),
+                1,
+                "the dead sink is replaced"
+            );
+            Ok(())
+        });
     }
 
     #[test]
@@ -2770,12 +2805,6 @@ mod tests {
         );
         assert_eq!(stderr_line("", "Blocked: x", "why"), "Blocked: x: why");
         assert_eq!(stderr_line("", "Blocked: x", ""), "Blocked: x");
-
-        // And the sink itself uses it, rather than composing a second line of its own.
-        let mut sink = StderrSink {
-            context: "kiro@ops-cli[4242]".to_string(),
-        };
-        assert_eq!(sink.deliver("Blocked: x", "why", None), Ok(None));
     }
 
     #[test]
