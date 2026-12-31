@@ -2333,16 +2333,16 @@ pub(super) const PAGES: &[Page] = &[
         options: &[
             (
                 "--all",
-                "also collect the shared store across every project (orphaned closures), and\n\
-                 sweep the unpacked distribution images nothing names any more, the runtime\n\
-                 files of launches that are gone and what an unfinished removal or volume\n\
+                "also collect the shared store across every project (orphaned closures), and \
+                 sweep the unpacked distribution images nothing names any more, the runtime \
+                 files of launches that are gone and what an unfinished removal or volume \
                  creation left",
             ),
             ("--prune", "actually reclaim (default is a dry run)"),
             (
                 "--optimise, --optimize",
-                "deduplicate the store afterwards: replace identical files by hardlinks to one\n\
-                 copy. Applies immediately — asking for it is the consent — and reports the bytes\n\
+                "deduplicate the store afterwards: replace identical files by hardlinks to one \
+                 copy. Applies immediately — asking for it is the consent — and reports the bytes \
                  and inodes freed. Covers this project's store, and the shared store under --all.",
             ),
         ],

@@ -357,6 +357,19 @@ fn every_argument_of_a_usage_line_has_a_row() {
     assert!(read > 50, "only {read} arguments read");
 }
 
+/// The description of an option is one run of text. A line break in one starts the next line at the
+/// left margin, under the prose, where the options are aligned in a column.
+#[test]
+fn no_option_description_breaks_its_line() {
+    let broken: Vec<String> = PAGES
+        .iter()
+        .flat_map(|page| page.options.iter().map(move |option| (page, option)))
+        .filter(|(_, (name, said))| name.contains('\n') || said.contains('\n'))
+        .map(|(page, (name, _))| format!("{}: {name}", page.path.join(" ")))
+        .collect();
+    assert!(broken.is_empty(), "{broken:?}");
+}
+
 /// A bundle is a file taken from elsewhere, so the page read before importing one names what it can
 /// have run, and not only what it installs.
 #[test]
