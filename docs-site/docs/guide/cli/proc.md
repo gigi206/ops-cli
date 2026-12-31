@@ -360,7 +360,9 @@ denied the same program.
 
 An emptied list is **dropped** rather than left as `deny = []`, which is the one visible
 difference from `sbx config rm proc.deny <rule>`, whose empty list is a deliberate statement
-that the layer closes nothing.
+that the layer closes nothing. The table stays, even with nothing left in it, and still replaces
+the one of the layer below: a note then says so and gives the command that takes it out, as
+[`sbx net unallow`](net#sbx-net-unallow-undeny-and-unmute) does.
 
 Read the result back with [`sbx config show`](config), **not** with [`rules`](#rules): that
 lists the live `--session` overlay, which holds no rule of a config file.

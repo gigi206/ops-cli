@@ -712,6 +712,9 @@ pub(super) const PAGES: &[Page] = &[
             `sbx config show`, not `sbx proc rules` — that lists the live `--session` overlay, which\n\
             holds no rule of a config file.\n\
             \n\
+            A table left with no key stays, and still replaces the one of the layer below. Where that\n\
+            changes the policy, a note says so and gives the command that takes the table out.\n\
+            \n\
             `--session` takes the rule back from the running session(s) instead, as `sbx proc rules`\n\
             lists it: the next exec is decided without it, so under `ask` the target parks again. A\n\
             program started by then runs on. A session that was not holding the rule is a reported\n\
@@ -794,6 +797,9 @@ pub(super) const PAGES: &[Page] = &[
             An emptied list is dropped rather than left as `deny = []`. Read the result back with\n\
             `sbx config show`, not `sbx proc rules` — that lists the live `--session` overlay, which\n\
             holds no rule of a config file.\n\
+            \n\
+            A table left with no key stays, and still replaces the one of the layer below. Where that\n\
+            changes the policy, a note says so and gives the command that takes the table out.\n\
             \n\
             `--session` takes the rule back from the running session(s) instead, as `sbx proc rules`\n\
             lists it: the next exec is decided by what the session was started with, and its other\n\
@@ -3421,9 +3427,12 @@ pub(super) const PAGES: &[Page] = &[
             the last allow leaves a closed posture with nothing allowed, reaching only the built-in\n\
             self-equip set. That is stricter than before, never looser.\n\
             \n\
-            An emptied list is dropped rather than left as `allow = []`, so no residue is written\n\
-            back. This is the one visible difference from `sbx config rm network.allow <rule>`,\n\
-            which keeps the empty list to state that this layer closes nothing.\n\
+            An emptied list is dropped rather than left as `allow = []`. This is the one visible\n\
+            difference from `sbx config rm network.allow <rule>`, which keeps the empty list to state\n\
+            that this layer closes nothing.\n\
+            \n\
+            A table left with no key stays, and still replaces the one of the layer below. Where that\n\
+            changes the policy, a note says so and gives the command that takes the table out.\n\
             \n\
             `--session` takes the rule back from the running session(s) instead, as `sbx net rules\n\
             --source session` lists it. Their next request is decided without it: by what the session\n\
@@ -3496,9 +3505,12 @@ pub(super) const PAGES: &[Page] = &[
             change re-trusts it), but read the result back with `sbx net rules` rather than assuming\n\
             the host stayed closed.\n\
             \n\
-            An emptied list is dropped rather than left as `deny = []`, so no residue is written\n\
-            back. This is the one visible difference from `sbx config rm network.deny <rule>`, which\n\
-            keeps the empty list to state that this layer closes nothing.\n\
+            An emptied list is dropped rather than left as `deny = []`. This is the one visible\n\
+            difference from `sbx config rm network.deny <rule>`, which keeps the empty list to state\n\
+            that this layer closes nothing.\n\
+            \n\
+            A table left with no key stays, and still replaces the one of the layer below. Where that\n\
+            changes the policy, a note says so and gives the command that takes the table out.\n\
             \n\
             `--session` takes the rule back from the running session(s) instead, as `sbx net rules\n\
             --source session` lists it. Their next request is decided without it, so a host the\n\
@@ -3576,6 +3588,9 @@ pub(super) const PAGES: &[Page] = &[
             present is a reported no-op, not an error. Editing the project config re-trusts it (only\n\
             when something actually changed); the global config and app profiles are trusted by\n\
             location.\n\
+            \n\
+            A table left with no key stays, and still replaces the one of the layer below. Where that\n\
+            changes the policy, a note says so and gives the command that takes the table out.\n\
             \n\
             `--session` takes the rule back from the running session(s) instead, as `sbx net rules\n\
             --source session` lists it: the refusals that follow are listed again, and the ones muted\n\

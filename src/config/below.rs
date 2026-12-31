@@ -12,6 +12,10 @@
 //! A `[proc]` is rebuilt the same way, so one that names a `mode` or a rule of its own lets run what
 //! a `deny` of the layer below blocked. The load names each, and so does the write.
 //!
+//! Either table, once a removal leaves it with no key, is rebuilt from none and still replaces the
+//! one below. The write names it, with the command that takes the table out: doing so unasked could
+//! open what the table closed.
+//!
 //! Every answer is read off resolutions made by the load: the file as written against the file
 //! without that `network` or `proc`, or the notes of the file as written. Which table replaces,
 //! which amends and which broker is bound is therefore the loader's own decision, never one restated
@@ -25,6 +29,7 @@ use toml_edit::{DocumentMut, Item, TableLike};
 
 use super::apps::app_source;
 use super::load::{ConfigShape, config_shape, is_project_config_file, read_global};
+use super::manage::{Reach, Scope};
 use super::schema::{NetworkField, parse_project_layer};
 use super::validate::{
     amends_the_layer_below, inert_over_no_network_note, keys_addressed_to_the_proxy,
@@ -118,8 +123,11 @@ impl LayersBelow {
             let name = self.app_name();
             let left = |doc, resolved: &Resolved| {
                 let laid = policy_of(resolved, Some(&name));
-                LeftBehind::by(network_of(doc, None), &resolved.network, laid)
-                    .and_execs(&resolved.proc, execs_of(resolved, Some(&name)))
+                LeftBehind::by(network_of(doc, None), &resolved.network, laid).and_execs(
+                    field_of(doc, None, "proc"),
+                    &resolved.proc,
+                    execs_of(resolved, Some(&name)),
+                )
             };
             let after = load_scoped(directory, Source::Global);
             (
@@ -142,10 +150,13 @@ impl LayersBelow {
         left.into_iter()
             .flat_map(|(app, left)| {
                 let left = left.beyond(had.get(&app).unwrap_or(&nothing));
+                let undo = |key: &str| self.taking_out(app.as_deref(), key);
                 match &app {
-                    Some(name) => left.notes(&app_source(&file, name), "this app"),
-                    None if self.shape == ConfigShape::Profile => left.notes(&file, "this app"),
-                    None => left.notes(&file, "this project"),
+                    Some(name) => left.notes(&app_source(&file, name), "this app", undo),
+                    None if self.shape == ConfigShape::Profile => {
+                        left.notes(&file, "this app", undo)
+                    }
+                    None => left.notes(&file, "this project", undo),
                 }
             })
             .chain(not_reaching)
@@ -223,6 +234,18 @@ impl LayersBelow {
             })
             .map(|note| crate::diag::visible(&note))
             .collect()
+    }
+
+    /// The command that takes `key` out of the file, or out of the table it holds for `app`, from
+    /// any directory.
+    fn taking_out(&self, app: Option<&str>, key: &str) -> String {
+        let scope = match self.shape {
+            ConfigShape::Profile => Scope::Global,
+            _ => Scope::File(self.path.clone()),
+        };
+        let reach = Reach::of(&scope, Some(&self.app_name()), &self.path);
+        let table = app.map_or_else(String::new, |name| format!("app.{name}."));
+        reach.commands_in(&format!("`sbx config unset {table}{key}`"))
     }
 
     /// The app a profile is, by the name of its file.
@@ -447,6 +470,9 @@ impl Added {
 /// What the `network` and the `proc` of one table leave behind of the layer below them.
 #[derive(Default)]
 struct LeftBehind {
+    /// Each table with no key that is laid over another policy, by its own key, and the mode in
+    /// force under it.
+    empty: Vec<(&'static str, &'static str)>,
     /// The posture below and the one in force, when a table with no `mode` did not take it up.
     mode: Option<(&'static str, &'static str)>,
     /// The settings it resets, by key.
@@ -475,6 +501,7 @@ impl LeftBehind {
         let table = field.as_table_like();
         let (was, is) = (posture(below), posture(laid));
         let modeless = table.is_some_and(|table| !table.contains_key("mode"));
+        let empty = holds_nothing(field) && below != laid;
         let settings = match (below, laid) {
             (NetworkPolicy::Allowlist(below), NetworkPolicy::Allowlist(laid)) => {
                 laid.settings_dropped_from(below)
@@ -482,6 +509,7 @@ impl LeftBehind {
             _ => Vec::new(),
         };
         LeftBehind {
+            empty: Vec::from_iter(empty.then_some(("network", is))),
             mode: (modeless && was != is).then_some((was, is)),
             settings,
             table: table.is_some(),
@@ -492,15 +520,19 @@ impl LeftBehind {
         }
     }
 
-    /// With what the `proc` beside it leaves behind, `below` being the policy without it and `laid`
-    /// the one with it: nothing where the file writes none, the two being the same.
-    fn and_execs(mut self, below: &ProcPolicy, laid: &ProcPolicy) -> Self {
+    /// With what `field`, the `proc` beside it, leaves behind, `below` being the policy without it
+    /// and `laid` the one with it: nothing where the file writes none, the two being the same.
+    fn and_execs(mut self, field: Option<&Item>, below: &ProcPolicy, laid: &ProcPolicy) -> Self {
         self.execs = proc_deny_rules_replaced(below, laid);
+        if field.is_some_and(holds_nothing) && below != laid {
+            self.empty.push(("proc", laid.mode.as_str()));
+        }
         self
     }
 
     /// What of it `before` did not already leave behind.
     fn beyond(mut self, before: &Self) -> Self {
+        self.empty.retain(|empty| !before.empty.contains(empty));
         self.mode = self.mode.filter(|_| self.mode != before.mode);
         self.settings.retain(|key| !before.settings.contains(key));
         let new = |mut rules: Vec<String>, before: &[String]| {
@@ -516,9 +548,20 @@ impl LeftBehind {
     }
 
     /// A note for each kind, the settings' and the rules' in the words the load prints them with.
-    /// `source` labels the table and `whom` says what runs under it.
-    fn notes(&self, source: &str, whom: &str) -> Vec<String> {
-        let mode = self.mode.map(|(was, is)| {
+    /// `source` labels the table, `whom` says what runs under it, and `undo` gives the command that
+    /// takes a key of it out.
+    fn notes(&self, source: &str, whom: &str, undo: impl Fn(&str) -> String) -> Vec<String> {
+        let empty = self.empty.iter().map(|(key, is)| {
+            format!(
+                "{source}: this `[{key}]` table holds nothing and still replaces the one below, so \
+                 {whom} runs under `{is}` with nothing of what is written there. To go back to \
+                 that one: {}",
+                undo(key)
+            )
+        });
+        // What a table with nothing in it is to be given first is not a `mode`.
+        let emptied = self.empty.iter().any(|(key, _)| *key == "network");
+        let mode = self.mode.filter(|_| !emptied).map(|(was, is)| {
             format!(
                 "{source}: this `[network]` table names no `mode`, so {whom} runs under `{is}` and \
                  not under the `{was}` of the layer below — write `mode = \"{was}\"` in it to keep \
@@ -537,7 +580,7 @@ impl LeftBehind {
             (!self.unread.is_empty()).then(|| inert_over_no_network_note(source, &self.unread));
         let (execs, under) = &self.execs;
         let execs = (!execs.is_empty()).then(|| replaced_proc_deny_note(source, execs, *under));
-        let table = mode.into_iter().chain(settings).chain(unread);
+        let table = empty.chain(mode).chain(settings).chain(unread);
         table.chain(rules).chain(execs).collect()
     }
 }
@@ -592,7 +635,8 @@ fn left_by_project(directory: &Path, doc: &DocumentMut) -> BTreeMap<Option<Strin
         {
             left.unread = keys_addressed_to_the_proxy(table);
         }
-        left.and_execs(execs_of(below, app), execs_of(&laid, app))
+        let execs = field_of(doc, app, "proc");
+        left.and_execs(execs, execs_of(below, app), execs_of(&laid, app))
     };
     let mut left = BTreeMap::new();
     if let Some(below) = baseline.then(|| approved(&unposed)).flatten() {
@@ -638,6 +682,11 @@ fn field_of<'d>(doc: &'d DocumentMut, app: Option<&str>, key: &str) -> Option<&'
         None => doc.get(key),
         Some(name) => doc.get("app")?.get(name)?.get(key),
     }
+}
+
+/// Whether `field` is a table with no key.
+fn holds_nothing(field: &Item) -> bool {
+    field.as_table_like().is_some_and(TableLike::is_empty)
 }
 
 /// The names of the apps `doc` writes a table for.

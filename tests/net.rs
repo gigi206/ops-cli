@@ -7724,6 +7724,210 @@ fn a_write_says_what_the_network_it_lays_leaves_behind() {
     }
 }
 
+/// A `[network]` or a `[proc]` a removal leaves with no key still replaces the one below. The write
+/// says so, once and for that table alone, with the command that takes it out: run as it is
+/// printed, it gives back the file without the table. Nothing is said where the table changes
+/// nothing of what is below: there is nothing there, the table adds to it, or it keeps its `mode`.
+#[test]
+fn a_removal_that_empties_a_table_names_the_command_that_takes_it_out() {
+    const PROJECT: &str = "PROJECT/.sbx.toml: ";
+    const PROFILE: &str = "CONFIG/apps/my.toml: ";
+    const OVERLAY: &str = "PROJECT/.sbx.toml [app.my]: ";
+    let (denies, asks, allows, execs) = (
+        "[network]\nmode = \"deny\"\nallow = [\"a.test\"]\n",
+        "[network]\nmode = \"ask\"\nallow = [\"a.test\"]\n",
+        "network = \"allow\"\n",
+        "[proc]\nmode = \"enforce\"\ndeny = [\"curl\"]\n",
+    );
+    let bare = "cmd = \"x\"\n";
+    let of_app = |table: &str| format!("{bare}\n{table}");
+    let one = |table: &str, list: &str| format!("[{table}]\n{list} = [\"x.test\"]\n");
+    let (allowed, git) = (
+        of_app(&one("network", "allow")),
+        "[proc]\ndeny = [\"git\"]\n",
+    );
+    let app = "[app.my]\ncmd = \"x\"\n";
+    let (both, alone) = (format!("{denies}{execs}"), one("network", "allow"));
+    type Said<'a> = Option<(&'a str, &'a str, &'a str, String)>;
+    type Case<'a> = (&'a str, String, String, &'a str, Said<'a>);
+    let none = String::new;
+    let to_bare = |table, mode| Some((PROFILE, table, mode, bare.to_string()));
+    let cases: Vec<Case> = vec![
+        (
+            denies,
+            allowed.clone(),
+            none(),
+            "net unallow x.test -a my -g",
+            to_bare("network", "deny"),
+        ),
+        // The rule as the verb wrote it.
+        (
+            denies,
+            bare.to_string(),
+            none(),
+            "net allow x.test -a my -g; net unallow x.test -a my -g",
+            to_bare("network", "deny"),
+        ),
+        (
+            asks,
+            of_app(&one("network", "deny")),
+            none(),
+            "net undeny x.test -a my -g",
+            to_bare("network", "ask"),
+        ),
+        (
+            denies,
+            of_app(&one("network", "mute")),
+            none(),
+            "net unmute x.test -a my -g",
+            to_bare("network", "deny"),
+        ),
+        (
+            denies,
+            format!("{bare}network = {{ allow = [\"x.test\"] }}\n"),
+            none(),
+            "net unallow x.test -a my -g",
+            to_bare("network", "deny"),
+        ),
+        (
+            denies,
+            none(),
+            format!("gpu = false\n\n{}", one("network", "allow")),
+            "net unallow x.test -l",
+            Some((PROJECT, "network", "deny", "gpu = false\n".to_string())),
+        ),
+        (
+            denies,
+            allowed.clone(),
+            none(),
+            "config unset network.allow -a my -g",
+            to_bare("network", "deny"),
+        ),
+        // The posture below is no longer to be written in it: it is said once.
+        (
+            allows,
+            of_app("[network]\nmode = \"deny\"\n"),
+            none(),
+            "config unset network.mode -a my -g",
+            to_bare("network", "deny"),
+        ),
+        (
+            execs,
+            of_app(git),
+            none(),
+            "proc undeny git -a my -g",
+            to_bare("proc", "enforce"),
+        ),
+        (
+            "",
+            none(),
+            format!("{execs}\n{app}\n[app.my.proc]\ndeny = [\"git\"]\n"),
+            "proc undeny git -a my -l",
+            Some((OVERLAY, "proc", "enforce", format!("{execs}\n{app}"))),
+        ),
+        // It held nothing before the write, and the posture below is still not taken up.
+        (
+            allows,
+            of_app("[network]\n"),
+            none(),
+            "net allow y.test -a my -g",
+            None,
+        ),
+        // The table beside it held nothing before the write.
+        (
+            &both,
+            of_app(&format!("[network]\n\n{git}")),
+            none(),
+            "proc undeny git -a my -g",
+            Some((PROFILE, "proc", "enforce", of_app("[network]\n"))),
+        ),
+        (&alone, none(), none(), "net unallow x.test -g", None),
+        (
+            "",
+            allowed.clone(),
+            none(),
+            "net unallow x.test -a my -g",
+            None,
+        ),
+        ("", of_app(git), none(), "proc undeny git -a my -g", None),
+        (
+            denies,
+            of_app("[network]\nmode = \"deny\"\nallow = [\"x.test\"]\n"),
+            none(),
+            "net unallow x.test -a my -g",
+            None,
+        ),
+        (
+            denies,
+            of_app("network = \"deny\"\n"),
+            "[app.my.network]\nallow = [\"x.test\"]\n".to_string(),
+            "net unallow x.test -a my -l",
+            None,
+        ),
+    ];
+    for (global, profile, project, line, said) in &cases {
+        let at = format!("{line:?} over {global:?}, {profile:?}, {project:?}");
+        let fx = Project::new("net");
+        let config = fx.config_home.path().join("sbx");
+        std::fs::create_dir_all(config.join("apps")).unwrap();
+        std::fs::write(config.join("sbx.toml"), global).unwrap();
+        if !profile.is_empty() {
+            std::fs::write(config.join("apps/my.toml"), profile).unwrap();
+        }
+        let local = fx.proj.path().join(".sbx.toml");
+        if !project.is_empty() {
+            std::fs::write(&local, project).unwrap();
+            assert!(fx.run(&["trust", "--yes"]).status.success(), "{at}");
+        }
+        let run = |line: &str| fx.run_ok(&line.split(' ').collect::<Vec<_>>());
+        let (first, write) = line.split_once("; ").unzip();
+        first.map(run);
+        let out = run(write.unwrap_or(line));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let notes: Vec<&str> = stderr
+            .lines()
+            .filter(|line| line.contains("holds nothing") || line.contains("names no `mode`"))
+            .collect();
+        let Some((label, table, mode, without)) = said else {
+            assert!(notes.is_empty(), "{at}: {stderr}");
+            continue;
+        };
+        let label = label
+            .replace("PROJECT", &fx.proj.path().display().to_string())
+            .replace("CONFIG", &config.display().to_string());
+        let [note] = notes[..] else {
+            panic!("{at}: {stderr}");
+        };
+        let starts = format!("sbx: note: {label}this `[{table}]` table holds nothing and still");
+        assert!(note.starts_with(&starts), "{at}: {note}");
+        assert!(
+            note.contains(&format!("runs under `{mode}`")),
+            "{at}: {note}"
+        );
+        let undo = note.split_once("To go back to that one: `sbx ");
+        let undo = undo.and_then(|(_, undo)| undo.strip_suffix('`'));
+        let undo = undo.unwrap_or_else(|| panic!("{at}: {note}"));
+        // The file as the reader names it: an app by its name, a project by its path.
+        let named = if project.is_empty() {
+            " --app my -g"
+        } else {
+            "/.sbx.toml"
+        };
+        assert!(undo.ends_with(named), "{at}: {undo}");
+        run(undo);
+        let file = if project.is_empty() {
+            config.join("apps/my.toml")
+        } else {
+            local
+        };
+        assert_eq!(
+            &std::fs::read_to_string(file).unwrap(),
+            without,
+            "{at}: {undo}"
+        );
+    }
+}
+
 /// A `deny` or a `mute` aimed at an app that runs under an inherited denylist is refused, in each
 /// file it can be written to: the table it needs would take the app to `deny`, closing every host
 /// the gesture was not about. Nothing is written, and the command the refusal gives keeps the

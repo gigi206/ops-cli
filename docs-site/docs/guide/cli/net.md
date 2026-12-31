@@ -185,8 +185,7 @@ decides nothing, while taking a rule out cannot leave that inert state behind. R
 last `allow` therefore leaves a closed posture with nothing allowed: the cage reaches nothing
 beyond the built-in self-equip set, which is stricter than before, never looser.
 
-An emptied list is **dropped** rather than left as `allow = []`, so no residue is written
-back:
+An emptied list is **dropped** rather than left as `allow = []`:
 
 ```toml
 # after `sbx net unallow api.example.com`, its only allow rule
@@ -196,6 +195,19 @@ mode = "deny"
 
 That is the one visible difference from `sbx config rm network.allow <rule>`, which keeps the
 empty list on purpose, to state that this layer closes nothing.
+
+The table itself stays, even with nothing left in it. That is what remains where the rule stood
+alone, as in the table `sbx net allow <rule> -a <app> -g` writes for an app with no network of its
+own: a table with no `mode`, which
+[replaces the one of the layer below](../configuration/network#what-a-table-does-not-inherit) all the same. The verb says
+so, and gives the command that takes the table out:
+
+```
+sbx: note: /home/you/.config/sbx/apps/demo.toml: this `[network]` table holds nothing and still replaces the one below, so this app runs under `deny` with nothing of what is written there. To go back to that one: `sbx config unset network --app demo -g`
+removed allow api.example.com from the app profile `demo` (/home/you/.config/sbx/apps/demo.toml)
+```
+
+It is left to you because going back to the layer below may open what this table closed.
 
 **`undeny` is the one removal that widens what the cage can reach.** `unallow` can only take
 a permission away; taking a deny out lets through whatever the rest of the policy already
