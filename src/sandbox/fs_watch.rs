@@ -1126,6 +1126,9 @@ mod tests {
         let root = project.path().canonicalize().unwrap();
         std::fs::create_dir_all(root.join("late").join("deeper")).unwrap();
         std::fs::write(root.join("late").join("f.txt"), b"z").unwrap();
+        // Left out of the report and of the watch, as it is wherever it is met.
+        std::fs::create_dir_all(root.join("late").join(".git")).unwrap();
+        std::fs::write(root.join("late").join(".git").join("HEAD"), b"z").unwrap();
         let ring = Arc::new(FsRing::new(100));
         let mut watcher = bare_watcher(&root, &ring);
         watcher.add_tree(&root.join("late"), true);
@@ -1143,6 +1146,42 @@ mod tests {
         assert_eq!(
             watched,
             [&root.join("late"), &root.join("late").join("deeper")]
+        );
+    }
+
+    /// What becomes of a file that was there before the watch is reported for what it is: written
+    /// again, deleted, moved out of the project or into it. Only a new file comes with an event of
+    /// its own to be seen by.
+    #[test]
+    fn what_becomes_of_a_file_that_was_already_there_is_reported() {
+        let project = TmpDir::new();
+        let base = project.path().canonicalize().unwrap();
+        let root = base.join("p");
+        std::fs::create_dir(&root).unwrap();
+        for file in ["p/written", "p/deleted", "p/taken", "brought"] {
+            std::fs::write(base.join(file), "x").unwrap();
+        }
+        let ring = Arc::new(FsRing::new(100));
+        let mut watcher = bare_watcher(&root, &ring);
+        watcher.walk_root(false);
+
+        std::fs::write(root.join("written"), "y").unwrap();
+        std::fs::remove_file(root.join("deleted")).unwrap();
+        std::fs::rename(root.join("taken"), base.join("taken")).unwrap();
+        std::fs::rename(base.join("brought"), root.join("brought")).unwrap();
+        let mut buf = vec![0u8; 16 * 1024];
+        assert!(matches!(watcher.drain(&mut buf), Drain::Empty));
+
+        let events = ring.snapshot(None).events;
+        let seen: Vec<_> = events.iter().map(|e| (e.path.as_str(), e.kind)).collect();
+        assert_eq!(
+            seen,
+            [
+                ("written", FsKind::Write),
+                ("deleted", FsKind::Remove),
+                ("taken", FsKind::Rename),
+                ("brought", FsKind::Create),
+            ]
         );
     }
 
