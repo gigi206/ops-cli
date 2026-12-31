@@ -4123,7 +4123,7 @@ pub(super) const PAGES: &[Page] = &[
             ),
             (
                 "--installed",
-                "only the entries already installed from each store",
+                "only what is installed from each store, listed by it or not any more",
             ),
         ],
         details: "Every configured store with its accepted revision and the plugins it lists,\n\

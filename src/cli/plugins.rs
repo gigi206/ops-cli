@@ -321,6 +321,18 @@ impl InstalledPlugin {
         }
         said
     }
+
+    /// What a listing says of this one when its store lists no plugin of its name any more.
+    fn withdrawn(&self) -> String {
+        let mut said = "installed, no longer listed".to_string();
+        if let Some(over) = &self.disabled_over {
+            said.push_str(&format!("; disabled: {}", over.phrase()));
+        }
+        if self.other_key {
+            said.push_str("; the store is signed by another key than the one it came under");
+        }
+        said
+    }
 }
 
 /// Whether the store `origin` names is signed by another key than the one it had when the plugin
@@ -582,6 +594,22 @@ impl InstalledIndex {
         self.by_name
             .get(name)
             .is_some_and(|p| p.origin.is_store(store))
+    }
+
+    /// The plugins installed from `store` that `catalogue`, which it lists now, does not name, by
+    /// the directory each is in. A store has no other way to withdraw a plugin, and its entries
+    /// alone cannot tell of it.
+    fn delisted<'a>(
+        &'a self,
+        store: &'a str,
+        catalogue: &'a catalogue::Catalogue,
+    ) -> impl Iterator<Item = (&'a str, &'a InstalledPlugin)> {
+        self.by_name
+            .iter()
+            .filter(|(name, plugin)| {
+                plugin.origin.is_store(store) && !catalogue.plugins.contains_key(name.as_str())
+            })
+            .map(|(name, plugin)| (name.as_str(), plugin))
     }
 
     /// How one entry of a store's listing stands: installed from this very store, or blocked because
@@ -2196,6 +2224,27 @@ fn print_listed(
     shown
 }
 
+/// Print at `indent` the plugins installed from `store` that `catalogue` no longer lists. Returns
+/// how many there are.
+fn print_delisted(
+    catalogue: &catalogue::Catalogue,
+    store: &str,
+    installed: &InstalledIndex,
+    indent: &str,
+    pal: &style::Palette,
+) -> usize {
+    let mut shown = 0;
+    for (name, plugin) in installed.delisted(store, catalogue) {
+        shown += 1;
+        out!("{indent}{}{name}{}", pal.name, pal.reset);
+        if let Some(v) = plugin.version.as_deref().filter(|v| !v.is_empty()) {
+            out!("  v{v}");
+        }
+        outln!("  {}[{}]{}", pal.warn, plugin.withdrawn(), pal.reset);
+    }
+    shown
+}
+
 /// The line closing a store's block: how to install from it, or — under `--installed`, with
 /// nothing shown — that nothing from it is in place. One of the two always prints, so a store is
 /// never left as a heading with no explanation.
@@ -2374,6 +2423,16 @@ fn plugins_store_list(only_installed: bool, only_store: Option<&str>, json: bool
                 "key_unconfirmed": cfg.tofu,
                 "catalogue_readable": catalogue.is_ok(),
                 "catalogue_error": catalogue.as_ref().err(),
+                // Null when what the store lists is not known.
+                "delisted": catalogue.as_ref().ok().map(|catalogue| installed
+                    .delisted(name, catalogue)
+                    .map(|(name, plugin)| serde_json::json!({
+                        "name": name,
+                        "version": plugin.version,
+                        "why": plugin.withdrawn(),
+                        "other_key": plugin.other_key,
+                    }))
+                    .collect::<Vec<_>>()),
                 "plugins": entries,
             }));
         }
@@ -2425,7 +2484,7 @@ fn plugins_store_list(only_installed: bool, only_store: Option<&str>, json: bool
             }
             match &catalogue {
                 Ok(cat) => {
-                    let shown = print_listed(
+                    let mut shown = print_listed(
                         &listed_from_catalogue(cat),
                         name,
                         &installed,
@@ -2433,6 +2492,9 @@ fn plugins_store_list(only_installed: bool, only_store: Option<&str>, json: bool
                         "    ",
                         &pal,
                     );
+                    if only_installed {
+                        shown += print_delisted(cat, name, &installed, "    ", &pal);
+                    }
                     if shown > 0 || !untold || !only_installed {
                         print_store_footer(shown, only_installed, "    ", name, &pal);
                     }

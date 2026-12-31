@@ -574,8 +574,51 @@ fn upgrading_follows_the_digest_and_keeps_what_is_installed_when_it_cannot() {
         assert!(out.contains("no longer lists a plugin named `kp`"), "{out}");
         assert_eq!(code, exit, "{args:?}: {out}{err}");
     }
+    // What is installed from the store says it too, and what the store offers does not. Neither a
+    // plugin it still lists nor one from elsewhere is said to be withdrawn.
+    let from_mine = || run(&["plugins", "store", "list", "--installed"], home.path());
+    let alone = from_mine();
+    let marked = alone.lines().find(|line| line.trim().starts_with("kp"));
+    assert!(
+        marked.is_some_and(|line| line.contains("[installed, no longer listed]")),
+        "{alone}"
+    );
+    assert!(!alone.contains("nothing from this store"), "{alone}");
+    run(
+        &["plugins", "store", "install", "mine", "other"],
+        home.path(),
+    );
+    let elsewhere = TmpDir::new("plugins");
+    install(&local_plugin(elsewhere.path(), "own", "own"), home.path());
+    let listed = from_mine();
+    assert_eq!(listed.matches("no longer listed").count(), 1, "{listed}");
+    let rival = local_plugin(&home.path().join("sbx/plugins"), "rival", "kp");
+    let contested = from_mine();
+    assert!(
+        contested.contains("[installed, no longer listed; disabled: scheme kp:// in conflict]"),
+        "{contested}"
+    );
+    std::fs::remove_dir_all(rival).unwrap();
+    let offered = run(&["plugins", "store", "list"], home.path());
+    assert!(
+        offered.contains("other") && !offered.contains("kp"),
+        "{offered}"
+    );
+    let told = document(&["plugins", "store", "list", "--json"], home.path());
+    let told = &told["stores"][0]["delisted"];
+    let entry = serde_json::json!({
+        "name": "kp",
+        "version": "1.0.0",
+        "why": "installed, no longer listed",
+        "other_key": false,
+    });
+    assert_eq!(told[0], entry, "{told:#}");
+    assert_eq!(told.as_array().unwrap().len(), 1, "{told:#}");
+
     let catalogue = home.path().join("sbx/stores/mine/checkout/catalogue.toml");
     std::fs::write(&catalogue, "not a catalogue").expect("the cached catalogue is there");
+    let told = document(&["plugins", "store", "list", "--json"], home.path());
+    assert!(told["stores"][0]["delisted"].is_null(), "{told:#}");
     for (args, _) in upgrades {
         let (code, out, err) = run_both(args, home.path());
         assert!(out.contains("catalogue cannot be read"), "{out}");
@@ -599,6 +642,9 @@ fn a_bare_upgrade_leaves_a_plugin_whose_store_is_signed_by_another_key() {
         for (plugin, body) in [("kp", name), ("old", name), ("same", "same")] {
             versioned_plugin(&repo.path().join("plugins"), plugin, plugin, "1.0.0", body);
         }
+        if name == "first" {
+            versioned_plugin(&repo.path().join("plugins"), "gone", "gone", "1.0.0", name);
+        }
         let key = home.path().join(name);
         let (url, pubkey) = signed_store(home.path(), repo.path(), &key, None);
         (repo, url, pubkey)
@@ -610,7 +656,7 @@ fn a_bare_upgrade_leaves_a_plugin_whose_store_is_signed_by_another_key() {
         run(&args, home.path())
     };
     add(&first);
-    for plugin in ["kp", "old", "same"] {
+    for plugin in ["kp", "old", "same", "gone"] {
         run(
             &["plugins", "store", "install", "mine", plugin],
             home.path(),
@@ -643,6 +689,11 @@ fn a_bare_upgrade_leaves_a_plugin_whose_store_is_signed_by_another_key() {
         .collect();
     let (yes, no, unasked) = (true.into(), false.into(), serde_json::Value::Null);
     assert_eq!(told, [("kp", &yes), ("old", &no), ("same", &unasked)]);
+    let withdrawn = "[installed, no longer listed; the store is signed by another key than the one \
+                     it came under]";
+    let installed = run(&["plugins", "store", "list", "--installed"], home.path());
+    assert_eq!(installed.matches(withdrawn).count(), 1, "{installed}");
+    assert_eq!(document["stores"][0]["delisted"][0]["other_key"], true);
 
     let left = "left as it is: `sbx plugins upgrade kp` takes it";
     for (args, moved) in [

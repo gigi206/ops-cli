@@ -47,9 +47,10 @@ name, and `store list --installed`, answer for the others, say so and exit 1. A 
 or `upgrade` does not find among the others is then not called unknown, and exits 1 too. The cached
 catalogue of a store that cannot be read exits 1 as well for `store info`, for `store list
 --installed`, and for an `upgrade` of a plugin that came from it, since what the store lists is not
-known; `store list` says it and exits 0. A plugin its store no longer lists, or one with no
-recorded digest, cannot be compared either: `upgrade <name>` exits 1 for it, and an `upgrade` of
-them all names it and goes on.
+known; `store list` says it and exits 0. A store whose own configuration cannot be read is left out
+the same way, and `store list --installed` exits 1 for it. A plugin its store no longer lists, or
+one with no recorded digest, cannot be compared either: `upgrade <name>` exits 1 for it, and an
+`upgrade` of them all names it and goes on.
 
 `info` and `verify` write what a manifest and the host's config chose as text, as
 [`sbx config show`](config) writes a config: a control character, a character that reorders a
@@ -71,7 +72,10 @@ rather than as the `[key not confirmed elsewhere]` bracket. As in every listing,
 a user name or a password it holds. It lists no stores as an empty array rather than as the line
 telling you how to add one, and `--installed` keeps the entries the listing keeps. For a store
 whose catalogue cannot be read, `catalogue_readable` is false, `catalogue_error` says why, and
-`plugins` is empty. Each entry carries a `state`, and in `why` the words the listing shows in
+`plugins` is empty. The plugins installed from a store that lists them no more are under `delisted`,
+each with its `name`, its `version`, the bracketed words of the listing in `why`, and whether the
+store is signed by another key now in `other_key`; `delisted` is null when what the store lists is
+not known. Each entry of `plugins` carries a `state`, and in `why` the words the listing shows in
 brackets:
 
 | `state` | The entry |
