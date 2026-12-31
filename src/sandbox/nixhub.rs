@@ -339,22 +339,10 @@ pub(crate) fn provision(
                         tool.pkg, tool.version
                     ))
                 })?;
+                // Persisted at once, so a later tool's provision failure does not discard the pins
+                // resolved so far.
+                let pin = pin_first(layout, &lock_path, tool, system, pin)?;
                 lock.insert(&tool.pkg, &tool.version, system, &pin);
-                // Persist each freshly-resolved pin at once, ADDITIVELY: re-read the on-disk lock,
-                // merge just this pin, and write. This way a later tool's provision failure does not
-                // discard the pins resolved so far (the old whole-loop write-at-the-end lost them),
-                // and a concurrent `sbx upgrade mise` that rolled a *different* entry is merged in
-                // rather than clobbered by a stale whole-lock rewrite.
-                // Under the lock's writer guard, so a roll's write cannot land between the re-read
-                // and this write.
-                let _writing = store::hold_lock_for_write(
-                    layout,
-                    &lock_path,
-                    &crate::store::waiting_for_writer("the tools lock"),
-                )?;
-                let mut disk = ResolutionLock::read(&lock_path)?;
-                disk.insert(&tool.pkg, &tool.version, system, &pin);
-                disk.write(&lock_path)?;
                 pin
             }
         };
@@ -721,6 +709,35 @@ impl ResolutionLock {
         }
         super::atomicfile::write_atomic(path, body.as_bytes())
     }
+}
+
+/// Record `pin` as the first pin of `tool` on `system` in the lock at `lock_path`, unless the lock
+/// pins it by now; the pin the lock then holds.
+///
+/// The lock is read again and this one pin merged into it, under the lock's writer guard: an
+/// `sbx upgrade mise` that rolled a *different* entry while this one was resolved is kept rather
+/// than clobbered by a rewrite of the whole lock, and one that rolled the *same* entry wins, since
+/// writing here would undo the roll it announced (`pin_first` in `store/channel.rs` keeps a
+/// channel's for the same reason).
+fn pin_first(
+    layout: &Layout,
+    lock_path: &Path,
+    tool: &NixTool,
+    system: &str,
+    pin: Pin,
+) -> io::Result<Pin> {
+    let _writing = store::hold_lock_for_write(
+        layout,
+        lock_path,
+        &crate::store::waiting_for_writer("the tools lock"),
+    )?;
+    let mut disk = ResolutionLock::read(lock_path)?;
+    if let Some(rolled) = disk.get(&tool.pkg, &tool.version, system) {
+        return Ok(rolled);
+    }
+    disk.insert(&tool.pkg, &tool.version, system, &pin);
+    disk.write(lock_path)?;
+    Ok(pin)
 }
 
 /// Resolve a `nix:` tool to its nixpkgs pin via nixhub. Fetches the package's metadata
@@ -2252,6 +2269,90 @@ mod resolve_tests {
         assert!(
             after.get("newtool", "latest", &system).is_none(),
             "a tool that never resolved is not written to the lock"
+        );
+    }
+
+    /// A first pin is merged into the lock as it reads by then: a pin of another tool stays, and so
+    /// does one an upgrade wrote for this very tool, which is the one the launch goes on with.
+    #[test]
+    fn a_first_pin_replaces_none_that_was_written_meanwhile() {
+        use crate::testutil::TmpDir;
+        let data = TmpDir::new();
+        let layout = Layout::under(data.path());
+        let lock_path = data.path().join(TOOLS_LOCK);
+        let pin = |v: &str| Pin {
+            commit: "a".repeat(40),
+            attr: "x".to_string(),
+            version: v.to_string(),
+        };
+        let tool = |pkg: &str| NixTool {
+            pkg: pkg.to_string(),
+            version: "latest".to_string(),
+        };
+        let first = |pkg: &str, v: &str| {
+            let kept = pin_first(&layout, &lock_path, &tool(pkg), "x86_64-linux", pin(v));
+            kept.unwrap().version
+        };
+        assert_eq!(first("jq", "2.0"), "2.0");
+        assert_eq!(first("ripgrep", "14.1.0"), "14.1.0");
+        assert_eq!(first("jq", "1.0"), "2.0");
+        let after = ResolutionLock::read(&lock_path).unwrap();
+        let held = |pkg: &str| after.get(pkg, "latest", "x86_64-linux").unwrap().version;
+        assert_eq!(
+            (held("jq"), held("ripgrep")),
+            ("2.0".into(), "14.1.0".into())
+        );
+    }
+
+    /// What a launch builds is the pin its lock ends up with, not the one it resolved: the stand-in
+    /// for `nix` writes the lock an upgrade would before it answers, and builds nothing.
+    #[test]
+    fn a_first_launch_builds_the_pin_an_upgrade_wrote_meanwhile() {
+        use crate::testutil::{TmpDir, wait_out_writers, write_script};
+        let data = TmpDir::new();
+        let layout = Layout::under(data.path());
+        let project = TmpDir::new();
+        let system = current_system();
+        let id = super::super::binds::project_runtime_id(project.path()).expect("project id");
+        let lock_path = layout.data_dir().join("projects").join(&id);
+        let lock_path = lock_path.join(TOOLS_LOCK);
+        let (rolled, resolved) = ("a".repeat(40), "b".repeat(40));
+        let newer = data.join("newer.lock");
+        let mut disk = ResolutionLock::read(&newer).unwrap();
+        let pin = Pin {
+            commit: rolled.clone(),
+            attr: "jq".to_string(),
+            version: "2.0".to_string(),
+        };
+        disk.insert("jq", "latest", &system, &pin);
+        disk.write(&newer).expect("the upgrade's lock");
+        let answer = serde_json::json!({"releases": [{"version": "1.0", "platforms": [
+            {"system": system, "commit_hash": resolved, "attribute_path": "jq"}
+        ]}]});
+        let nix = data.join("nix");
+        let quoted = |path: &Path| crate::sandbox::shell_quote(&path.to_string_lossy());
+        let lock = quoted(&lock_path);
+        write_script(
+            &nix,
+            &format!(
+                "[ ! -e {lock} ] || exit 1\nmkdir -p \"$(dirname {lock})\"\ncp {} {lock}\n\
+                 printf '%s' '{answer}'",
+                quoted(&newer)
+            ),
+        );
+        wait_out_writers(&nix);
+        let files = [(
+            ".mise.toml".to_string(),
+            b"[tools]\n\"nix:jq\" = \"latest\"\n".to_vec(),
+        )];
+        let trusted = crate::trust::TrustState::Trusted;
+        let failed = provision(&nix, &layout, project.path(), &files, trusted, &system)
+            .map(|_| ())
+            .expect_err("nothing is built")
+            .to_string();
+        assert!(
+            failed.contains(&format!("jq@2.0 -> {rolled}#jq")),
+            "{failed}"
         );
     }
 

@@ -1229,6 +1229,10 @@ fn mint_wait_note(key: &str, held: &Path) -> String {
 /// next launch — a second trust-on-first-use, and a network round-trip on a path documented as
 /// offline. Re-reading and merging just this key keeps the other one, under the lock's writer guard,
 /// so another writer cannot land between that re-read and the write.
+///
+/// A pin the lock holds for this very key by then is kept, and is the one answered: an `sbx
+/// upgrade` has rolled it meanwhile, and writing the one minted here would undo the roll it
+/// announced (`pin_first` in `store/channel.rs` keeps a channel's for the same reason).
 fn pin_or_mint<F>(
     layout: &Layout,
     project_id: &str,
@@ -1251,7 +1255,7 @@ where
     let waiting = |held: &Path| crate::diag::note(&mint_wait_note(key, held));
     let _minting = crate::sandbox::flock_at(&path.with_file_name(minting), true, Some(&waiting))?;
     let mut lock = read_pins(layout, project_id, lock_file)?;
-    let ((url, hash), minted) = pinned_or_mint(&mut lock, key, mint)?;
+    let (mut pin, minted) = pinned_or_mint(&mut lock, key, mint)?;
     if minted {
         let _writing = crate::store::hold_lock_for_write(
             layout,
@@ -1259,12 +1263,14 @@ where
             &crate::store::waiting_for_writer("the package lock"),
         )?;
         let mut disk = read_pins(layout, project_id, lock_file)?;
-        if let Some(entry) = lock.get(key) {
+        if let Some(rolled) = disk.get(key) {
+            pin = (rolled.url.clone(), rolled.hash.clone());
+        } else if let Some(entry) = lock.get(key) {
             disk.insert(key.to_string(), entry.clone());
+            write_pins(layout, project_id, lock_file, &disk)?;
         }
-        write_pins(layout, project_id, lock_file, &disk)?;
     }
-    Ok((url, hash))
+    Ok(pin)
 }
 
 /// Provision one declared package host-side: resolve its locator to a hash (pinning it on first use),
@@ -1777,6 +1783,30 @@ mod tests {
             pins(&Layout::under(tmp.path()), "p1", "deb-packages.lock")["deb:demo"].hash,
             a.1
         );
+    }
+
+    /// A pin that an upgrade wrote for the same package while a first launch minted its own stays,
+    /// and is the one the launch builds.
+    #[test]
+    fn a_first_launch_keeps_the_pin_an_upgrade_wrote_meanwhile() {
+        let tmp = TmpDir::new();
+        let layout = Layout::under(tmp.path());
+        let file = "deb-packages.lock";
+        let newer = Pin {
+            hash: "sha256-newer".to_string(),
+            url: "https://e/demo_2.0_amd64.deb".to_string(),
+        };
+        let built = pin_or_mint(&layout, "p1", file, "deb:demo", || {
+            let rolled = BTreeMap::from([("deb:demo".to_string(), newer.clone())]);
+            write_pins(&layout, "p1", file, &rolled)?;
+            Ok((
+                "https://e/demo_1.0_amd64.deb".to_string(),
+                "sha256-older".to_string(),
+            ))
+        })
+        .expect("the pin");
+        assert_eq!(built, (newer.url.clone(), newer.hash.clone()));
+        assert_eq!(pins(&layout, "p1", file)["deb:demo"].hash, newer.hash);
     }
 
     /// The offline invariant, stated by `provision_resolve`'s docstring and until now pinned by
