@@ -1195,7 +1195,8 @@ pub(super) const PAGES: &[Page] = &[
             \n\
             Every verb takes the thing it is about as its argument — an operation, an invocation for\n\
             `result`, either one for `status`, `show`, `stop` and `logs` — and `--session <id>` names\n\
-            which session, for the case where more than one is offering operations. An **invocation\n\
+            which session. `run`, `result` and `stop` need it when more than one session offers\n\
+            operations, and when the only one was not launched from this directory. An **invocation\n\
             id** is the number `status` shows while it runs and the one its line in `logs` carries\n\
             afterwards; it is not a session id.\n\
             \n\
@@ -1235,8 +1236,9 @@ pub(super) const PAGES: &[Page] = &[
             individually). Host-side only — a cage cannot reach the socket that knows.\n\
             \n\
             With no `--session`, every session offering operations is listed and a `SESSION` column\n\
-            says which is which. `run` and `stop` still make you name one: reading is harmless, but\n\
-            guessing which session to *run* in would use the wrong credential.\n\
+            says which is which. `run`, `result` and `stop` make you name one instead, unless the only\n\
+            one was launched from this directory: reading is harmless, but guessing which session to\n\
+            *run* in would use the wrong credential.\n\
             \n\
             A `MISSING TOOLS` column marks an operation whose declared `packages` are not in the tool\n\
             pool as declared. The pool is filled best-effort at launch: that operation is refused when\n\
@@ -1292,7 +1294,7 @@ pub(super) const PAGES: &[Page] = &[
             ),
             (
                 "--session <id>",
-                "the session to run in (host-side, when several offer operations)",
+                "the session to run in (host-side, when several offer operations or the only one was not launched from this directory)",
             ),
             (
                 "--json",
@@ -1346,7 +1348,10 @@ pub(super) const PAGES: &[Page] = &[
                 "<invocation>",
                 "the id `sbx task run --detach` returned; never an operation name, which would name several",
             ),
-            ("--session <id>", "the session that ran it"),
+            (
+                "--session <id>",
+                "the session that ran it, when it was not launched from this directory or several offer operations",
+            ),
             ("--json", "the same document `sbx task run --json` prints"),
         ],
         details: "Identical to what a foreground `sbx task run` would have printed, down to the exit code:\n\
@@ -1428,7 +1433,7 @@ pub(super) const PAGES: &[Page] = &[
             ),
             (
                 "--session <id>",
-                "the session it is running in, when several offer operations",
+                "the session it is running in, when several offer operations or the only one was not launched from this directory",
             ),
         ],
         details: "The cage is torn down, so nothing the operation started outlives it. The caller gets its\n\

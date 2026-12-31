@@ -105,7 +105,7 @@ impl Plane {
     }
 
     /// This plane's session as a line under a refusal: the id to hand `--session`, and the project
-    /// that tells one session from another. The same shape [`resolve_task_session`] lists.
+    /// that tells one session from another. The same shape [`sole_session`] lists.
     fn describe(&self) -> String {
         match &self.session {
             Some((pid, project)) => session_line(*pid, project),
@@ -260,7 +260,7 @@ fn refuse_host_side_in_a_cage(verb: &str, side: Side) -> Result<(), ExitCode> {
     Ok(())
 }
 
-/// The one plane a verb that **acts** must be given: exactly one, named when several exist.
+/// The one plane a verb that **acts** must be given: exactly one, this project's, or the one named.
 ///
 /// `$SBX_TASK_SOCKET` short-circuits the search, which is how a specific plane can be addressed
 /// without resolving a session. It is also the discovery handle the cage advertises, so a tool that
@@ -271,7 +271,10 @@ fn plane_for(id: Option<&str>, verb: &str, side: Side) -> Result<Plane, ExitCode
         return Ok(one);
     }
     let layout = layout_or_fail()?;
-    let pid = resolve_task_session(layout.data_dir(), id, verb)?;
+    let pid = match id {
+        Some(id) => resolve_named(layout.data_dir(), id, verb)?,
+        None => sole_session(layout.data_dir(), &crate::current_project()?, verb)?,
+    };
     Ok(one_plane(&layout, pid, side))
 }
 
@@ -287,21 +290,38 @@ fn session_project(data_dir: &std::path::Path, pid: u32) -> PathBuf {
         .unwrap_or_default()
 }
 
-/// Resolve which session's task plane to address: the id the user named, or the sole one that has a
-/// plane. Ambiguity is an error rather than a guess — invoking an operation against the wrong
-/// session would run a real command with a real credential.
-fn resolve_task_session(
+/// The session whose task plane a verb addresses when the user named none: the sole one that has a
+/// plane, when it runs in `project`. Anything else is an error rather than a guess — invoking an
+/// operation against the wrong session would run a real command with a real credential.
+///
+/// A sole session of another project is a guess like any other. Which one is there depends on what
+/// runs elsewhere on the machine, so the same command would run this project's operation while its
+/// session is up and a neighbour's of the same name once it has ended. The comparison is the one
+/// [`crate::sessions_of_project`] makes; a session with no record there is of no known project.
+fn sole_session(
     data_dir: &std::path::Path,
-    id: Option<&str>,
+    project: &std::path::Path,
     verb: &str,
 ) -> Result<u32, ExitCode> {
-    if let Some(id) = id {
-        return resolve_named(data_dir, id, verb);
-    }
     let pids = sandbox::task_control::session_pids(data_dir);
     match pids.as_slice() {
         [] => Err(no_sessions(verb)),
-        [one] => Ok(*one),
+        [one] => {
+            let theirs = session_project(data_dir, *one);
+            if theirs == project {
+                return Ok(*one);
+            }
+            let elsewhere = match theirs.as_os_str().is_empty() {
+                true => "a directory sbx has no record of",
+                false => "another directory",
+            };
+            diag::error(&format!(
+                "sbx: task {verb}: the one session offering operations was launched from \
+                 {elsewhere} — name it with `--session` to use it"
+            ));
+            diag::hint(&format!("       {}", session_line(*one, &theirs)));
+            Err(ExitCode::from(2))
+        }
         many => {
             diag::error(&format!(
                 "sbx: task {verb}: {} sessions are offering operations — name one with `--session`",
@@ -2275,23 +2295,27 @@ mod tests {
         let _cage = EnvVar::unset(TASK_SOCKET_ENV);
         let args = |words: &[&str]| words.iter().map(OsString::from).collect::<Vec<_>>();
 
-        type Verb = fn(&[OsString]) -> ExitCode;
+        // No record places this session in a project, so the verb that acts on one has to name it.
+        let here = std::process::id().to_string();
+        let stop = |name: &str| task_stop(&args(&[name, "--session", &here]));
+
+        type Verb<'a> = &'a dyn Fn(&str) -> ExitCode;
         let verbs: [(&str, Verb); 5] = [
-            ("ls", task_list),
-            ("status", task_status),
-            ("logs", task_logs),
-            ("show", task_show),
-            ("stop", task_stop),
+            ("ls", &|name| task_list(&args(&[name]))),
+            ("status", &|name| task_status(&args(&[name]))),
+            ("logs", &|name| task_logs(&args(&[name]))),
+            ("show", &|name| task_show(&args(&[name]))),
+            ("stop", &stop),
         ];
         for (verb, run) in verbs {
             assert_eq!(
-                run(&args(&["nope"])),
+                run("nope"),
                 ExitCode::from(2),
                 "`sbx task {verb} nope` names an operation no session declares"
             );
         }
         assert_eq!(
-            task_stop(&args(&["4242"])),
+            stop("4242"),
             ExitCode::from(2),
             "an invocation id the session holds no record of names nothing"
         );
@@ -2301,7 +2325,7 @@ mod tests {
             "a `--session` no live session answers to names nothing"
         );
         assert_eq!(
-            task_stop(&args(&["probe"])),
+            stop("probe"),
             ExitCode::FAILURE,
             "a declared operation that is not running is a state, not a typo"
         );

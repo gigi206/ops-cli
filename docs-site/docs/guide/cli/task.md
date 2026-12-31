@@ -186,8 +186,11 @@ SESSION  NAME        PARAMS  TIMEOUT  RUNNING  DESCRIPTION
 ```
 
 `--session <id>` narrows it to one. Reading across sessions is harmless, which is why it is the
-default here, [`run`](#run) and [`stop`](#stop) still make you name one, because guessing which
-session to *run* in would use the wrong credential.
+default here. The verbs that act on one session, [`run`](#run), [`result`](#result) and
+[`stop`](#stop), make you name it instead, because guessing which session to *run* in would use the
+wrong credential. Without `--session` they take the only session offering operations when it was
+launched from this directory. When several offer some, or when the only one was launched from
+another directory, a parent of this one included, they list what is running and exit 2.
 
 Name an operation to show only that one. Inside the cage the session is implicit: a caller may only
 reach its own.
@@ -229,7 +232,7 @@ Invoke one operation.
 | `-p`, `--param KEY=VALUE` | a declared parameter's value; repeatable |
 | `-e`, `--env KEY=VALUE` | a variable the declaration's `env_allow` permits; repeatable |
 | `--detach` | start it and print its invocation id instead of waiting (host-side only) |
-| `--session <id>` | which session to run in (host-side, when several offer operations) |
+| `--session <id>` | which session to run in (host-side, when several offer operations or the only one was not launched from this directory) |
 | `--json` | print the whole result as one JSON document on stdout, streams included (host-side only) |
 
 ```

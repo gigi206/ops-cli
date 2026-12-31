@@ -2414,6 +2414,113 @@ fn a_task_listing_says_nothing_is_there_only_when_every_session_answered() {
     assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
 }
 
+/// A task verb that acts, given no `--session`, takes the one session offering operations only when
+/// it is this project's. Another project's, or one whose project no record gives, is refused and
+/// listed with the id to name, since the operation would run in that project, with its credentials;
+/// named, it is asked. Of two sessions none is taken, this project's own or not.
+#[test]
+fn a_task_verb_that_acts_does_not_take_another_projects_session_for_this_ones() {
+    let says_nothing: fn(&str) -> String = |_| String::new();
+    let verbs = [
+        &["run", "build"][..],
+        &["run", "build", "--detach"],
+        &["result", "7"],
+        &["stop", "build"],
+    ];
+    let mut failures = Vec::new();
+    for (recorded, refusal) in [
+        (Some("mine"), None),
+        (Some("theirs"), Some("was launched from another directory")),
+        (
+            None,
+            Some("was launched from a directory sbx has no record of"),
+        ),
+    ] {
+        let dir = TmpDir::new("l");
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let (data, mine) = (root.join("data"), root.join("mine"));
+        std::fs::create_dir_all(&mine).unwrap();
+        let standin = Standin::new();
+        if let Some(project) = recorded {
+            common::write_session_record(&data, standin.pid(), "project", &root.join(project));
+        }
+        serve_task_socket(&data, standin.pid(), "log.sock", says_nothing);
+        serve_task_socket(&data, standin.pid(), "control.sock", says_nothing);
+        let pid = standin.pid().to_string();
+        for verb in verbs {
+            let ask = |more: &[&str]| {
+                let out = run_view(
+                    common::isolated_sbx("")
+                        .arg("task")
+                        .args(verb)
+                        .args(more)
+                        .current_dir(&mine)
+                        .env("XDG_DATA_HOME", &data)
+                        .env_remove("SBX_TASK_SOCKET"),
+                );
+                let err = String::from_utf8_lossy(&out.stderr).into_owned();
+                (out.status.code(), err)
+            };
+            // What a plane that closes without a word leaves these verbs to say.
+            let asked = |(code, err): &(Option<i32>, String)| {
+                *code == Some(1)
+                    && [
+                        "answer from the task plane stopped early",
+                        "answer ended before its",
+                    ]
+                    .iter()
+                    .any(|said| err.contains(said))
+            };
+            let unnamed = ask(&[]);
+            let held = match refusal {
+                None => asked(&unnamed),
+                Some(why) => {
+                    let (code, err) = &unnamed;
+                    let listed = recorded.map_or(pid.clone(), |project| {
+                        format!("{pid}  {}", root.join(project).display())
+                    });
+                    *code == Some(2)
+                        && err.contains(why)
+                        && err.contains(&format!("sbx: task {}: ", verb[0]))
+                        && err.contains("`--session`")
+                        && err.contains(&listed)
+                }
+            };
+            let named = ask(&["--session", &pid]);
+            if !held || !asked(&named) {
+                failures.push(format!(
+                    "{recorded:?} {verb:?}: {unnamed:?}, then {named:?}"
+                ));
+            }
+        }
+    }
+
+    // One of the two is this project's, and the choice between them is still the caller's.
+    let dir = TmpDir::new("l");
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let standins = [Standin::new(), Standin::new()];
+    for (standin, project) in standins.iter().zip([root.clone(), root.join("theirs")]) {
+        common::write_session_record(&root, standin.pid(), "project", &project);
+        serve_task_socket(&root, standin.pid(), "log.sock", says_nothing);
+        serve_task_socket(&root, standin.pid(), "control.sock", says_nothing);
+    }
+    for verb in verbs {
+        let out = run_view(
+            common::isolated_sbx("")
+                .arg("task")
+                .args(verb)
+                .current_dir(&root)
+                .env("XDG_DATA_HOME", &root)
+                .env_remove("SBX_TASK_SOCKET"),
+        );
+        let err = String::from_utf8_lossy(&out.stderr);
+        if out.status.code() != Some(2) || !err.contains("2 sessions are offering operations") {
+            failures.push(format!("two sessions, {verb:?}: {err}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
+}
+
 /// Under `--json`, a refusal of `task result` names the invocation asked for, which the caller has
 /// to match it with: the plane's refusal carries no id, and a null one is what `task run` gives
 /// when no invocation exists.
@@ -2428,9 +2535,10 @@ fn a_refused_result_names_the_invocation_asked_for() {
     };
     serve_task_socket(data, standin.pid(), "log.sock", still_running);
     serve_task_socket(data, standin.pid(), "control.sock", still_running);
+    let pid = standin.pid().to_string();
     let out = run_view(
         common::isolated_sbx("")
-            .args(["task", "result", "7", "--json"])
+            .args(["task", "result", "7", "--json", "--session", &pid])
             .env("XDG_DATA_HOME", data)
             .env_remove("SBX_TASK_SOCKET"),
     );
