@@ -218,7 +218,8 @@ the cage writes `HEAD`, so it decides an `onbranch:` condition. The list is the 
 `:(optional)` there for a part of the name). An include that names
 such a file that does not exist **refuses the launch**, naming the file: the cage could create
 it and git would read it, and sbx does not write a configuration file into your tree. Create
-it (empty is enough), remove the include, or set `git_writable`. sbx follows no more than 256
+it (empty is enough), remove the include, or set `git_writable`. One that names a directory the cage
+writes refuses too, since the cage could put a file in its place. sbx follows no more than 256
 included files, those of your global config and of every repository it protects counted once
 each, whether or not the cage writes them, and **refuses the launch** past that, naming the first
 one: a project handed over could otherwise include thousands, each a question to your `git`. The

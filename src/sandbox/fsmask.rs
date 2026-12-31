@@ -3281,9 +3281,22 @@ fn included_file(
     if reach.written_elsewhere(&canon) {
         return Err(git_data_refusal(&what, &canon));
     }
-    // A directory is not a configuration file git can read; where the cage does not write, there is
-    // nothing to hold, though what the file includes may still be.
-    Ok((!canon.is_dir()).then_some(canon))
+    // Where the cage does not write there is nothing to hold, though what the file includes may
+    // still be.
+    if !canon.is_dir() {
+        return Ok(Some(canon));
+    }
+    // git reads no configuration from a directory, and refuses to run where it would. One under a
+    // condition that does not hold today stops nothing.
+    if reach.holds(&canon) {
+        return Err(visible(&format!(
+            "git includes `{}` as configuration ({pattern}), and it is a directory: the cage could \
+             put a file in its place and your git would read it. Name a file or remove the \
+             include, then launch again. {GIT_WRITABLE_HINT}",
+            canon.display()
+        )));
+    }
+    Ok(None)
 }
 
 /// The refusal a `commondir` in `repo`'s common directory earns where the cage writes, or `None`
@@ -9127,6 +9140,24 @@ mod tests {
             "{why}"
         );
         assert!(!root.join("later.cfg").exists());
+
+        // A directory where git would read a file, which the cage could put there: refused in the
+        // project, left alone outside.
+        std::fs::write(root.join("later.cfg"), "").unwrap();
+        let beside = tmp.path().join("outside.d");
+        std::fs::create_dir(&beside).unwrap();
+        std::fs::create_dir(root.join("inside.d")).unwrap();
+        let include = |dir: &OsStr| {
+            let set = git(&git_args!["config", "includeIf.onbranch:other.path", dir]);
+            assert!(set.unwrap().status.success());
+            expand(&root, &FsPolicy::default(), &[], None).refused
+        };
+        assert_eq!(include(beside.as_os_str()), None);
+        let why = include(OsStr::new("../inside.d")).expect("a directory of the project refuses");
+        assert!(
+            why.contains("inside.d") && why.contains("is a directory"),
+            "{why}"
+        );
 
         let lifted = FsPolicy {
             git_writable: Some(true),
