@@ -374,6 +374,19 @@ fn a_websocket_transcript_renders_per_direction_and_only_under_with_body() {
         !heads_only.contains("from"),
         "but the transcript is payload, so it waits for --with-body: {heads_only}"
     );
+
+    // The JSON keeps the same parts back.
+    for with_body in [false, true] {
+        let view = LogView {
+            with_headers: true,
+            with_body,
+            ..LogView::default()
+        };
+        let j = capture_json(&cap, &view);
+        assert!(j.get("res_head").is_some(), "{j}");
+        assert_eq!(j.get("ws_up").is_some(), with_body, "{j}");
+        assert_eq!(j.get("ws_down").is_some(), with_body, "{j}");
+    }
 }
 
 #[test]
@@ -708,6 +721,25 @@ fn display_log_path_drops_the_query_unless_asked() {
     assert_eq!(display_log_path("/v1/x?token=abc", false), "/v1/x");
     assert_eq!(display_log_path("/v1/x?token=abc", true), "/v1/x?token=abc");
     assert_eq!(display_log_path("/v1/x", false), "/v1/x");
+    // The JSON drops it on the same terms as the line.
+    let e = log_event(
+        1,
+        "api.test",
+        Some("GET"),
+        Some("/v1/x?token=abc"),
+        sandbox::control::LogVerdict::Allow,
+        "allowed",
+    );
+    for (with_query, path) in [(false, "/v1/x"), (true, "/v1/x?token=abc")] {
+        let view = LogView {
+            with_query,
+            ..LogView::default()
+        };
+        let j = log_event_json(&e, 7, None, None, &view, None);
+        assert_eq!(j["path"], path);
+        let line = render_log_line(&e, 7, &view, &style::Palette::plain());
+        assert_eq!(line.contains("token=abc"), with_query, "{line}");
+    }
 }
 
 #[test]
@@ -1176,6 +1208,23 @@ fn the_listing_asks_for_what_its_view_shows() {
     assert_eq!(session.join().unwrap(), [false, true]);
 }
 
+/// A request let out in the clear with a credential is an `allow`, whose line has no reason: the
+/// line under it is all that says what the reason does.
+#[test]
+fn a_credential_that_went_out_in_the_clear_is_said_under_its_request() {
+    use sandbox::control::LogVerdict::Allow;
+    let said = |reason| {
+        let e = log_event(1, "api.test", Some("GET"), Some("/a"), Allow, reason);
+        render_sightings(&e, &style::Palette::plain())
+    };
+    let clear = said(sandbox::control::CREDENTIAL_IN_CLEAR);
+    assert!(
+        clear.contains("! a credential went out unencrypted"),
+        "{clear}"
+    );
+    assert_eq!(said("allowed"), "");
+}
+
 /// A muted refusal a session holds stays out of the default view and shows under `--all`.
 #[test]
 fn a_muted_event_is_shown_under_all_alone() {
@@ -1206,5 +1255,15 @@ fn a_muted_event_is_shown_under_all_alone() {
         let out = render_logs(&sessions, &[], &view, &p, true);
         assert!(out.contains("/a"), "{out}");
         assert_eq!(out.contains("telemetry.test"), all, "{out}");
+        // Shown, it says that the default view does not show it, and it is the only one to.
+        let marked = |line: &&str| line.contains("  muted");
+        let marked: Vec<_> = out.lines().filter(marked).collect();
+        assert_eq!(marked.len(), usize::from(all), "{out}");
+        assert!(marked.iter().all(|l| l.contains("telemetry.test")), "{out}");
+    }
+    let view = LogView::default();
+    for (e, muted) in sessions[0].snapshot.events.iter().zip([true, false]) {
+        let j = log_event_json(e, 7, None, None, &view, None);
+        assert_eq!(j["muted"], muted, "{j}");
     }
 }

@@ -1923,6 +1923,8 @@ mod tests {
         ring.set_caller(chat.seq, "/usr/bin/node");
         ring.secret_seen(&mut chat, "demo token", SecretWay::Out);
         push("b.test", "GET", "/x?token=abc", LogVerdict::Deny, "no-rule");
+        let clear = crate::sandbox::control::CREDENTIAL_IN_CLEAR;
+        push("c.test", "GET", "/y", LogVerdict::Allow, clear);
 
         let record = crate::sandbox::lens::records_in(dir.path());
         let read = record_net_rows(&record[0].path).expect("the record reads back");
@@ -1946,6 +1948,13 @@ mod tests {
                      it was NOT blocked or masked"
                 ),
                 ("deny", Tone::Refused, "b.test:443  GET /x  (no-rule)"),
+                ("allow", Tone::Let, "c.test:443  GET /y"),
+                (
+                    "secret",
+                    Tone::Asked,
+                    "c.test:443  a credential went out unencrypted: `http://` lets anyone on the way \
+                     to this host read it"
+                ),
             ]
         );
         assert!(!truncated);

@@ -931,6 +931,14 @@ fn capture_of<'a>(
         .flatten()
 }
 
+/// Whether `part` is shown under `--with-body` alone. A WebSocket's frames are payload like a body,
+/// so they answer to the same flag: `--with-headers` alone shows the handshake, and the transcript
+/// needs `--with-body`.
+fn is_payload(part: sandbox::control::CapturePart) -> bool {
+    use sandbox::control::CapturePart::{ReqBody, ResBody, WsDown, WsUp};
+    matches!(part, ReqBody | ResBody | WsUp | WsDown)
+}
+
 /// Render one exchange's captured traffic as an indented block under its event line: `>` lines for
 /// what the cage sent, `<` lines for what came back — the direction convention `curl -v` uses.
 ///
@@ -945,13 +953,7 @@ fn render_capture(cap: &sandbox::control::Capture, view: &LogView, pal: &style::
     let (dim, n, r) = (pal.dim, pal.name, pal.reset);
     let mut o = String::new();
     for (part, bytes) in cap.parts() {
-        // A WebSocket's frames are payload like a body, so they answer to the same flag: `--with-headers`
-        // alone shows the handshake, and the transcript needs `--with-body`.
-        let body = matches!(
-            part,
-            CapturePart::ReqBody | CapturePart::ResBody | CapturePart::WsUp | CapturePart::WsDown
-        );
-        if body && !view.with_body {
+        if is_payload(part) && !view.with_body {
             continue;
         }
         let arrow = match part {
@@ -1108,11 +1110,7 @@ fn capture_json(cap: &sandbox::control::Capture, view: &LogView) -> serde_json::
     use sandbox::control::CapturePart;
     let mut obj = serde_json::Map::new();
     for (part, bytes) in cap.parts() {
-        let body = matches!(
-            part,
-            CapturePart::ReqBody | CapturePart::ResBody | CapturePart::WsUp | CapturePart::WsDown
-        );
-        if body && !view.with_body {
+        if is_payload(part) && !view.with_body {
             continue;
         }
         if part == CapturePart::Injected {
