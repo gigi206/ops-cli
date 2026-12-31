@@ -376,7 +376,7 @@ label.button:has(:focus-visible) { outline: 2px solid var(--ink); outline-offset
 .toml .table { color: var(--stone-key); }
 .toml .string { color: var(--stone-string); }
 .ink-pane textarea { flex: 1; border: 0; border-radius: 0; resize: none; background: var(--stone); color: var(--stone-ink); font: 400 0.82rem/1.6 var(--mono); padding: 0.4rem 1.1rem; }
-.ink-pane textarea:focus { outline-color: var(--stone-line); outline-offset: -2px; }
+.ink-pane textarea:focus { outline-color: var(--stone-muted); outline-offset: -2px; }
 .empty { color: var(--stone-muted); padding: 0.6rem 1.1rem; }
 .verdict { border-top: 1px solid var(--stone-line); padding: 0.8rem 1.1rem; max-height: 40%; overflow-y: auto; display: grid; gap: 0.7rem; font-size: 0.92rem; }
 .verdict:empty { display: none; }

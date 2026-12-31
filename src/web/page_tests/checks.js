@@ -51,6 +51,19 @@ function groundOf(el) {
   return layers.reduce((ground, layer) => over(layer, ground), [255, 255, 255, 1]);
 }
 const light = (colour) => colour.slice(0, 3).map((c) => c / 255).map((c) => (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4)).reduce((sum, c, at) => sum + c * [0.2126, 0.7152, 0.0722][at], 0);
+/** How much a colour stands out from its ground. */
+function contrast(colour, ground) {
+  const [a, b] = [light(over(parts(colour), ground)), light(ground)].sort((x, y) => y - x);
+  return (a + 0.05) / (b + 0.05);
+}
+/** The line around what the keyboard is on, when it stands out less than WCAG 2 asks for. */
+function ring() {
+  const el = document.activeElement;
+  const { outlineStyle, outlineColor, outlineOffset } = getComputedStyle(el);
+  if (el === document.body || outlineStyle === "none") return [];
+  const ratio = contrast(outlineColor, groundOf(parseFloat(outlineOffset) < 0 ? el : el.parentElement));
+  return ratio < 3 ? [`the line around it, ${ratio.toFixed(2)}: ${briefly(el)}`] : [];
+}
 /** The text whose colour stands out from its ground less than WCAG 2 asks for at level AA. */
 function faint() {
   const bad = new Set();
@@ -59,10 +72,8 @@ function faint() {
     const el = texts.currentNode.parentElement;
     if (!texts.currentNode.data.trim() || !shown(el) || el.closest(":disabled, [aria-disabled=true], .terminal, .held")) continue;
     const { color, fontSize, fontWeight } = getComputedStyle(el);
-    const ground = groundOf(el);
-    const [a, b] = [light(over(parts(color), ground)), light(ground)].sort((x, y) => y - x);
     const large = parseFloat(fontSize) >= 24 || (parseFloat(fontSize) >= 18.66 && Number(fontWeight) >= 700);
-    const ratio = (a + 0.05) / (b + 0.05);
+    const ratio = contrast(color, groundOf(el));
     if (ratio < (large ? 3 : 4.5)) bad.add(`${ratio.toFixed(2)}: ${briefly(el)}`);
   }
   return [...bad];
@@ -145,7 +156,7 @@ globalThis.sbx = {
     rows: document.querySelectorAll(".sheet > div").length,
   }),
   /** What is wrong with the page as it is now. */
-  wrong: () => [...wrong.splice(0), ...unread(), ...faint(), ...wide()],
+  wrong: () => [...wrong.splice(0), ...unread(), ...faint(), ...ring(), ...wide()],
   /** The button, link or tab that reads `name`, in the dialog when there is one. */
   named: (name, within = document.querySelector("dialog[open]") ?? document) => [...within.querySelectorAll("button, a, summary")].find((el) => shown(el) && nameOf(el) === name),
   /** The field labelled `name`. */

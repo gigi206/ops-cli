@@ -201,6 +201,10 @@ fn the_checks_of_a_page_see_what_is_wrong_with_one() {
             "no name: button",
         ),
         (
+            "el.tabIndex = 0; el.style.outline = '2px solid #e0dcd4'; el.focus()",
+            "the line around it",
+        ),
+        (
             "el.id = 'one'; el.append(el.cloneNode())",
             "two elements are one",
         ),
@@ -686,6 +690,14 @@ fn a_text_that_is_saved_is_edited_on_until_the_file_is_read_again() {
     // Forms laid on a text that was saved are laid on the file once it is read again.
     stage.browser.presses("Edit as text");
     stage.browser.fills("Text of the file", &text(40));
+    for dark in [false, true] {
+        stage.browser.sized(1280, 820, dark);
+        assert_eq!(
+            stage.browser.tells("document.activeElement.tagName"),
+            "TEXTAREA"
+        );
+        assert_eq!(stage.browser.wrong(), Vec::<String>::new());
+    }
     stage.browser.presses("Whole file");
     stage.browser.until(&is(40));
     stage.browser.tells("globalThis.kept = false");
