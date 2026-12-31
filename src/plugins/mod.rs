@@ -6543,6 +6543,28 @@ mod tests {
         ));
     }
 
+    /// The second of the two renames failing puts the installed plugin back under its name: a
+    /// failed upgrade is no removal.
+    #[test]
+    fn a_replacement_that_fails_half_way_puts_the_installed_plugin_back() {
+        let data = crate::testutil::TmpDir::new();
+        let layout = crate::store::Layout::under(data.path());
+        let (stage, dest) = (data.join("stage"), data.join("dest"));
+        fs::create_dir(&dest).unwrap();
+        fs::write(dest.join("build"), "old").unwrap();
+        let unsupported = |_: &Path, _: &Path| Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+        // Nothing is staged, so the first rename moves the plugin aside and the second has nothing
+        // to put in its place.
+        let why = replace_tree(&layout, "kp", &stage, &dest, unsupported).unwrap_err();
+        assert!(!why.contains("could not be restored"), "{why}");
+        assert_eq!(fs::read_to_string(dest.join("build")).unwrap(), "old");
+        assert_eq!(
+            fs::read_dir(data.path()).unwrap().count(),
+            1,
+            "nothing else is left"
+        );
+    }
+
     /// The trees are exchanged in one step, so the name never stands empty, and a filesystem with
     /// no such step takes two renames. Either way the plugin that was replaced ends at the stage's
     /// path, and a failure leaves the installed one where it was.
@@ -7181,12 +7203,28 @@ mod tests {
         assert!(warnings.is_empty(), "{warnings:?}");
     }
 
+    /// A name that would lead out of the plugins directory, or to what sbx keeps there under a dot,
+    /// is refused by its shape, with a plugin standing where it leads.
     #[test]
     fn remove_refuses_an_unsafe_name() {
         let data = crate::testutil::TmpDir::new();
         let layout = crate::store::Layout::under(data.path());
-        assert!(remove(&layout, "../etc").is_err());
-        assert!(remove(&layout, ".hidden").is_err());
+        // What the last of the names goes through on its way out.
+        fs::create_dir_all(layout.plugins_dir().join("a")).unwrap();
+        for (name, reason) in [
+            ("../victim", "must not start with a dot"),
+            (".hidden", "must not start with a dot"),
+            ("a/../../other", "may only contain letters"),
+        ] {
+            let there = layout.plugins_dir().join(name);
+            fs::create_dir_all(&there).unwrap();
+            fs::write(there.join("plugin.toml"), "").unwrap();
+            let RemoveError::Unknown(why) = remove(&layout, name).unwrap_err() else {
+                panic!("{name} is refused by its name");
+            };
+            assert!(why.contains(reason), "{why}");
+            assert!(there.join("plugin.toml").exists(), "{name} is untouched");
+        }
     }
 
     #[test]

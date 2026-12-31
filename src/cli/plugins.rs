@@ -4011,29 +4011,6 @@ mod tests {
         assert!(super::state_grant(&plugin("/kp", false)).starts_with("no "));
     }
 
-    /// A manifest's free text cannot repaint the page a person opened to judge it.
-    ///
-    /// `sbx plugins list` and `plugins show` exist so an operator can check an *untrusted* plugin —
-    /// its origin, and whether it has been modified since install. Both fields the manifest author
-    /// writes reach that page, so an unfiltered escape sequence could erase or forge exactly the
-    /// lines being read. The sanitizer the lens wire already uses is what stands between them.
-    #[test]
-    fn a_manifest_cannot_paint_escapes_onto_the_page_that_judges_it() {
-        let hostile = "1.0\u{1b}[2K\u{1b}[1A tampered\r\n  integrity:   unchanged since install";
-        let clean = crate::sandbox::lens::sanitize_detail(hostile);
-        assert!(
-            !clean.contains('\u{1b}'),
-            "an escape survived into the rendered field: {clean:?}"
-        );
-        assert!(
-            !clean.contains('\n') && !clean.contains('\r'),
-            "a line break survived, so one field can forge another line: {clean:?}"
-        );
-        assert!(
-            clean.contains("tampered"),
-            "the visible text is kept — this filters, it does not blank the field: {clean:?}"
-        );
-    }
     #[test]
     fn store_list_takes_a_store_name_a_flag_or_both() {
         use std::ffi::OsString;

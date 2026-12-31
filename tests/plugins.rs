@@ -3520,12 +3520,15 @@ fn a_signer_installs_under_its_name_and_states_the_auth_point_it_holds() {
     );
 }
 
-/// What a plugin's manifest and the host's config chose is shown by `plugins info` and
-/// `plugins verify` as text that drives nothing, as `sbx config show` shows the same config.
+/// What a plugin's manifest and the host's config chose is shown by `plugins info`, `list` and
+/// `verify` as text that drives nothing, as `sbx config show` shows the same config. Those pages
+/// are where a plugin nobody vouched for is judged, by its origin and by whether it changed since
+/// its install, and a line it could draw would stand among those.
 ///
-/// A manifest's `exec`, `allow_paths` and `mask_paths` are held to no charset, and neither are a
-/// `[broker.<name>] allow` entry or a `[plugin.<name>] env` value. A tree changed after the install
-/// is reported with the name of what changed, which the tree's author or whoever changed it chose.
+/// A manifest's `description`, `exec`, `allow_paths` and `mask_paths` are held to no charset, and
+/// neither are a `[broker.<name>] allow` entry or a `[plugin.<name>] env` value. A tree changed
+/// after the install is reported with the name of what changed, which the tree's author or whoever
+/// changed it chose.
 #[test]
 fn plugins_info_writes_what_a_manifest_or_a_config_chose_as_text_that_drives_nothing() {
     use std::os::unix::fs::PermissionsExt;
@@ -3537,6 +3540,7 @@ fn plugins_info_writes_what_a_manifest_or_a_config_chose_as_text_that_drives_not
     std::fs::write(
         dir.join("plugin.toml"),
         "name=\"odd\"\ntype=\"resolver\"\nscheme=\"odd\"\nexec=\"R01\\u001b[7m\\u202eX\"\n\
+         description=\"D07\\u001b[2K\\u202eX\\n  integrity:   forged\"\n\
          [sandbox]\nallow_paths=[\"/nonexistent/P02\\u202eX\"]\n\
          mask_paths=[\"/nonexistent/P02\\u202eX/M03\\u001b[7m\"]\n",
     )
@@ -3566,10 +3570,16 @@ fn plugins_info_writes_what_a_manifest_or_a_config_chose_as_text_that_drives_not
 
     let odd = run(&["plugins", "info", "odd"], home.path());
     let broker = run(&["plugins", "info", "demo-broker"], home.path());
+    let list = run(&["plugins", "list"], home.path());
     // Drift is a failure, so read the page whatever the status.
     let (_, verify, _) = run_both(&["plugins", "verify"], home.path());
     for (page, text, tags) in [
-        ("info odd", &odd, &["R01", "P02", "M03", "V05", "L06"][..]),
+        (
+            "info odd",
+            &odd,
+            &["R01", "P02", "M03", "V05", "L06", "D07"][..],
+        ),
+        ("list", &list, &["D07"][..]),
         ("info demo-broker", &broker, &["B04"][..]),
         ("verify", &verify, &["L06"][..]),
     ] {
@@ -3582,6 +3592,8 @@ fn plugins_info_writes_what_a_manifest_or_a_config_chose_as_text_that_drives_not
         for tag in tags {
             assert!(text.contains(tag), "`plugins {page}` names {tag}:\n{text}");
         }
+        let forged = |line: &str| line.trim_start().starts_with("integrity:   forged");
+        assert!(!text.lines().any(forged), "`plugins {page}`:\n{text}");
     }
 }
 

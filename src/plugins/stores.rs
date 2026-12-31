@@ -2139,6 +2139,76 @@ mod tests {
         assert!(err.contains("--key"), "{err}");
     }
 
+    /// What a store's repository holds is read before its signature is checked, so how much of it
+    /// is read is bounded: a file at the bound is read whole, and one byte more is refused by its
+    /// size.
+    #[test]
+    fn a_store_file_past_its_bound_is_refused_by_its_size() {
+        let dir = crate::testutil::TmpDir::new();
+        let path = dir.path().join(CATALOGUE);
+        // Sparse, so neither size is written out.
+        let file = std::fs::File::create(&path).unwrap();
+        let read = |size: u64| {
+            file.set_len(size).unwrap();
+            read_store_file(&path, CATALOGUE, "missing").map(|bytes| bytes.len() as u64)
+        };
+        assert_eq!(read(STORE_FILE_MAX), Ok(STORE_FILE_MAX));
+        let refused = read(STORE_FILE_MAX + 1).unwrap_err();
+        assert!(refused.contains("is too large"), "{refused}");
+    }
+
+    /// The signing key a first publish makes and what a consumer keeps of a store are their owner's
+    /// alone, and nothing is written through a link that stands at the key's name.
+    #[test]
+    fn a_signing_key_and_a_stores_records_are_owner_only() {
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        let repo = crate::testutil::TmpDir::new();
+        let keys = crate::testutil::TmpDir::new();
+        write_source_plugin(repo.path(), "pass", "pass-store");
+        let key = keys.path().join("signing.key");
+        let target = keys.path().join("elsewhere");
+        std::os::unix::fs::symlink(&target, &key).unwrap();
+        publish(repo.path(), &key, None).expect_err("the key's name is taken by a link");
+        assert!(!target.exists(), "nothing is created where the link leads");
+        std::fs::remove_file(&key).unwrap();
+        let published = publish(repo.path(), &key, None).expect("a first publish");
+        assert_eq!(mode(&key), 0o600);
+
+        let Some(git) = git_or_skip() else { return };
+        let data = crate::testutil::TmpDir::new();
+        let layout = crate::store::Layout::under(data.path());
+        let url = commit_repo(&git, repo.path());
+        add(&layout, "default", &url, published.pubkey, &git).expect("add the store");
+        let store = layout.store_path("default");
+        for file in [STORE_TOML, CATALOGUE_LOCK] {
+            assert_eq!(mode(&store.join(file)), 0o600, "{file}");
+        }
+        record_confirmation(&store, &url, &published.pubkey).expect("confirm the key");
+        assert_eq!(mode(&store.join(STORE_TOML)), 0o600, "once confirmed");
+    }
+
+    /// git runs the program a repository's `core.fsmonitor` names when it lists files, so a publish
+    /// that lists them runs what the repository's configuration names, unless it is told not to.
+    #[test]
+    fn a_publish_runs_no_program_the_repository_names() {
+        let Some(git) = git_or_skip() else { return };
+        let repo = crate::testutil::TmpDir::new();
+        let keys = crate::testutil::TmpDir::new();
+        write_source_plugin(repo.path(), "pass", "pass-store");
+        commit_repo(&git, repo.path());
+        let ran = keys.path().join("ran");
+        let monitor = keys.path().join("monitor");
+        let body = format!("echo ran >> {}", crate::testutil::sh_word(&ran));
+        crate::testutil::write_script(&monitor, &body);
+        let monitor = monitor.to_str().expect("a fixture path is UTF-8");
+        git_run(&git, repo.path(), &["config", "core.fsmonitor", monitor]);
+        git_run(&git, repo.path(), &["ls-files", "--others"]);
+        assert!(ran.exists(), "calibration: a listing runs what is named");
+        std::fs::remove_file(&ran).unwrap();
+        publish(repo.path(), &keys.path().join("signing.key"), None).expect("a publish");
+        assert!(!ran.exists());
+    }
+
     fn pubkey_of(kp: &Ed25519KeyPair) -> [u8; 32] {
         kp.public_key().as_ref().try_into().unwrap()
     }
@@ -2432,8 +2502,35 @@ mod tests {
         let layout = crate::store::Layout::under(data.path());
         let git = PathBuf::from("/nonexistent/git");
         // the name is validated before git is ever consulted, so a bad name fails fast
-        assert!(add(&layout, "../evil", "file:///x", [0u8; 32], &git).is_err());
-        assert!(add(&layout, ".hidden", "file:///x", [0u8; 32], &git).is_err());
+        for (name, reason) in [
+            ("../evil", "must not start with a dot"),
+            (".hidden", "must not start with a dot"),
+            ("a/../../evil", "may only contain letters"),
+        ] {
+            let refused = add(&layout, name, "file:///x", [0u8; 32], &git).unwrap_err();
+            assert!(refused.contains(reason), "{refused}");
+        }
+    }
+
+    /// A removal deletes a whole directory, so a name that leads out of the stores' is refused,
+    /// with a directory standing where it leads.
+    #[test]
+    fn remove_refuses_an_unsafe_store_name() {
+        let data = crate::testutil::TmpDir::new();
+        let layout = crate::store::Layout::under(data.path());
+        // What the last of the names goes through on its way out.
+        std::fs::create_dir_all(layout.store_path("a")).unwrap();
+        for (name, reason) in [
+            ("../victim", "must not start with a dot"),
+            (".hidden", "must not start with a dot"),
+            ("a/../../other", "may only contain letters"),
+        ] {
+            let there = layout.store_path(name);
+            std::fs::create_dir_all(there.join("kept")).unwrap();
+            let refused = remove(&layout, name).unwrap_err();
+            assert!(refused.contains(reason), "{refused}");
+            assert!(there.join("kept").is_dir(), "{name} is untouched");
+        }
     }
 
     /// `--key @<file>` reads at most a bound far past a key, so a path naming a device or a large

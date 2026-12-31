@@ -632,22 +632,31 @@ mod tests {
         forget(&layout, "kp");
     }
 
+    /// A name that leads out of the records' directory is neither written, nor read, nor removed,
+    /// with a record standing where it leads.
     #[test]
     fn an_unsafe_name_never_reaches_the_filesystem() {
         let tmp = crate::testutil::TmpDir::new();
         let layout = layout(tmp.path());
-        assert!(
-            record(
-                &layout,
-                "../escape",
-                &Origin::Local {
-                    path: None,
-                    sha256: None
-                }
-            )
-            .is_err()
-        );
+        let origin = Origin::Local {
+            path: None,
+            sha256: None,
+        };
+        record(&layout, "kp", &origin).unwrap();
+        assert_eq!(read(&layout, "kp"), origin);
+        let outside = path_of(&layout, "../escape");
+        std::fs::copy(path_of(&layout, "kp"), &outside).unwrap();
+        let held = std::fs::read(&outside).unwrap();
+
         assert_eq!(read(&layout, "../escape"), Origin::Unknown);
+        forget(&layout, "../escape");
+        let other = Origin::Local {
+            path: Some("/elsewhere".into()),
+            sha256: None,
+        };
+        let refused = record(&layout, "../escape", &other).unwrap_err();
+        assert!(refused.contains("must not start with a dot"), "{refused}");
+        assert_eq!(std::fs::read(&outside).unwrap(), held);
     }
 
     #[test]
