@@ -5440,8 +5440,7 @@ mod tests {
     /// rule mutes are counted for a reader that asks for them, and for no other.
     #[test]
     fn a_first_read_counts_the_evictions_of_the_view_it_asks_for() {
-        let ring = LogRing::new(2);
-        let push = |muted: bool, host: &str| {
+        let push = |ring: &LogRing, muted: bool, host: &str| {
             ring.push(
                 muted,
                 host,
@@ -5456,22 +5455,35 @@ mod tests {
                 Plane::Agent,
             );
         };
-        let dropped = || [false, true].map(|all| ring.snapshot(None, None, all).dropped);
+        let dropped =
+            |ring: &LogRing| [false, true].map(|all| ring.snapshot(None, None, all).dropped);
+        let ring = LogRing::new(2);
         for i in 0..2 {
-            push(true, &format!("muted{i}.test"));
-            push(false, &format!("real{i}.test"));
+            push(&ring, true, &format!("muted{i}.test"));
+            push(&ring, false, &format!("real{i}.test"));
         }
         assert_eq!(
-            dropped(),
+            dropped(&ring),
             [0, 0],
             "both rings are full, and nothing is gone"
         );
         for i in 2..5 {
-            push(true, &format!("muted{i}.test"));
+            push(&ring, true, &format!("muted{i}.test"));
         }
-        assert_eq!(dropped(), [0, 3], "three muted refusals gone");
-        push(false, "real2.test");
-        assert_eq!(dropped(), [1, 4], "and one other");
+        assert_eq!(dropped(&ring), [0, 3], "three muted refusals gone");
+        push(&ring, false, "real2.test");
+        assert_eq!(dropped(&ring), [1, 4], "and one other");
+
+        let ring = LogRing::new(2);
+        push(&ring, true, "muted.test");
+        for i in 0..5 {
+            push(&ring, false, &format!("real{i}.test"));
+        }
+        assert_eq!(
+            dropped(&ring),
+            [3, 3],
+            "a muted refusal older than all that is left hides none of what is gone"
+        );
     }
 
     /// The counterpart: a muted flood that overflows the muted ring *past* the follower's cursor
