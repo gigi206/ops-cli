@@ -2155,7 +2155,7 @@ fn install_inner(
         };
         // What the command deletes besides the tree is said before it is run: it can be the only
         // copy of a single-use token.
-        if state_dir_in(layout.data_dir(), OsStr::new(&name)).exists() {
+        if std::fs::symlink_metadata(state_dir_in(layout.data_dir(), OsStr::new(&name))).is_ok() {
             why.push_str(" (the removal also deletes the private state the plugin kept)");
         }
         return Err(why);
@@ -2510,7 +2510,8 @@ pub(crate) fn state_dir_in(data_dir: &Path, name: &OsStr) -> PathBuf {
 /// renamed is returned at its own path, which is the one worth deleting, or naming.
 fn set_state_aside(layout: &crate::store::Layout, name: &str) -> Option<PathBuf> {
     let dir = state_dir_in(layout.data_dir(), OsStr::new(name));
-    if !dir.exists() {
+    // The name itself, never what a link there leads to: a link to nothing holds the name as well.
+    if std::fs::symlink_metadata(&dir).is_err() {
         return None;
     }
     let trash = layout.data_dir().join(temp_name(STATE_RM_PREFIX));
@@ -6396,6 +6397,39 @@ mod tests {
             "nothing is left to remove"
         );
         install(&layout, &source).expect("the name is free again");
+    }
+
+    /// Whatever holds the name a plugin's state is filed under goes with the plugin, a link that
+    /// leads to nothing included, and what a link leads to stays. An install refuses the name while
+    /// it is held, so one left there would send the person back to the removal without end.
+    #[test]
+    fn a_link_where_the_private_state_is_filed_goes_with_the_plugin() {
+        let data = crate::testutil::TmpDir::new();
+        let src_root = crate::testutil::TmpDir::new();
+        let layout = crate::store::Layout::under(data.path());
+        let source = source_plugin(
+            src_root.path(),
+            "oauth",
+            "type=\"resolver\"\nscheme=\"oauth\"\nexec=\"resolve\"\n[sandbox]\nstate=true\n",
+            0o755,
+        );
+        let elsewhere = src_root.path().join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        fs::write(elsewhere.join("kept"), b"x").unwrap();
+        let state = state_dir_in(layout.data_dir(), OsStr::new("oauth"));
+        for to in [src_root.path().join("nothing"), elsewhere.clone()] {
+            install(&layout, &source).expect("the name is free");
+            fs::create_dir_all(state.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&to, &state).unwrap();
+            let why = install(&layout, &source).expect_err("one is installed");
+            assert!(why.contains("private state"), "{to:?}: {why}");
+
+            let removed = remove(&layout, "oauth").expect("remove");
+            assert!(removed.installed && removed.state, "{to:?}: {removed:?}");
+            assert_eq!(removed.left, Vec::<PathBuf>::new(), "{to:?}");
+            assert!(fs::symlink_metadata(&state).is_err(), "{to:?}");
+        }
+        assert!(elsewhere.join("kept").exists());
     }
 
     /// A directory with no manifest under the name is not one `plugins rm` removes, so the install
