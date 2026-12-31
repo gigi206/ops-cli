@@ -5606,7 +5606,7 @@ mod tests {
     /// agree on the separator, and this test is where that agreement is written down.
     #[test]
     fn a_per_invocation_proxys_files_are_swept_with_their_session() {
-        let egress = &["ca-", "proxy-", "control-"];
+        let egress = prefixes_of("egress");
         assert_eq!(runtime_entry_pid("ca-1234.t0.pem", egress), Some(1234));
         assert_eq!(
             runtime_entry_pid("control-1234.t17.sock", egress),
@@ -5622,15 +5622,21 @@ mod tests {
         // A task that declares `spawn` stands up an exec supervisor of its own, whose socket lands
         // in `<data>/proc/` with the same per-invocation suffix. The separator is what makes it
         // sweepable, and the same regression is available in this directory as in the egress one.
-        let proc = &["control-", "notif-"];
+        let proc = prefixes_of("proc");
         assert_eq!(runtime_entry_pid("notif-1234.t3.sock", proc), Some(1234));
         assert_eq!(runtime_entry_pid("notif-1234.sock", proc), Some(1234));
     }
 
+    /// The prefixes [`RUNTIME_DIRS`] gives the directory `dir`.
+    fn prefixes_of(dir: &str) -> &'static [&'static str] {
+        let mut found = RUNTIME_DIRS.iter().filter(|(name, _)| *name == dir);
+        found.next().expect("a directory of the sweep").1
+    }
+
     #[test]
     fn runtime_entry_pid_reads_only_the_names_it_owns() {
-        // the egress trio, each keyed by the launcher pid before its extension
-        let egress = &["ca-", "proxy-", "control-"][..];
+        // the egress files, each keyed by the launcher pid before its extension
+        let egress = prefixes_of("egress");
         assert_eq!(runtime_entry_pid("ca-1234.pem", egress), Some(1234));
         assert_eq!(runtime_entry_pid("proxy-1234.sock", egress), Some(1234));
         assert_eq!(runtime_entry_pid("control-99.sock", egress), Some(99));
@@ -5641,15 +5647,13 @@ mod tests {
         assert_eq!(runtime_entry_pid("stats-1234-99887766.tmp.0", egress), None);
 
         // The other directories' shapes.
-        assert_eq!(runtime_entry_pid("fwd-77", &["fwd-"]), Some(77));
-        assert_eq!(
-            runtime_entry_pid("notif-77.sock", &["control-", "notif-"]),
-            Some(77)
-        );
+        let of = |dir: &str, name: &str| runtime_entry_pid(name, prefixes_of(dir));
+        assert_eq!(of("forward", "fwd-77"), Some(77));
+        assert_eq!(of("proc", "notif-77.sock"), Some(77));
         // A bare-pid directory name (the portal's) matches the empty prefix.
-        assert_eq!(runtime_entry_pid("4242", &[""]), Some(4242));
+        assert_eq!(of("portal", "4242"), Some(4242));
         // So does the directory a cage's own files are staged in, whatever its number.
-        assert_eq!(runtime_entry_pid("1234.7", &[""]), Some(1234));
+        assert_eq!(of("etc", "1234.7"), Some(1234));
 
         // Anything not positively identified is left alone — the sweep never guesses.
         assert_eq!(runtime_entry_pid("ca-notapid.pem", egress), None);
@@ -5677,6 +5681,22 @@ mod tests {
         // pid 1 is live, pid 2 is gone.
         for name in ["ca-1.pem", "proxy-1.sock", "ca-2.pem", "control-2.sock"] {
             std::fs::write(egress.join(name), b"x").unwrap();
+        }
+        // The files a cage is given of the proxy's names and of its ssh configuration, and the two
+        // sockets of the exec supervisor.
+        let proc = root.join("proc");
+        std::fs::create_dir_all(&proc).unwrap();
+        let mut others = Vec::new();
+        for (dir, name) in [
+            (&egress, "hosts-"),
+            (&egress, "sshcfg-"),
+            (&proc, "control-"),
+            (&proc, "notif-"),
+        ] {
+            let [live, dead] = [1, 2].map(|pid| dir.join(format!("{name}{pid}.sock")));
+            std::fs::write(&live, b"x").unwrap();
+            std::fs::write(&dead, b"x").unwrap();
+            others.push((live, dead));
         }
         // The stats of BOTH launches, and an unrecognised file, must survive either way.
         std::fs::write(egress.join("stats-1-111"), b"x").unwrap();
@@ -5738,10 +5758,11 @@ mod tests {
         let listed = sweep_runtime_dirs_with(root, false, &live);
         assert_eq!(
             listed.len(),
-            14,
+            14 + others.len(),
             "ca-2, control-2, fwd-2, portal/2, agent-2, ssh-agent/control-2, broker/2, \
-             broker/control-2, signer/control-2, web/control-2, fs/control-2, fs/mask-2, etc/2.0, etc/2.7: \
-             {listed:?}"
+             broker/control-2, signer/control-2, web/control-2, fs/control-2, fs/mask-2, etc/2.0, \
+             etc/2.7, and the {} others: {listed:?}",
+            others.len()
         );
         assert!(
             egress.join("ca-2.pem").exists(),
@@ -5751,7 +5772,10 @@ mod tests {
 
         // The sweep removes exactly those — files and directories alike.
         let removed = sweep_runtime_dirs_with(root, true, &live);
-        assert_eq!(removed.len(), 14);
+        assert_eq!(removed.len(), 14 + others.len());
+        for (live, dead) in &others {
+            assert!(live.exists() && !dead.exists(), "{}", dead.display());
+        }
         assert!(
             etc.join("1.0/open/xdg-open").exists(),
             "a live launch keeps the files its cage reads"
@@ -9118,11 +9142,21 @@ done"#,
                 .is_empty()
         );
     }
-    /// A tree keyed by a digest, with a marker for each holder.
+    /// The key of a distribution tree whose digest repeats `digest`: that of the image it was taken
+    /// from, or of one built by `[distro] run` when `digest` says so with a `derived:` ahead.
+    fn distro_key(digest: &str) -> String {
+        let (derived, digest) = match digest.strip_prefix("derived:") {
+            Some(digest) => ("derived:", digest),
+            None => ("", digest),
+        };
+        format!("{derived}sha256:{}", digest.repeat(64 / digest.len()))
+    }
+
+    /// The tree [`distro_key`] names, with a marker for each holder.
     fn distro_tree(data: &Path, digest: &str, holders: &[&str]) -> PathBuf {
         let dir = data
             .join("distro")
-            .join(format!("sha256-{}", digest.repeat(64 / digest.len())));
+            .join(distro_key(digest).replace(':', "-"));
         std::fs::create_dir_all(dir.join("rootfs/bin")).unwrap();
         std::fs::write(dir.join("rootfs/bin/sh"), b"#!/bin/sh\n").unwrap();
         for holder in holders {
@@ -9133,12 +9167,7 @@ done"#,
     }
 
     fn distro_lock_at(path: &Path, locator: &str, digest: &str) {
-        crate::store::write_lock(
-            path,
-            locator,
-            &format!("sha256:{}", digest.repeat(64 / digest.len())),
-        )
-        .unwrap();
+        crate::store::write_lock(path, locator, &distro_key(digest)).unwrap();
     }
 
     #[test]
@@ -9154,11 +9183,23 @@ done"#,
             "b",
         );
 
+        // One built by `[distro] run` is named by its lock as one taken as it is.
+        let built = distro_tree(data.path(), "derived:d", &[]);
+        let unbuilt = distro_tree(data.path(), "derived:e", &[]);
+        distro_lock_at(
+            &data.path().join("projects/beefdead/distro.lock"),
+            "oci:x.io/a/b:3",
+            "derived:d",
+        );
+
         let freed = sweep_distro_trees(data.path(), &BTreeSet::new(), true);
-        assert_eq!(freed.len(), 1, "{freed:?}");
-        assert!(freed[0].0.contains(&"c".repeat(64)), "{freed:?}");
+        let mut names: Vec<_> = freed.iter().map(|(name, _)| name.clone()).collect();
+        names.sort();
+        let named = |tree: &Path| tree.file_name().unwrap().to_str().unwrap().to_string();
+        assert_eq!(names, [named(&unbuilt), named(&orphan)]);
         assert!(kept.is_dir() && by_project.is_dir(), "a locked tree stays");
-        assert!(!orphan.exists(), "an unlocked, unheld tree goes");
+        assert!(built.is_dir(), "so does a built one");
+        assert!(!orphan.exists() && !unbuilt.exists(), "the others go");
     }
 
     /// A tree is not removed while a launch gives one its missing mountpoints, or part of it would
@@ -9459,12 +9500,10 @@ done"#,
 
     /// A staging is reclaimed on the pid its name carries, and only then.
     ///
-    /// The names come from [`distro_store::partial_staging_name`] rather than being spelled here.
-    /// Spelled here, they stopped matching what the unpack writes the day a sequence number was
-    /// added to it: the sweep no longer recognised a staging at all, the name fell through to the
-    /// rule for a published tree — which has no owner and so makes no liveness check — and a live
-    /// unpack's directory was removed under it. This test passed throughout, because it was the
-    /// only place still writing the old spelling.
+    /// The names come from [`distro_store::partial_staging_name`] rather than being spelled here: a
+    /// spelling of the test's own could part from what the unpack writes, and the test would pass
+    /// on it while the sweep took a real staging for a published tree, which has no owner and so no
+    /// liveness check, and removed a live unpack's directory under it.
     #[test]
     fn an_interrupted_unpack_is_swept_by_the_pid_its_name_carries() {
         let data = TmpDir::new();
@@ -9482,7 +9521,15 @@ done"#,
         // directory outlives the version that filled it, and one of these left behind must still be
         // reclaimed rather than kept for ever.
         let legacy = dir.join(format!("sha256-{}.partial.999999999", "c".repeat(64)));
-        for d in [&mine, &dead, &legacy] {
+        let building = |digest: char, pid: u32| {
+            let tree = format!("derived-sha256-{}", digest.to_string().repeat(64));
+            dir.join(distro_store::partial_staging_name(&tree, pid, 0))
+        };
+        let (built, unbuilt) = (
+            building('d', std::process::id()),
+            building('e', 999_999_999),
+        );
+        for d in [&mine, &dead, &legacy, &built, &unbuilt] {
             std::fs::create_dir_all(d.join("rootfs")).unwrap();
         }
 
@@ -9499,6 +9546,10 @@ done"#,
         assert!(
             !legacy.exists(),
             "the pre-sequence spelling is swept on the same rule: {names:?}"
+        );
+        assert!(
+            built.is_dir() && !unbuilt.exists(),
+            "and so is one a `[distro] run` was building: {names:?}"
         );
     }
 
