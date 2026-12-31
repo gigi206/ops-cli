@@ -900,6 +900,95 @@ mod tests {
         assert_eq!(line(&pad, &["more"]).1, None);
     }
 
+    /// A connection several processes hold is named only while they all run one program: with two,
+    /// which of them sends is not known, and either could speak under the other's name.
+    #[test]
+    fn a_connection_held_by_two_programs_is_nobodys() {
+        use std::io::Read as _;
+        use std::process::{Command, Stdio};
+        let mut cat = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("cat starts");
+        // Until it answers, what is read of it may still be of the process that started it.
+        cat.stdin.as_mut().unwrap().write_all(b"x").unwrap();
+        cat.stdout.as_mut().unwrap().read_exact(&mut [0]).unwrap();
+        let shell = || crate::testutil::waiting_with(&[]);
+        let mut held = [shell(), shell(), cat];
+        let [one, same, other] = held.each_ref().map(std::process::Child::id);
+        let walker = Identify::seeded([0; 32], [0; 32], 0, &[]);
+        let alone = [walker.named(&[one]), walker.named(&[other])];
+        let agreed = walker.named(&[one, same]);
+        let mixed = [
+            walker.named(&[one, same, other]),
+            walker.named(&[other, one]),
+        ];
+        for holder in &mut held {
+            drop(holder.stdin.take());
+            let _ = holder.wait();
+        }
+        let [first, second] = alone.map(|caller| caller.expect("one process holds it"));
+        assert_eq!((first.pid, second.pid), (one, other));
+        assert_ne!(first.sha256, second.sha256, "calibration: two programs");
+        assert_eq!(agreed, Some(first));
+        assert_eq!(mixed, [None, None]);
+        assert_eq!(walker.named(&[]), None);
+    }
+
+    /// A program rewritten in place, by one of the same length, is hashed again: the inode and the
+    /// size stay, and the change time does not.
+    #[test]
+    fn a_program_rewritten_in_place_is_hashed_again() {
+        use std::io::Read as _;
+        use std::process::{Command, Stdio};
+        let dir = crate::testutil::TmpDir::new();
+        // Under the name it goes by, which a program built of many reads to choose what to be.
+        let program = dir.path().join("sh");
+        std::fs::copy("/bin/sh", &program).unwrap();
+        let mut bytes = std::fs::read(&program).unwrap();
+        // Past the end of what is loaded, so the program runs whatever the last byte is.
+        let mut built = |last: u8| {
+            bytes.push(last);
+            let before = std::fs::metadata(&program).unwrap();
+            // Until the clock that stamps a change has moved on.
+            loop {
+                std::fs::write(&program, &bytes).unwrap();
+                let after = std::fs::metadata(&program).unwrap();
+                if (after.ctime(), after.ctime_nsec()) != (before.ctime(), before.ctime_nsec()) {
+                    break;
+                }
+            }
+            bytes.pop();
+            Sha256::digest([&bytes[..], &[last]].concat()).into()
+        };
+        let walker = Identify::seeded([0; 32], [0; 32], 0, &[]);
+        let run = || {
+            let mut running = crate::testutil::result_past_etxtbsy("sh", || {
+                Command::new(&program)
+                    .args(["-c", "echo; read line"])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .spawn()
+            })
+            .expect("spawn the program");
+            let said = running.stdout.as_mut().expect("its output is piped");
+            said.read_exact(&mut [0]).expect("it says that it runs");
+            let hash = walker.exe_hash(running.id());
+            drop(running.stdin.take());
+            let _ = running.wait();
+            hash
+        };
+        let place = |meta: std::fs::Metadata| (meta.ino(), meta.size());
+        let first: [u8; 32] = built(b'1');
+        let was = place(std::fs::metadata(&program).unwrap());
+        assert_eq!(run(), Some(first));
+        let second: [u8; 32] = built(b'2');
+        assert_eq!(place(std::fs::metadata(&program).unwrap()), was);
+        assert_ne!(first, second);
+        assert_eq!(run(), Some(second));
+    }
+
     /// The bound on what is hashed holds on the read itself, not only on the length seen before it.
     #[test]
     fn a_hash_stops_past_its_bound() {
