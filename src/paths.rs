@@ -1221,31 +1221,14 @@ mod tests {
     #[test]
     fn the_cwd_project_is_marked_current() {
         let data = TmpDir::new();
-        let projects = data.path().join("projects");
-        // A project tree that *is* the cwd: write a marker pointing at a real dir, then run the
-        // view with the cwd set to that dir. `current_project_id` reads the process cwd, so the
-        // test chdirs into the project dir before building the view.
-        let here = data.path().join("here-proj");
-        std::fs::create_dir_all(&here).unwrap();
-        std::fs::create_dir_all(projects.join("hereid")).unwrap();
-        std::fs::write(
-            projects.join("hereid").join(crate::sandbox::PROJECT_MARKER),
-            std::os::unix::ffi::OsStrExt::as_bytes(here.as_os_str()),
-        )
-        .unwrap();
-        // An unrelated tree, so the test is discriminating: only `hereid` should be `current`.
-        std::fs::create_dir_all(projects.join("otherid")).unwrap();
-
-        let _lock = crate::testutil::env_lock();
-        let prev = std::env::current_dir().expect("cwd");
-        std::env::set_current_dir(&here).expect("chdir into the project");
-        // Compute the id sbx will derive for `here`, so the tree's directory name matches it —
-        // otherwise `current` would never fire. Rename the tree to that id.
+        // The tree of the directory the tests run in, which they all share and none may change, and
+        // an unrelated one.
+        let here = std::env::current_dir().expect("cwd");
         let id = crate::sandbox::project_id(&here.canonicalize().unwrap());
-        std::fs::rename(projects.join("hereid"), projects.join(&id))
-            .expect("rename tree to its project id");
+        for tree in [&id, "otherid"] {
+            std::fs::create_dir_all(data.path().join("projects").join(tree)).unwrap();
+        }
         let v = view_with_roots(Some(data.path().to_path_buf()), None, None);
-        std::env::set_current_dir(&prev).expect("restore cwd");
         let data_base = v.bases.iter().find(|b| b.label == "data").unwrap();
         let projects_entry = data_base
             .entries
