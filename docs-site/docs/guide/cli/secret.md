@@ -20,6 +20,9 @@ Under a `network` posture that does not filter (`shared`, `none`) nothing is inj
 leave the `[secret]` entries out. A warning gives their number, and the line below it can still say
 that no credentials are declared.
 
+Both answer for the configuration a launch from the same shell would have, the
+[`SBX_*` variables](../configuration/overrides) included, and exit 2 on one a launch refuses.
+
 See also: [`[secret]`](../configuration/secret) · [`[task]`](../configuration/task) ·
 [`sbx task secrets`](task#secrets) (the same inventory as an in-cage caller sees it) ·
 [Secrets](../secrets/).
@@ -104,8 +107,8 @@ A line that resolved names the source that answered, which for a
   [`optional = true`](../configuration/secret#optional-what-an-unresolvable-credential-costs). A
   launch goes on and denies its destination.
 
-The exit code is 1 when there is a `[FAIL]` and 0 otherwise. A configuration a launch refuses, an
-unknown app and a `<ref>` that is no reference exit 2.
+The exit code is 1 when there is a `[FAIL]` and 0 otherwise. An unknown app and a `<ref>` that is no
+reference exit 2.
 
 Beyond what `list` names, two more credentials are checked, because a launch reads them the same
 way: the one a [`[broker.<name>]`](../configuration/broker) places, and the one the

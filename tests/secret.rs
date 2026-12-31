@@ -182,6 +182,56 @@ fn secret_check_covers_every_credential_a_launch_reads() {
     }
 }
 
+/// `list` names what a launch from the same shell hands out. A variable that adds a credential adds
+/// it to the listing, one that ends the filtering takes them out with a word on it, and a
+/// configuration a launch refuses has no listing.
+#[test]
+fn secret_list_reads_the_overrides_a_launch_reads() {
+    let fx = Project::new("secret");
+    fx.write_global(&format!(
+        "network = \"deny\"\n{}",
+        wire("api.example.test", "\"env://SCK_SET\"", "")
+    ));
+    let list = |args: &[&str], set: &[(&str, &str)]| {
+        let mut cmd = fx.cmd(&["secret", "list"]);
+        cmd.args(args).envs(set.iter().copied());
+        answered(&cmd.output().expect("spawn sbx"))
+    };
+    let own = "api.example.test  wire -> https://api.example.test (Authorization)\n";
+    let (exit, stdout, stderr) = list(&[], &[]);
+    assert_eq!((exit, stdout.as_str()), (Some(0), own), "{stderr}");
+
+    let added = wire("added.example.test", "\"env://SCK_SET\"", "");
+    let (exit, stdout, stderr) = list(&[], &[("SBX_CONFIG", &added)]);
+    assert_eq!(exit, Some(0), "{stderr}");
+    assert!(
+        stdout.contains("added.example.test  wire -> https://added.example.test"),
+        "{stdout}{stderr}"
+    );
+    let (_, stdout, _) = list(&["--json"], &[("SBX_CONFIG", &added)]);
+    let doc: serde_json::Value = serde_json::from_str(&stdout).expect("JSON");
+    let names: Vec<_> = doc["credentials"].as_array().unwrap().iter().collect();
+    assert!(
+        names.iter().any(|c| c["name"] == "added.example.test"),
+        "{doc}"
+    );
+
+    let (exit, stdout, stderr) = list(&[], &[("SBX_NET", "none")]);
+    assert_eq!(exit, Some(0), "{stderr}");
+    assert_eq!(stdout, "no credentials are declared for this project\n");
+    assert!(
+        stderr.contains("ignoring 1 HTTP-header secret(s)"),
+        "what was left out is said: {stderr}"
+    );
+
+    let (exit, stdout, stderr) = list(&[], &[("SBX_NET", "nope")]);
+    assert_eq!(exit, Some(2), "{stdout}{stderr}");
+    assert!(
+        stdout.is_empty() && stderr.contains("sbx: secret list: "),
+        "{stderr}"
+    );
+}
+
 /// A reference typed on the command line is resolved whether or not anything declares it, alone. One
 /// that is none is a usage error, and one with no scheme is refused without being repeated: it may
 /// be the secret, typed where its reference goes.

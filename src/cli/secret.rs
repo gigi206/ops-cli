@@ -14,6 +14,7 @@ use std::ffi::OsString;
 use std::io::IsTerminal;
 use std::process::ExitCode;
 
+use crate::cli::test::resolved_for;
 use crate::{config, diag, help, style};
 
 mod check;
@@ -84,22 +85,16 @@ fn secret_list(args: &[OsString]) -> ExitCode {
         }
     }
 
-    let Ok(cwd) = std::env::current_dir() else {
-        diag::error("sbx: cannot determine the current directory");
-        return ExitCode::FAILURE;
+    let cwd = match crate::config_cwd() {
+        Ok(dir) => dir,
+        Err(code) => return code,
     };
-    let mut resolved = config::load(&cwd);
-    for w in &resolved.warnings {
-        diag::warn_config(w);
-    }
-    // Fold an app's overlay so the inventory is the effective set that app would launch with, the
-    // same way `sbx net rules --app` reads the effective policy.
-    if let Some(name) = &app
-        && let Err(e) = crate::fold_app_overlay(&mut resolved, name)
-    {
-        diag::error(&format!("sbx: secret list: {e}"));
-        return ExitCode::from(2);
-    }
+    // The configuration a launch from this shell has, the app's overlay and the `SBX_*` variables
+    // included: either may add a credential or take them all away.
+    let resolved = match resolved_for("secret list", &cwd, app.as_ref()) {
+        Ok(resolved) => resolved,
+        Err(code) => return code,
+    };
 
     if json {
         let chain = |ss: &[config::SecretSource]| -> Vec<String> {

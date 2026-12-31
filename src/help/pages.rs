@@ -1104,6 +1104,9 @@ pub(super) const PAGES: &[Page] = &[
             no source: an inventory that decrypted a sops file to print a name would be a way to make\n\
             sbx decrypt on demand.\n\
             \n\
+            Both answer for the configuration a launch from the same shell would have, the `SBX_*`\n\
+            variables included.\n\
+            \n\
             Two kinds appear: the wire-injected ones (`[secret.\"host\"]`, brokered into a request by\n\
             the egress proxy, so the value never enters the cage) and the ones a declared operation\n\
             reads from its environment (`[task.<name>.secret]`). `sbx secrets` is an alias.",
@@ -1132,7 +1135,9 @@ pub(super) const PAGES: &[Page] = &[
             Set `name` and `description` on a `[secret.\"host\"]` entry to make this listing legible —\n\
             a credential with no name is listed under its destination host. A name is also what a\n\
             substituted value is reported as (`${NAME}`) in a task's output, so keep names\n\
-            non-sensitive.",
+            non-sensitive.\n\
+            \n\
+            Exits 2 on a configuration a launch refuses.",
     },
     Page {
         path: &["secret", "check"],
