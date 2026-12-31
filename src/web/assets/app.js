@@ -4191,7 +4191,12 @@ function drawTerminal() {
   const id = Number(route.id);
   const title = h("h1", {}, "Terminal");
   const lead = h("p", { class: "lead" }, "Opening it.");
-  const buttons = h("div", { class: "row" });
+  // They stay as the program renames its window, which it may do many times a second.
+  const asking = h("a", { class: "button waits", href: "#/requests" });
+  const whole = h("button", { class: "button", type: "button", title: "Ctrl Shift F", onclick: () => { fill(!isFull()); field.focus({ preventScroll: true }); } });
+  const follows = h("a", { class: "button" }, "Follow what it does");
+  const closes = h("button", { type: "button", onclick: () => close() });
+  const buttons = h("div", { class: "row", hidden: true }, asking, whole, follows, closes);
   const state = h("div", { class: "state", role: "status" });
   const past = h("div", { class: "past" });
   const sheet = h("div", { class: "sheet" });
@@ -4246,7 +4251,7 @@ function drawTerminal() {
   const copy = () => { navigator.clipboard.writeText(chosen()).then(() => getSelection().removeAllRanges(), () => toast("The browser did not let it be copied.")); };
 
   field.addEventListener("keydown", (e) => {
-    if (e.ctrlKey && e.shiftKey && e.key === "ArrowUp") { e.preventDefault(); e.stopPropagation(); $("a, button", buttons)?.focus(); return; }
+    if (e.ctrlKey && e.shiftKey && e.key === "ArrowUp") { e.preventDefault(); e.stopPropagation(); $("a:not([hidden]), button", buttons).focus(); return; }
     if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "f") { e.preventDefault(); e.stopPropagation(); fill(!isFull()); return; }
     if (e.ctrlKey && !e.altKey && e.key.toLowerCase() === "c" && chosen()) { e.preventDefault(); copy(); return; }
     const sent = over ? undefined : keySent(e, now.arrows);
@@ -4369,42 +4374,35 @@ function drawTerminal() {
   };
 
   /** What can be done with it, which changes when its session is listed and when it ends. */
-  let about;
   const drawAbout = () => {
     const { project: at, of, what, title: named } = now;
     if (!of) return;
     const session = sessionOf(of.session ?? now.pid);
-    const waits = isFull() ? $(".asks")?.dataset.words : "";
-    const is = JSON.stringify([over, session?.pid, named, what, isFull(), waits]);
-    if (is === about) return;
-    about = is;
-    const start = session && enc(session.start);
-    const held = buttons.contains(document.activeElement);
-    title.textContent = visible(what);
-    lead.replaceChildren(...[
-      named && named !== what && [h("b", {}, visible(named)), ". "], "In ", h("code", {}, at.split("/").pop() || "/"), ". ",
-      over ? "" : of.session ? "The session goes on when this closes." : "It goes on when you leave this page, and ends with the console.",
-    ].flat().filter(Boolean).map((part) => (part instanceof Node ? part : document.createTextNode(part))));
-    buttons.replaceChildren(...[
-      // The page tells of it at its top, which is out of sight by then.
-      waits && h("a", { class: "button waits", href: "#/requests" }, waits),
-      h("button", { class: "button", type: "button", title: "Ctrl Shift F", onclick: () => { fill(!isFull()); field.focus({ preventScroll: true }); } }, isFull() ? "Leave full screen" : "Full screen"),
-      session && h("a", { class: "button", href: `#/activity/${session.pid}/${start}` }, "Follow what it does"),
-      h("button", { class: `button${over ? "" : " danger"}`, type: "button", onclick: close }, over ? "Done" : "Close it"),
-    ].filter(Boolean));
-    if (held) $("a, button", buttons).focus();
+    say(title, what);
+    say(lead,
+      named && named !== what && [h("b", {}, named), ". "], "In ", h("code", {}, at.split("/").pop() || "/"), ". ",
+      over ? "" : of.session ? "The session goes on when this closes." : "It goes on when you leave this page, and ends with the console.");
+    // The page tells of it at its top, which is out of sight by then.
+    const asked = isFull() && $(".asks")?.dataset.words;
+    say(asking, asked);
+    say(whole, isFull() ? "Leave full screen" : "Full screen");
+    if (session) follows.href = `#/activity/${session.pid}/${enc(session.start)}`;
+    say(closes, over ? "Done" : "Close it");
+    closes.className = `button${over ? "" : " danger"}`;
+    const on = document.activeElement;
+    [buttons.hidden, asking.hidden, follows.hidden] = [false, !asked, !session];
+    if (on.hidden && buttons.contains(on)) whole.focus();
   };
   const ended = () => h("div", { class: "notice" }, h("p", {}, now.over.code === 0 ? "It has ended." : `It has ended (${now.over.why}).`));
-  const close = async (e) => {
-    const { target } = e;
+  const close = async () => {
     if (!over && !now.of.session && !(await ask("Close this terminal?", "What runs in it is asked to end, and killed if it is still there after 10 seconds.", "Close it"))) return;
-    target.disabled = true;
+    closes.disabled = true;
     try {
       await call("close", { id });
       location.hash = "#/sessions";
       listen();
     } catch (error) {
-      target.disabled = false;
+      closes.disabled = false;
       tell(error.message);
     }
   };

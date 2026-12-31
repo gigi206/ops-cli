@@ -175,6 +175,7 @@ case "$*" in
   *keys*) printf 'ready '; exec cat -vT ;;
   *modes*) printf '\033[?1h\033[?2004h\033[?1000h\033[?1006hready '; exec cat -vT ;;
   *colours*) printf 'ready \033[1;32mgood\033[0m \033[48;2;10;20;30mdeep\033[0m \346\227\245x\r\n'; exec cat ;;
+  *names*) printf 'ready '; n=0; while [ $n -lt 900 ]; do n=$((n+1)); printf '\033]2;step %s\007' $n; sleep 0.1; done ;;
   *ends*) printf 'one\r\ntwo\r\nready\r\n'; head -c 1 > /dev/null; exit 7 ;;
 esac
 "#;
@@ -3146,6 +3147,47 @@ fn a_terminal_takes_the_whole_window_and_gives_it_back() {
     stage
         .browser
         .until("sbx.shown(document.querySelector('.map'))");
+}
+
+/// A program renames its window as often as it wants. What the keyboard is on stays there, and goes
+/// to what is left when what it is on goes.
+#[test]
+fn the_buttons_of_a_terminal_stay_as_its_program_renames_it() {
+    let mut machine = None;
+    let Some(mut stage) = Stage::on(|desk| {
+        with_programs(desk);
+        machine
+            .insert(Machine::on(&desk.project()))
+            .data
+            .path()
+            .into()
+    }) else {
+        return;
+    };
+    let machine = machine.unwrap();
+    let renamed = "(() => { const name = () => document.querySelector('.lead b')?.textContent; \
+                   globalThis.held = document.activeElement; const was = name(); \
+                   return new Promise((then) => { const look = () => \
+                   name() !== was ? then(document.activeElement === held && held.textContent) \
+                   : setTimeout(look, 20); look(); }); })()";
+    stage.starts("names");
+    stage.browser.until("document.querySelector('.lead b')");
+    stage.browser.tells("sbx.named('Close it').focus()");
+    for _ in 0..2 {
+        assert_eq!(stage.browser.tells(renamed), "Close it");
+    }
+
+    let parked = machine.request("GET", "/v1");
+    stage.browser.presses("Full screen");
+    let asks = "sbx.named('1 request waits for you', document.querySelector('.activity'))";
+    stage.browser.until(asks);
+    stage.browser.tells(&format!("{asks}.focus()"));
+    assert_eq!(stage.browser.tells(renamed), "1 request waits for you");
+    machine.requests.withdraw(parked);
+    stage
+        .browser
+        .until("document.activeElement === sbx.named('Leave full screen')");
+    assert_eq!(stage.browser.wrong(), Vec::<String>::new());
 }
 
 #[test]
