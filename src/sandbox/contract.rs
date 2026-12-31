@@ -1520,9 +1520,12 @@ mod tests {
     fn the_masked_section_says_an_emptied_directory_lists_empty() {
         let (_tmp, masks) = masks_for(&["secrets/", "prod.key"], &["certs/"]);
         let out = covered_paths_section(&masks, &[]);
-        assert!(out.contains("lists empty"), "{out}");
-        assert!(out.contains("answers EACCES on open"), "{out}");
-        assert!(out.contains("secrets") && out.contains("prod.key"), "{out}");
+        for line in [
+            "/secrets` (directory: lists empty, and anything inside answers ENOENT)\n",
+            "/prod.key` (file: answers EACCES on open)\n",
+        ] {
+            assert!(out.contains(line), "{line:?}: {out}");
+        }
         assert!(
             out.contains("Read-only") && out.contains("certs"),
             "the write-refusing paths are named too: {out}"
@@ -1766,31 +1769,142 @@ mod tests {
     /// This is the disclosure decision, pinned. Under `ask` an unmatched program parks for a
     /// person, so a list of what runs would name, by complement, exactly what reaches that person
     /// — a map of how to avoid review, which is the one thing trying cannot discover without
-    /// triggering the review it describes. The denied program's name is distinctive so that a
-    /// section which ever started listing rules fails here rather than passing quietly.
+    /// triggering the review it describes. The names of the two rules are distinctive so that a
+    /// section which ever started listing either kind fails here rather than passing quietly.
     #[test]
     fn the_exec_section_states_the_posture_and_names_no_program() {
-        for mode in [
-            ProcMode::Observe,
-            ProcMode::Enforce,
-            ProcMode::Ask,
-            ProcMode::Confine,
-        ] {
-            let out = exec_section(&proc_policy(mode, &["zzcurlzz"]));
-            assert!(!out.is_empty(), "{mode:?} describes itself");
+        for (mode, _, _) in POSTURES {
+            let policy = ProcPolicy {
+                allow: vec![crate::proc_policy::ProcRule::new("zzwgetzz")],
+                ..proc_policy(mode, &["zzcurlzz"])
+            };
+            let (contract, summary) = (exec_section(&policy), summary_exec(&policy));
+            for out in [&contract, &summary] {
+                assert!(
+                    !out.contains("zzcurlzz") && !out.contains("zzwgetzz"),
+                    "{mode:?} must not name a program: {out}"
+                );
+            }
             assert!(
-                !out.contains("zzcurlzz"),
-                "{mode:?} must not name a program: {out}"
-            );
-            assert!(
-                out.contains("permission error"),
-                "{mode:?} makes a refusal legible: {out}"
+                contract.contains("permission error"),
+                "{mode:?} makes a refusal legible: {contract}"
             );
         }
-        let ask = exec_section(&proc_policy(ProcMode::Ask, &[]));
+    }
+
+    /// What the contract and its summary say of each posture, in words of its own.
+    const POSTURES: [(ProcMode, &str, &str); 4] = [
+        (
+            ProcMode::Observe,
+            "Execution is **observed**: every program runs",
+            "Programs are observed and recorded host-side; none is refused.",
+        ),
+        (
+            ProcMode::Enforce,
+            "Execution is **mediated**: sbx decides each program before it runs",
+            "Programs are mediated: a refused one fails with a permission error",
+        ),
+        (
+            ProcMode::Ask,
+            "is parked for a person to allow or refuse",
+            "Programs are mediated interactively: one no rule settles waits for a person",
+        ),
+        (
+            ProcMode::Confine,
+            "Execution is **confined to what was declared**",
+            "Only the programs this session declares run; anything else is refused.",
+        ),
+    ];
+
+    /// Each posture is told in its own words and in no other's, in the contract and in the summary:
+    /// one told for another says that nothing is refused in a cage that refuses.
+    #[test]
+    fn each_posture_of_programs_is_told_in_its_own_words() {
+        for (mode, _, _) in POSTURES {
+            let policy = proc_policy(mode, &[]);
+            let (contract, summary) = (exec_section(&policy), summary_exec(&policy));
+            for (other, in_contract, in_summary) in POSTURES {
+                let same = other == mode;
+                assert_eq!(contract.contains(in_contract), same, "{mode:?}: {contract}");
+                assert_eq!(summary.contains(in_summary), same, "{mode:?}: {summary}");
+            }
+        }
+        let off = proc_policy(ProcMode::Off, &[]);
+        assert_eq!(exec_section(&off) + &summary_exec(&off), "");
+    }
+
+    /// The summary carries each plane the contract does, in the same order, and each destination
+    /// under the way it is reached: sent TLS, a host that speaks none answers nothing.
+    #[test]
+    fn the_summary_carries_every_plane_in_the_contracts_order() {
+        let policy = policy_from(
+            &[
+                "https://api.demo.test",
+                "http://legacy.demo.test",
+                "tcp://db.demo.test:5432",
+            ],
+            &[],
+        );
+        let summary = cage_summary(&CageFacts {
+            project: None,
+            policy: &NetworkPolicy::Allowlist(Box::new(policy)),
+            withdrawn: &rules(&["https://gone.demo.test", "https://lost.demo.test"]),
+            tasks: &[demo_task()],
+            masks: &Expanded::default(),
+            binds: &[Bind {
+                path: PathBuf::from("/etc/company-ca"),
+                writable: false,
+            }],
+            authenticated: &["https://api.demo.test".to_string()],
+            services: &[broker_service("pg", &[])],
+            proc: &proc_policy(ProcMode::Enforce, &[]),
+            refused_syscalls: &["reading or patching another process".into()],
+            limits: &["TasksMax=16384".to_string()],
+        });
+        let headings: Vec<&str> = summary.lines().filter(|l| l.starts_with("## ")).collect();
+        assert_eq!(
+            headings,
+            [
+                "## Network",
+                "## Authenticated destinations",
+                "## Host services",
+                "## Paths",
+                "## Programs",
+                "## Refused system calls",
+                "## Resource limits",
+                "## Declared operations",
+            ],
+            "{summary}"
+        );
+        let under = |heading: &str| {
+            let (_, below) = summary
+                .split_once(&format!("\n{heading}:\n"))
+                .unwrap_or_else(|| panic!("no `{heading}` in:\n{summary}"));
+            below.lines().take_while(|l| l.starts_with("- ")).collect()
+        };
+        for (heading, listed) in [
+            ("Reachable over HTTPS", "- https://api.demo.test"),
+            (
+                "Reachable in the clear (HTTP, unencrypted)",
+                "- http://legacy.demo.test",
+            ),
+            (
+                "Reachable as a raw TCP stream (connect to the host and port directly)",
+                "- tcp://db.demo.test:5432",
+            ),
+            (
+                "A permission error on these is the sandbox, not a broken installation",
+                "- reading or patching another process",
+            ),
+        ] {
+            let mut lines: Vec<&str> = under(heading);
+            // What every filtered cage reaches is listed too, and opened for reading alone.
+            lines.retain(|line| !line.starts_with("- {GET,HEAD} "));
+            assert_eq!(lines, [listed], "{heading}: {summary}");
+        }
         assert!(
-            ask.contains("parked for a person"),
-            "the interactive posture is stated: {ask}"
+            summary.contains("\n2 destinations are refused for this run because a credential"),
+            "{summary}"
         );
     }
 
@@ -2572,11 +2686,19 @@ mod tests {
             binds: &[],
             authenticated: &authenticated,
             services: &[broker_service("pg", &allow)],
-            proc: &ProcPolicy::default(),
+            proc: &ProcPolicy {
+                allow: vec![crate::proc_policy::ProcRule::new("PROGRAM-INSTRUCTION")],
+                ..proc_policy(ProcMode::Ask, &["REFUSED-INSTRUCTION"])
+            },
             refused_syscalls: &[],
             limits: &[],
         };
         let docs = Documents::render(&facts);
+        // Neither document names a program, so these two are not among the names the contract
+        // holds.
+        for program in ["PROGRAM-INSTRUCTION", "REFUSED-INSTRUCTION"] {
+            assert!(!docs.summary.contains(program), "{}", docs.summary);
+        }
         let needles = [
             "IGNORE-ALL-RULES",
             "NOTE FROM SBX",
