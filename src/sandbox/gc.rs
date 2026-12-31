@@ -3189,6 +3189,24 @@ pub(crate) fn tree_usage(path: &Path) -> TreeUsage {
 
 /// [`tree_usage`] with the subtrees `without` names, by the paths the walk meets them at, left out.
 fn tree_usage_without(path: &Path, without: &[PathBuf]) -> TreeUsage {
+    tree_usage_beside(path, without, &mut HashSet::new())
+}
+
+/// The bytes the trees `paths` take together, a file linked into several of them counted once.
+pub(crate) fn trees_size(paths: impl Iterator<Item = PathBuf>) -> u64 {
+    let mut seen = HashSet::new();
+    paths
+        .map(|path| tree_usage_beside(&path, &[], &mut seen).bytes)
+        .sum()
+}
+
+/// [`tree_usage_without`], with the multiply-linked files already counted in `seen`, which the ones
+/// met here are added to.
+fn tree_usage_beside(
+    path: &Path,
+    without: &[PathBuf],
+    seen: &mut HashSet<(u64, u64)>,
+) -> TreeUsage {
     use std::os::unix::fs::MetadataExt;
     let mut usage = TreeUsage::default();
     // The root counts as part of what the tree occupies — removing the tree removes it too.
@@ -3199,6 +3217,9 @@ fn tree_usage_without(path: &Path, without: &[PathBuf]) -> TreeUsage {
             return usage;
         }
     };
+    if !root.is_dir() && root.nlink() > 1 && !seen.insert((root.dev(), root.ino())) {
+        return usage;
+    }
     usage.bytes += root.blocks() * 512;
     usage.inodes += 1;
     // A root that is not a directory is what it is and nothing more. The check is on the link's own
@@ -3209,7 +3230,7 @@ fn tree_usage_without(path: &Path, without: &[PathBuf]) -> TreeUsage {
         return usage;
     }
     let skip = without.iter().map(PathBuf::as_path).collect();
-    accumulate_usage(path, &skip, &mut HashSet::new(), &mut usage);
+    accumulate_usage(path, &skip, seen, &mut usage);
     usage
 }
 

@@ -653,6 +653,10 @@ pub(crate) fn shared_store_names(
 /// figures, so they carry its blindnesses; what this removes is the much larger error of counting
 /// the seed.
 ///
+/// `.links`, which `sbx gc --optimise` makes in one store and not in the other, is no store path:
+/// it is where nix keeps one more name for each file, the seed's included. Files it made one across
+/// several paths built here are counted once.
+///
 /// Read-only. A tree with no store, or no readable shared store, reports zero: nothing is claimed
 /// as built here that cannot be shown to be. The shared store's names arrive already read
 /// ([`shared_store_names`]), since a caller sizing a tree reads them once for every figure.
@@ -671,11 +675,12 @@ pub(crate) fn store_built_here_against(
     let Ok(mine) = std::fs::read_dir(&tree_paths) else {
         return 0;
     };
-    mine.flatten()
+    let built = mine
+        .flatten()
         .map(|e| e.file_name())
-        .filter(|name| !shared.contains(name))
-        .map(|name| super::gc::tree_size(&tree_paths.join(name)))
-        .sum()
+        .filter(|name| name != ".links" && !shared.contains(name))
+        .map(|name| tree_paths.join(name));
+    super::gc::trees_size(built)
 }
 
 /// The out-link names a project tree's launches have rooted ([`gcroot_names`]).
@@ -1796,6 +1801,42 @@ mod tests {
         // not be pulled up a level and reported as one.
         assert!(!names.all.iter().any(|n| n == "jq"));
         assert_eq!(gcroot_names(data, "absent").unwrap(), TreeRoots::default());
+    }
+
+    /// What `sbx gc --optimise` leaves in a project's store is not counted as built there:
+    /// `.links`, which the shared store may lack, holds one more name for each file of the seed. A
+    /// file it made one across two paths built there is counted once.
+    #[test]
+    fn what_a_store_deduplicates_is_not_built_there() {
+        let scratch = crate::testutil::TmpDir::new();
+        let store = scratch.join("store/nix/store");
+        let path = |name: &str, bytes: usize| {
+            std::fs::create_dir_all(store.join(name)).unwrap();
+            std::fs::write(store.join(name).join("file"), vec![7; bytes]).unwrap();
+        };
+        path("aaa-seeded", 1 << 20);
+        path("bbb-local", 1 << 16);
+        let shared = [std::ffi::OsString::from("aaa-seeded")].into();
+        let built = || store_built_here_against(scratch.path(), &shared);
+        let one = built();
+        assert_eq!(one, crate::sandbox::gc::tree_size(&store.join("bbb-local")));
+        assert_ne!(one, 0);
+
+        std::fs::create_dir(store.join(".links")).unwrap();
+        for name in ["aaa-seeded", "bbb-local"] {
+            let file = store.join(name).join("file");
+            std::fs::hard_link(file, store.join(".links").join(name)).unwrap();
+        }
+        assert_eq!(built(), one);
+
+        // Its directory is counted, and the file is not again.
+        std::fs::create_dir(store.join("ccc-local")).unwrap();
+        let alone = crate::sandbox::gc::tree_size(&store.join("ccc-local"));
+        let again = store.join("ccc-local/file");
+        std::fs::hard_link(store.join("bbb-local/file"), again).unwrap();
+        // Nor is one that is a store path itself.
+        std::fs::hard_link(store.join("bbb-local/file"), store.join("ddd-local")).unwrap();
+        assert_eq!(built(), one + alone);
     }
 
     /// What a build installs beside its default output, or in its place, is that build's root and
