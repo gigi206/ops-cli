@@ -5039,6 +5039,118 @@ esac"#;
     assert_eq!(page.wrong(), Vec::<String>::new());
 }
 
+/// A plugin whose files changed is offered the build its store lists, and the person is told that
+/// what was changed in them is lost before anything runs: on its card, in the list of the store,
+/// and where several are taken at once.
+#[test]
+fn a_plugin_whose_files_changed_is_put_back_once_that_is_agreed_to() {
+    const SCRIPT: &str = r#"about() { echo "\"name\": \"$1\", \"version\": \"1.0\", \"description\": null, \"dir\": \"$1\", \"healthy\": true, \"integrity\": \"$2\", \"origin\": {\"kind\": \"store\", \"store\": \"mine\", \"url\": null}"; }
+one() { echo "{$(about "$1" "$2"), \"scheme\": \"$1\"}"; }
+lists() { echo "{\"name\": \"$1\", \"kind\": \"resolver\", \"scheme\": \"$1\", \"version\": \"$3\", \"description\": null, \"state\": \"$2\", \"why\": null, \"gains\": null, \"refused\": null, \"other_key\": ${4:-false}}"; }
+case "$*" in
+  "list --json") echo "{\"resolvers\": [$(one same unchanged), $(one edited modified), $(one odd unreadable), $(one moved modified), $(one next unchanged), $(one gone modified), $(one signed modified)], \"brokers\": [], \"signers\": [], \"conflicts\": [], \"name_conflicts\": [], \"warnings\": [], \"all_read\": true}" ;;
+  "store list --json") echo "{\"stores\": [{\"name\": \"mine\", \"url\": \"https://example.org/x\", \"key\": \"00\", \"locked_rev\": 3, \"key_unconfirmed\": false, \"catalogue_readable\": true, \"plugins\": [$(lists same installed 1.0), $(lists edited installed 1.0), $(lists odd installed 1.0), $(lists moved other-build 2.0), $(lists next other-build 2.0), $(lists signed installed 1.0 true)]}]}" ;;
+  "info "*) name=${2%%:*}; case $name in same|next) how=unchanged ;; odd) how=unreadable ;; *) how=modified ;; esac
+    echo "{$(about "$name" "$how"), \"grant\": {\"network\": false, \"programs\": [], \"allow_paths\": [], \"mask_paths\": [], \"allow_env\": [], \"allow_env_paths\": [], \"brokers\": [], \"state\": false}}" ;;
+  *) echo "asked: $*" ;;
+esac"#;
+    let Some(mut stage) =
+        Stage::open(|desk| std::fs::write(desk.project().join("plugins"), SCRIPT).unwrap())
+    else {
+        return;
+    };
+    let page = &mut stage.browser;
+    let card = |page: &mut Browser, name: &str| {
+        page.goes("#/");
+        page.goes("#/plugins");
+        page.clicks(&format!(
+            "[...document.querySelectorAll('.page .entries summary')].find((el) => el.querySelector('b').textContent === {name:?})"
+        ));
+        page.reads("What it may reach");
+        page.settles();
+    };
+    let buttons = |page: &mut Browser| {
+        let all = "[...document.querySelectorAll('.page .entry[open] .row.end')][0]";
+        let told = page.tells(&format!(
+            "[...{all}.querySelectorAll('button')].map((el) => el.textContent)"
+        ));
+        lines(&told).join(" | ")
+    };
+    let lost = "They are replaced, and what was changed in them is lost.";
+    let by_hand = "remove it and install it again";
+    for (name, offers) in [
+        ("same", "Remove…"),
+        ("edited", "Put its files back… | Remove…"),
+        ("odd", "Put its files back… | Remove…"),
+        ("moved", "Take v2.0… | Remove…"),
+        ("next", "Take v2.0 | Remove…"),
+        ("gone", "Remove…"),
+        ("signed", "Put its files back… | Remove…"),
+    ] {
+        card(page, name);
+        assert_eq!(buttons(page), offers, "{name}");
+        let advised = page.tells(&format!("sbx.text('.page').includes({by_hand:?})"));
+        assert_eq!(advised, name == "gone", "{name}");
+    }
+    let once = |page: &mut Browser, button: &str, says: &[&str], yes: &str, asked: &str| {
+        page.presses(button);
+        for text in says {
+            page.until(&format!("sbx.text('dialog').includes({text:?})"));
+        }
+        page.agrees(yes);
+        page.reads(asked);
+        page.presses("Done");
+    };
+    card(page, "edited");
+    let title = "Replace the files of edited?";
+    let asked = "asked: upgrade edited";
+    once(
+        page,
+        "Put its files back…",
+        &[title, lost],
+        "Put them back",
+        asked,
+    );
+    card(page, "signed");
+    let (title, key) = ("Take signed under another key?", "signed by another key");
+    let asked = "asked: upgrade signed";
+    once(
+        page,
+        "Put its files back…",
+        &[title, key, lost],
+        "Put them back",
+        asked,
+    );
+    card(page, "moved");
+    let title = "Replace the files of moved?";
+    once(
+        page,
+        "Take v2.0…",
+        &[title, lost],
+        "Take it",
+        "asked: upgrade moved",
+    );
+    page.goes("#/");
+    page.goes("#/plugins");
+    page.clicks("[...document.querySelectorAll('.offers button')].find((el) => el.textContent === 'Take v2.0…')");
+    page.until(&format!("sbx.text('dialog').includes({lost:?})"));
+    page.agrees("Cancel");
+    let (all, one) = (
+        "Take the version the store lists for all 2…",
+        |name: &str| format!("The files of {name} were changed: they are replaced"),
+    );
+    page.presses(all);
+    for name in ["edited", "odd", "moved"] {
+        page.until(&format!("sbx.text('dialog').includes({:?})", one(name)));
+    }
+    page.until("sbx.text('dialog').includes('Change 4 plugins?')");
+    for name in ["same", "next", "gone", "signed"] {
+        page.until(&format!("!sbx.text('dialog').includes({:?})", one(name)));
+    }
+    page.agrees("Cancel");
+    assert_eq!(page.wrong(), Vec::<String>::new());
+}
+
 /// The key of a store, and what a signature makes of a folder, are shown before anything is run: it
 /// is run as it was shown, or not at all.
 #[test]

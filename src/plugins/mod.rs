@@ -662,7 +662,7 @@ pub(crate) struct SandboxGrant {
     /// than not passing it at all: the tool is told to look somewhere the cage does not have, so
     /// it fails where it would otherwise have worked. The only remedy left to a user was to edit
     /// the installed `plugin.toml`, which changes the tree digest — `sbx plugins list` then
-    /// reports the plugin as MODIFIED, and the next reinstall drops the edit.
+    /// reports the plugin as MODIFIED, and the next upgrade or reinstall drops the edit.
     ///
     /// Listing a name here **implies** the pass-through, so it must not also appear in
     /// `allow_env`: one name, one place, and no way for the two lists to disagree.
@@ -2450,6 +2450,12 @@ impl Integrity {
             Integrity::Unrecorded => "unrecorded",
             Integrity::Unreadable(_) => "unreadable",
         }
+    }
+
+    /// Whether the tree is not the one that was installed: it differs, or what cannot be hashed
+    /// appeared in it. A tree with no digest to compare it with is not said to have changed.
+    pub(crate) fn is_a_change(&self) -> bool {
+        matches!(self, Integrity::Modified | Integrity::Unreadable(_))
     }
 }
 

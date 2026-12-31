@@ -135,12 +135,15 @@ under an unchanged version**. Comparing `v1.0.0` with `v1.0.0` says "up to
 date"; comparing digests says the truth.
 
 ```
-[installed]                                                  the tree the store lists
+[installed]                                                  the build the store lists
 [update available: v1.0.0 → v1.1.0]                          a different tree, versions ordered
 [installed v1.0.0, the store lists a different build of v1.0.0]   republished, same version
 [ahead of the store: installed v1.1.0, listed v1.0.0]        the store rolled back
 [installed v2026-08-01, the store lists v2026-08-02]         versions that cannot be ordered
 ```
+
+These markers compare the build you installed. Whether its files are still those of that build is
+what [`sbx plugins verify`](managing#a-plugin-edited-after-it-was-installed) answers.
 
 Versions are ordered only when both are plainly ordered: dot-separated numbers
 with an optional `-pre` suffix. A date, a git describe, a letter: `sbx` says the
@@ -160,6 +163,10 @@ sbx plugins upgrade [name]        # every store-installed plugin, or one
 store that rolled back lists an older build, and the plugin follows it. That move is
 reported as `downgraded` rather than `upgraded`, with the versions it moved between, so a
 walk back to an earlier version is visible in the output instead of reading like progress.
+
+A plugin whose files changed since it was installed is put back by `upgrade`, whether or not the
+store lists another build: its files are replaced, `upgrade` says so, and `--dry-run` says it first.
+Its private state stays, which `rm` would delete.
 
 `upgrade` runs **every gate an install runs**: the checkout must be a real
 directory, its content must reproduce the signed `sha256`, and its manifest must

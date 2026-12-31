@@ -91,11 +91,11 @@ brackets:
 | `taken` | cannot be installed: another plugin holds its name or its scheme, or a link or a file sits under its name |
 | `contested` | cannot be installed: several plugins claim its name or its scheme |
 
-For an `other-build`, `other_key` is `true` when the store is signed by another key than when the
-plugin was installed from it, and `gains` lists what the listed build may do that the installed one
-cannot, as `upgrade` says it. `refused` says why that build cannot be read for them, its content not
-being what the signed catalogue pins or its manifest not being valid: an upgrade refuses it too, and
-`gains` is null. All three are null for any other entry.
+For an `installed` or an `other-build`, `other_key` is `true` when the store is signed by another
+key than when the plugin was installed from it. For an `other-build`, `gains` lists what the listed
+build may do that the installed one cannot, as `upgrade` says it. `refused` says why that build
+cannot be read for them, its content not being what the signed catalogue pins or its manifest not
+being valid: an upgrade refuses it too, and `gains` is null. Each is null for any other entry.
 
 A resolver is named by the `scheme://` it claims. A [broker](../configuration/broker)
 claims none, so `info` takes the name `[broker.<name>]` binds, and its page adds the
@@ -250,7 +250,8 @@ sbx plugins upgrade kp                 # one plugin only
 
 `upgrade` compares the **digest**, not the version string, and reads the *cached*
 catalogue: hence `store update` first. The installed tree is kept until the new one
-verifies, so a failed upgrade leaves what you had.
+verifies, so a failed upgrade leaves what you had. A plugin whose files changed since it was
+installed is replaced as well, by the build its store lists, and keeps its private state.
 
 A build carries its own [grant](../plugins/manifest), so another build of a plugin may reach
 more than the one you installed. `upgrade` says so under the plugin, one line for each kind of

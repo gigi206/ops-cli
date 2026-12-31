@@ -315,7 +315,11 @@ impl InstalledPlugin {
     /// What a listing says of another build than this one, which its store lists as `listed`.
     fn moved_to(&self, listed: &str) -> String {
         let have = self.version.as_deref().unwrap_or("").trim();
-        let mut said = drift_wording(have, listed);
+        self.and_its_key(drift_wording(have, listed))
+    }
+
+    /// What `said` of the build its store lists, with the change of key there is to say of it.
+    fn and_its_key(&self, mut said: String) -> String {
         if self.other_key {
             said.push_str("; signed by another key than the one installed");
         }
@@ -2409,7 +2413,10 @@ fn plugins_store_list(only_installed: bool, only_store: Option<&str>, json: bool
                         let other = matches!(standing, Some(Standing::OtherBuild(_)));
                         let gains = other.then(|| stores::gains_ahead(&layout, name, e.name));
                         let held = installed.by_name.get(e.name);
-                        let other_key = other.then(|| held.is_some_and(|held| held.other_key));
+                        // Told of the build it was as well: files that changed are put back
+                        // from the store, whose key is then the one the plugin comes under.
+                        let here = other || standing == Some(Standing::Installed);
+                        let other_key = here.then(|| held.is_some_and(|held| held.other_key));
                         serde_json::json!({
                             "name": e.name,
                             "kind": e.kind.token(),
@@ -2789,7 +2796,8 @@ fn plugins_upgrade(args: &[OsString]) -> ExitCode {
         diag::error("sbx: not every installed plugin could be read, so not every one is upgraded");
     }
 
-    let mut stale: Vec<(String, StoreVerdict)> = Vec::new();
+    // Each with whether its files are not the ones that were installed any more.
+    let mut stale: Vec<(String, StoreVerdict, bool)> = Vec::new();
     for dir_name in &targets {
         let Some(installed) = index.by_name.get(dir_name) else {
             continue;
@@ -2815,14 +2823,20 @@ fn plugins_upgrade(args: &[OsString]) -> ExitCode {
                     v.unknown.as_deref().unwrap_or_default()
                 );
             }
-            Some(v) if v.current => {
+            // The record tells which build was installed and the tree what became of it: one that
+            // changed is replaced by the build it was, as one the store has moved on from is.
+            Some(v) => {
+                let changed = plugins::integrity(&layout, dir_name).is_a_change();
+                if !v.current || changed {
+                    stale.push((dir_name.clone(), v, changed));
+                    continue;
+                }
                 outln!(
                     "  {n}{dir_name}{r}  {ok}already the build store '{}' lists{r} {dim}(rev {}){r}",
                     v.store,
                     v.rev
                 );
             }
-            Some(v) => stale.push((dir_name.clone(), v)),
         }
     }
 
@@ -2846,7 +2860,7 @@ fn plugins_upgrade(args: &[OsString]) -> ExitCode {
     }
 
     let mut failed = 0usize;
-    for (dir_name, v) in &stale {
+    for (dir_name, v, changed) in &stale {
         let Some(installed) = index.by_name.get(dir_name) else {
             continue;
         };
@@ -2856,11 +2870,20 @@ fn plugins_upgrade(args: &[OsString]) -> ExitCode {
         // it.
         let held = installed.other_key && name.is_none();
         if dry_run || held {
+            let said = if v.current {
+                installed.and_its_key("its files changed since it was installed".to_string())
+            } else {
+                installed.moved_to(v.listed_version.trim())
+            };
             outln!(
-                "  {n}{dir_name}{r}  {warn}{}{r} {dim}(store '{}', rev {}){r}",
-                installed.moved_to(v.listed_version.trim()),
+                "  {n}{dir_name}{r}  {warn}{said}{r} {dim}(store '{}', rev {}){r}",
                 v.store,
                 v.rev
+            );
+        }
+        if dry_run && *changed {
+            outln!(
+                "    {warn}an upgrade replaces its files, and what was changed in them is lost{r}"
             );
         }
         if held {
@@ -2887,15 +2910,26 @@ fn plugins_upgrade(args: &[OsString]) -> ExitCode {
             // as a thing still to do once it has been done.
             Ok(placed) => {
                 let listed = v.listed_version.trim();
-                let moved = if have.is_empty() || listed.is_empty() {
+                let moved = if v.current {
+                    format!("the build store '{}' lists", v.store)
+                } else if have.is_empty() || listed.is_empty() {
                     format!("from store '{}'", v.store)
                 } else if have == listed {
                     format!("to a new build of v{listed}")
                 } else {
                     format!("v{have} → v{listed}")
                 };
-                let verb = move_verb(have, listed);
+                let verb = if v.current {
+                    "put back"
+                } else {
+                    move_verb(have, listed)
+                };
                 outln!("  {n}{dir_name}{r}  {ok}{verb}{r} {dim}({moved}){r}");
+                if *changed {
+                    outln!(
+                        "    {warn}its files had changed since it was installed: they are replaced{r}"
+                    );
+                }
                 if installed.other_key {
                     outln!(
                         "    {warn}it now comes under the key store '{}' has today, another than \
@@ -3003,9 +3037,11 @@ fn plugins_verify(name: Option<&str>) -> ExitCode {
     // What this does and does not mean, stated where the user reads the bad news — an integrity
     // indicator mistaken for a boundary is worse than none.
     diag::error(&format!(
-        "sbx: {changed} plugin{} no longer match{} what was installed — reinstall to restore a \
-         known tree (`sbx plugins rm <name>`, which also deletes the private state the plugin \
-         kept, then install it again). This detects drift, not an attacker: the record lives in the same owner-only directory as the plugin",
+        "sbx: {changed} plugin{} no longer match{} what was installed — `sbx plugins upgrade <name>` \
+         puts back the build its store lists; reinstall one that came from no store (`sbx plugins rm \
+         <name>`, which also deletes the private state the plugin kept, then install it again). \
+         This detects drift, not an attacker: the record lives in the same owner-only directory as \
+         the plugin",
         if changed == 1 { "" } else { "s" },
         if changed == 1 { "es" } else { "" },
     ));

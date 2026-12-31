@@ -5768,7 +5768,7 @@ async function drawPlugins() {
         h("h2", { class: "section-title" }, "Stores"),
         h("p", { class: "help" }, "A store lists plugins and signs what it lists. sbx installs from it only what that signature covers."),
         unread(stores.unread),
-        stores.told && drawStores(stores.told.stores)),
+        stores.told && drawStores(stores.told.stores, installed.told)),
       h("div", {}, drawAdding(), drawSigning())),
   ];
 }
@@ -5779,8 +5779,13 @@ function drawInstalled({ resolvers, brokers, signers, conflicts, name_conflicts:
   const all = [["resolver", resolvers], ["broker", brokers], ["signer", signers]].flatMap(([kind, plugins]) => plugins.map((plugin) => ({ kind, ...plugin })));
   // sbx takes them all at once, but for one whose store is signed by another key.
   const moved = all.filter((plugin) => other(plugin) && !other(plugin).other_key);
+  // The files of one that changed go back to those of the build it was, by the same command.
+  const altered = all.filter((plugin) => PLUGIN_CHANGED[plugin.integrity] && listed(plugin));
+  const replaced = altered.filter((plugin) => !listed(plugin).other_key);
   const card = (plugin) => {
     const entry = other(plugin);
+    const changed = altered.includes(plugin);
+    const offered = entry || (changed && listed(plugin).state === "installed" && listed(plugin));
     const wrong = [!plugin.healthy && "cannot run", PLUGIN_CHANGED[plugin.integrity]].filter(Boolean);
     const inside = h("div", { class: "inside" });
     const read = async (e) => {
@@ -5795,7 +5800,7 @@ function drawInstalled({ resolvers, brokers, signers, conflicts, name_conflicts:
       try {
         const { told: about, unread: why, said } = await call("plugin", { project, key: pluginKey(plugin) });
         if (why) inside.dataset.failed = "true";
-        inside.replaceChildren(...[why ? unread(why) : drawDetail(plugin, about, said), entry && drawGains(entry), h("div", { class: "row end" }, entry && takes(entry, { what: "upgrade", plugin: plugin.dir }), removes(plugin.dir))].flat(Infinity).filter(Boolean));
+        inside.replaceChildren(...[why ? unread(why) : drawDetail(plugin, about, said, offered), entry && drawGains(entry), h("div", { class: "row end" }, offered && takes(offered, { what: "upgrade", plugin: plugin.dir }, changed), removes(plugin.dir))].flat(Infinity).filter(Boolean));
       } catch (error) {
         inside.dataset.failed = "true";
         inside.replaceChildren(unread(error.message));
@@ -5814,20 +5819,24 @@ function drawInstalled({ resolvers, brokers, signers, conflicts, name_conflicts:
     all.length > 0 && h("div", { class: "entries" }, all.map(card)),
     !whole && unread("Not every folder of a plugin could be read: there may be plugins that are not shown here."),
     whole && !all.length && h("p", { class: "lead" }, `No plugin is installed yet. ${stores.length ? "Install one that a store lists." : "Add a store, then install one it lists."}`),
-    moved.length > 1 && h("div", { class: "row more-of" }, acts(`Take the version the store lists for all ${moved.length}…`, { what: "upgrade", plugin: null }, { title: `Change ${moved.length} plugins?`, text: ["Each becomes the version its store lists, which can be an earlier one. What it kept stays.", ...moved.map(other).filter(({ gains }) => gains?.length).map(({ name, gains }) => [h("b", {}, name), " may then: ", coded(gains.join("; ")), "."])], yes: "Change them" })),
+    moved.length > 1 && h("div", { class: "row more-of" }, acts(`Take the version the store lists for all ${moved.length}…`, { what: "upgrade", plugin: null }, { title: `Change ${new Set([...moved, ...replaced]).size} plugins?`, text: ["Each becomes the version its store lists, which can be an earlier one. What it kept stays.", ...moved.map(other).filter(({ gains }) => gains?.length).map(({ name, gains }) => [h("b", {}, name), " may then: ", coded(gains.join("; ")), "."]), ...replaced.map(({ name }) => ["The files of ", h("b", {}, name), " were changed: they are replaced, and what was changed in them is lost."])], yes: "Change them" })),
   ];
 }
 
-/** The button that takes the build a store lists, once the person agrees to what it may do more and to
- * the key it is signed by, when that is another one. None where sbx would refuse that build. */
-const takes = ({ name, version, gains, refused, other_key: signed }, of) => {
+/** The button that takes the build a store lists, once the person agrees to what it may do more, to
+ * the key it is signed by, when that is another one, and to lose what was `changed` in the files of
+ * the one installed. None where sbx would refuse that build. */
+const takes = ({ name, state, version, gains, refused, other_key: signed }, of, changed) => {
   const more = gains?.length > 0;
+  const back = state === "installed";
   const text = [
     signed && "Its store is signed by another key than when this plugin was installed: it may be another publisher's. Take it only if you know whose key that is.",
     ...(more ? ["This version may do what the installed one cannot. It may:", ...gains.map(coded)] : []),
+    changed && "Its files are not the ones that were installed. They are replaced, and what was changed in them is lost. What it kept stays.",
   ].filter(Boolean);
-  return !refused && acts(`Take ${version ? `v${version}` : "the store's version"}${text.length ? "…" : ""}`, of,
-    text.length > 0 && { title: signed ? `Take ${name} under another key?` : `Let ${name} do more?`, text, yes: "Take it" }, "primary");
+  const label = back ? "Put its files back" : `Take ${version ? `v${version}` : "the store's version"}`;
+  const title = signed ? `Take ${name} under another key?` : more ? `Let ${name} do more?` : `Replace the files of ${name}?`;
+  return !refused && acts(`${label}${text.length ? "…" : ""}`, of, text.length > 0 && { title, text, yes: back ? "Put them back" : "Take it" }, "primary");
 };
 
 /** What the build a store lists may do that the installed one cannot, or why sbx refuses that build. */
@@ -5839,8 +5848,9 @@ const drawGains = ({ gains, refused }) => (refused
  * kind may have that word for its name. */
 const pluginKey = ({ scheme, name }) => (scheme ? `${scheme}://` : name);
 
-/** All that a plugin declares, in the words of the person who lets it in. */
-function drawDetail(plugin, about, said) {
+/** All that a plugin declares, in the words of the person who lets it in. `offered` is what its
+ * store lists in place of its files, when something is. */
+function drawDetail(plugin, about, said, offered) {
   const { grant, broker, signer } = about;
   const names = (words) => words.map((word, i) => [i > 0 && ", ", h("code", {}, word)]);
   const row = (label, value) => value && [h("dt", {}, label), h("dd", {}, value)];
@@ -5848,7 +5858,7 @@ function drawDetail(plugin, about, said) {
   const from = { local: () => (about.origin.path ? h("code", {}, about.origin.path) : "A folder of this machine"), store: () => ["The store ", h("b", {}, about.origin.store), about.origin.url && [", ", h("code", {}, about.origin.url)]], unknown: () => "Not known: it was put there by hand" }[about.origin.kind]();
   return [
     about.description && h("p", {}, about.description),
-    PLUGIN_CHANGED[about.integrity] && h("div", { class: "notice bad" }, h("p", {}, about.integrity === "modified" ? "Its files are not the ones that were installed. Unless you changed them yourself, remove it and install it again." : "Its files cannot all be read, so nothing tells whether they are the ones that were installed.")),
+    PLUGIN_CHANGED[about.integrity] && h("div", { class: "notice bad" }, h("p", {}, about.integrity === "modified" ? `Its files are not the ones that were installed.${offered ? "" : " Unless you changed them yourself, remove it and install it again."}` : "Its files cannot all be read, so nothing tells whether they are the ones that were installed.")),
     !about.healthy && h("div", { class: "notice bad" }, h("p", {}, "Its program cannot run as it is. ", h("code", {}, `sbx plugins info ${quoted(pluginKey(plugin))}`), " tells why.")),
     said.length > 0 && h("div", { class: "notice waits" }, said.map((line) => h("p", {}, coded(line)))),
     h("dl", { class: "facts reach" },
@@ -5873,14 +5883,15 @@ function drawDetail(plugin, about, said) {
   ];
 }
 
-function drawStores(stores) {
+function drawStores(stores, installed) {
   if (!stores.length) return h("p", { class: "lead" }, "No store is configured.");
+  const altered = ({ name }) => [installed?.resolvers, installed?.brokers, installed?.signers].flat().some((plugin) => plugin?.dir === name && PLUGIN_CHANGED[plugin.integrity]);
   const offer = (store) => (entry) => h("li", {},
     h("div", {}, h("b", {}, entry.name), " ", h("small", {}, [PLUGIN_KINDS[entry.kind](entry), entry.version && `v${entry.version}`].filter(Boolean).join(", ")), entry.description && h("p", { class: "help" }, entry.description),
       entry.why && h("p", { class: `hint${["disabled", "contested"].includes(entry.state) ? " bad" : ""}` }, entry.state === "disabled" ? `Installed and not used: ${entry.why}` : entry.why),
       drawGains(entry)),
     entry.state === "free" ? acts("Install", { what: "take", store: store.name, plugin: entry.name })
-      : entry.state === "other-build" ? takes(entry, { what: "upgrade", plugin: entry.name })
+      : entry.state === "other-build" ? takes(entry, { what: "upgrade", plugin: entry.name }, altered(entry))
         : entry.state === "installed" && h("span", { class: "hint" }, "Installed"));
   const card = (store) => h("details", { class: "entry", open: stores.length === 1 },
     h("summary", {}, h("b", {}, store.name), h("span", { class: "about" }, [count(store.plugins.length, "plugin"), store.key_unconfirmed && "key not confirmed"].filter(Boolean).join(", "))),

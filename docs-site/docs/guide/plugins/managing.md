@@ -104,7 +104,7 @@ Four states, deliberately distinct:
 | State | What it means |
 |---|---|
 | `unchanged since install` | the tree hashes to what was recorded |
-| `MODIFIED since install` | it does not: reinstall to restore a known tree |
+| `MODIFIED since install` | it does not: `sbx plugins upgrade <name>` puts back what its store lists, and any other plugin is reinstalled |
 | `no digest recorded` | installed before sbx recorded digests, or **placed by hand**, nothing was attested, which is not the same as "unchanged" |
 | `cannot be hashed` | a symlink or unreadable file appeared in the tree, which is itself a change |
 

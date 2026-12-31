@@ -4067,6 +4067,9 @@ pub(super) const PAGES: &[Page] = &[
             fails leaves what you had. Comparisons read the *cached* catalogue — run\n\
             `sbx plugins store update` first for a fresh answer.\n\
             \n\
+            A plugin whose files changed since it was installed is replaced too, by the build its\n\
+            store lists: what was changed in them is lost, and its private state stays.\n\
+            \n\
             What the new build may do that the installed one could not is said under it, a line\n\
             for each kind of right: the network, a path, a variable, a program, a credential.\n\
             It is said and not refused, so read `--dry-run` before an upgrade: the same lines are\n\

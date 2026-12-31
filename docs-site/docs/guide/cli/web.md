@@ -754,15 +754,17 @@ cannot run, and when its store lists another version. Opened, it tells where the
 and all it may reach: the network, the programs it runs, the files and the variables it reads, and,
 for a [broker](../plugins/broker) or a [signer](../plugins/signer), what it sees and whether it is
 handed a credential. When the version its store lists may do more, the card and the store's list say
-what, and **Take v…** asks before it goes on. Installing a plugin does not put it to use: a setting has to name it.
-**Plugin settings** in the menu gives it the [values and the programs](../plugins/configuring) it
-asks for.
+what, and **Take v…** asks before it goes on. When its files changed and its store still lists the
+version you have, **Put its files back…** replaces them, and what the plugin kept stays.
+
+Installing a plugin does not put it to use: a setting has to name it. **Plugin settings** in the
+menu gives it the [values and the programs](../plugins/configuring) it asks for.
 
 | Button | What it runs |
 |---|---|
 | **Install**, on an entry of a store | [`sbx plugins store install`](plugins#stores) |
 | **Install it**, under **A plugin in a folder** | [`sbx plugins install`](plugins#plugins) |
-| **Take v…**, on a plugin | [`sbx plugins upgrade`](plugins#keep-them-current), for that plugin |
+| **Take v…** or **Put its files back…**, on a plugin | [`sbx plugins upgrade`](plugins#keep-them-current), for that plugin |
 | **Take the version the store lists for all *N*…**, under the plugins | [`sbx plugins upgrade`](plugins#keep-them-current), for all that differ and whose store has the key it had |
 | **Remove** | [`sbx plugins rm`](plugins#plugins) |
 | **Look for new versions**, on a store | [`sbx plugins store update`](plugins#stores) |

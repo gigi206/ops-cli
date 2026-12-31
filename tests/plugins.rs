@@ -626,6 +626,84 @@ fn upgrading_follows_the_digest_and_keeps_what_is_installed_when_it_cannot() {
     }
 }
 
+/// A tree changed in place is not the build its store lists, whatever the record says it was
+/// installed as. An upgrade puts the build back, by name or not, says that it replaces what was
+/// changed, and leaves the state the plugin kept; a dry run says so and touches nothing.
+#[test]
+fn an_upgrade_puts_back_a_plugin_whose_files_changed() {
+    if !common::git_works() {
+        skip_incapable!("skipping: no working git on PATH");
+        return;
+    }
+    let home = TmpDir::new("plugins");
+    let repo = TmpDir::new("plugins");
+    let plugins = repo.path().join("plugins");
+    versioned_plugin(&plugins, "kp", "kp", "1.0.0", "one");
+    let key = home.path().join("signing-key");
+    let (url, pubkey) = signed_store(home.path(), repo.path(), &key, None);
+    let add = [
+        "plugins", "store", "add", "--name", "mine", "--url", &url, "--key", &pubkey,
+    ];
+    run(&add, home.path());
+    run(&["plugins", "store", "install", "mine", "kp"], home.path());
+    let placed = home.path().join("sbx/plugins/kp");
+    let token = home.path().join("sbx/plugin-state/kp/token");
+    std::fs::create_dir_all(token.parent().unwrap()).unwrap();
+    std::fs::write(&token, "kept").unwrap();
+
+    let program = placed.join("resolve");
+    let edited = || std::fs::write(&program, "#!/bin/sh\necho edited\n").unwrap();
+    let linked = || std::os::unix::fs::symlink("resolve", placed.join("leak")).unwrap();
+    let ends = |args: &[&str], says: &[&str], never: &str| {
+        let out = run(&[&["plugins", "upgrade"], args].concat(), home.path());
+        for word in says {
+            assert!(out.contains(word), "{args:?}: {word:?} in {out}");
+        }
+        assert!(!out.contains(never), "{args:?}: {never:?} in {out}");
+    };
+    let already = "already the build";
+    let replaced = "its files had changed since it was installed: they are replaced";
+    let lost = "an upgrade replaces its files, and what was changed in them is lost";
+
+    ends(&[], &[already], "put back");
+    for (change, named) in [
+        (&edited as &dyn Fn(), &[][..]),
+        (&edited, &["kp"]),
+        (&linked, &["kp"]),
+    ] {
+        change();
+        let dry = [named, &["--dry-run"]].concat();
+        let pending = "its files changed since it was installed (store 'mine', rev 1)";
+        ends(&dry, &[pending, lost], already);
+        run_failing(&["plugins", "verify"], home.path());
+        ends(
+            named,
+            &["put back (the build store 'mine' lists)", replaced],
+            already,
+        );
+        run(&["plugins", "verify"], home.path());
+        assert_eq!(std::fs::read_to_string(&token).unwrap(), "kept");
+    }
+
+    // The store moves on: what was changed is named beside the version it moves to.
+    versioned_plugin(&plugins, "kp", "kp", "2.0.0", "two");
+    signed_store(home.path(), repo.path(), &key, Some("2"));
+    run(&["plugins", "store", "update", "mine"], home.path());
+    ends(&["--dry-run"], &["update available: v1.0.0 → v2.0.0"], lost);
+    edited();
+    ends(
+        &["--dry-run"],
+        &["update available: v1.0.0 → v2.0.0", lost],
+        already,
+    );
+    ends(&[], &["upgraded (v1.0.0 → v2.0.0)", replaced], already);
+    run(&["plugins", "verify"], home.path());
+    versioned_plugin(&plugins, "kp", "kp", "3.0.0", "three");
+    signed_store(home.path(), repo.path(), &key, Some("3"));
+    run(&["plugins", "store", "update", "mine"], home.path());
+    ends(&[], &["upgraded (v2.0.0 → v3.0.0)"], "had changed");
+}
+
 /// The plugins of a store stay when it is removed, and an upgrade of them all goes on without it,
 /// saying why it leaves them. That is a failure for the one asked for by name. A store that is
 /// there and cannot be read is a failure for both.
@@ -763,8 +841,8 @@ fn a_bare_upgrade_leaves_a_plugin_whose_store_is_signed_by_another_key() {
         .iter()
         .map(|entry| (entry["name"].as_str().unwrap(), &entry["other_key"]))
         .collect();
-    let (yes, no, unasked) = (true.into(), false.into(), serde_json::Value::Null);
-    assert_eq!(told, [("kp", &yes), ("old", &no), ("same", &unasked)]);
+    let (yes, no) = (true.into(), false.into());
+    assert_eq!(told, [("kp", &yes), ("old", &no), ("same", &yes)]);
     let withdrawn = "[installed, no longer listed; the store is signed by another key than the one \
                      it came under]";
     let installed = run(&["plugins", "store", "list", "--installed"], home.path());
@@ -792,6 +870,24 @@ fn a_bare_upgrade_leaves_a_plugin_whose_store_is_signed_by_another_key() {
     assert_eq!(said.matches(taken).count(), 1, "{said}");
     let listing = run(&["plugins", "store", "list"], home.path());
     assert!(!listing.contains("another key"), "{listing}");
+
+    // Files that changed are put back from the store, so under its key as well.
+    let exec = home.path().join("sbx/plugins/same/resolve");
+    std::fs::write(&exec, "#!/bin/sh\necho edited\n").unwrap();
+    let said = run(&["plugins", "upgrade"], home.path());
+    let changed = "its files changed since it was installed; signed by another key than the one \
+                   installed";
+    assert!(said.contains(changed), "{said}");
+    assert!(
+        said.contains("left as it is: `sbx plugins upgrade same` takes it"),
+        "{said}"
+    );
+    assert!(body("same").contains("edited"), "{said}");
+    let said = run(&["plugins", "upgrade", "same"], home.path());
+    assert!(
+        said.contains(taken) && !body("same").contains("edited"),
+        "{said}"
+    );
 }
 
 /// Another build of a plugin may reach more than the one installed. What it gains is said before it
@@ -1986,6 +2082,8 @@ fn a_plugin_edited_after_install_is_reported_by_every_inspection_path() {
     // The claim is bounded where the bad news is read: an integrity indicator mistaken for a
     // security boundary is worse than none.
     assert!(err.contains("detects drift, not an attacker"), "{err}");
+    let back = "`sbx plugins upgrade <name>` puts back the build its store lists";
+    assert!(err.contains(back), "{err}");
 
     // Reinstalling restores a known tree, and the check goes quiet again.
     run(&["plugins", "rm", "kp"], home.path());

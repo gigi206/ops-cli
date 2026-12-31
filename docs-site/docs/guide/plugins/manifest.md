@@ -183,7 +183,7 @@ brokers     = []                   # broker plugins whose fenced socket replaces
   fails where it would otherwise have worked.
   - This is what makes a published plugin usable without editing it. Adjusting
     an installed `plugin.toml` changes the tree digest, so `sbx plugins list`
-    reports the plugin as MODIFIED and the next reinstall drops the change.
+    reports the plugin as MODIFIED, and the next upgrade or reinstall drops the change.
     Setting the variable moves the grant instead, and the plugin stays the
     signed one.
   - Listing a name here **implies** the pass-through, so it must not also appear
