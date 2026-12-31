@@ -68,8 +68,10 @@ the reason that verb exists, and for a broker or a signer what its own page adds
 `signer`. Both say of each plugin the directory it is installed in (`dir`, the name `rm` takes), its
 `origin`, and its `integrity`: `unchanged` or `modified` since the install, `unrecorded` when no
 digest was kept, `unreadable` when the tree cannot be hashed. In the document of `list`, `all_read`
-is false when a plugin directory could not be read. For a scheme or a name several plugins claim,
-`info` emits `"kind": "conflict"` with their directories under `plugins`, and exits 1.
+is false when a plugin directory could not be read, and `warnings` holds what the listing writes to
+standard error: why a directory is left out, and what an installed plugin is loaded without. For a
+scheme or a name several plugins claim, `info` emits `"kind": "conflict"` with their directories
+under `plugins`, and exits 1.
 
 `store list` gives each store's `url` and pinned `key`, and marks an unconfirmed key as a field
 rather than as the `[key not confirmed elsewhere]` bracket. As in every listing, the `url` leaves out
