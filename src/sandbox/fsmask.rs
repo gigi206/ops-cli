@@ -3758,12 +3758,12 @@ fn work_tree_listed(read: io::Result<Option<PathBuf>>) -> io::Result<Option<Path
 /// index it could read at launch and cannot read after the session is named too, rather than
 /// passed over. Every name it prints is escaped.
 ///
-/// A stopped rebase's todo list is watched the same way, in the git directory of each work tree
-/// the launch carried and of each submodule's repository: git rewrites it at each step, so it
-/// cannot be held, and an `exec` line written in it during the session runs on the host at `git
-/// rebase --continue` ([`rebase_exec_lines`]). The lines there at launch are noted, and the ones
-/// that were not are named. So is the merge strategy of a stopped operation
-/// ([`stopped_strategies`]).
+/// A stopped rebase's todo list is watched the same way, in the git directory of each work tree the
+/// launch carried and of each submodule's repository: git rewrites it at each step, so it cannot be
+/// held, and an `exec` line written in it during the session runs on the host at `git rebase
+/// --continue` ([`rebase_exec_lines`]). The lines there at launch are noted ([`LinesSeen`]), and
+/// the ones that were not are named, or the list alone when it held too many to compare. So is the
+/// merge strategy of a stopped operation ([`stopped_strategies`]).
 ///
 /// A project with no repository at its root at launch, a directory of a larger repository or one
 /// not yet under version control, has no git file to hold, and the cage can make it one: a `.git`,
@@ -4815,6 +4815,68 @@ fn repository_shape(there: impl Fn(&str) -> bool) -> bool {
     there("HEAD") && ((there("objects") && there("refs")) || there("commondir"))
 }
 
+/// The most lines of one list that are kept each for itself ([`LinesSeen`]). A list has as many
+/// repeated lines as commits, and a handful that differ. A repository has two lists that can be
+/// this long, and a launch carries at most [`MASK_MAX`] worktrees and as many submodules: some 8
+/// MiB of hashes when all of them are.
+const LINES_SEEN_MAX: usize = 1_000;
+
+/// What the files of the stopped operations named at launch for git to run ([`rebase_exec_lines`],
+/// [`stopped_strategies`]), to tell what the session added.
+///
+/// A line is kept as a hash. A few MiB of short lines take many times their size once each is held
+/// for itself, for each repository and for as long as the session runs, in the memory of the
+/// supervisor, which no limit of the cage covers. The hash is keyed afresh by each launch, so the
+/// cage cannot choose a line that passes for one that was there.
+#[derive(Default)]
+struct LinesSeen {
+    keys: std::hash::RandomState,
+    /// By the file that holds them.
+    lists: BTreeMap<PathBuf, ListSeen>,
+}
+
+/// The lines of one file at launch.
+enum ListSeen {
+    /// A hash for each, in order.
+    Each(Box<[u64]>),
+    /// One for all of them, past [`LINES_SEEN_MAX`]: it says that they changed, and not how.
+    All(u64),
+}
+
+impl LinesSeen {
+    /// The hash of a line, or of a whole list, under the keys of this launch.
+    fn hash(&self, of: impl std::hash::Hash) -> u64 {
+        std::hash::BuildHasher::hash_one(&self.keys, of)
+    }
+
+    /// Keep that `file` holds `lines`.
+    fn hold(&mut self, file: PathBuf, lines: &BTreeSet<Vec<u8>>) {
+        let seen = if lines.len() > LINES_SEEN_MAX {
+            ListSeen::All(self.hash(lines))
+        } else {
+            let mut each: Box<[u64]> = lines.iter().map(|line| self.hash(line)).collect();
+            each.sort_unstable();
+            ListSeen::Each(each)
+        };
+        self.lists.insert(file, seen);
+    }
+
+    /// Those of `lines`, which `file` holds now, that it did not hold, or `None` when they are not
+    /// the ones it held and which came since is not known.
+    fn added<'a>(&self, file: &Path, lines: &'a BTreeSet<Vec<u8>>) -> Option<Vec<&'a Vec<u8>>> {
+        match self.lists.get(file) {
+            None => Some(lines.iter().collect()),
+            Some(ListSeen::Each(each)) => {
+                let new = |line: &&Vec<u8>| each.binary_search(&self.hash(line)).is_err();
+                Some(lines.iter().filter(new).collect())
+            }
+            Some(ListSeen::All(all)) => {
+                (lines.is_empty() || self.hash(lines) == *all).then(Vec::new)
+            }
+        }
+    }
+}
+
 /// The watch of the repository the launch carried ([`RootWatch::Repo`]).
 pub(crate) struct RepoWatch {
     reach: Reach,
@@ -4823,11 +4885,9 @@ pub(crate) struct RepoWatch {
     trees: Vec<GitRepo>,
     configs: BTreeSet<PathBuf>,
     submodules: GitlinkScan,
-    /// The `exec` lines of each stopped rebase's todo list at launch, by git directory.
-    rebases: BTreeMap<PathBuf, BTreeSet<Vec<u8>>>,
-    /// The merge strategies that are none of git's, named for a stopped operation at launch, by
-    /// the file that names them ([`stopped_strategies`]).
-    strategies: BTreeMap<PathBuf, BTreeSet<Vec<u8>>>,
+    /// The `exec` lines of each stopped rebase's todo list at launch, and the merge strategies that
+    /// are none of git's named for a stopped operation.
+    seen: LinesSeen,
     /// The work trees outside the project that had the shape of a git directory beside their
     /// `.git` at launch ([`RepoWatch::beside`]).
     beside: BTreeSet<PathBuf>,
@@ -4841,16 +4901,17 @@ impl RepoWatch {
         let trees: Vec<GitRepo> = std::iter::once(repo.clone()).chain(others).collect();
         let configs = WorktreeScan::of(&reach, &repo.common).configs;
         let submodules = GitlinkScan::of(&reach, &trees);
-        let rebases = Self::git_dirs(&trees, &submodules)
-            .filter_map(|dir| {
-                let lines = rebase_exec_lines(&reach, dir).ok()??;
-                Some((dir.clone(), lines))
-            })
-            .collect();
-        let strategies = Self::git_dirs(&trees, &submodules)
-            .flat_map(|dir| stopped_strategies(&reach, dir))
-            .filter_map(|(file, named)| Some((file, named.ok()?)))
-            .collect();
+        let mut seen = LinesSeen::default();
+        for dir in Self::git_dirs(&trees, &submodules) {
+            if let Ok(Some(lines)) = rebase_exec_lines(&reach, dir) {
+                seen.hold(dir.join(REBASE_TODO), &lines);
+            }
+            for (file, named) in stopped_strategies(&reach, dir) {
+                if let Ok(named) = named {
+                    seen.hold(file, &named);
+                }
+            }
+        }
         let beside = Self::beside(&reach, &trees);
         RepoWatch {
             reach,
@@ -4858,8 +4919,7 @@ impl RepoWatch {
             trees,
             configs,
             submodules,
-            rebases,
-            strategies,
+            seen,
             beside,
         }
     }
@@ -4890,7 +4950,6 @@ impl RepoWatch {
     /// launch ([`rebase_exec_lines`]), or that cannot be read after the session, in the work trees
     /// the launch carried and in the submodules' repositories `now` found.
     fn rebase_findings(&self, now: &GitlinkScan) -> Vec<String> {
-        let none = BTreeSet::new();
         let mut out = Vec::new();
         for dir in Self::git_dirs(&self.trees, now) {
             let todo = dir.join(REBASE_TODO);
@@ -4908,8 +4967,16 @@ impl RepoWatch {
                     continue;
                 }
             };
-            let before = self.rebases.get(dir).unwrap_or(&none);
-            let added: Vec<&Vec<u8>> = lines.difference(before).collect();
+            let Some(added) = self.seen.added(&todo, &lines) else {
+                out.push(format!(
+                    "`{}` changed during the session, and held at launch more than \
+                     {LINES_SEEN_MAX} different `exec` lines, more than sbx compares: `git rebase \
+                     --continue` runs them on your host. Check them (`git rebase --edit-todo`) \
+                     before you continue that rebase outside the cage",
+                    todo.display()
+                ));
+                continue;
+            };
             let Some(first) = added.first() else {
                 continue;
             };
@@ -4930,7 +4997,6 @@ impl RepoWatch {
     /// it did not name at launch ([`stopped_strategies`]), or that cannot be read after the
     /// session, in the same repositories.
     fn strategy_findings(&self, now: &GitlinkScan) -> Vec<String> {
-        let none = BTreeSet::new();
         let mut out = Vec::new();
         for (file, named) in
             Self::git_dirs(&self.trees, now).flat_map(|dir| stopped_strategies(&self.reach, dir))
@@ -4948,8 +5014,18 @@ impl RepoWatch {
                     continue;
                 }
             };
-            let before = self.strategies.get(&file).unwrap_or(&none);
-            let Some(first) = named.difference(before).next() else {
+            let Some(added) = self.seen.added(&file, &named) else {
+                out.push(format!(
+                    "`{}` changed during the session, and named at launch more than \
+                     {LINES_SEEN_MAX} merge strategies that are not git's, more than sbx compares: \
+                     the `--continue` of a stopped rebase or cherry-pick runs such a strategy on \
+                     your host as a program. Check the file before you continue that operation \
+                     outside the cage",
+                    file.display()
+                ));
+                continue;
+            };
+            let Some(first) = added.first() else {
                 continue;
             };
             out.push(format!(
@@ -12037,6 +12113,77 @@ mod tests {
             assert_eq!(program, named, "what git reads in {body:?}: {asked:?}");
             let found = stopped_strategies(&reach, &root.join(".git"));
             assert_eq!(!found.is_empty(), named, "{body:?}: {found:?}");
+        }
+    }
+
+    /// What was there at launch is kept in a few bytes a line, and in a few bytes at all past a
+    /// thousand of them. Whatever a list was and has become, what was added is told, or that it
+    /// cannot be.
+    #[test]
+    fn a_line_added_to_a_list_is_told_whatever_the_list_was() {
+        let lines = |of: std::ops::Range<usize>| -> BTreeSet<Vec<u8>> {
+            of.map(|n| format!("x {n}").into_bytes()).collect()
+        };
+        const MOST: usize = LINES_SEEN_MAX;
+        for (held, now, added) in [
+            (0..3, 0..3, Some(0)),
+            (0..3, 1..5, Some(2)),
+            (0..3, 0..MOST + 5, Some(MOST + 2)),
+            (0..MOST, 0..MOST + 1, Some(1)),
+            (0..MOST + 1, 0..MOST + 1, Some(0)),
+            (0..MOST + 1, 0..MOST + 2, None),
+            (0..MOST + 1, 1..MOST + 2, None),
+            (0..MOST + 1, 1..MOST, None),
+            (0..MOST + 1, 0..0, Some(0)),
+        ] {
+            let mut seen = LinesSeen::default();
+            seen.hold("todo".into(), &lines(held.clone()));
+            let kept = match &seen.lists[Path::new("todo")] {
+                ListSeen::Each(each) => each.len(),
+                ListSeen::All(_) => 1,
+            };
+            assert_eq!(kept, if held.len() > MOST { 1 } else { held.len() });
+            let now = lines(now);
+            let told = seen.added(Path::new("todo"), &now).map(|new| new.len());
+            assert_eq!(told, added, "{held:?}");
+            // A file that was not there held none of them.
+            let other = seen.added(Path::new("other"), &now).map(|new| new.len());
+            assert_eq!(other, Some(now.len()));
+        }
+    }
+
+    /// The end of a session says of a list too long to compare that it changed, and nothing of one
+    /// that did not.
+    #[test]
+    fn a_list_too_long_to_compare_is_named_once_it_changed() {
+        let tmp = TmpDir::new();
+        let Some((root, _git)) = git_project(&tmp) else {
+            skip_incapable!("skipping a long list of a stopped rebase: no git on this host");
+            return;
+        };
+        let write = |name: &str, last: usize| {
+            let text: String = match name {
+                "rebase-merge/git-rebase-todo" => {
+                    (0..last).map(|n| format!("exec run {n}\n")).collect()
+                }
+                _ => (0..last).map(|n| format!("strategy = run-{n}\n")).collect(),
+            };
+            let file = root.join(".git").join(name);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        };
+        let lists = ["rebase-merge/git-rebase-todo", "sequencer/opts"];
+        for name in lists {
+            write(name, LINES_SEEN_MAX + 1);
+        }
+        let watch = GitWatch::start(&root, false, &[], None).expect("a carried repository");
+        assert!(watch.findings().is_empty(), "{:#?}", watch.findings());
+        for name in lists {
+            write(name, LINES_SEEN_MAX + 2);
+            let found = watch.findings();
+            let told = format!("{name}` changed during the session");
+            assert!(found.len() == 1 && found[0].contains(&told), "{found:#?}");
+            write(name, LINES_SEEN_MAX + 1);
         }
     }
 

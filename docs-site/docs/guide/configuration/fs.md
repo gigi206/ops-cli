@@ -452,9 +452,10 @@ A **rebase that stopped**, on a conflict or an `edit`, keeps the commands it has
 a shell, on the host when you continue it there. git rewrites that list at each step of a
 rebase run in the cage, so it stays writable. sbx names instead the `exec` lines written in it
 during the session once the cage has exited, and every launch warns while it holds any, in the
-project's repository, its worktrees and its submodules. Check them with `git rebase
---edit-todo` before you continue such a rebase outside the cage. A cherry-pick or a revert that
-stops keeps a list of its own, where git refuses any command but its own.
+project's repository, its worktrees and its submodules. Of a list that held more than 1,000
+different ones at launch, sbx says that it changed and not which lines are new. Check them with
+`git rebase --edit-todo` before you continue such a rebase outside the cage. A cherry-pick or a
+revert that stops keeps a list of its own, where git refuses any command but its own.
 
 A rebase and a cherry-pick also keep the **merge strategy** they were started with, in
 `.git/rebase-merge/strategy` or `.git/sequencer/opts`, and continuing one runs the program
