@@ -84,10 +84,11 @@ the value. Two kinds:
 
 - **Read from this machine**, fresh on every request: the live sessions' ids, the configured
   stores and their catalogue plugins, the installed plugins, the app profiles and the apps the
-  project's own config declares, the per-project trees, the `[task.<name>]` sections of the config files in front of you, and the
-  keys of a config file (see below). An installed plugin is offered by the word its page takes: `sbx plugins info`
-  a resolver's scheme or a broker's or a signer's name, and `sbx plugins rm|upgrade|verify`
-  the name of the directory it is installed in. A parked request's id is offered on the page
+  project's own config declares, the per-project trees, the `[task.<name>]` sections of the config
+  files in front of you, and the keys of a config file (see below). An installed plugin is offered
+  by the word its page takes: `sbx plugins info` a resolver's scheme (as `<scheme>://` when it is
+  also a name) or a broker's or a signer's name, and `sbx plugins rm|upgrade|verify` the name of
+  the directory it is installed in. A parked request's id is offered on the page
   that answers it, each queue on its own: `sbx proc pending allow <TAB>` offers the execs
   parked by `[proc]`, and `sbx net pending allow <TAB>` the network requests parked by the
   egress proxy.

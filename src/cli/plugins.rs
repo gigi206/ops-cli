@@ -947,8 +947,8 @@ fn print_removal(dir: &Path, name: &str, pal: &style::Palette) {
 /// The ambiguous keys, if any: a key claimed by more than one installed plugin resolves to nothing
 /// and every claimant is disabled. Reported on stdout, beside the plugins that *do* resolve,
 /// because it is the state of the installed set — not a passing diagnostic — and it stays until the
-/// user removes all but one claimant. `only` narrows the report to a single key, for the caller
-/// that was asked about that one.
+/// user removes all but one claimant. `only` narrows the report to a single key of one namespace,
+/// for the caller that was asked about that one.
 ///
 /// Both namespaces are rendered here: a resolver's `scheme://`, and the **name** a broker and a
 /// signer are each reached by. They are separate sections because the remedy reads differently
@@ -957,7 +957,7 @@ fn print_removal(dir: &Path, name: &str, pal: &style::Palette) {
 fn print_conflicts(
     layout: &store::Layout,
     registry: &plugins::PluginRegistry,
-    only: Option<&str>,
+    only: Option<&Contested>,
     pal: &style::Palette,
 ) {
     let (n, dim, err, r) = (pal.name, pal.dim, pal.err, pal.reset);
@@ -978,7 +978,7 @@ fn print_conflicts(
     };
     let mut any = false;
     for (scheme, claimants) in registry.conflicts() {
-        if only.is_some_and(|want| want != scheme) {
+        if only.is_some_and(|over| !matches!(over, Contested::Scheme(asked) if asked == scheme)) {
             continue;
         }
         if !any {
@@ -996,7 +996,7 @@ fn print_conflicts(
     }
     let mut any_name = false;
     for (name, claimants) in registry.name_conflicts() {
-        if only.is_some_and(|want| want != name) {
+        if only.is_some_and(|over| !matches!(over, Contested::Name(asked) if asked == name)) {
             continue;
         }
         if !any_name {
@@ -3042,6 +3042,10 @@ fn state_grant(p: &plugins::ResolverPlugin) -> String {
 /// claims a scheme. A built-in scheme is reported as such (not an error); a key nothing installed
 /// answers is a non-zero "no such plugin" naming all three namespaces, since the reader's key was
 /// in one of them. Like `list`, host-level and side-effect-free.
+///
+/// Nothing keeps a name and a scheme apart, so a word can be both. Alone it is the name before it
+/// is the scheme, and `<scheme>://` is the scheme alone: whatever is installed has a key that
+/// reaches it. The page of a name says when the word is a scheme too.
 fn plugins_info(key: Option<&str>, json: bool) -> ExitCode {
     let Some(key) = key else {
         diag::error(&format!(
@@ -3050,73 +3054,39 @@ fn plugins_info(key: Option<&str>, json: bool) -> ExitCode {
         ));
         return ExitCode::from(2);
     };
-    if plugins::builtin_schemes().contains(&key) {
-        if json {
-            let doc = serde_json::json!({ "name": key, "kind": "built-in", "scheme": key });
-            return match crate::print_json("plugins info", &doc) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(code) => code,
-            };
-        }
-        outln!("{key}: a built-in resolver (compiled into sbx, not a plugin)");
-        return ExitCode::SUCCESS;
-    }
     let (layout, registry, warnings) = match load_plugin_registry() {
         Ok(loaded) => loaded,
         Err(code) => return code,
     };
     let pal = style::Palette::for_stream(std::io::stdout().is_terminal());
-    // A broker and a signer claim no scheme, so each is looked up by the name it is registered
-    // under — the same token `sbx plugins list` prints, and the one a config names. Tried before
-    // the scheme index reports a miss, because a plugin that is listed and cannot be inspected
-    // reads as a plugin that is not really installed. One name can reach only one of them: the
-    // registry disables both when two plugins claim it.
-    if let Some(b) = registry.broker(key) {
-        return if json {
-            print_info_json(&layout, b.dir_name(), broker_document(b))
-        } else {
-            info_broker(&layout, b, &pal)
-        };
-    }
-    if let Some(s) = registry.signer(key) {
-        return if json {
-            print_info_json(&layout, s.dir_name(), signer_document(s))
-        } else {
-            info_signer(&layout, s, &pal)
-        };
-    }
-    let Some(p) = registry.resolver(key) else {
-        // A key can be absent for four different reasons, and `info <key>` is exactly the command a
-        // user runs to learn which: nothing claims it, several plugins claim it as a scheme or
-        // several claim it as a name (the answer is the conflict itself, so it is reported in
-        // full), or the one that does is malformed (that reason lives in the load warnings,
-        // re-emitted here).
-        if let Some(claimants) = registry.conflict(key) {
-            if !json {
-                print_conflicts(&layout, &registry, Some(key), &pal);
-            } else if let Err(code) = print_conflict_json("scheme", key, claimants) {
-                return code;
-            }
-            diag::error(&format!(
-                "sbx: the scheme '{key}' is claimed by {} installed plugins and resolves to \
-                 nothing until exactly one remains",
-                claimants.len()
-            ));
-            return ExitCode::FAILURE;
+    let as_scheme = key.strip_suffix("://");
+    if as_scheme.is_none()
+        && let Some(code) = info_of_a_name(&layout, &registry, key, json, &pal)
+    {
+        if !json {
+            print_also_a_scheme(&registry, key, &pal);
         }
-        if let Some(claimants) = registry.name_conflict(key) {
-            if !json {
-                print_conflicts(&layout, &registry, Some(key), &pal);
-            } else if let Err(code) = print_conflict_json("name", key, claimants) {
-                return code;
-            }
-            diag::error(&format!(
-                "sbx: the name '{key}' is claimed by {} installed plugins and reaches none of \
-                 them until exactly one remains",
-                claimants.len()
-            ));
-            return ExitCode::FAILURE;
+        return code;
+    }
+    let scheme = as_scheme.unwrap_or(key);
+    if plugins::builtin_schemes().contains(&scheme) {
+        if json {
+            let doc = serde_json::json!({ "name": scheme, "kind": "built-in", "scheme": scheme });
+            return match crate::print_json("plugins info", &doc) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(code) => code,
+            };
         }
+        outln!("{scheme}: a built-in resolver (compiled into sbx, not a plugin)");
+        return ExitCode::SUCCESS;
+    }
+    if let Some(claimants) = registry.conflict(scheme) {
+        let over = Contested::Scheme(scheme.to_string());
+        return info_of_a_conflict(&layout, &registry, &over, claimants, json, &pal);
+    }
+    let Some(p) = registry.resolver(scheme) else {
+        // Nothing claims the key, or the plugin that does is malformed: that reason lives in the
+        // load warnings, re-emitted here.
         for w in &warnings {
             diag::warn_config(w);
         }
@@ -3160,6 +3130,78 @@ fn plugins_info(key: Option<&str>, json: bool) -> ExitCode {
     );
     print_plugin_host_config(&p.name, &p.sandbox, here.as_ref(), err, r);
     ExitCode::SUCCESS
+}
+
+/// Detail what is installed under `name`, the token `sbx plugins list` prints for a broker and a
+/// signer and the one a config names, or `None` when neither is. One name reaches only one of them:
+/// the registry disables both when two plugins claim it, and that conflict is then what is there.
+fn info_of_a_name(
+    layout: &store::Layout,
+    registry: &plugins::PluginRegistry,
+    name: &str,
+    json: bool,
+    pal: &style::Palette,
+) -> Option<ExitCode> {
+    if let Some(b) = registry.broker(name) {
+        return Some(if json {
+            print_info_json(layout, b.dir_name(), broker_document(b))
+        } else {
+            info_broker(layout, b, pal)
+        });
+    }
+    if let Some(s) = registry.signer(name) {
+        return Some(if json {
+            print_info_json(layout, s.dir_name(), signer_document(s))
+        } else {
+            info_signer(layout, s, pal)
+        });
+    }
+    let claimants = registry.name_conflict(name)?;
+    let over = Contested::Name(name.to_string());
+    Some(info_of_a_conflict(
+        layout, registry, &over, claimants, json, pal,
+    ))
+}
+
+/// Say, under the page of the name `word`, that it is a scheme too, and the key that details it.
+fn print_also_a_scheme(registry: &plugins::PluginRegistry, word: &str, pal: &style::Palette) {
+    if plugins::builtin_schemes().contains(&word)
+        || registry.resolver(word).is_some()
+        || registry.conflict(word).is_some()
+    {
+        outln!(
+            "{}({word}:// is a scheme as well: sbx plugins info {word}:// details it){}",
+            pal.dim,
+            pal.reset
+        );
+    }
+}
+
+/// Report the key that `over` names, which `claimants` all claim: the conflict is what a reader who
+/// asks for it has to learn, and it fails since the key reaches nothing.
+fn info_of_a_conflict(
+    layout: &store::Layout,
+    registry: &plugins::PluginRegistry,
+    over: &Contested,
+    claimants: &[String],
+    json: bool,
+    pal: &style::Palette,
+) -> ExitCode {
+    let (claimed, key, so) = match over {
+        Contested::Scheme(scheme) => ("scheme", scheme, "resolves to nothing"),
+        Contested::Name(name) => ("name", name, "reaches none of them"),
+    };
+    if !json {
+        print_conflicts(layout, registry, Some(over), pal);
+    } else if let Err(code) = print_conflict_json(claimed, key, claimants) {
+        return code;
+    }
+    diag::error(&format!(
+        "sbx: the {claimed} '{key}' is claimed by {} installed plugins and {so} until exactly one \
+         remains",
+        claimants.len()
+    ));
+    ExitCode::FAILURE
 }
 
 /// Print the document of a key that several plugins claim as their scheme or their name, which

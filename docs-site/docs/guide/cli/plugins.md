@@ -107,6 +107,9 @@ shown, whether it is handed the credential's plaintext or a marker standing in f
 and whether sbx [holds the request body](../plugins/signer#what-a-signer-is-told-about-the-body)
 to tell it a digest.
 
+A word can be the name of a broker or a signer and a scheme too, a built-in one included. `info
+<word>` then details the plugin of that name and says so, and `info <word>://` details the scheme.
+
 A plugin's name is one namespace across **every** kind, so a broker and a signer
 cannot share one, and neither can two resolvers. A resolver is reached by its
 `scheme://`, so two of them are never ambiguous to the resolution path, but a name is

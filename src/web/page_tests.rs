@@ -5015,6 +5015,30 @@ esac"#;
     assert_eq!(page.wrong(), Vec::<String>::new());
 }
 
+/// A resolver is asked for by its scheme written as one, and the command the page names for it is
+/// that one too: a signer or a broker may have the same word for its name.
+#[test]
+fn a_resolver_is_asked_for_by_its_scheme() {
+    const SCRIPT: &str = r#"about='"name": "store", "version": null, "description": null, "dir": "store", "healthy": false, "integrity": "unchanged", "origin": {"kind": "unknown"}'
+case "$*" in
+  "list --json") echo "{\"resolvers\": [{$about, \"scheme\": \"pass\"}], \"brokers\": [], \"signers\": [], \"conflicts\": [], \"name_conflicts\": [], \"warnings\": [], \"all_read\": true}" ;;
+  "store list --json") echo '{"stores": []}' ;;
+  "info pass:// --json") echo "{$about, \"grant\": {\"network\": false, \"programs\": [], \"allow_paths\": [], \"mask_paths\": [], \"allow_env\": [], \"allow_env_paths\": [], \"brokers\": [], \"state\": false}}" ;;
+  *) echo "asked: $*" >&2; exit 2 ;;
+esac"#;
+    let Some(mut stage) =
+        Stage::open(|desk| std::fs::write(desk.project().join("plugins"), SCRIPT).unwrap())
+    else {
+        return;
+    };
+    let page = &mut stage.browser;
+    page.goes("#/plugins");
+    page.clicks("document.querySelector('.page .entries summary')");
+    page.reads("Its program cannot run as it is");
+    page.reads("sbx plugins info pass:// tells why.");
+    assert_eq!(page.wrong(), Vec::<String>::new());
+}
+
 /// The key of a store, and what a signature makes of a folder, are shown before anything is run: it
 /// is run as it was shown, or not at all.
 #[test]

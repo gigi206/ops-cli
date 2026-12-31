@@ -3228,6 +3228,100 @@ fn document(args: &[&str], home: &Path) -> serde_json::Value {
         .unwrap_or_else(|e| panic!("`sbx {}` answers no document ({e}):\n{out}", args.join(" ")))
 }
 
+/// Nothing keeps the name of a broker or of a signer from being a scheme, built in or a resolver's.
+/// The word alone is then the name, and says that it is a scheme as well, and `<word>://` is the
+/// scheme alone: each has a key, whether it works or several plugins claim it, and the completion
+/// offers both.
+#[test]
+fn a_word_that_is_a_name_and_a_scheme_has_a_key_for_each() {
+    let home = TmpDir::new("plugins");
+    let placed = home.path().join("sbx/plugins");
+    local_plugin(&placed, "pass-store", "pass");
+    local_signer(&placed, "pass", "Authorization", "");
+    local_plugin(&placed, "agent-store", "agent");
+    local_broker(&placed, "agent", "");
+    local_broker(&placed, "env", "");
+    local_plugin(&placed, "both-store", "both");
+    std::fs::rename(local_broker(&placed, "both", ""), placed.join("twin")).unwrap();
+    local_broker(&placed, "both", "");
+    local_signer(&placed, "torn", "Authorization", "");
+    local_plugin(&placed, "torn-a", "torn");
+    local_plugin(&placed, "torn-b", "torn");
+    local_plugin(&placed, "alone", "alone");
+
+    let info = |key: &str| {
+        let (code, out, err) = run_both(&["plugins", "info", key, "--json"], home.path());
+        let told: serde_json::Value = serde_json::from_str(&out)
+            .unwrap_or_else(|e| panic!("no document for `{key}` ({e}):\n{out}{err}"));
+        let reached = ["dir", "plugins"].map(|field| told[field].to_string());
+        let what = [told["kind"].as_str().unwrap(), &reached.join(" ")].join(" ");
+        let (in_words, page, _) = run_both(&["plugins", "info", key], home.path());
+        assert_eq!(code, in_words, "{key}");
+        (code, what, page)
+    };
+    for (word, name, scheme) in [
+        (
+            "pass",
+            (0, r#"signer "pass" null"#),
+            (0, r#"resolver "pass-store" null"#),
+        ),
+        (
+            "agent",
+            (0, r#"broker "agent" null"#),
+            (0, r#"resolver "agent-store" null"#),
+        ),
+        (
+            "env",
+            (0, r#"broker "env" null"#),
+            (0, "built-in null null"),
+        ),
+        (
+            "both",
+            (1, r#"conflict null ["both","twin"]"#),
+            (0, r#"resolver "both-store" null"#),
+        ),
+        (
+            "torn",
+            (0, r#"signer "torn" null"#),
+            (1, r#"conflict null ["torn-a","torn-b"]"#),
+        ),
+        (
+            "alone",
+            (0, r#"resolver "alone" null"#),
+            (0, r#"resolver "alone" null"#),
+        ),
+    ] {
+        let as_scheme = format!("{word}://");
+        let (code, what, page) = info(word);
+        assert_eq!((code, &*what), name, "{word}");
+        let also =
+            format!("({as_scheme} is a scheme as well: sbx plugins info {as_scheme} details it)");
+        assert_eq!(page.contains(&also), word != "alone", "{word}:\n{page}");
+        assert!(!page.contains("scheme conflicts"), "{word}:\n{page}");
+        let (code, what, page) = info(&as_scheme);
+        assert_eq!((code, &*what), scheme, "{as_scheme}");
+        assert!(!page.contains("as well"), "{as_scheme}:\n{page}");
+        assert!(!page.contains("name conflicts"), "{as_scheme}:\n{page}");
+    }
+    let (code, _, err) = run_both(&["plugins", "info", "nope://"], home.path());
+    assert!(
+        code == 2 && err.contains("nothing installed answers 'nope://'"),
+        "{code}: {err}"
+    );
+
+    let offered = run(&["__complete", "--", "plugins", "info", ""], home.path());
+    let offered: Vec<_> = offered
+        .lines()
+        .filter_map(|l| l.split('\t').next())
+        .collect();
+    assert_eq!(
+        offered,
+        [
+            "agent", "agent://", "alone", "both://", "env", "pass", "pass://", "torn"
+        ]
+    );
+}
+
 /// `info --json` answers a document whatever the key reaches: the grant, for every kind, and what
 /// a launch acts on for the kind that has it.
 #[test]

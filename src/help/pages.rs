@@ -3995,12 +3995,14 @@ pub(super) const PAGES: &[Page] = &[
             ("--json", "emit the manifest and sandbox grant as JSON"),
             (
                 "<scheme|name>",
-                "the resolver scheme, or the plugin name, to detail",
+                "the resolver scheme, or the plugin name, to detail; `<scheme>://` is the scheme alone",
             ),
         ],
         details: "Includes where the plugin came from. A resolver is named by the scheme it\n\
-            claims; a broker and a signer claim none, so each is named by its own name. A\n\
-            broker's page adds the protocol facts a launch acts on and whether the global\n\
+            claims; a broker and a signer claim none, so each is named by its own name. A word\n\
+            that is both is the name, and `<scheme>://` is the scheme alone.\n\
+            \n\
+            A broker's page adds the protocol facts a launch acts on and whether the global\n\
             config binds it at all; a signer's states its auth point: the headers it may set,\n\
             what of the request it is shown, whether it is handed the credential's plaintext\n\
             or a marker standing in for one, and whether sbx holds the request body to tell\n\

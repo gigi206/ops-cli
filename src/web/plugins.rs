@@ -208,7 +208,7 @@ pub(super) fn known(data_dir: &Path, exe: &Path, args: &OnProject) -> Answer {
 #[derive(Deserialize)]
 pub(super) struct Detail {
     project: String,
-    /// The scheme it resolves, or its name.
+    /// The scheme it resolves, as `<scheme>://`, or its name.
     key: String,
 }
 

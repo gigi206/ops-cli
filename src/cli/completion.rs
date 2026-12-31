@@ -572,14 +572,24 @@ fn registry_values(kind: &ValueKind) -> Vec<(String, String)> {
             let registry =
                 plugins::PluginRegistry::load_quiet(&layout.plugins_dir(), &mut warnings);
             // Every kind, each by the key `plugins info` finds it under: a resolver by the
-            // scheme it claims, and a broker and a signer, which claim none, by their name.
+            // scheme it claims, and a broker and a signer, which claim none, by their name. A
+            // scheme that is also a name is found by its `<scheme>://` form alone.
+            let is_a_name = |word: &str| {
+                registry.broker(word).is_some()
+                    || registry.signer(word).is_some()
+                    || registry.name_conflict(word).is_some()
+            };
+            let of_a_scheme = |scheme: &str| match is_a_name(scheme) {
+                true => format!("{scheme}://"),
+                false => scheme.to_string(),
+            };
             for key in registry
                 .resolvers()
-                .map(|p| &p.scheme)
-                .chain(registry.brokers().map(|p| &p.name))
-                .chain(registry.signers().map(|p| &p.name))
+                .map(|p| of_a_scheme(&p.scheme))
+                .chain(registry.brokers().map(|p| p.name.clone()))
+                .chain(registry.signers().map(|p| p.name.clone()))
             {
-                out.push((key.clone(), String::new()));
+                out.push((key, String::new()));
             }
             out.sort();
             out.dedup();
