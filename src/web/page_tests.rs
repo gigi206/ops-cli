@@ -972,6 +972,125 @@ fn the_text_of_a_file_follows_what_is_written_elsewhere() {
     assert_eq!(stage.browser.tells(&typed), "# Mine.2");
 }
 
+/// What was asked of a project and comes once the page has turned to another is not taken for what
+/// the other one holds: neither whether it is approved, nor its file.
+#[test]
+fn what_comes_late_of_a_project_is_not_told_of_the_next() {
+    let two = |desk: &Desk| desk.config_dir().join("two");
+    let Some(mut stage) = Stage::open(|desk| {
+        desk.approved("# First.\n");
+        std::fs::create_dir_all(two(desk)).unwrap();
+        let second = two(desk).join(crate::config::PROJECT_CONFIG);
+        std::fs::write(second, "# Second.\n").unwrap();
+    }) else {
+        return;
+    };
+    stage.browser.goes("#/");
+    stage.browser.reads("Trusted");
+    holds_each(&mut stage.browser, "overview|document");
+    let environment = "location.hash = '#/edit/project/-/environment'";
+    stage.browser.tells(environment);
+    stage.browser.until("queue.came === 2");
+    stage
+        .browser
+        .clicks("document.querySelector('button.project')");
+    let folder = two(&stage.desk);
+    let folder = folder.to_str().unwrap();
+    stage.browser.fills("Folder of the project", folder);
+    stage.browser.press("Enter");
+    stage.browser.until("queue.came === 3");
+    stage.browser.tells("queue[2]()");
+    // The page is on the other project, whose own answers have still to come.
+    stage.browser.until("queue.came === 5");
+    stage.browser.reads("Settings not approved");
+    stage.browser.tells("Promise.all([queue[0](), queue[1]()])");
+    assert_eq!(
+        stage.browser.tells("sbx.text('.chip')"),
+        "Settings not approved"
+    );
+    stage.browser.tells("Promise.all([queue[3](), queue[4]()])");
+    stage.browser.until("sbx.field('Time zone')");
+    stage.browser.settles();
+    let pane = stage.browser.tells("sbx.text('.ink-pane')");
+    assert!(pane.as_str().unwrap().contains(folder), "{pane}");
+    assert_eq!(stage.browser.wrong(), Vec::<String>::new());
+}
+
+/// Of two answers to one question, the one asked for last is how things are, whichever comes first.
+/// What was begun on the first to come stays.
+#[test]
+fn the_answer_asked_for_last_is_how_things_are() {
+    let zone = |name: &str| format!("timezone = \"{name}\"\n");
+    let field = "sbx.field('Time zone')";
+    for later_first in [true, false] {
+        let Some(mut stage) = Stage::open(|desk| desk.approved(&zone("Europe/Rome"))) else {
+            return;
+        };
+        let page = &mut stage.browser;
+        let gives = |page: &mut Browser, of: [usize; 2]| {
+            page.tells(&format!("Promise.all({of:?}.map((n) => queue[n]()))"));
+        };
+        page.goes("#/");
+        page.reads("Trusted");
+        holds_each(page, "overview|document");
+        page.tells("location.hash = '#/edit/project/-/network'");
+        page.until("queue.came === 2");
+        std::fs::write(stage.desk.config(), zone("Asia/Tokyo")).unwrap();
+        page.tells("location.hash = '#/edit/project/-/environment'");
+        page.until("queue.came === 4");
+        if later_first {
+            gives(page, [2, 3]);
+            page.until(field);
+            page.settles();
+            page.fills("Time zone", "Europe/Paris");
+            page.press("Tab");
+            page.until("sbx.text('.ink-pane').includes('Europe/Paris')");
+            page.settles();
+            gives(page, [0, 1]);
+        } else {
+            gives(page, [0, 1]);
+            gives(page, [2, 3]);
+        }
+        // The file is read once more, for the two of them are not told apart.
+        page.until("queue.came === 5");
+        page.tells("queue[4]()");
+        page.until(field);
+        page.settles();
+        let chip = page.tells("sbx.text('.chip')");
+        assert_eq!(chip, "Changed since you approved it", "{later_first}");
+        let held = if later_first {
+            "Europe/Paris"
+        } else {
+            "Asia/Tokyo"
+        };
+        assert_eq!(page.tells(&format!("{field}.value")), held);
+        // What a page drawn anew takes from the file is the same.
+        page.tells("location.hash = '#/edit/project/-/network'");
+        page.until("queue.came === 7");
+        gives(page, [5, 6]);
+        page.tells("location.hash = '#/edit/project/-/environment'");
+        page.until("queue.came === 9");
+        gives(page, [7, 8]);
+        page.until(field);
+        assert_eq!(page.tells(&format!("{field}.value")), held);
+        assert_eq!(page.wrong(), Vec::<String>::new());
+    }
+}
+
+/// Have each answer of the calls `names` wait in `queue`, in the order they were asked for:
+/// `queue[n]()` gives it to the page, and ends once the page has done with it. `queue.came` counts
+/// the ones the console has given, which tell how things were by then.
+fn holds_each(browser: &mut Browser, names: &str) {
+    browser.tells(&format!(
+        "(() => {{ const real = fetch; globalThis.queue = Object.assign([], {{ came: 0 }}); globalThis.fetch = async (address, ...rest) => {{ \
+         const answer = real(address, ...rest); \
+         if (/\\/({names})$/.test(address)) await new Promise((then) => {{ \
+         answer.finally(() => {{ queue.came += 1; }}); queue.push(() => {{ then(); \
+         return new Promise((then) => setTimeout(then, 100)); }}); }}); \
+         return answer; }}; }})()"
+    ));
+}
+
 /// Where the settings of the project cannot be read, the apps are still there to be opened.
 #[test]
 fn the_apps_are_listed_where_the_settings_are_broken() {

@@ -254,11 +254,21 @@ class Draft {
   }
 }
 
+/** Have the file of `target` be held as it is now, with what was changed in it. */
 async function draftOf(target) {
-  const key = keyOf(target);
-  if (drafts.has(key)) await drafts.get(key).look();
-  else drafts.set(key, await new Draft(target).load());
-  return drafts.get(key);
+  const [key, of] = [keyOf(target), project];
+  if (!drafts.has(key)) {
+    const draft = await new Draft(target).load();
+    // The page has turned to another project, whose file this is not.
+    if (of !== project && target.kind === "project") return;
+    if (!drafts.has(key)) {
+      drafts.set(key, draft);
+      return;
+    }
+    // Another look came first. Which of the two was asked last is not known, and the one that is
+    // held may have been changed.
+  }
+  await drafts.get(key).look();
 }
 
 /** Where the settings of a scope live: a file, a place in it, and the kind of table found there. */
@@ -1375,9 +1385,16 @@ function sectionsOf(scope) {
     section.fields.includes(field.key) && (!field.only || field.only === scope.kind)));
 }
 
+/** How many looks at the overview were begun, and which of them is the one that is held. */
+let looks = 0;
+let looked = 0;
 /** Read again what the bar, the map and the lists of names stand on: whether any of it moved. */
 async function readOverview() {
+  const look = ++looks;
   const now = await call("overview", { project });
+  // What a later one told is how things are, of this project or of the one the page has turned to.
+  if (look < looked) return false;
+  looked = look;
   if (same(now, overview)) return false;
   overview = now;
   drawTrustChip();
@@ -5978,6 +5995,7 @@ async function openProject(path) {
   const waiting = [...drafts.values()].filter((draft) => draft.touched && draft.target.kind === "project");
   if (waiting.length && !(await ask("Leave without saving?", "The changes to this project's file are not saved.", "Leave"))) return false;
   const next = await call("overview", { project: path });
+  looked = ++looks;
   overview = next;
   project = next.project;
   sessionStorage.setItem("sbx-project", project);
