@@ -320,14 +320,9 @@ fn admit_config_write(
         // about to write. Saying the missing config "is not trusted" would point at the wrong file
         // and offer a command that cannot run on a file that does not exist.
         if !read.exists() {
-            let names = trust::mise_files_for(gated, read.bytes())
-                .iter()
-                .filter_map(|p| p.file_name())
-                .map(|n| n.to_string_lossy().into_owned())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let names = trust::mise_files_listed(gated, read.bytes());
             diag::error(&format!(
-                "sbx: config {verb}: `--trust` here would also trust {names} beside the config it \
+                "sbx: config {verb}: `--trust` here would also trust {names} with the config it \
                  creates — content sbx did not write and you have not reviewed"
             ));
             diag::hint(&format!(

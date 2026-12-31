@@ -1201,15 +1201,10 @@ fn local_save_refusal(path: &Path, judged: &trust::Judged) -> String {
         return format!("cannot trust {why}{THEN_RETRY}");
     }
     if !judged.read.exists() {
-        let names = trust::mise_files_for(path, judged.read.bytes())
-            .iter()
-            .filter_map(|p| p.file_name())
-            .map(|n| n.to_string_lossy().into_owned())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let names = trust::mise_files_listed(path, judged.read.bytes());
         return format!(
             "this project has no {config} yet, and trusting the one a `--local` save would write \
-             also trusts {names} beside it — content sbx did not write and you have not \
+             also trusts {names} — content sbx did not write and you have not \
              reviewed. Create the config (`touch {word}` is enough), review {names}, run \
              `sbx trust {word}`{THEN_RETRY}",
             config = config::PROJECT_CONFIG,

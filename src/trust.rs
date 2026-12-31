@@ -398,10 +398,27 @@ pub(crate) fn mise_inputs_for(config_path: &Path, sbx_bytes: &[u8]) -> io::Resul
     Ok(out)
 }
 
+/// The mise file at `path` as the project of a config in `dir` calls it: by its way from there.
+fn mise_name<'a>(dir: Option<&Path>, path: &'a Path) -> &'a Path {
+    let named = dir.and_then(|dir| path.strip_prefix(dir).ok());
+    named.unwrap_or(path)
+}
+
 /// What the mise file at `path` is tagged with in the hash of a config in `dir`.
 fn mise_tag(dir: Option<&Path>, path: &Path) -> String {
-    let named = dir.and_then(|dir| path.strip_prefix(dir).ok());
-    named.unwrap_or(path).to_string_lossy().into_owned()
+    mise_name(dir, path).to_string_lossy().into_owned()
+}
+
+/// The mise files that trusting the config at `config_path` covers with it, as a message lists
+/// them. Each is named by its way from the project, since that is what tells
+/// `.config/mise/config.toml` from `.mise/config.toml`, and written out.
+pub(crate) fn mise_files_listed(config_path: &Path, sbx_bytes: &[u8]) -> String {
+    let dir = config_path.parent();
+    let listed: Vec<String> = mise_files_for(config_path, sbx_bytes)
+        .iter()
+        .map(|path| crate::diag::visible_path(mise_name(dir, path)))
+        .collect();
+    listed.join(", ")
 }
 
 /// What a sops file's part of the hash is tagged with, before the file as the config spells it. No

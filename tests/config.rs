@@ -5984,6 +5984,42 @@ fn a_key_write_refuses_to_bless_a_project_the_user_never_approved() {
     }
 }
 
+/// A write that would approve the project's mise files with the config it creates names each by its
+/// way from the project: two of the places mise reads end in the same filename, and neither is
+/// beside the config.
+#[test]
+fn a_write_that_would_approve_a_mise_file_names_it_by_its_way_from_the_project() {
+    let fx = Project::new("cfg");
+    let project = fx.proj.path();
+    let write = |file: &str| {
+        let file = project.join(file);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, "[env]\nA = \"1\"\n").unwrap();
+    };
+    write(".config/mise/config.toml");
+    write(".mise/config.toml");
+    let named = ".mise/config.toml, .config/mise/config.toml";
+    for (args, said) in [
+        (
+            &["net", "allow", "a.test", "--local"][..],
+            format!("also trusts {named} — "),
+        ),
+        (
+            &["config", "set", "--trust", "env.FOO", "bar"],
+            format!("would also trust {named} with the config"),
+        ),
+    ] {
+        let out = fx.run(args);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(stderr.contains(&said), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains(&format!("review {named}, run")),
+            "{args:?}: {stderr}"
+        );
+    }
+}
+
 #[test]
 fn a_key_write_refuses_a_file_that_changed_since_it_was_approved() {
     // The other refused state, and the one the help text and the guide both promise: "never
