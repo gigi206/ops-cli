@@ -589,15 +589,16 @@ fn a_save_is_told_when_the_file_cannot_be_read_after_it() {
     stage
         .browser
         .until("document.querySelector('dialog')?.innerText.startsWith('Saved and trusted')");
-    stage
-        .browser
-        .reads("This page could not be read again: the console is busy");
+    stage.browser.reads(NOT_READ);
     assert_eq!(
         std::fs::read_to_string(stage.desk.config()).unwrap(),
         text(20)
     );
     stage.browser.presses("Close");
     stage.browser.reads("Saved, and not read again");
+    let told = stage.browser.tells("sbx.text('.ink-pane .verdict')");
+    let told = told.as_str().unwrap();
+    assert!(told.contains("the console is busy"), "{told}");
     assert_eq!(
         stage
             .browser
@@ -705,14 +706,285 @@ fn a_text_that_is_saved_is_edited_on_until_the_file_is_read_again() {
 /// Have the console answer no more for a file once it is saved, until `busy` is taken back, or not at
 /// all when `kept` is set.
 fn answers_no_more_once_saved(browser: &mut Browser) {
-    browser.tells(
-        "(() => { const real = fetch; globalThis.fetch = async (address, ...rest) => { \
-         if (address.endsWith('/document') && globalThis.busy) \
-         return new Response(JSON.stringify({ error: 'the console is busy' }), { status: 503 }); \
-         const answer = await real(address, ...rest); \
-         if (address.endsWith('/apply') && answer.ok && !globalThis.kept) globalThis.busy = true; \
-         return answer; }; })()",
+    answers_no_more_once(browser, "apply", "document");
+}
+
+/// Have the console answer the calls `names` no more once it has done one that is `done`, which is
+/// looked for in its name and what it was given, until `busy` is taken back, or not at all when
+/// `kept` is set. They are refused as by a console that is busy, or with the status `answered`.
+fn answers_no_more_once(browser: &mut Browser, done: &str, names: &str) {
+    browser.tells(&format!(
+        "(() => {{ const real = fetch; globalThis.fetch = async (address, asked) => {{ \
+         if (/\\/({names})$/.test(address) && globalThis.busy) \
+         return new Response(JSON.stringify({{ error: 'the console is busy' }}), {{ status: globalThis.answered ?? 503 }}); \
+         const answer = await real(address, asked); \
+         if (/\\/({done})/.test(address + asked.body) && answer.ok && !globalThis.kept) globalThis.busy = true; \
+         return answer; }}; }})()"
+    ));
+}
+
+/// What the page tells when it could not be read again.
+const NOT_READ: &str = "This page could not be read again: the console is busy";
+
+/// What was done is told as done when the page cannot be read after it, which is told beside.
+#[test]
+fn an_approval_is_told_when_the_page_cannot_be_read_after_it() {
+    let Some(mut stage) = Stage::open(|desk| {
+        std::fs::write(desk.config(), "binds = [\"/srv/media\"]\n").unwrap();
+    }) else {
+        return;
+    };
+    let title = "sbx.text('dialog[open] h2')";
+    stage.browser.presses("Settings not approved");
+    stage.browser.reads("/srv/media");
+    answers_no_more_once(&mut stage.browser, "(approve|revoke)", "overview");
+    stage.browser.presses("Trust these contents");
+    stage.browser.reads(NOT_READ);
+    assert_eq!(stage.browser.tells(title), "Trusted");
+    assert_eq!(stage.desk.trust_word(), "trusted");
+    // The same button has it read once the console answers.
+    stage.browser.presses("Close");
+    stage
+        .browser
+        .tells("globalThis.busy = false; globalThis.kept = true");
+    stage.browser.presses("Trust these contents");
+    stage.browser.until("sbx.text('.chip').includes('Trusted')");
+
+    stage.browser.tells("globalThis.kept = false");
+    stage.browser.presses("Take back your approval");
+    stage.browser.agrees("Take it back");
+    stage.browser.reads(NOT_READ);
+    assert_eq!(stage.browser.tells(title), "Your approval is taken back");
+    assert_eq!(stage.desk.trust_word(), "untrusted");
+    assert_eq!(stage.browser.wrong(), Vec::<String>::new());
+}
+
+/// The page that says the session ended has nothing told over it, and one that a person comes back
+/// to stays as it was when it cannot be read again.
+#[test]
+fn a_page_that_cannot_be_read_after_it_has_nothing_laid_over_it() {
+    let Some(mut stage) = Stage::open(|desk| {
+        std::fs::write(desk.config(), "binds = [\"/srv/media\"]\n").unwrap();
+    }) else {
+        return;
+    };
+    stage.browser.goes("#/trust");
+    stage.browser.reads("/srv/media");
+    answers_no_more_once(&mut stage.browser, "overview", "review");
+    std::fs::write(stage.desk.config(), "binds = [\"/srv/other\"]\n").unwrap();
+    stage.desk.write_global("bundles/tools.toml", BUNDLE);
+    stage.browser.tells("dispatchEvent(new Event('focus'))");
+    stage.browser.until("globalThis.busy");
+    stage.browser.settles();
+    stage
+        .browser
+        .tells("new Promise((then) => setTimeout(then, 200))");
+    stage.browser.reads("/srv/media");
+
+    stage
+        .browser
+        .tells("globalThis.busy = false; globalThis.kept = true");
+    stage.browser.goes("#/");
+    stage.browser.goes("#/trust");
+    stage.browser.reads("/srv/other");
+    answers_no_more_once(&mut stage.browser, "approve", "overview");
+    stage
+        .browser
+        .tells("globalThis.kept = false; globalThis.answered = 401");
+    stage.browser.presses("Trust these contents");
+    stage.browser.reads("Open the console from your terminal");
+    stage
+        .browser
+        .tells("new Promise((then) => setTimeout(then, 200))");
+    assert_eq!(
+        stage
+            .browser
+            .tells("document.querySelectorAll('dialog').length"),
+        0
     );
+    assert_eq!(stage.desk.trust_word(), "trusted");
+}
+
+/// The same of a rule that was read and saved for later launches.
+#[test]
+fn a_rule_is_told_saved_when_the_page_cannot_be_read_after_it() {
+    let mut machine = None;
+    let Some(mut stage) = Stage::on(|desk| {
+        desk.write_global("apps/demo.toml", "cmd = \"demo\"\n");
+        desk.approved("[network]\nmode = \"ask\"\n");
+        machine
+            .insert(Machine::on(&desk.project()))
+            .data
+            .path()
+            .into()
+    }) else {
+        return;
+    };
+    let machine = machine.unwrap();
+    machine.request("GET", "/v1");
+    stage.browser.goes("#/requests");
+    stage.browser.until("sbx.named('Always')");
+    stage
+        .browser
+        .tells("new Promise((then) => setTimeout(then, 700))");
+    stage.browser.presses("Always");
+    stage.browser.presses("Allow");
+    stage.browser.until("sbx.named('Save the rule')");
+    answers_no_more_once(&mut stage.browser, "apply", "overview");
+    stage.browser.presses("Save the rule");
+    stage.browser.reads(NOT_READ);
+    stage.browser.reads("The rule is saved");
+    let kept = std::fs::read_to_string(stage.desk.config()).unwrap();
+    assert!(kept.contains("api.test"), "{kept}");
+}
+
+/// The same of what is deleted and of what is brought in, whose page is another one, or has files
+/// left to bring in.
+#[test]
+fn a_file_is_told_gone_or_brought_in_when_the_page_cannot_be_read_after_it() {
+    let Some(mut stage) = Stage::open(|desk| {
+        desk.write_global("apps/agent.toml", APP);
+        desk.write_global("bundles/tools.toml", BUNDLE);
+        // It cannot be kept there, so it is not replaced.
+        std::fs::create_dir(desk.config_dir().join("bundles/tools.toml.replaced")).unwrap();
+    }) else {
+        return;
+    };
+    let after = r#"(remove|import.*"write":true)"#;
+    answers_no_more_once(&mut stage.browser, after, "overview");
+    stage.browser.goes("#/edit/app/agent/");
+    stage.browser.presses("Delete");
+    stage.browser.agrees("Delete");
+    stage.browser.reads("Deleted");
+    stage.browser.reads("This page could not be read");
+    assert_eq!(stage.browser.tells("location.hash"), "#/apps");
+    assert!(!stage.desk.config_dir().join("apps/agent.toml").exists());
+
+    stage.browser.tells("globalThis.busy = false");
+    let given = stage.desk.project().join("given");
+    std::fs::create_dir(&given).unwrap();
+    let files = [
+        ("hosts.toml", GROUP),
+        ("tools.toml", "[packages]\nyq = \"nix:yq\"\n"),
+    ];
+    let files = files.map(|(name, text)| {
+        std::fs::write(given.join(name), text).unwrap();
+        given.join(name)
+    });
+    stage.browser.goes("#/import");
+    stage.browser.chooses("Choose files…", &files);
+    stage.browser.presses("Import the 2 files");
+    stage.browser.reads(NOT_READ);
+    assert_eq!(
+        stage.browser.tells("sbx.text('dialog[open] h2')"),
+        "Imported 1 of 2"
+    );
+    stage.browser.reads("tools was not imported: ");
+    stage.browser.presses("Close");
+    assert_eq!(
+        stage
+            .browser
+            .tells("document.querySelectorAll('.page .entry').length"),
+        1,
+        "what is imported is done with"
+    );
+    assert!(
+        stage
+            .desk
+            .config_dir()
+            .join("net-groups/hosts.toml")
+            .exists()
+    );
+    assert_eq!(stage.browser.wrong(), Vec::<String>::new());
+}
+
+/// The same of a rule given to a session, and taken back. Its card says that it is out of date.
+#[test]
+fn a_rule_given_to_a_session_is_told_so_when_it_cannot_be_read_after_it() {
+    let mut machine = None;
+    let Some(mut stage) = Stage::on(|desk| {
+        machine
+            .insert(Machine::on(&desk.project()))
+            .data
+            .path()
+            .into()
+    }) else {
+        return;
+    };
+    let machine = machine.unwrap();
+    unfolds(&mut stage.browser, std::process::id());
+    stage.browser.until("sbx.field('Rule')");
+    answers_no_more_once(&mut stage.browser, "(give|forget)", "inside");
+    stage.browser.fills("Rule", "api.test");
+    stage.browser.press("Enter");
+    stage.browser.reads("It decides from now on");
+    stage.browser.until("sbx.field('Rule').value === ''");
+    stage
+        .browser
+        .reads("This may be out of date. the console is busy");
+    stage.browser.tells("globalThis.busy = false");
+    stage
+        .browser
+        .until("sbx.named('Take back https://api.test')");
+    stage.browser.presses("Take back https://api.test");
+    stage.browser.reads("It decides nothing any more");
+    stage
+        .browser
+        .reads("This may be out of date. the console is busy");
+    drop(machine);
+    assert_eq!(stage.browser.wrong(), Vec::<String>::new());
+}
+
+/// The same of what is started: a task, and what turns the page to how it goes.
+#[test]
+fn what_is_started_is_told_so_when_the_page_cannot_be_read_after_it() {
+    let (mut machine, mut plane) = (None, None);
+    let Some(mut stage) = Stage::on(|desk| {
+        for verb in ["run", "upgrade"] {
+            std::fs::write(desk.project().join(verb), "echo ran").unwrap();
+        }
+        let machine = machine.insert(Machine::on(&desk.project()));
+        plane = offers(machine, vec![task("lint")], "ends 0");
+        machine.data.path().into()
+    }) else {
+        return;
+    };
+    let Some(_plane) = plane else { return };
+    let unread = |browser: &mut Browser| {
+        browser.until("sbx.text('.page h2') === 'This page could not be read'");
+        browser.tells("globalThis.busy = false");
+    };
+    within(&mut stage.browser, std::process::id(), "Run its tasks");
+    stage.browser.until("sbx.named('Run it')");
+    answers_no_more_once(&mut stage.browser, "invoke", "invocations");
+    stage.browser.fills("table", "users");
+    stage.browser.presses("Run it");
+    stage
+        .browser
+        .reads("It has started, and shows with the runs once they can be read.");
+    stage.browser.tells("globalThis.busy = false");
+    stage.browser.reads("Done in");
+
+    stage.browser.goes("#/upgrade");
+    answers_no_more_once(&mut stage.browser, "roll\\{", "rolling");
+    stage.browser.presses("Check what would move");
+    unread(&mut stage.browser);
+    stage.browser.goes("#/start");
+    stage.browser.presses("In the background");
+    stage.browser.fills("Command", "make");
+    answers_no_more_once(&mut stage.browser, "start\\{", "starting");
+    stage.browser.presses("Start it");
+    unread(&mut stage.browser);
+
+    stage.browser.goes("#/storage");
+    answers_no_more_once(&mut stage.browser, "measure\\{", "measured");
+    stage.browser.presses("Measure what takes room");
+    stage
+        .browser
+        .reads("This may be out of date. the console is busy");
+    stage.browser.tells("globalThis.busy = false");
+    stage.browser.until("sbx.named('Measure again')");
+    assert_eq!(stage.browser.wrong(), Vec::<String>::new());
 }
 
 /// A browser gives a page nothing of what is typed in a field for a number while it is none.

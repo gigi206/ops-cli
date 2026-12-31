@@ -1314,24 +1314,41 @@ async function write(draft, trust, button) {
   if (document.activeElement === document.body) $(".page")?.focus({ preventScroll: true });
 }
 
-/** Draw `draft` as it was saved with this `outcome`, and tell what was `done`. It is saved whether or
- * not the page can be read again, so nothing here fails. */
+/** Have the page `read` again what it shows, once something was done: why it could not, if so. What
+ * was done is done whatever comes of this, which does not fail. */
+async function readAgain(read) {
+  try {
+    await read();
+  } catch (e) {
+    // The page that says the session ended has nothing to be read again.
+    return token ? e.message : undefined;
+  }
+}
+const notRead = (why) => why && `This page could not be read again: ${why}`;
+
+/** Tell what is `done`, with what there is to know of it. */
+function tellDone(done, lines) {
+  const said = lines.filter(Boolean);
+  if (said.length) inform(done, said);
+  else toast(done);
+}
+
+/** Draw `draft` as it was saved with this `outcome`, and tell what was `done`. */
 async function tellSaved(draft, outcome, done) {
   const { asText, value } = draft;
   draft.saved = { text: outcome.text, asText, value };
-  let unread;
-  try {
+  const why = await readAgain(async () => {
     await draft.load();
     $("textarea", $(".ink-pane"))?.remove();
     await readOverview();
     if (asText !== undefined) await drawRoute();
     else await drawSaved();
-  } catch (e) {
-    unread = `This page could not be read again: ${e.message}`;
-    if (draft.saved) draft.saved.why = e.message;
+  });
+  if (why) {
+    if (draft.saved) draft.saved.why = why;
     drawFile();
   }
-  const said = [...done.stops.map((stop) => `A launch now stops: ${stop}`), ...done.notes.filter((note) => !outcome.notes.includes(note)), unread].filter(Boolean);
+  const said = [...done.stops.map((stop) => `A launch now stops: ${stop}`), ...done.notes.filter((note) => !outcome.notes.includes(note)), notRead(why)].filter(Boolean);
   const keeps = keepsFormer(draft.target);
   const saved = done.trusted ? "Saved and trusted" : "Saved";
   if (said.length) inform(saved, [...said, keeps].filter(Boolean));
@@ -1518,10 +1535,15 @@ async function drawRoute() {
     if (turn !== drawing) return;
     await drawPage();
   } catch (e) {
-    if (turn !== drawing || !token) return;
-    $(".page")?.replaceChildren(h("div", { class: "notice bad" }, h("h2", {}, "This page could not be read"), h("p", {}, coded(e.message))));
+    drawUnread(e, turn);
   }
   if (turn === drawing) drawFile();
+}
+
+/** Say in the place of the page of this `turn` why it could not be read. */
+function drawUnread(e, turn) {
+  if (turn !== drawing || !token) return;
+  $(".page")?.replaceChildren(h("div", { class: "notice bad" }, h("h2", {}, "This page could not be read"), h("p", {}, coded(e.message))));
 }
 
 /** The pages that stand on what is read once, and keep what was typed in them. */
@@ -1544,14 +1566,21 @@ async function lookAgain() {
   } catch { /* What is on screen stays, and the next call tells what is wrong. */ }
 }
 
-/** Draw the page of the route, from its top unless it `stays` where it is read. */
+/** Draw the page of the route, from its top unless it `stays` where it is read. What keeps it from
+ * being drawn is told in its place. One that `stays` is left as it is then, and this fails. */
 async function drawPage(stays = false) {
   marks = [];
   const page = $(".page");
   if (!page) return;
   const draw = { edit: drawSection, trust: drawTrust, sessions: drawSessions, start: drawStart, upgrade: drawUpgrade, storage: drawStorage, checks: drawChecks, plugins: drawPlugins, activity: () => ({ files: drawFiles, output: drawOutput, tasks: drawTasks }[route.view] ?? drawActivity)(), terminal: drawTerminal, requests: drawRequests, connections: drawConnections, apps: () => drawLibrary("app"), bundles: () => drawLibrary("bundle"), groups: () => drawLibrary("group"), import: drawImport }[route.page] ?? drawHome;
   const turn = drawing;
-  const content = await draw();
+  let content;
+  try {
+    content = await draw();
+  } catch (e) {
+    if (stays) throw e;
+    return drawUnread(e, turn);
+  }
   // The person has gone to another page since, which this one must not take the place of.
   if (turn !== drawing) return;
   const { scrollTop } = page;
@@ -1798,13 +1827,14 @@ async function removeEntry(scope) {
       return;
     }
     draft.file.exists && (await call("remove", { project, target: draft.target, base: draft.file.base }));
-    drafts.delete(keyOf(draft.target));
-    location.hash = `#/${scope.kind}s`;
-    await readOverview();
-    toast("Deleted");
   } catch (e) {
-    inform("Nothing was deleted", [e.message]);
+    return inform("Nothing was deleted", [e.message]);
   }
+  drafts.delete(keyOf(draft.target));
+  location.hash = `#/${scope.kind}s`;
+  // The page this turns to says what of it could not be read.
+  await readAgain(readOverview);
+  toast("Deleted");
 }
 
 // ---------------------------------------------------------------- bringing files in, and giving them out
@@ -1922,23 +1952,24 @@ function drawImport() {
   };
   const bringIn = async () => {
     go.disabled = true;
+    const files = brought.map(({ name, text, told: { base } }) => ({ name, text, base }));
+    let done;
     try {
-      const files = brought.map(({ name, text, told: { base } }) => ({ name, text, base }));
-      const { written, stops, notes, failed } = await call("import", { project, files, write: true });
-      brought = brought.filter((file) => !written.some(({ kind, name }) => kind === file.told.kind && name === file.name));
-      await Promise.all(written.map((target) => drafts.get(keyOf(target))?.look()));
-      const apps = written.filter(({ kind }) => kind === "app");
-      const [first] = apps.length ? apps : written;
-      const lines = [failed && `${failed.name} was not imported: ${failed.why}`, ...stops.map((stop) => `A launch now stops: ${stop}`), ...notes].filter(Boolean);
-      if (!failed) location.hash = written.length === 1 || apps.length === 1 ? linkTo(first, null) : `#/${first.kind}s`;
-      else await look();
-      await readOverview();
-      if (lines.length) inform(failed ? `Imported ${written.length} of ${files.length}` : "Imported", lines);
-      else toast(written.length === 1 ? `${first.name} is imported.` : `${written.length} files are imported.`);
+      done = await call("import", { project, files, write: true });
     } catch (error) {
       await look();
-      say(said, unread(error.message));
+      return say(said, unread(error.message));
     }
+    const { written, stops, notes, failed } = done;
+    brought = brought.filter((file) => !written.some(({ kind, name }) => kind === file.told.kind && name === file.name));
+    const apps = written.filter(({ kind }) => kind === "app");
+    const [first] = apps.length ? apps : written;
+    if (!failed) location.hash = written.length === 1 || apps.length === 1 ? linkTo(first, null) : `#/${first.kind}s`;
+    const why = await readAgain(() => Promise.all([...written.map((target) => drafts.get(keyOf(target))?.look()), failed && look(), readOverview()]));
+    // Another page this turned to says what of it could not be read.
+    const lines = [failed && `${failed.name} was not imported: ${failed.why}`, ...stops.map((stop) => `A launch now stops: ${stop}`), ...notes, failed && notRead(why)].filter(Boolean);
+    if (lines.length) inform(failed ? `Imported ${written.length} of ${files.length}` : "Imported", lines);
+    else toast(written.length === 1 ? `${first.name} is imported.` : `${written.length} files are imported.`);
   };
   draw();
   if (brought.length) setTimeout(look);
@@ -1960,16 +1991,22 @@ async function drawTrust() {
     e.target.disabled = true;
     try {
       await call("approve", { project, digest: review.digest });
-      await refreshTrust();
-      toast("Trusted");
     } catch (error) {
       inform("Nothing was trusted", [error.message]);
-      drawPage();
+      return drawPage();
     }
+    const why = await refreshTrust();
+    e.target.disabled = false;
+    tellDone("Trusted", [notRead(why)]);
   };
   const revoke = async () => {
     if (!(await ask("Take back your approval?", "sbx will set this project's settings aside again until you approve them.", "Take it back"))) return;
-    await call("revoke", { project }).then(refreshTrust, (error) => inform("Nothing changed", [error.message]));
+    try {
+      await call("revoke", { project });
+    } catch (error) {
+      return inform("Nothing changed", [error.message]);
+    }
+    tellDone("Your approval is taken back", [notRead(await refreshTrust())]);
   };
   if (review.state === "trusted") {
     return [
@@ -1995,9 +2032,11 @@ async function drawTrust() {
     h("div", { class: "row end" }, h("button", { class: "button primary", type: "button", onclick: approve }, "Trust these contents")),
   ];
 }
+/** Read again what stands on whether the project is approved: why that could not be, if so. */
 async function refreshTrust() {
-  await Promise.all([readOverview(), drafts.get("project/")?.look()]);
-  if (route.page === "edit" || STANDING.includes(route.page)) await drawRoute();
+  const why = await readAgain(() => Promise.all([readOverview(), drafts.get("project/")?.look()]));
+  if (!why && (route.page === "edit" || STANDING.includes(route.page))) await drawRoute();
+  return why;
 }
 
 // ---------------------------------------------------------------- what runs, and what waits
@@ -2183,19 +2222,21 @@ async function decide(parked, allow, hold, buttons, width) {
 
 /** Write a rule that was shown, for `to`. `still` says how things are when it could not be. */
 async function saveRule(rule, { to, allow, still }) {
+  let written;
   try {
-    const written = await call("apply", { project: rule.project, target: { kind: "project" }, base: rule.base, text: rule.text, trust: true });
-    const said = [...written.stops.map((stop) => `A launch now stops: ${stop}`), ...written.notes.filter((note) => !rule.notes.includes(note))];
-    if (!written.trusted) said.unshift("A launch stops until you approve the project's config.");
-    if (rule.project === project) {
-      if (drafts.get("project/")?.touched) said.push("What you changed on this project's pages and did not save was made from the file as it was. Load the file again there before you save.");
-      await refreshTrust();
-    }
-    if (said.length) inform(written.trusted ? "The rule is saved" : "The rule is saved, and not trusted", said);
-    else toast(`Saved. Later launches ${allow ? "allow" : "deny"} ${to}.`);
+    written = await call("apply", { project: rule.project, target: { kind: "project" }, base: rule.base, text: rule.text, trust: true });
   } catch (e) {
-    inform("The rule was not saved", [e.message, still].filter(Boolean));
+    return inform("The rule was not saved", [e.message, still].filter(Boolean));
   }
+  const said = [...written.stops.map((stop) => `A launch now stops: ${stop}`), ...written.notes.filter((note) => !rule.notes.includes(note))];
+  if (!written.trusted) said.unshift("A launch stops until you approve the project's config.");
+  if (rule.project === project) {
+    if (drafts.get("project/")?.touched) said.push("What you changed on this project's pages and did not save was made from the file as it was. Load the file again there before you save.");
+    const why = await refreshTrust();
+    if (why) said.push(notRead(why));
+  }
+  if (said.length) inform(written.trusted ? "The rule is saved" : "The rule is saved, and not trusted", said);
+  else toast(`Saved. Later launches ${allow ? "allow" : "deny"} ${to}.`);
 }
 
 /** What writing a rule does to the file it goes in. */
@@ -2713,18 +2754,20 @@ function drawGive(about, takes, silent, then) {
     const go = $(".button", form);
     go.disabled = true;
     failed.replaceChildren();
+    let given;
     try {
-      const { note } = await call("give", { ...about, ...rule, seconds: Number(rule.seconds) || null });
-      await then();
-      rule.rule = "";
-      draw();
-      $("input", form).focus();
-      const time = HELD.find(([seconds]) => seconds && seconds === rule.seconds)?.[1].toLowerCase() ?? "from now on";
-      toast(note ?? `It decides ${time}`, Boolean(note));
+      given = await call("give", { ...about, ...rule, seconds: Number(rule.seconds) || null });
     } catch (error) {
       go.disabled = false;
-      failed.replaceChildren(unread(error.message));
+      return failed.replaceChildren(unread(error.message));
     }
+    // The card asks again by itself, and says when it is given no answer.
+    await readAgain(then);
+    rule.rule = "";
+    draw();
+    $("input", form).focus();
+    const time = HELD.find(([seconds]) => seconds && seconds === rule.seconds)?.[1].toLowerCase() ?? "from now on";
+    toast(given.note ?? `It decides ${time}`, Boolean(given.note));
   } });
   const pick = (name, label, choices) => h("select", { "aria-label": label, onchange: (e) => { rule[name] = e.target.value; draw(); $(`[aria-label="${label}"]`, form).focus(); } },
     choices.map(([value, says]) => h("option", { value, selected: value === rule[name] }, says)));
@@ -2749,14 +2792,15 @@ function drawGiven(about, held, then) {
   const takeBack = async (e, { about: on, verdict, rule }) => {
     const button = e.target;
     button.disabled = true;
+    let taken;
     try {
-      const { note } = await call("forget", { ...about, about: on, verdict, rule });
-      await then();
-      toast(note ?? "It decides nothing any more", Boolean(note));
+      taken = await call("forget", { ...about, about: on, verdict, rule });
     } catch (error) {
       button.disabled = false;
-      inform("It was not taken back", [error.message]);
+      return inform("It was not taken back", [error.message]);
     }
+    await readAgain(then);
+    toast(taken.note ?? "It decides nothing any more", Boolean(taken.note));
   };
   return h("ul", { class: "given" }, held.map((given) => h("li", {},
     h("span", {}, `${VERDICTS[given.verdict]}${given.about === "programs" ? " the program" : ""}`),
@@ -3810,7 +3854,8 @@ function drawTasks() {
   /** Show the run that was just asked for. */
   const ran = async (id) => {
     mine.add(id);
-    await read();
+    // The list asks again by itself, and says when it is given no answer.
+    if (await readAgain(read)) return toast("It has started, and shows with the runs once they can be read.");
     const row = rows.get(id);
     if (!row) return;
     row.el.open = true;
@@ -3950,7 +3995,7 @@ async function turnTo(href, answer) {
   const from = location.hash;
   await answer;
   // What was run may have added or removed what the menu counts.
-  await readOverview().catch(() => {});
+  await readAgain(readOverview);
   if (location.hash === from) {
     history.replaceState(null, "", href);
     route = readRoute();
@@ -5268,11 +5313,13 @@ async function drawStorage() {
     button.disabled = true;
     try {
       await call(button.dataset.measuring ? "unmeasure" : "measure", { project });
-      take(await call("measured", {}));
-      follow();
     } catch (error) {
-      status.replaceChildren(unread(error.message));
+      button.disabled = false;
+      return status.replaceChildren(unread(error.message));
     }
+    // What follows it asks again by itself, and says when it is given no answer.
+    await readAgain(async () => take(await call("measured", {})));
+    follow();
     button.disabled = false;
   };
   if (!take(measured)) setTimeout(follow);
