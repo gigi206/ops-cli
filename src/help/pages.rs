@@ -2094,12 +2094,13 @@ pub(super) const PAGES: &[Page] = &[
             \n\
             With --app <name>, the view is one app's effective configuration — the baseline\n\
             folded with the app's overlay — each field tagged (app:global)/(app:project) when the\n\
-            app set it, (inherited) when a config layer set it and the app takes that value, or\n\
-            (default) when no layer set it at all. (It does not combine with a single-source\n\
-            flag.)\n\
+            app set it, (inherited) when a config layer set it and the app takes that value,\n\
+            (override) when an SBX_* variable did, or (default) when no layer set it at all. What\n\
+            no app declares is there as well, the distribution and the time zone among it. (It\n\
+            does not combine with a single-source flag.)\n\
             \n\
             A posture left entirely at its default is not printed: it says the same thing for\n\
-            every app on the machine, and eleven such lines crowd out the few fields that tell this\n\
+            every app on the machine, and such lines crowd out the few fields that tell this\n\
             app from another. They are named together on one line — at their default: proc, gui,\n\
             … — so nothing is hidden without being listed, and --details prints them all in\n\
             place.\n\

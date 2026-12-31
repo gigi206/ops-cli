@@ -12,7 +12,7 @@ sbx config — app demo resolved for /proj
   forward: (none)  (inherited)
   seccomp: (mandatory denylist)  (inherited)
   devices: (none — minimal /dev)  (inherited)
-  at their default: notify, allow_insecure_http — see --details
+  at their default: notify, allow_insecure_http, distro, timezone, redact, observe, stats, [apps] — see --details
   env:     DEMO_TOKEN  · inherits 2 baseline
   binds:   (none)
   packages: (none)

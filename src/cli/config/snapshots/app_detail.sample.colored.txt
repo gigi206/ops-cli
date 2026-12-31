@@ -12,7 +12,7 @@
   [1mforward:[0m (none)  [2m(inherited)[0m
   [1mseccomp:[0m (mandatory denylist)  [2m(inherited)[0m
   [1mdevices:[0m (none — minimal /dev)  [2m(inherited)[0m
-  [2mat their default: notify, allow_insecure_http — see --details[0m
+  [2mat their default: notify, allow_insecure_http, distro, timezone, redact, observe, stats, [apps] — see --details[0m
   [1menv:[0m     [1;36mDEMO_TOKEN[0m  [2m· inherits 2 baseline[0m
   [1mbinds:[0m   [2m(none)[0m
   [1mpackages:[0m [2m(none)[0m

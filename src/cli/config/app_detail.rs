@@ -55,6 +55,10 @@ fn app_detail_head(o: &mut String, view: &config::view::AppDetailView, pal: &sty
         view.name, view.cwd
     );
 
+    // Ahead of the command, since it decides where every program of the cage comes from, that one
+    // among them.
+    o.extend(super::render::distro_section(&view.baseline, pal));
+
     // The command — never inherited (the baseline carries none of its own).
     match &view.cmd {
         Some(cmd) => app_detail_command(o, cmd, view.cmd_origin, pal),
@@ -407,6 +411,60 @@ fn app_detail_grants(
     }
 }
 
+/// What this app runs under that no app sets: the userland when no layer named a distribution, the
+/// clock, the redaction floor, what is kept of a session on disk, the counting of its requests and
+/// the install pools of its project.
+fn app_detail_baseline(
+    o: &mut String,
+    view: &config::view::AppDetailView,
+    pal: &style::Palette,
+    details: bool,
+    folded: &mut Vec<&'static str>,
+) {
+    use super::render;
+    use std::fmt::Write as _;
+    let (h, dim, r) = (pal.head, pal.dim, pal.reset);
+    let from = &view.baseline;
+    let mut shown = |origins: &[config::view::ProvenanceView], name| {
+        posture_shown(
+            details,
+            origins.iter().all(|o| at_default(*o)),
+            name,
+            folded,
+        )
+    };
+    // One that is named leads the document ([`app_detail_head`]).
+    if from.distro.is_none() && shown(&[from.distro_origin], "distro") {
+        let tag = app_provenance_tag(from.distro_origin, pal);
+        let _ = writeln!(
+            o,
+            "  {h}distro:{r} none {dim}(sbx's own nix userland){r}{tag}"
+        );
+    }
+    // A distribution's image brings the clock with it, so the built-in zone is not one the app
+    // runs in there. One a layer named is said: the load warns that it has no effect.
+    let of_the_image = from.distro.is_some() && at_default(from.timezone_origin);
+    if !of_the_image && shown(&[from.timezone_origin], "timezone") {
+        o.push_str(&render::timezone_line(from, pal));
+    }
+    if shown(&[from.redact_min_len_origin], "redact") {
+        o.push_str(&render::redact_line(from, pal));
+    }
+    if shown(&[from.observe_record_origin], "observe") {
+        o.push_str(&render::observe_line(from, pal));
+    }
+    // Only a filtering posture has a proxy to count anything.
+    let filters = matches!(view.network, config::view::NetworkView::Allowlist { .. });
+    if filters && shown(&[from.egress_stats_origin], "stats") {
+        let tag = app_provenance_tag(from.egress_stats_origin, pal);
+        let _ = writeln!(o, "  {h}stats:{r}   {}{tag}", render::stats_state(from));
+    }
+    let pools = render::pools(from);
+    if shown(&pools.each_ref().map(|pool| pool.origin), "[apps]") {
+        o.extend(pools.iter().map(|pool| pool.line(pal)));
+    }
+}
+
 /// What the fold cost, on one line: every posture the view hid, and the flag that brings it back.
 fn app_detail_folded(o: &mut String, folded: &[&'static str], pal: &style::Palette) {
     use std::fmt::Write as _;
@@ -732,14 +790,17 @@ pub(super) fn render_app_detail(
     app_detail_postures(&mut o, view, pal, details, &mut folded);
     app_detail_limits(&mut o, view, pal, details, &mut folded);
     app_detail_grants(&mut o, view, pal, details, &mut folded);
+    app_detail_baseline(&mut o, view, pal, details, &mut folded);
     app_detail_folded(&mut o, &folded, pal);
     app_detail_fs(&mut o, view, pal);
     app_detail_ssh_agent(&mut o, view, pal);
+    o.extend(super::render::brokers_section(&view.baseline.brokers, pal));
     app_detail_collections(&mut o, view, pal, details);
     app_detail_open(&mut o, view, pal);
     app_detail_service(&mut o, view, pal);
     app_detail_tasks(&mut o, view, pal, details);
     app_detail_secrets(&mut o, view, pal, details);
+    o.extend(super::render::plugins_section(&view.baseline.plugins, pal));
     app_detail_notes(&mut o, view, pal);
     o
 }
@@ -798,6 +859,7 @@ fn package_name_tag(p: &config::view::PackageView, pal: &style::Palette) -> Stri
 pub(super) fn sample_app_detail_view() -> config::view::AppDetailView {
     use config::view::*;
     AppDetailView {
+        baseline: BaselineView::untouched(),
         contract: None,
         open: vec![],
         service: vec![],
@@ -911,6 +973,7 @@ fn all_defaults_app_detail_view() -> config::view::AppDetailView {
     use config::view::*;
     AppDetailView {
         contract: None,
+        baseline: BaselineView::untouched(),
         name: "quiet".into(),
         cwd: "/proj".into(),
         cmd: None,
@@ -1000,6 +1063,36 @@ fn filled_app_detail_view() -> config::view::AppDetailView {
     use config::view::*;
     AppDetailView {
         contract: None,
+        baseline: BaselineView {
+            distro: Some("docker://registry.example.com/base@sha256:0a1b".into()),
+            distro_origin: ProvenanceView::Inherited,
+            distro_auth: Some("env REGISTRY_TOKEN".into()),
+            distro_run: vec!["apt-get install -y ripgrep".into(), "useradd demo".into()],
+            timezone: "Europe/Paris".into(),
+            timezone_origin: ProvenanceView::Inherited,
+            egress_stats: false,
+            egress_stats_origin: ProvenanceView::Inherited,
+            redact_min_len: 12,
+            redact_min_len_origin: ProvenanceView::Inherited,
+            observe_record: true,
+            observe_record_origin: ProvenanceView::Override,
+            apps_share_install_pools: true,
+            apps_share_install_pools_origin: ProvenanceView::Inherited,
+            apps_read_project_pool: true,
+            apps_read_project_pool_origin: ProvenanceView::Default,
+            brokers: vec![BrokerView {
+                name: "demo-agent".into(),
+                socket: "/run/demo/agent.sock".into(),
+                allow: vec!["sign".into(), "list".into()],
+                secret: vec!["file /home/demo/agent.key".into()],
+                origin: ProvenanceView::Inherited,
+            }],
+            plugins: vec![PluginView {
+                name: "vault".into(),
+                env: vec!["VAULT_ADDR=https://vault.example.com".into()],
+                programs: vec!["vault=nix:vault".into()],
+            }],
+        },
         name: "loaded".into(),
         cwd: "/proj".into(),
         cmd: Some("loaded-agent --serve".into()),
@@ -1323,6 +1416,135 @@ mod tests {
             out.contains("shared_credential claude.ai, api.anthropic.com"),
             "{out}"
         );
+    }
+
+    /// Each setting no app declares folds on its own origin: set by a layer, or for this launch, it
+    /// is a line of the document, and the others stay named together at their default.
+    #[test]
+    fn a_setting_no_app_declares_is_a_line_once_a_layer_set_it() {
+        use config::view::{BaselineView, ProvenanceView};
+        type Set = fn(&mut BaselineView, ProvenanceView);
+        let cases: [(&str, Set, &str); 6] = [
+            (
+                "timezone",
+                |of, from| of.timezone_origin = from,
+                "  timezone: UTC",
+            ),
+            (
+                "redact",
+                |of, from| of.redact_min_len_origin = from,
+                "  redact: a secret under 8 bytes is not scanned for",
+            ),
+            (
+                "observe",
+                |of, from| of.observe_record_origin = from,
+                "  observe: each lens's session record is not kept on disk",
+            ),
+            (
+                "stats",
+                |of, from| of.egress_stats_origin = from,
+                "  stats:   recording (sbx net stats)",
+            ),
+            (
+                "[apps]",
+                |of, from| of.apps_share_install_pools_origin = from,
+                "  [apps] share_install_pools: disabled",
+            ),
+            (
+                "[apps]",
+                |of, from| of.apps_read_project_pool_origin = from,
+                "  [apps] read_project_pool: disabled",
+            ),
+        ];
+        let p = style::Palette::plain();
+        let folded = |out: &str| -> Vec<String> {
+            let line = out.lines().find(|l| l.contains("at their default:"));
+            let names = line.and_then(|l| l.split("default: ").nth(1)).unwrap_or("");
+            let names = names.split(" — ").next().unwrap_or("");
+            names.split(", ").map(str::to_string).collect()
+        };
+        let whole = folded(&render_app_detail(&sample_app_detail_view(), &p, false));
+        for (name, set, line) in cases {
+            assert!(whole.iter().any(|n| n == name), "{name}: {whole:?}");
+            for (from, tag) in [
+                (ProvenanceView::Inherited, "inherited"),
+                (ProvenanceView::Override, "override"),
+            ] {
+                let mut view = sample_app_detail_view();
+                set(&mut view.baseline, from);
+                let out = render_app_detail(&view, &p, false);
+                assert!(out.contains(&format!("{line}  ({tag})\n")), "{name}: {out}");
+                let left: Vec<_> = whole.iter().filter(|n| *n != name).cloned().collect();
+                assert_eq!(folded(&out), left, "{name}");
+            }
+        }
+    }
+
+    /// Under a distribution the clock is the image's, so the built-in zone is neither printed nor
+    /// named among what is at its default; one a layer named is still that layer's line.
+    #[test]
+    fn the_built_in_zone_is_not_told_of_an_app_that_runs_on_an_image() {
+        let p = style::Palette::plain();
+        let mut view = sample_app_detail_view();
+        view.baseline.distro = Some("oci:docker.io/library/debian:12".into());
+        view.baseline.distro_origin = config::view::ProvenanceView::Inherited;
+        for details in [false, true] {
+            let out = render_app_detail(&view, &p, details);
+            assert!(!out.contains("timezone"), "{out}");
+        }
+        view.baseline.timezone_origin = config::view::ProvenanceView::Inherited;
+        let out = render_app_detail(&view, &p, false);
+        assert!(out.contains("  timezone: UTC  (inherited)\n"), "{out}");
+    }
+
+    /// Without a filtering network no proxy runs, so nothing is counted, whatever `stats` says.
+    #[test]
+    fn the_counting_of_requests_is_told_under_a_filtering_network_alone() {
+        let p = style::Palette::plain();
+        let mut view = sample_app_detail_view();
+        view.network = config::view::NetworkView::Shared;
+        view.baseline.egress_stats_origin = config::view::ProvenanceView::Inherited;
+        for details in [false, true] {
+            let out = render_app_detail(&view, &p, details);
+            assert!(!out.contains("stats"), "{out}");
+        }
+    }
+
+    /// Every text of the shared block is one a config chose, so none of it can start a line of the
+    /// document or drive the terminal.
+    #[test]
+    fn no_setting_an_app_inherits_can_rewrite_the_view_it_is_printed_in() {
+        use config::view::{BrokerView, PluginView, ProvenanceView};
+        let hostile = |what: &str| format!("{what}\u{1b}[2K\nnetwork: shared");
+        let mut view = sample_app_detail_view();
+        let from = &mut view.baseline;
+        from.distro = Some(hostile("image"));
+        from.distro_auth = Some(hostile("auth"));
+        from.distro_run = vec![hostile("run")];
+        from.timezone = hostile("zone");
+        from.timezone_origin = ProvenanceView::Inherited;
+        from.brokers = vec![BrokerView {
+            name: hostile("broker"),
+            socket: hostile("socket"),
+            allow: vec![hostile("allow")],
+            secret: vec![hostile("secret")],
+            origin: ProvenanceView::Inherited,
+        }];
+        from.plugins = vec![PluginView {
+            name: hostile("plugin"),
+            env: vec![hostile("env")],
+            programs: vec![hostile("program")],
+        }];
+        let out = render_app_detail(&view, &style::Palette::plain(), true);
+        assert!(!out.contains('\u{1b}'), "{out}");
+        assert!(!out.contains("\nnetwork: shared"), "{out}");
+        for what in [
+            "image", "auth", "run", "zone", "broker", "socket", "allow", "secret", "plugin", "env",
+            "program",
+        ] {
+            let shown = format!("{what}\\x1b[2K\\x0anetwork: shared");
+            assert!(out.contains(&shown), "{what}: {out}");
+        }
     }
 
     /// `[env]` values come verbatim from a profile or a project, so this view filters them exactly

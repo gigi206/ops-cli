@@ -227,28 +227,36 @@ fn tools_section(
 /// section stays two lines for a cage on the hermetic nix userland.
 fn channels_section(view: &config::view::ConfigView, pal: &style::Palette) -> String {
     use std::fmt::Write as _;
-    let (h, dim, r) = (pal.head, pal.dim, pal.reset);
+    let (h, r) = (pal.head, pal.reset);
     let mut o = String::new();
     let _ = writeln!(o, "  {h}nixpkgs:{r} {}", channel_text(&view.nixpkgs, pal));
     let _ = writeln!(o, "  {h}engine:{r} {}", channel_text(&view.engine, pal));
-    if let Some(distro) = &view.distro {
-        // The credential's *source*, never its value: this is printed to a terminal and serialised
-        // to JSON, and a config view that could leak a password would make `sbx config show` a
-        // thing you cannot paste into a bug report.
-        let auth = match &view.distro_auth {
-            Some(source) => format!("  ({} auth)", source),
-            None => String::new(),
-        };
-        let _ = writeln!(
-            o,
-            "  {h}distro:{r} {distro}{}{auth}",
-            provenance_tag(view.distro_origin, pal)
-        );
-        for command in &view.distro_run {
-            let _ = writeln!(o, "    {dim}run:{r} {command}");
-        }
-    }
+    o.extend(distro_section(&view.baseline, pal));
     o
+}
+
+/// The declared distribution userland, with the commands that derive it from its image. Nothing
+/// when no layer named one.
+pub(super) fn distro_section(
+    view: &config::view::BaselineView,
+    pal: &style::Palette,
+) -> Option<String> {
+    use std::fmt::Write as _;
+    let (h, dim, r) = (pal.head, pal.dim, pal.reset);
+    let distro = view.distro.as_ref()?;
+    // The credential's *source*, never its value: this is printed to a terminal and serialised to
+    // JSON, and a config view that could leak a password would make `sbx config show` a thing you
+    // cannot paste into a bug report.
+    let auth = match &view.distro_auth {
+        Some(source) => format!("  ({source} auth)"),
+        None => String::new(),
+    };
+    let tag = provenance_tag(view.distro_origin, pal);
+    let mut o = format!("  {h}distro:{r} {distro}{tag}{auth}\n");
+    for command in &view.distro_run {
+        let _ = writeln!(o, "    {dim}run:{r} {command}");
+    }
+    Some(o)
 }
 
 /// The process/exec posture — shown only when the lens is on, so an unenforced config stays
@@ -314,25 +322,61 @@ fn notify_section(view: &config::view::ConfigView, pal: &style::Palette) -> Stri
     o
 }
 
-/// The cage's clock, rendered only when a layer actually named a zone. Every cage has one, so
-/// printing it unconditionally would put a line reading `timezone: UTC` on every `sbx config show`
-/// that says nothing — the same reason `gui: none` is not printed. What is worth reading is that
-/// *this* configuration moved the clock somewhere, and from which layer.
-fn timezone_section(view: &config::view::ConfigView, pal: &style::Palette) -> Option<String> {
-    use config::view::ProvenanceView;
-    if view.timezone_origin == ProvenanceView::Default {
-        return None;
-    }
+/// The line of a setting nobody changed says the same of every directory, so the view of one prints
+/// it only once a layer spoke, whichever way it did.
+fn once_set(origin: config::view::ProvenanceView, line: impl FnOnce() -> String) -> Option<String> {
+    (origin != config::view::ProvenanceView::Default).then(line)
+}
+
+/// The zone the cage's clock reads in. Every cage has one, the built-in one when no layer named
+/// any.
+pub(super) fn timezone_line(view: &config::view::BaselineView, pal: &style::Palette) -> String {
     let (h, r) = (pal.head, pal.reset);
-    Some(format!(
-        "  {h}timezone:{r} {}{}\n",
-        view.timezone,
-        provenance_tag(view.timezone_origin, pal)
-    ))
+    let tag = provenance_tag(view.timezone_origin, pal);
+    format!("  {h}timezone:{r} {}{tag}\n", view.timezone)
 }
 
 /// Whose hardware an opened `gpu` covers, and by which driver.
 const GPU_COVERS: &str = "mesa: Intel/AMD/nouveau; NVIDIA through the host's own driver";
+
+/// One of the two mise install pools a project opens to its apps, as `[apps]` names it.
+pub(super) struct Pool {
+    name: &'static str,
+    /// What an app of the project may do once it is open.
+    opens: &'static str,
+    opened: bool,
+    pub(super) origin: config::view::ProvenanceView,
+}
+
+impl Pool {
+    pub(super) fn line(&self, pal: &style::Palette) -> String {
+        let (h, dim, r) = (pal.head, pal.dim, pal.reset);
+        let state = match self.opened {
+            true => format!("enabled {dim}(each app may run a tool {}){r}", self.opens),
+            false => "disabled".to_string(),
+        };
+        let tag = provenance_tag(self.origin, pal);
+        format!("  {h}[apps] {}:{r} {state}{tag}\n", self.name)
+    }
+}
+
+/// The two [`Pool`]s of `view`.
+pub(super) fn pools(view: &config::view::BaselineView) -> [Pool; 2] {
+    [
+        Pool {
+            name: "share_install_pools",
+            opens: "another app in this project installed",
+            opened: view.apps_share_install_pools,
+            origin: view.apps_share_install_pools_origin,
+        },
+        Pool {
+            name: "read_project_pool",
+            opens: "this project's `sbx run` installed",
+            opened: view.apps_read_project_pool,
+            origin: view.apps_read_project_pool_origin,
+        },
+    ]
+}
 
 /// The desktop holes, each shown only when opened so a config that opened none stays uncluttered:
 /// GUI (with the compositor caveat on `wayland`, and what `offscreen` supplies since it exposes
@@ -377,24 +421,11 @@ fn desktop_sections(view: &config::view::ConfigView, pal: &style::Palette) -> Op
             provenance_tag(view.allow_insecure_http_origin, pal)
         );
     }
-    // Only when it is on, like the switch above and for the same reason: off is the default and
-    // says nothing, on is a posture a reader auditing the project has to be able to see. What it
-    // opens is narrow but real, so it is named here rather than left to the packages page.
-    if view.apps_share_install_pools {
-        let _ = writeln!(
-            o,
-            "  {h}[apps] share_install_pools:{r} enabled {dim}(each app may run a tool another app \
-             in this project installed){r}{}",
-            provenance_tag(view.apps_share_install_pools_origin, pal)
-        );
-    }
-    if view.apps_read_project_pool {
-        let _ = writeln!(
-            o,
-            "  {h}[apps] read_project_pool:{r} enabled {dim}(each app may run a tool this project's \
-             `sbx run` installed){r}{}",
-            provenance_tag(view.apps_read_project_pool_origin, pal)
-        );
+    // Only when it is on, like the switch above and for the same reason: off says nothing, on is a
+    // posture a reader auditing the project has to be able to see. What it opens is narrow but
+    // real, so it is named here rather than left to the packages page.
+    for pool in pools(&view.baseline).iter().filter(|pool| pool.opened) {
+        o.push_str(&pool.line(pal));
     }
     if !view.apps_network.is_empty() {
         let _ = writeln!(
@@ -568,7 +599,10 @@ fn grants_section(view: &config::view::ConfigView, pal: &style::Palette) -> Opti
 /// what is exposed, and a reader auditing a broker is auditing that path. The policy follows, and
 /// its provenance tag is the policy's — the socket is always the global config's, which is what
 /// makes the tag readable rather than ambiguous.
-fn brokers_section(brokers: &[config::view::BrokerView], pal: &style::Palette) -> Option<String> {
+pub(super) fn brokers_section(
+    brokers: &[config::view::BrokerView],
+    pal: &style::Palette,
+) -> Option<String> {
     use std::fmt::Write as _;
     if brokers.is_empty() {
         return None;
@@ -742,16 +776,20 @@ fn network_section(view: &config::view::ConfigView, pal: &style::Palette, detail
         let _ = writeln!(
             o,
             "    {dim}stats: {}{r}{}",
-            if view.egress_stats {
-                "recording (sbx net stats)"
-            } else {
-                "off"
-            },
-            provenance_tag(view.egress_stats_origin, pal)
+            stats_state(&view.baseline),
+            provenance_tag(view.baseline.egress_stats_origin, pal)
         );
     }
 
     o
+}
+
+/// Whether the proxy counts what it decides, naming the command that reads it when it does.
+pub(super) fn stats_state(view: &config::view::BaselineView) -> &'static str {
+    match view.egress_stats {
+        true => "recording (sbx net stats)",
+        false => "off",
+    }
 }
 
 /// The host groups a credential the cage signs in for may travel across, indented by `indent`, or
@@ -823,49 +861,35 @@ fn secrets_section(secrets: &[config::view::SecretView], pal: &style::Palette) -
     Some(o)
 }
 
-/// The redaction floor, shown only when a layer moved it. It governs credentials the secrets
-/// section may not list — a task's, and one the cage obtained for itself — so it gets its own line
-/// rather than a note under the secrets above; at the built-in floor there is nothing to report.
-fn redact_section(view: &config::view::ConfigView, pal: &style::Palette) -> Option<String> {
-    use std::fmt::Write as _;
+/// The redaction floor. It governs credentials the secrets section may not list — a task's, and one
+/// the cage obtained for itself — so it gets its own line rather than a note under the secrets.
+pub(super) fn redact_line(view: &config::view::BaselineView, pal: &style::Palette) -> String {
     let (h, n, r) = (pal.head, pal.name, pal.reset);
-    if view.redact_min_len_origin == config::view::ProvenanceView::Default {
-        return None;
-    }
-    let mut o = String::new();
-    let _ = writeln!(
-        o,
-        "  {h}redact:{r} a secret under {n}{}{r} bytes is not scanned for{}",
+    let (floor, tag) = (
         view.redact_min_len,
-        provenance_tag(view.redact_min_len_origin, pal)
+        provenance_tag(view.redact_min_len_origin, pal),
     );
-    Some(o)
+    format!("  {h}redact:{r} a secret under {n}{floor}{r} bytes is not scanned for{tag}\n")
 }
 
-/// Whether this launch keeps a session record, shown only when a layer stated it. Off is both the
-/// default and the shape every lens had before the table existed, so at the default there is
-/// nothing a reader needs told; on is a standing change to what lands on the owner's disk, which is
-/// exactly what a provenance view is for.
-fn observe_section(view: &config::view::ConfigView, pal: &style::Palette) -> Option<String> {
+/// Whether a launch keeps a session record: a standing change to what lands on the owner's disk.
+pub(super) fn observe_line(view: &config::view::BaselineView, pal: &style::Palette) -> String {
     let (h, n, r) = (pal.head, pal.name, pal.reset);
-    if view.observe_record_origin == config::view::ProvenanceView::Default {
-        return None;
-    }
-    let kept = if view.observe_record {
-        "kept"
-    } else {
-        "not kept"
+    let kept = match view.observe_record {
+        true => "kept",
+        false => "not kept",
     };
-    Some(format!(
-        "  {h}observe:{r} each lens's session record is {n}{kept}{r} on disk{}\n",
-        provenance_tag(view.observe_record_origin, pal)
-    ))
+    let tag = provenance_tag(view.observe_record_origin, pal);
+    format!("  {h}observe:{r} each lens's session record is {n}{kept}{r} on disk{tag}\n")
 }
 
 /// What the host answers to a resolver plugin. Values are shown: a `[plugin.<name>]` table carries
 /// configuration, never a credential — a secret is declared in `[secret]`, which
 /// [`secrets_section`] prints by locator and never by value.
-fn plugins_section(plugins: &[config::view::PluginView], pal: &style::Palette) -> Option<String> {
+pub(super) fn plugins_section(
+    plugins: &[config::view::PluginView],
+    pal: &style::Palette,
+) -> Option<String> {
     use std::fmt::Write as _;
     let (h, n, r) = (pal.head, pal.name, pal.reset);
     if plugins.is_empty() {
@@ -1563,19 +1587,21 @@ pub(super) fn render_config(
 
     o.push_str(&network_section(view, pal, details));
 
+    let from = &view.baseline;
+
     for section in [
         proc_section(view, pal, details),
         Some(notify_section(view, pal)),
-        timezone_section(view, pal),
+        once_set(from.timezone_origin, || timezone_line(from, pal)),
         desktop_sections(view, pal),
         forward_section(view, pal),
         limits_section(view, pal),
         grants_section(view, pal),
-        brokers_section(&view.brokers, pal),
+        brokers_section(&from.brokers, pal),
         secrets_section(&view.secrets, pal),
-        redact_section(view, pal),
-        observe_section(view, pal),
-        plugins_section(&view.plugins, pal),
+        once_set(from.redact_min_len_origin, || redact_line(from, pal)),
+        once_set(from.observe_record_origin, || observe_line(from, pal)),
+        plugins_section(&from.plugins, pal),
         tasks_section(&view.tasks, pal),
         apps_section(&view.apps, pal, details),
     ]
@@ -1657,13 +1683,10 @@ mod tests {
     fn blank_config_view() -> config::view::ConfigView {
         use config::view::*;
         ConfigView {
-            timezone: "UTC".to_string(),
-            timezone_origin: Default::default(),
+            baseline: BaselineView::untouched(),
             open: vec![],
             service: vec![],
-            plugins: vec![],
             accepts_fresh_releases: Vec::new(),
-            distro_run: Vec::new(),
             fs_deny: Vec::new(),
             tasks: Vec::new(),
             fs_origin: Default::default(),
@@ -1675,10 +1698,6 @@ mod tests {
             notify_origin: Default::default(),
             ssh_agent_confirm: false,
             ssh_agent_confirm_origin: Default::default(),
-            apps_share_install_pools: false,
-            apps_share_install_pools_origin: Default::default(),
-            apps_read_project_pool: false,
-            apps_read_project_pool_origin: Default::default(),
             apps_network: Vec::new(),
             apps_network_origin: Default::default(),
             cwd: "/proj".into(),
@@ -1699,19 +1718,10 @@ mod tests {
             },
             network: NetworkView::Shared,
             network_origin: ProvenanceView::Default,
-            egress_stats: true,
-            egress_stats_origin: Default::default(),
-            redact_min_len: crate::sandbox::redact::MIN_LEN_DEFAULT,
-            redact_min_len_origin: Default::default(),
-            observe_record: false,
-            observe_record_origin: Default::default(),
             proc: Default::default(),
             proc_origin: Default::default(),
             gui: GuiView::None,
             gui_origin: ProvenanceView::Default,
-            distro: None,
-            distro_auth: None,
-            distro_origin: ProvenanceView::Default,
             gpu: false,
             allow_insecure_http: false,
             audio: false,
@@ -1727,7 +1737,6 @@ mod tests {
             devices: vec![],
             devices_origin: ProvenanceView::Default,
             ssh_agent: vec![],
-            brokers: Vec::new(),
             ssh_agent_origin: Default::default(),
             limits: Default::default(),
             secrets: vec![],
@@ -2095,6 +2104,35 @@ mod tests {
         assert!(apps_section(&[], &style::Palette::colored(), true).is_none());
     }
 
+    /// Every cage has a clock, a redaction floor and a session record posture, so a line for each
+    /// on every `sbx config show` would never vary. What the view tells is that a layer *set* one,
+    /// even to the value it had.
+    #[test]
+    fn what_every_cage_has_is_silent_until_a_layer_sets_it() {
+        use config::view::ProvenanceView;
+        let plain = style::Palette::plain();
+        let mut view = sample_config_view();
+        let out = render_config(&view, &plain, true);
+        for name in ["timezone:", "redact:", "observe:"] {
+            assert!(!out.contains(name), "{name} {out}");
+        }
+
+        view.baseline.timezone_origin = ProvenanceView::Global;
+        view.baseline.redact_min_len_origin = ProvenanceView::Global;
+        view.baseline.observe_record_origin = ProvenanceView::Project;
+        let out = render_config(&view, &plain, false);
+        for line in [
+            "  timezone: UTC  (global)\n",
+            "  redact: a secret under 8 bytes is not scanned for  (global)\n",
+            "  observe: each lens's session record is not kept on disk  (project)\n",
+        ] {
+            assert!(out.contains(line), "{line}: {out}");
+        }
+        view.baseline.observe_record = true;
+        let out = render_config(&view, &plain, false);
+        assert!(out.contains("record is kept on disk  (project)\n"), "{out}");
+    }
+
     /// A section renders on its own, which is the point of splitting the renderer up: before, the
     /// only way to ask "what does `limits` print when nothing overrode it?" was to build a whole
     /// view, render all fifty sections, and search the result.
@@ -2103,26 +2141,6 @@ mod tests {
     /// when every field is a built-in default (a config that tuned nothing must not grow a line
     /// saying so), and one line naming each field's own layer when any was overridden. A `contains`
     /// check on the whole render can see the second; only calling the section can see the first.
-    #[test]
-    fn the_timezone_line_is_silent_until_a_layer_names_a_zone() {
-        use config::view::ProvenanceView;
-        let plain = style::Palette::plain();
-        let mut view = sample_config_view();
-
-        // The default cage runs on UTC, and saying so on every `sbx config show` would be a line
-        // that never varies. What the view reports is that a layer *moved* the clock.
-        view.timezone = "UTC".into();
-        view.timezone_origin = ProvenanceView::Default;
-        assert_eq!(timezone_section(&view, &plain), None);
-
-        view.timezone = "Europe/Paris".into();
-        view.timezone_origin = ProvenanceView::Global;
-        assert_eq!(
-            timezone_section(&view, &plain).expect("a named zone is shown"),
-            "  timezone: Europe/Paris  (global)\n"
-        );
-    }
-
     #[test]
     fn the_limits_section_is_silent_until_a_layer_overrides_one() {
         use config::view::{LimitView, LimitsView, ProvenanceView};
@@ -2241,8 +2259,8 @@ mod tests {
         );
 
         let mut view = sample_config_view();
-        view.apps_share_install_pools = true;
-        view.apps_share_install_pools_origin = config::view::ProvenanceView::Project;
+        view.baseline.apps_share_install_pools = true;
+        view.baseline.apps_share_install_pools_origin = config::view::ProvenanceView::Project;
         let out = render_config(&view, &style::Palette::plain(), false);
         let line = out
             .lines()
@@ -2297,8 +2315,8 @@ mod tests {
         );
 
         let mut view = sample_config_view();
-        view.apps_read_project_pool = true;
-        view.apps_read_project_pool_origin = config::view::ProvenanceView::Project;
+        view.baseline.apps_read_project_pool = true;
+        view.baseline.apps_read_project_pool_origin = config::view::ProvenanceView::Project;
         let out = render_config(&view, &style::Palette::plain(), false);
         let line = out
             .lines()
@@ -2335,7 +2353,7 @@ mod tests {
     #[test]
     fn config_render_leads_a_broker_with_the_host_resource_it_exposes() {
         let mut view = sample_config_view();
-        view.brokers = vec![config::view::BrokerView {
+        view.baseline.brokers = vec![config::view::BrokerView {
             name: "gpg-agent".into(),
             socket: "/run/user/1000/gnupg/S.gpg-agent".into(),
             allow: vec!["sign".into()],
@@ -2704,8 +2722,8 @@ mod tests {
         );
 
         let mut view = sample_config_view();
-        view.redact_min_len = 4;
-        view.redact_min_len_origin = config::view::ProvenanceView::Project;
+        view.baseline.redact_min_len = 4;
+        view.baseline.redact_min_len_origin = config::view::ProvenanceView::Project;
         let out = render_config(&view, &p, false);
         assert!(
             out.contains(&format!(
@@ -2724,8 +2742,8 @@ mod tests {
         use config::view::ProvenanceView;
         let plain = style::Palette::plain();
         let mut view = sample_config_view();
-        view.egress_stats = false;
-        view.egress_stats_origin = ProvenanceView::Project;
+        view.baseline.egress_stats = false;
+        view.baseline.egress_stats_origin = ProvenanceView::Project;
         let out = render_config(&view, &plain, false);
         assert!(
             out.contains("stats: off  (project)"),

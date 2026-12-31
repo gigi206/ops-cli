@@ -37,9 +37,92 @@ pub(crate) struct PluginView {
     pub(crate) programs: Vec<String>,
 }
 
+/// The settings no app declares: every launch of the directory, `sbx run` and each app alike, takes
+/// them from the config layers or a one-shot override. One block for the view of the directory and
+/// for that of an app, whose documents carry its keys among their own, so a setting added here is
+/// told by both.
+#[derive(Serialize)]
+pub(crate) struct BaselineView {
+    /// The distribution userland the cage runs on, when a layer named one. `None` — the ordinary
+    /// case — means the cage runs on sbx's own hermetic nix userland.
+    pub(crate) distro: Option<String>,
+    /// Which layer named the distribution userland (`Default` when none did).
+    pub(crate) distro_origin: ProvenanceView,
+    /// How the registry serving that image is authenticated to, as the source's own label
+    /// (`env VAR`, `file /abs/path`): never the credential, which this view is read out loud and
+    /// serialised to JSON. `None` when the image is fetched anonymously, which is the usual case.
+    pub(crate) distro_auth: Option<String>,
+    /// The commands that derive the userland from that image, in order: they run as root of it
+    /// while it is built, so what the cage runs on is the image and these.
+    pub(crate) distro_run: Vec<String>,
+    /// The IANA zone the cage's clock reads in, the built-in `sandbox::binds::DEFAULT_ZONE` when no
+    /// layer named one. Under a `distro` it has no effect: the clock is the image's.
+    pub(crate) timezone: String,
+    /// Which layer named the zone (`Default` when none did).
+    pub(crate) timezone_origin: ProvenanceView,
+    /// Whether the egress proxy records `sbx net stats` (on by default; off via `[network] stats =
+    /// false`). Only meaningful under a filtering posture (the proxy runs only then).
+    pub(crate) egress_stats: bool,
+    /// Which layer set `egress_stats`: the highest whose accepted `[network]` table wrote `stats`.
+    pub(crate) egress_stats_origin: ProvenanceView,
+    /// The shortest credential this launch scans for, in bytes (`[redact] min_len`).
+    pub(crate) redact_min_len: usize,
+    /// Which layer supplied the redaction floor (`Default` when no config set it).
+    pub(crate) redact_min_len_origin: ProvenanceView,
+    /// Whether the observation lenses keep a session record on disk (`[observe] record`, off by
+    /// default).
+    pub(crate) observe_record: bool,
+    /// Which layer supplied the record posture (`Default` when no config set it).
+    pub(crate) observe_record_origin: ProvenanceView,
+    /// Whether this project's apps may read each other's mise install pools
+    /// (`[apps] share_install_pools = true`).
+    pub(crate) apps_share_install_pools: bool,
+    /// Which layer granted it (`Default` when none did; only a project can).
+    pub(crate) apps_share_install_pools_origin: ProvenanceView,
+    /// Whether this project's apps may read the mise pool `sbx run` fills
+    /// (`[apps] read_project_pool = true`).
+    pub(crate) apps_read_project_pool: bool,
+    /// Which layer granted it (`Default` when none did; only a project can).
+    pub(crate) apps_read_project_pool_origin: ProvenanceView,
+    /// The broker plugins this cage would stand up (`[broker.<name>]`), each pairing a host
+    /// resource with the policy it is brokered under. Empty when none is bound.
+    pub(crate) brokers: Vec<BrokerView>,
+    /// What the host answers to each configured resolver plugin: the plugin name and the
+    /// variables set for it. Shown because a `[plugin.<name>]` table is otherwise invisible —
+    /// `sbx plugins info` needs a plugin to be installed and named, while this is the view that
+    /// says what the layers produced.
+    pub(crate) plugins: Vec<PluginView>,
+}
+
+#[cfg(test)]
+impl BaselineView {
+    /// The block nobody configured, for a view a test builds by hand.
+    pub(crate) fn untouched() -> Self {
+        Self {
+            distro: None,
+            distro_origin: ProvenanceView::Default,
+            distro_auth: None,
+            distro_run: Vec::new(),
+            timezone: sandbox::DEFAULT_ZONE.to_string(),
+            timezone_origin: ProvenanceView::Default,
+            egress_stats: true,
+            egress_stats_origin: ProvenanceView::Default,
+            redact_min_len: sandbox::redact::MIN_LEN_DEFAULT,
+            redact_min_len_origin: ProvenanceView::Default,
+            observe_record: false,
+            observe_record_origin: ProvenanceView::Default,
+            apps_share_install_pools: false,
+            apps_share_install_pools_origin: ProvenanceView::Default,
+            apps_read_project_pool: false,
+            apps_read_project_pool_origin: ProvenanceView::Default,
+            brokers: Vec::new(),
+            plugins: Vec::new(),
+        }
+    }
+}
+
 /// A serializable projection of the resolved configuration for a directory — the model both the
-/// `sbx config` CLI and a future management front-end render. Field order mirrors the CLI's
-/// long-standing display order so a presenter can walk it top to bottom.
+/// `sbx config` CLI and the web console render.
 #[derive(Serialize)]
 pub(crate) struct ConfigView {
     /// The directory this configuration was resolved for.
@@ -70,20 +153,9 @@ pub(crate) struct ConfigView {
     pub(crate) network: NetworkView,
     /// Which layer supplied the network posture (`Default` when neither config set it).
     pub(crate) network_origin: ProvenanceView,
-    /// Whether the egress proxy records `sbx net stats` (on by default; off via `[network] stats =
-    /// false`). Only meaningful under a filtering posture (the proxy runs only then).
-    pub(crate) egress_stats: bool,
-    /// Which layer set `egress_stats`: the highest whose accepted `[network]` table wrote `stats`.
-    pub(crate) egress_stats_origin: ProvenanceView,
-    /// The shortest credential this launch scans for, in bytes (`[redact] min_len`).
-    pub(crate) redact_min_len: usize,
-    /// Which layer supplied the redaction floor (`Default` when no config set it).
-    pub(crate) redact_min_len_origin: ProvenanceView,
-    /// Whether the observation lenses keep a session record on disk (`[observe] record`, off by
-    /// default).
-    pub(crate) observe_record: bool,
-    /// Which layer supplied the record posture (`Default` when no config set it).
-    pub(crate) observe_record_origin: ProvenanceView,
+    /// The settings no app declares.
+    #[serde(flatten)]
+    pub(crate) baseline: BaselineView,
     /// The resolved process/exec posture.
     pub(crate) proc: ProcView,
     /// Which layer supplied the proc posture (`Default` when neither config set it).
@@ -96,23 +168,6 @@ pub(crate) struct ConfigView {
     pub(crate) gui: GuiView,
     /// Which layer supplied the GUI posture (`Default` when neither config set it).
     pub(crate) gui_origin: ProvenanceView,
-    /// The distribution userland the cage runs on, when a layer named one. `None` — the ordinary
-    /// case — means the cage runs on sbx's own hermetic nix userland.
-    pub(crate) distro: Option<String>,
-    /// Which layer named the distribution userland (`Default` when none did).
-    pub(crate) distro_origin: ProvenanceView,
-    /// How the registry serving that image is authenticated to, as the source's own label
-    /// (`env VAR`, `file /abs/path`): never the credential, which this view is read out loud and
-    /// serialised to JSON. `None` when the image is fetched anonymously, which is the usual case.
-    pub(crate) distro_auth: Option<String>,
-    /// The commands that derive the userland from that image, in order: they run as root of it
-    /// while it is built, so what the cage runs on is the image and these.
-    pub(crate) distro_run: Vec<String>,
-    /// The IANA zone the cage's clock reads in. Always a zone, never absent: the built-in
-    /// `sandbox::binds::DEFAULT_ZONE` when no layer named one.
-    pub(crate) timezone: String,
-    /// Which layer named the zone (`Default` when none did).
-    pub(crate) timezone_origin: ProvenanceView,
     /// Whether hardware-accelerated GPU rendering is open (`gpu = true`).
     pub(crate) gpu: bool,
     /// Which layer supplied the GPU posture (`Default` when neither config set it).
@@ -122,16 +177,6 @@ pub(crate) struct ConfigView {
     pub(crate) allow_insecure_http: bool,
     /// Which layer opened plaintext fetching (`Default` when none did).
     pub(crate) allow_insecure_http_origin: ProvenanceView,
-    /// Whether this project's apps may read each other's mise install pools
-    /// (`[apps] share_install_pools = true`).
-    pub(crate) apps_share_install_pools: bool,
-    /// Which layer granted it (`Default` when none did; only a project can).
-    pub(crate) apps_share_install_pools_origin: ProvenanceView,
-    /// Whether this project's apps may read the mise pool `sbx run` fills
-    /// (`[apps] read_project_pool = true`).
-    pub(crate) apps_read_project_pool: bool,
-    /// Which layer granted it (`Default` when none did; only a project can).
-    pub(crate) apps_read_project_pool_origin: ProvenanceView,
     /// The `[apps.network]` entries added to every app's network policy, each prefixed with its
     /// list (`allow …`); empty when none is added.
     pub(crate) apps_network: Vec<String>,
@@ -190,18 +235,10 @@ pub(crate) struct ConfigView {
     /// Which layer decided `ssh_agent_confirm`: the highest that asked for the prompt, else the
     /// highest that wrote `confirm = false`.
     pub(crate) ssh_agent_confirm_origin: ProvenanceView,
-    /// The broker plugins this cage would stand up (`[broker.<name>]`), each pairing a host
-    /// resource with the policy it is brokered under. Empty when none is bound.
-    pub(crate) brokers: Vec<BrokerView>,
     /// The cage's effective cgroup resource limits (anti-DoS), each a config override or the default.
     pub(crate) limits: LimitsView,
     /// Credentials the egress proxy injects (by destination and source locator, never the value).
     pub(crate) secrets: Vec<SecretView>,
-    /// What the host answers to each configured resolver plugin: the plugin name and the
-    /// variables set for it. Shown because a `[plugin.<name>]` table is otherwise invisible —
-    /// `sbx plugins info` needs a plugin to be installed and named, while this is the view that
-    /// says what the layers produced.
-    pub(crate) plugins: Vec<PluginView>,
     /// Named application profiles, each a gated overlay over the baseline.
     pub(crate) apps: Vec<AppView>,
     /// Notes about what was dropped or ignored and why — rendered out of band (the CLI's stderr).
@@ -1107,6 +1144,9 @@ pub(crate) struct AppDetailView {
     pub(crate) home_scope: String,
     /// `Default` for the built-in `global` scope, else which app layer set it.
     pub(crate) home_scope_origin: ProvenanceView,
+    /// The settings no app declares, each `Inherited` when a layer of the baseline set it.
+    #[serde(flatten)]
+    pub(crate) baseline: BaselineView,
     /// The effective network posture (the app's own, else the baseline's).
     pub(crate) network: NetworkView,
     pub(crate) network_origin: ProvenanceView,
@@ -1361,23 +1401,6 @@ fn assemble(cwd: &Path, source: super::Source, cli: &super::CliOverrides) -> Con
         &flake_pins,
     );
 
-    // The `[plugin.<name>]` tables as the layers left them: an untrusted project's is already
-    // gone by here, so this is what a launch would answer.
-    let plugins: Vec<PluginView> = resolved
-        .plugin
-        .iter()
-        .filter(|(_, raw)| !raw.env.is_empty() || !raw.programs.is_empty())
-        .map(|(name, raw)| PluginView {
-            name: name.clone(),
-            env: raw.env.iter().map(|(k, v)| format!("{k}={v}")).collect(),
-            programs: raw
-                .programs
-                .iter()
-                .map(|(k, v)| format!("{k}={v}"))
-                .collect(),
-        })
-        .collect();
-
     ConfigView {
         cwd: cwd.display().to_string(),
         env,
@@ -1386,36 +1409,19 @@ fn assemble(cwd: &Path, source: super::Source, cli: &super::CliOverrides) -> Con
         service: service_views(&resolved.service),
         packages,
         accepts_fresh_releases: resolved.accepts_fresh_releases.clone(),
-        plugins,
         mise,
         tools,
         nixpkgs,
         engine,
         network,
         network_origin: resolved.network_origin.into(),
-        egress_stats: resolved.egress_stats,
-        egress_stats_origin: resolved.egress_stats_origin.into(),
-        redact_min_len: resolved.redact_min_len,
-        redact_min_len_origin: resolved.redact_min_len_origin.into(),
-        observe_record: resolved.observe_record,
-        observe_record_origin: resolved.observe_record_origin.into(),
+        baseline: baseline_view(&resolved, ProvenanceView::from),
         proc: proc_view(&resolved.proc),
         proc_origin: resolved.proc_origin.into(),
         notify: notify_view(&resolved.notify),
         notify_origin: resolved.notify_origin.into(),
         gui,
         gui_origin: resolved.gui_origin.into(),
-        distro: resolved.distro.clone(),
-        distro_origin: resolved.distro_origin.into(),
-        distro_auth: resolved.distro_auth.as_ref().map(|s| s.describe()),
-        distro_run: resolved.distro_run.clone(),
-        // The view reports the zone the cage will actually run in, so an unset field reads as the
-        // built-in default rather than as a blank — the cage always has one.
-        timezone: resolved
-            .timezone
-            .clone()
-            .unwrap_or_else(|| crate::sandbox::DEFAULT_ZONE.to_string()),
-        timezone_origin: resolved.timezone_origin.into(),
         gpu: resolved.gpu,
         gpu_origin: resolved.gpu_origin.into(),
         allow_insecure_http: resolved.allow_insecure_http,
@@ -1439,29 +1445,151 @@ fn assemble(cwd: &Path, source: super::Source, cli: &super::CliOverrides) -> Con
         tasks: task_views(&resolved.tasks),
         ssh_agent: resolved.ssh_agent.clone(),
         ssh_agent_origin: resolved.ssh_agent_origin.into(),
-        brokers: resolved
-            .brokers
-            .iter()
-            .map(|b| BrokerView {
-                name: b.name.clone(),
-                socket: b.socket.describe(),
-                allow: b.allow.clone(),
-                secret: b.secret.iter().map(|s| s.describe()).collect(),
-                origin: b.origin.into(),
-            })
-            .collect(),
         ssh_agent_confirm: resolved.ssh_agent_confirm,
         ssh_agent_confirm_origin: resolved.ssh_agent_confirm_origin.into(),
-        apps_share_install_pools: resolved.apps_share_install_pools,
-        apps_share_install_pools_origin: resolved.apps_share_install_pools_origin.into(),
-        apps_read_project_pool: resolved.apps_read_project_pool,
-        apps_read_project_pool_origin: resolved.apps_read_project_pool_origin.into(),
         apps_network: resolved.apps_network.clone(),
         apps_network_origin: resolved.apps_network_origin.into(),
         limits,
         secrets,
         apps,
         warnings: resolved.warnings.clone(),
+    }
+}
+
+/// The [`BaselineView`] of `resolved`, with each layer named as `origin` names it in the view that
+/// carries the block.
+fn baseline_view(
+    resolved: &Resolved,
+    origin: impl Fn(super::Provenance) -> ProvenanceView,
+) -> BaselineView {
+    // Every field of a resolved configuration is named, so that one added to it does not compile
+    // before it is placed: in this block, which both views tell, or among those left out of it.
+    let Resolved {
+        distro,
+        distro_run,
+        distro_auth,
+        distro_origin,
+        timezone,
+        timezone_origin,
+        egress_stats,
+        egress_stats_origin,
+        redact_min_len,
+        redact_min_len_origin,
+        observe_record,
+        observe_record_origin,
+        apps_share_install_pools,
+        apps_share_install_pools_origin,
+        apps_read_project_pool,
+        apps_read_project_pool_origin,
+        brokers,
+        plugin,
+        // What an app can declare as well: the view of an app tells it folded, with its own tags.
+        env: _,
+        binds: _,
+        packages: _,
+        accepts_fresh_releases: _,
+        open: _,
+        service: _,
+        provisions: _,
+        network: _,
+        network_origin: _,
+        proc: _,
+        proc_origin: _,
+        notify: _,
+        notify_origin: _,
+        gui: _,
+        gui_origin: _,
+        gpu: _,
+        gpu_origin: _,
+        allow_insecure_http: _,
+        allow_insecure_http_origin: _,
+        audio: _,
+        audio_origin: _,
+        dbus: _,
+        dbus_origin: _,
+        forward: _,
+        forward_origin: _,
+        limits: _,
+        limits_origin: _,
+        seccomp: _,
+        seccomp_origin: _,
+        devices: _,
+        devices_origin: _,
+        fs: _,
+        fs_origin: _,
+        ssh_agent: _,
+        ssh_agent_origin: _,
+        ssh_agent_confirm: _,
+        ssh_agent_confirm_origin: _,
+        secrets: _,
+        tasks: _,
+        // The channel, which both views tell as the launch decides it.
+        nixpkgs_global: _,
+        nixpkgs_project: _,
+        nixpkgs_override: _,
+        // The directory's own mise files and the engine that reads them, neither of which changes
+        // with the app: the view of the directory tells the tools they come to and the engine.
+        mise: _,
+        mise_ignored: _,
+        mise_files: _,
+        mise_engine: _,
+        // Folded into the network of each app they apply to, which is where its view tells them.
+        apps_network: _,
+        apps_network_origin: _,
+        // What the fields above are read with, and what was said while they were.
+        env_layer: _,
+        bind_layer: _,
+        bind_sources: _,
+        net_groups: _,
+        declared_secrets: _,
+        apps: _,
+        warnings: _,
+        refusals: _,
+    } = resolved;
+    let pairs = |table: &BTreeMap<String, String>| -> Vec<String> {
+        table.iter().map(|(k, v)| format!("{k}={v}")).collect()
+    };
+    BaselineView {
+        distro: distro.clone(),
+        distro_origin: origin(*distro_origin),
+        distro_auth: distro_auth.as_ref().map(|s| s.describe()),
+        distro_run: distro_run.clone(),
+        // An unset field reads as the built-in default rather than as a blank.
+        timezone: timezone
+            .clone()
+            .unwrap_or_else(|| sandbox::DEFAULT_ZONE.to_string()),
+        timezone_origin: origin(*timezone_origin),
+        egress_stats: *egress_stats,
+        egress_stats_origin: origin(*egress_stats_origin),
+        redact_min_len: *redact_min_len,
+        redact_min_len_origin: origin(*redact_min_len_origin),
+        observe_record: *observe_record,
+        observe_record_origin: origin(*observe_record_origin),
+        apps_share_install_pools: *apps_share_install_pools,
+        apps_share_install_pools_origin: origin(*apps_share_install_pools_origin),
+        apps_read_project_pool: *apps_read_project_pool,
+        apps_read_project_pool_origin: origin(*apps_read_project_pool_origin),
+        brokers: brokers
+            .iter()
+            .map(|b| BrokerView {
+                name: b.name.clone(),
+                socket: b.socket.describe(),
+                allow: b.allow.clone(),
+                secret: b.secret.iter().map(|s| s.describe()).collect(),
+                origin: origin(b.origin),
+            })
+            .collect(),
+        // As the layers left them: an untrusted project's is already gone by here, so this is what
+        // a launch would answer.
+        plugins: plugin
+            .iter()
+            .filter(|(_, raw)| !raw.env.is_empty() || !raw.programs.is_empty())
+            .map(|(name, raw)| PluginView {
+                name: name.clone(),
+                env: pairs(&raw.env),
+                programs: pairs(&raw.programs),
+            })
+            .collect(),
     }
 }
 
@@ -2081,6 +2209,10 @@ fn app_detail_view(
         home_scope_origin: app
             .home_scope_origin
             .map_or(ProvenanceView::Default, Into::into),
+        // No app sets any of it, so nothing in it reads as the app's.
+        baseline: baseline_view(launched, |layer| {
+            origin(false, super::Provenance::Default, layer)
+        }),
         network: network_view(&launched.network),
         network_origin: origin(
             app.network.is_some(),
@@ -2534,17 +2666,11 @@ mod tests {
     #[test]
     fn the_view_model_serializes_to_a_json_object() {
         let view = ConfigView {
-            timezone: "UTC".to_string(),
-            timezone_origin: Default::default(),
-            apps_share_install_pools: false,
-            apps_share_install_pools_origin: Default::default(),
-            apps_read_project_pool: false,
-            apps_read_project_pool_origin: Default::default(),
+            baseline: BaselineView::untouched(),
             apps_network: Vec::new(),
             apps_network_origin: Default::default(),
             open: vec![],
             service: vec![],
-            plugins: vec![],
             tasks: Vec::new(),
             fs_deny: Vec::new(),
             fs_origin: Default::default(),
@@ -2556,7 +2682,6 @@ mod tests {
             notify_origin: Default::default(),
             ssh_agent_confirm: false,
             ssh_agent_confirm_origin: Default::default(),
-            brokers: Vec::new(),
             cwd: "/proj".into(),
             env: vec![EnvVar {
                 key: "A".into(),
@@ -2616,20 +2741,10 @@ mod tests {
                 builtin: vec!["cache.nixos.org".into()],
             },
             network_origin: ProvenanceView::Project,
-            egress_stats: true,
-            egress_stats_origin: Default::default(),
-            redact_min_len: crate::sandbox::redact::MIN_LEN_DEFAULT,
-            redact_min_len_origin: Default::default(),
-            observe_record: false,
-            observe_record_origin: Default::default(),
             proc: Default::default(),
             proc_origin: Default::default(),
             gui: GuiView::Wayland,
             gui_origin: ProvenanceView::Global,
-            distro: None,
-            distro_origin: ProvenanceView::Default,
-            distro_auth: None,
-            distro_run: Vec::new(),
             accepts_fresh_releases: Vec::new(),
             gpu: true,
             allow_insecure_http: false,
@@ -2736,6 +2851,11 @@ mod tests {
         assert_eq!(json["nixpkgs"]["source"], "nixos-unstable");
         assert_eq!(json["nixpkgs"]["locked_rev"], serde_json::Value::Null);
         assert_eq!(json["engine"]["locked_rev"], "abc1234def");
+        // The settings both views carry stand among the document's own keys.
+        let shared = serde_json::to_value(BaselineView::untouched()).unwrap();
+        for (key, value) in shared.as_object().unwrap() {
+            assert_eq!(json.get(key), Some(value), "{key}");
+        }
         // A struct enum variant is externally tagged; a unit variant is its name as a string.
         assert!(json["network"]["Allowlist"]["allow"][0] == "github.com");
         // The filtered-egress default action travels with the policy in the JSON contract.
@@ -3042,6 +3162,101 @@ mod tests {
             &BTreeMap::new(),
         );
         (detail, launched)
+    }
+
+    /// What no app declares is told by the view of each app, tagged as the app's launch gets it:
+    /// `Inherited` from the layer that set it, `Override` from a one-shot value, `Default` when
+    /// nobody did. Told nowhere there, the document would read as complete without it.
+    #[test]
+    fn a_setting_no_app_declares_is_told_by_the_view_of_each_app() {
+        let cfg = |text: &str| crate::config::schema::parse(text.as_bytes()).unwrap();
+        let load = |global: &str, project: &str| {
+            let project = Some((cfg(project), TrustState::Trusted));
+            crate::config::resolve(cfg(global), project, &Default::default())
+        };
+        let app = "network = \"deny\"\n[app.demo]\ncmd = [\"demo\"]\n";
+        let set = "timezone = \"Europe/Paris\"\n\
+             [distro]\nfrom = \"oci:docker.io/library/debian:12\"\n\
+             run = [\"apt-get update\"]\nauth = \"env://REGISTRY_TOKEN\"\n\
+             [redact]\nmin_len = 12\n[observe]\nrecord = true\n\
+             [plugin.vault]\nenv = { VAULT_ADDR = \"https://vault.example.com\" }\n\
+             programs = { vault = \"nix:vault\" }\n";
+        let shared = "[network]\nmode = \"deny\"\nstats = false\n[app.demo]\ncmd = [\"demo\"]\n\
+             [apps]\nshare_install_pools = true\nread_project_pool = false\n";
+
+        let mut resolved = load(set, shared);
+        resolved.brokers = vec![crate::config::BrokerBinding {
+            name: "demo-agent".into(),
+            socket: crate::config::BrokerTarget::Unix("/run/demo/agent.sock".into()),
+            allow: vec!["sign".into()],
+            secret: vec![],
+            host: Default::default(),
+            origin: crate::config::Provenance::Global,
+        }];
+        let told = detail_of_demo(&resolved, "", None).0.baseline;
+        let from = ProvenanceView::Inherited;
+        assert_eq!(
+            told.distro.as_deref(),
+            Some("oci:docker.io/library/debian:12")
+        );
+        assert_eq!(told.distro_run, ["apt-get update"]);
+        assert_eq!(told.distro_auth.as_deref(), Some("env REGISTRY_TOKEN"));
+        assert_eq!((&*told.timezone, told.redact_min_len), ("Europe/Paris", 12));
+        assert!(told.observe_record && !told.egress_stats);
+        assert!(told.apps_share_install_pools && !told.apps_read_project_pool);
+        let origins = [
+            told.distro_origin,
+            told.timezone_origin,
+            told.redact_min_len_origin,
+            told.observe_record_origin,
+            told.egress_stats_origin,
+            told.apps_share_install_pools_origin,
+            told.apps_read_project_pool_origin,
+            told.brokers[0].origin,
+        ];
+        assert_eq!(origins, [from; 8]);
+        assert_eq!(told.plugins.len(), 1);
+        assert_eq!(
+            told.plugins[0].env,
+            ["VAULT_ADDR=https://vault.example.com"]
+        );
+        assert_eq!(told.plugins[0].programs, ["vault=nix:vault"]);
+
+        let over = "timezone = \"Asia/Tokyo\"\n[redact]\nmin_len = 20\n";
+        let told = detail_of_demo(&resolved, over, None).0.baseline;
+        assert_eq!((&*told.timezone, told.redact_min_len), ("Asia/Tokyo", 20));
+        let origins = [told.timezone_origin, told.redact_min_len_origin];
+        assert_eq!(origins, [ProvenanceView::Override; 2]);
+        assert_eq!(told.distro_origin, from);
+
+        let told = detail_of_demo(&load("", app), "", None).0.baseline;
+        assert_eq!(
+            (told.distro, &*told.timezone),
+            (None, sandbox::DEFAULT_ZONE)
+        );
+        let origins = [
+            told.distro_origin,
+            told.timezone_origin,
+            told.redact_min_len_origin,
+            told.observe_record_origin,
+            told.egress_stats_origin,
+            told.apps_share_install_pools_origin,
+            told.apps_read_project_pool_origin,
+        ];
+        assert_eq!(origins, [ProvenanceView::Default; 7]);
+    }
+
+    /// The keys of [`BaselineView`] stand among those of the app's document, as they stand among
+    /// those of the directory's: a reader asks both for `timezone` at the same place.
+    #[test]
+    fn an_apps_document_carries_the_shared_settings_among_its_own_keys() {
+        let keys = serde_json::to_value(BaselineView::untouched()).unwrap();
+        let cfg = crate::config::schema::parse(b"[app.demo]\ncmd = [\"demo\"]\n").unwrap();
+        let resolved = crate::config::resolve(cfg, None, &Default::default());
+        let app = serde_json::to_value(detail_of_demo(&resolved, "", None).0).unwrap();
+        for (key, value) in keys.as_object().unwrap() {
+            assert_eq!(app.get(key), Some(value), "{key}");
+        }
     }
 
     /// The package of an untrusted project's app that a trusted one of the baseline keeps the place

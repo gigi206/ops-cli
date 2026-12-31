@@ -98,16 +98,28 @@ declaration set it. `inherited` means a config layer set it and the app takes th
 over whatever the app declares.
 
 A field tagged `default` is not printed. It would say the same thing for every app on the
-machine, and there are eleven of them, which is enough to bury the few fields that tell this
-app from the next one. They are named together on a single line instead:
+machine, and there are enough of them to bury the few fields that tell this app from the next
+one. They are named together on a single line instead:
 
 ```
-  at their default: proc, notify, gui, gpu, allow_insecure_http, audio, dbus, limits, forward, seccomp, devices — see --details
+  at their default: proc, notify, gui, gpu, allow_insecure_http, audio, dbus, limits, forward, seccomp, devices, distro, timezone, redact, observe, stats, [apps] — see --details
 ```
 
 Nothing is dropped without being listed, and `--details` prints every one of them back in
-place. The line disappears when there is nothing to fold, so an app that configures its
-whole posture reads exactly as before.
+place. The line disappears when there is nothing to fold.
+
+Some of what an app launches with is not its own to declare: the
+[distribution](../configuration/distro) and the time zone, `[redact]`, `[observe]`, the
+`stats` of a filtering network, the `[broker.<name>]` and `[plugin.<name>]` tables and the two
+install pools of [`[apps]`](../configuration/apps). The view shows them as well, so they read
+`inherited`, `override` or `default` there, never `app:`. Under a distribution the clock is
+[the image's](../configuration/distro#settings-a-declared-image-takes-over), so no time zone is
+shown unless a layer named one. The rules of `[apps.network]` are not listed apart: they are
+among the app's own, under `network:`.
+
+Two things stay in `sbx config show` alone, and are the same for every app of the directory: the
+tools of the project's mise files, which an app installs too, and the channel of the mise engine
+that installs them.
 
 What the app *adds* is named rather than counted, for the same reason: `1 own` is true of
 half the catalogue and says nothing about this app.

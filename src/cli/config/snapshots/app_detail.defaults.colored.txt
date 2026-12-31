@@ -2,7 +2,7 @@
   [1mcmd:[0m     [33m(no command)[0m
   [1mhome:[0m    global (shared across projects)  [2m(default)[0m
   [1mnetwork:[0m shared [2m(host network)[0m  [2m(default)[0m
-  [2mat their default: proc, notify, gui, gpu, allow_insecure_http, audio, dbus, limits, forward, seccomp, devices — see --details[0m
+  [2mat their default: proc, notify, gui, gpu, allow_insecure_http, audio, dbus, limits, forward, seccomp, devices, distro, timezone, redact, observe, [apps] — see --details[0m
   [1mfs scan:[0m /home/demo/.ssh [2m(content closed at every open; built-in ceiling)[0m  [2m(default)[0m
   [1mssh-agent:[0m id_ed25519 [2m(keys the cage may sign with)[0m  [2m(default)[0m
   [1menv:[0m     [2m(none)[0m

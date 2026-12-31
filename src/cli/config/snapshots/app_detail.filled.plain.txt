@@ -1,4 +1,7 @@
 sbx config — app loaded resolved for /proj
+  distro: docker://registry.example.com/base@sha256:0a1b  (inherited)  (env REGISTRY_TOKEN auth)
+    run: apt-get install -y ripgrep
+    run: useradd demo
   cmd:     loaded-agent --serve  (app:project)
   install: npm ci  (from bundle demo-bundle, runs once before cmd)
   install: demo-tool setup  (from bundle demo-tools, runs once before cmd)
@@ -31,10 +34,18 @@ sbx config — app loaded resolved for /proj
   forward: 8080, 3000:3001 (host loopback → cage loopback)  (app:project)
   seccomp: allow userfaultfd, perf_event_open (syscalls re-permitted)  (app:global)
   devices: /dev/kvm, /dev/net/tun (host device nodes exposed)  (app:project)
+  timezone: Europe/Paris  (inherited)
+  redact: a secret under 12 bytes is not scanned for  (inherited)
+  observe: each lens's session record is kept on disk  (override)
+  stats:   off  (inherited)
+  [apps] share_install_pools: enabled (each app may run a tool another app in this project installed)  (inherited)
+  [apps] read_project_pool: enabled (each app may run a tool this project's `sbx run` installed)  (default)
   fs deny: /home/demo/.gnupg, /home/demo/.aws (closed to the cage)  (app:global)
   fs scan: /home/demo/.config, /home/demo/.local (content closed at every open; first 128 KiB of each file)  (app:global)
   fs readonly: /home/demo/src (readable, not writable)  (app:global)
   ssh-agent: id_ed25519, id_rsa (keys the cage may sign with, each signature confirmed on your desktop)  (app:project)
+  broker: /run/demo/agent.sock → demo-agent (brokered by this plugin: sign, list)  (inherited)
+    places the credential from: file /home/demo/agent.key
   env:     DEMO_TOKEN, DEMO_REGION (override)
   binds:   /data, /scratch (rw) (override)  · inherits 3 baseline
   packages: jq (nix) (override), demo-tool (flake, withheld)  · inherits 1 baseline
@@ -48,5 +59,8 @@ sbx config — app loaded resolved for /proj
     watcher demo-watch  (override)
   tasks:   build, fmt  · inherits 1 baseline
   secrets: Authorization -> api.example.com, X-Api-Key -> registry.example.org (override)  · inherits 1 baseline
+  plugins (what this host supplies to a resolver):
+    vault  env: VAULT_ADDR=https://vault.example.com
+    vault  programs: vault=nix:vault (a fallback; PATH wins)
   note: the project is untrusted, so its `binds` were dropped
   note: `caps` is not a field sbx accepts

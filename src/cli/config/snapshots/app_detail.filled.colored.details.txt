@@ -1,4 +1,7 @@
 [1msbx config[0m — app [1;36mloaded[0m resolved for [1;36m/proj[0m
+  [1mdistro:[0m docker://registry.example.com/base@sha256:0a1b  [2m(inherited)[0m  (env REGISTRY_TOKEN auth)
+    [2mrun:[0m apt-get install -y ripgrep
+    [2mrun:[0m useradd demo
   [1mcmd:[0m     loaded-agent --serve  [32m(app:project)[0m
   [1minstall:[0m npm ci  [2m(from bundle demo-bundle, runs once before cmd)[0m
   [1minstall:[0m demo-tool setup  [2m(from bundle demo-tools, runs once before cmd)[0m
@@ -41,10 +44,18 @@
   [1mforward:[0m 8080, 3000:3001 [2m(host loopback → cage loopback)[0m  [32m(app:project)[0m
   [1mseccomp:[0m allow userfaultfd, perf_event_open [2m(syscalls re-permitted)[0m  [1;36m(app:global)[0m
   [1mdevices:[0m /dev/kvm, /dev/net/tun [2m(host device nodes exposed)[0m  [32m(app:project)[0m
+  [1mtimezone:[0m Europe/Paris  [2m(inherited)[0m
+  [1mredact:[0m a secret under [1;36m12[0m bytes is not scanned for  [2m(inherited)[0m
+  [1mobserve:[0m each lens's session record is [1;36mkept[0m on disk  [33m(override)[0m
+  [1mstats:[0m   off  [2m(inherited)[0m
+  [1m[apps] share_install_pools:[0m enabled [2m(each app may run a tool another app in this project installed)[0m  [2m(inherited)[0m
+  [1m[apps] read_project_pool:[0m enabled [2m(each app may run a tool this project's `sbx run` installed)[0m  [2m(default)[0m
   [1mfs deny:[0m /home/demo/.gnupg, /home/demo/.aws [2m(closed to the cage)[0m  [1;36m(app:global)[0m
   [1mfs scan:[0m /home/demo/.config, /home/demo/.local [2m(content closed at every open; first 128 KiB of each file)[0m  [1;36m(app:global)[0m
   [1mfs readonly:[0m /home/demo/src [2m(readable, not writable)[0m  [1;36m(app:global)[0m
   [1mssh-agent:[0m id_ed25519, id_rsa [2m(keys the cage may sign with, each signature confirmed on your desktop)[0m  [32m(app:project)[0m
+  [1mbroker:[0m /run/demo/agent.sock [2m→[0m demo-agent [2m(brokered by this plugin: sign, list)[0m  [2m(inherited)[0m
+    [2mplaces the credential from:[0m file /home/demo/agent.key
   [1menv:[0m     [1;36mDEMO_TOKEN[0m, [1;36mDEMO_REGION[0m [33m(override)[0m
     [1;36mDEMO_TOKEN[0m=placeholder
     [1;36mDEMO_REGION[0m=eu-west  [33m(override)[0m
@@ -66,5 +77,8 @@
   [1msecrets:[0m [1;36mAuthorization[0m -> [1;36mapi.example.com[0m, [1;36mX-Api-Key[0m -> [1;36mregistry.example.org[0m [33m(override)[0m  [2m· inherits 1 baseline[0m
     [1;36mAuthorization[0m -> [1;36mapi.example.com[0m  [2m(bearer, from env:DEMO_TOKEN, only for npm, git (other programs go without it))[0m
     [1;36mX-Api-Key[0m -> [1;36mregistry.example.org[0m  [2m(raw, from file:~/.demo/key)[0m  [33m(override)[0m
+  [1mplugins (what this host supplies to a resolver):[0m
+    [1;36mvault[0m  env: VAULT_ADDR=https://vault.example.com
+    [1;36mvault[0m  programs: vault=nix:vault (a fallback; PATH wins)
   [33mnote: the project is untrusted, so its `binds` were dropped[0m
   [33mnote: `caps` is not a field sbx accepts[0m

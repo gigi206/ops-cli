@@ -23,6 +23,13 @@ sbx config — app demo resolved for /proj
   forward: (none)  (inherited)
   seccomp: (mandatory denylist)  (inherited)
   devices: (none — minimal /dev)  (inherited)
+  distro: none (sbx's own nix userland)  (default)
+  timezone: UTC  (default)
+  redact: a secret under 8 bytes is not scanned for  (default)
+  observe: each lens's session record is not kept on disk  (default)
+  stats:   recording (sbx net stats)  (default)
+  [apps] share_install_pools: disabled  (default)
+  [apps] read_project_pool: disabled  (default)
   env:     DEMO_TOKEN  · inherits 2 baseline
     DEMO_TOKEN=placeholder
   binds:   (none)

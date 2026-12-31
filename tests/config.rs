@@ -6736,7 +6736,7 @@ fn a_posture_nobody_configured_folds_and_one_a_layer_set_stays() {
     assert!(
         stdout.contains(
             "at their default: proc, gui, gpu, allow_insecure_http, audio, dbus, limits, forward, \
-             seccomp, devices — see --details"
+             seccomp, devices, distro, timezone, redact, observe, stats, [apps] — see --details"
         ),
         "the summary must name every folded posture, in order, and exclude the configured one:\n{stdout}"
     );
@@ -6745,8 +6745,22 @@ fn a_posture_nobody_configured_folds_and_one_a_layer_set_stays() {
     let out = fx.run_ok(&["config", "show", "--app", "demo", "--details"]);
     let detailed = String::from_utf8_lossy(&out.stdout);
     for field in [
-        "proc:", "notify:", "gui:", "gpu:", "audio:", "dbus:", "limits:", "forward:", "seccomp:",
+        "proc:",
+        "notify:",
+        "gui:",
+        "gpu:",
+        "audio:",
+        "dbus:",
+        "limits:",
+        "forward:",
+        "seccomp:",
         "devices:",
+        "distro:",
+        "timezone:",
+        "redact:",
+        "observe:",
+        "stats:",
+        "[apps]",
     ] {
         assert!(
             detailed.contains(field),
@@ -6758,7 +6772,7 @@ fn a_posture_nobody_configured_folds_and_one_a_layer_set_stays() {
         "nothing is folded under --details, so the summary line must not appear:\n{detailed}"
     );
 
-    // The whole set, on a profile that declares nothing but its command: all eleven fold, in order.
+    // The whole set, on a profile that declares nothing but its command: every one folds, in order.
     // This is the guard for the wiring itself — a posture added to the view without its fold would
     // print at its default forever, and only a test that pins the complete list would notice.
     let fx = Project::new("cfg");
@@ -6768,9 +6782,45 @@ fn a_posture_nobody_configured_folds_and_one_a_layer_set_stays() {
     assert!(
         stdout.contains(
             "at their default: proc, notify, gui, gpu, allow_insecure_http, audio, dbus, limits, \
-             forward, seccomp, devices — see --details"
+             forward, seccomp, devices, distro, timezone, redact, observe, stats, [apps] — see \
+             --details"
         ),
         "with nothing configured, every posture folds and every one is named:\n{stdout}"
+    );
+}
+
+/// An app takes the distribution, the clock and the rest of what it cannot declare from the config
+/// layers, so its own view says them: on the baseline's alone, a reader of `--app` would take the
+/// cage to run on sbx's userland in UTC.
+#[test]
+fn the_view_of_an_app_tells_the_settings_no_app_declares() {
+    let fx = Project::new("cfg");
+    fx.write_global(
+        "[distro]\nfrom = \"oci:docker.io/library/debian:12\"\nrun = [\"apt-get update\"]\n\
+         auth = \"env://REGISTRY_TOKEN\"\n[redact]\nmin_len = 12\n[observe]\nrecord = true\n\
+         [network]\nmode = \"deny\"\nstats = false\n",
+    );
+    fx.write_profile("demo", "cmd = \"demo-agent\"\n");
+
+    let out = fx.run_ok(&["config", "show", "--app", "demo"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for line in [
+        "  distro: oci:docker.io/library/debian:12  (inherited)  (env REGISTRY_TOKEN auth)\n",
+        "    run: apt-get update\n",
+        "  redact: a secret under 12 bytes is not scanned for  (inherited)\n",
+        "  observe: each lens's session record is kept on disk  (inherited)\n",
+        "  stats:   off  (inherited)\n",
+        "devices, [apps] — see --details\n",
+    ] {
+        assert!(stdout.contains(line), "{line}: {stdout}");
+    }
+
+    let doc = common::json_of(&fx.run_ok(&["config", "show", "--app", "demo", "--json"]));
+    assert_eq!(doc["distro"], "oci:docker.io/library/debian:12");
+    assert_eq!(doc["distro_origin"], "Inherited");
+    assert_eq!(
+        (&doc["timezone"], &doc["redact_min_len"]),
+        (&"UTC".into(), &12.into())
     );
 }
 
