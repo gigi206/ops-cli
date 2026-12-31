@@ -463,6 +463,13 @@ A rebase and a cherry-pick also keep the **merge strategy** they were started wi
 tree. sbx names a strategy that is not one of git's the same way: at launch while it is there, and
 once the cage has exited when it was written during the session.
 
+**What this does not close: a remote your configuration does not define.** For a remote with no
+`remote.<name>.url`, git reads the address from `.git/remotes/<name>` or `.git/branches/<name>`,
+with a warning that it is to stop doing so, and a command that names no remote asks for `origin`
+the same way. The cage can write both directories, and sbx neither holds them nor names what was
+left there. An address the configuration gives wins, and the configuration is held: define there
+each remote you use.
+
 **What this does not close: the hooks a project already has run its code.** The protection
 closes the hooks git would run without a trace: an untracked script in the hooks directory, a
 configuration key that names a program. It cannot close the hooks a project already uses,
