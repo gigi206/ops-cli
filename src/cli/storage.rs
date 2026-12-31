@@ -343,16 +343,21 @@ fn ensure_mountable(image: &Path) -> Result<(), String> {
         "{} does not exist — {}",
         shown_path(image),
         if followed {
-            FOLLOWED_IMAGE_GONE.to_string()
+            followed_image_gone(image)
         } else {
             format!("create it with `{}`", command_on("init", image))
         }
     ))
 }
 
-/// What to do about a followed volume whose image is not there, for `status` and the refusals.
-const FOLLOWED_IMAGE_GONE: &str = "sbx is set to use it, and every command that needs its data \
-     stops until the image is back; `sbx storage unuse` goes back to the plain directory";
+/// What to do about the followed volume of `image`, which is not there, for the verb that acts on
+/// it.
+fn followed_image_gone(image: &Path) -> String {
+    format!(
+        "sbx is set to use it, and {}",
+        storage::until_the_image_is_back(image)
+    )
+}
 
 fn init(args: Vec<OsString>) -> ExitCode {
     let opts = match parse_opts_for(args, "init") {
@@ -1772,7 +1777,7 @@ fn render(v: &StatusView) {
             "\n{}",
             style::prose(
                 &if v.adopted {
-                    format!("{FOLLOWED_IMAGE_GONE}.")
+                    format!("{}.", followed_image_gone(&v.image))
                 } else {
                     format!("create one with `{}`.", command_on("init", &v.image))
                 },
@@ -2115,7 +2120,7 @@ fn mount_and_point(
             let _ = storage::down(image);
         }
     };
-    let mount = || storage::ensure_mounted(image);
+    let mount = || storage::ensure_mounted(image).map_err(|e| e.to_string());
     point_once_mounted(default_dir, image, mount, refusal, undo)
 }
 

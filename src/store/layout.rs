@@ -11,6 +11,7 @@
 //! The leaf of `store`: nothing here reaches into the other children, and all three of them read
 //! it.
 
+use crate::storage::NotUp;
 use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -273,8 +274,8 @@ impl Layout {
 enum VolumeMiss {
     /// The pointer could not be read, so whether the data is in a volume at all is unknown.
     Unreadable(String),
-    /// The pointer names a volume, which could not be mounted.
-    Unmounted(String),
+    /// The pointer names a volume, which is not mounted.
+    Unmounted(NotUp),
 }
 
 /// The refusal a volume pointer that could not be followed is spoken as: the line naming the
@@ -284,7 +285,8 @@ enum VolumeMiss {
 /// to repair, written out: `sbx storage unuse` removes it where it can, and cannot where the data
 /// directory itself is not a directory. A volume that could not be mounted is named as one, and its
 /// way out holds wherever the refusal is met: udisks mounts without a password in a local active
-/// session, which is not always this one.
+/// session, which is not always this one. No session mounts an image that is not there, so its own
+/// refusal names none.
 fn volume_refusal(miss: &VolumeMiss, default_dir: &Path) -> (String, String) {
     match miss {
         VolumeMiss::Unreadable(why) => (
@@ -298,7 +300,11 @@ fn volume_refusal(miss: &VolumeMiss, default_dir: &Path) -> (String, String) {
                 crate::diag::visible_path(&default_dir.join(crate::storage::POINTER))
             ),
         ),
-        VolumeMiss::Unmounted(why) => (
+        VolumeMiss::Unmounted(gone @ NotUp::Absent(image)) => (
+            format!("sbx: sbx's data is in a volume whose image is not there: {gone}"),
+            format!("     {}.", crate::storage::until_the_image_is_back(image)),
+        ),
+        VolumeMiss::Unmounted(NotUp::Failed(why)) => (
             format!("sbx: sbx's data is in a volume that could not be mounted: {why}"),
             "     run `sbx doctor` from your desktop session to mount it, or `sbx storage unuse` \
              to go back to the plain directory, leaving the volume's data in it."
@@ -1042,13 +1048,25 @@ mod tests {
                 && !way_out.contains("mount it"),
             "{way_out}"
         );
-        let unmounted = VolumeMiss::Unmounted("udisks refused".to_string());
+        let unmounted = VolumeMiss::Unmounted(NotUp::Failed("udisks refused".to_string()));
         let (failure, way_out) = volume_refusal(&unmounted, dir);
         assert!(
             failure.contains("is in a volume that could not be mounted: udisks refused"),
             "{failure}"
         );
         assert!(way_out.contains("`sbx doctor`"), "{way_out}");
+
+        let image = PathBuf::from("/disk\nsbx: note: forged/sbx.btrfs");
+        let absent = VolumeMiss::Unmounted(NotUp::Absent(image));
+        let (failure, way_out) = volume_refusal(&absent, dir);
+        assert!(
+            failure.contains("whose image is not there: /disk\\x0asbx: note: forged/sbx.btrfs"),
+            "{failure}"
+        );
+        assert!(
+            way_out.contains("`sbx storage unuse`") && !way_out.contains("doctor"),
+            "{way_out}"
+        );
     }
 
     #[test]

@@ -301,9 +301,43 @@ pub(crate) fn mark_offered(default_data_dir: &Path) {
     let _ = std::fs::write(default_data_dir.join(OFFERED_MARKER), b"");
 }
 
+/// Why [`ensure_mounted`] has no mount point to return.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum NotUp {
+    /// There is no image at this path.
+    Absent(PathBuf),
+    /// The volume could not be mounted, or must not be used as it is.
+    Failed(String),
+}
+
+impl std::fmt::Display for NotUp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Absent(image) => write!(f, "{} does not exist", crate::diag::visible_path(image)),
+            Self::Failed(why) => f.write_str(why),
+        }
+    }
+}
+
+/// What becomes of sbx while the `image` of the volume it follows is not there, and the ways out,
+/// for `status` and every refusal. No directory to hold it is what a disk that is not mounted
+/// leaves, and is said.
+pub(crate) fn until_the_image_is_back(image: &Path) -> String {
+    let held = image.parent().is_none_or(Path::is_dir);
+    format!(
+        "every command that needs its data stops until the image is back{}; `sbx storage unuse` \
+         goes back to the plain directory, leaving the volume's data in it",
+        if held {
+            ""
+        } else {
+            " (the directory that held it is not there either: is its disk mounted?)"
+        }
+    )
+}
+
 /// Make sure the volume is mounted, and return where. Idempotent, and cheap when it already
 /// is: the check reads two kernel tables and starts no process.
-pub(crate) fn ensure_mounted(image: &Path) -> Result<PathBuf, String> {
+pub(crate) fn ensure_mounted(image: &Path) -> Result<PathBuf, NotUp> {
     mounted_or(image, state(image), || up(image))
 }
 
@@ -312,19 +346,24 @@ fn mounted_or(
     image: &Path,
     now: io::Result<State>,
     up: impl FnOnce() -> Result<PathBuf, String>,
-) -> Result<PathBuf, String> {
-    if let Ok(State::Mounted {
-        mount_point,
-        options,
-        ..
-    }) = now
-    {
-        // Every launch that follows a volume comes through here, mounted or not.
-        narrow_image(image);
-        // Checked on the way out, not only where the mount is made — see [`refuse_noexec`].
-        return refuse_noexec(mount_point, &options);
+) -> Result<PathBuf, NotUp> {
+    match now {
+        Ok(State::Mounted {
+            mount_point,
+            options,
+            ..
+        }) => {
+            // Every launch that follows a volume comes through here, mounted or not.
+            narrow_image(image);
+            // Checked on the way out, not only where the mount is made — see [`refuse_noexec`].
+            refuse_noexec(mount_point, &options)
+        }
+        // Answered before the lock `up` takes, whose file is beside the image: there may be no
+        // directory left to make it in, and one that is there is left as it is.
+        Ok(State::Absent) => return Err(NotUp::Absent(image.to_path_buf())),
+        _ => up(),
     }
-    up()
+    .map_err(NotUp::Failed)
 }
 
 /// Narrow the image to owner-only when other accounts can reach it, and say whether it was.
@@ -5307,7 +5346,8 @@ this line has no separator at all
         };
         let here = PathBuf::from("/mnt/vol");
         assert_eq!(launch("rw"), Ok(here.clone()));
-        assert!(launch("rw,noexec").unwrap_err().contains("noexec"));
+        let refused = launch("rw,noexec").unwrap_err().to_string();
+        assert!(refused.contains("noexec"), "{refused}");
         let (got, asked, undone) = brought_up(&[&|| Ok(up_with("rw"))], "", "");
         assert_eq!((got, asked, undone), (Ok(here), vec![], false));
         let (got, asked, undone) = brought_up(&[&|| Ok(up_with("rw,noexec"))], "", "");
@@ -5320,6 +5360,23 @@ this line has no separator at all
             let got = mounted_or(Path::new("/images/vol"), now, up);
             assert_eq!(got, Ok(PathBuf::from("/brought/up")));
         }
+    }
+
+    /// An image that is not there is told before anything is brought up, and so is a directory that
+    /// is not there either.
+    #[test]
+    fn an_absent_image_is_told_before_anything_is_brought_up() {
+        let base = crate::testutil::TmpDir::new();
+        for (image, disk) in [("here.btrfs", false), ("disk/sbx.btrfs", true)] {
+            let image = base.path().join(image);
+            let got = mounted_or(&image, state(&image), || {
+                panic!("a volume with no image is brought up")
+            });
+            assert_eq!(got, Err(NotUp::Absent(image.clone())));
+            let told = until_the_image_is_back(&image);
+            assert_eq!(told.contains("is its disk mounted?"), disk, "{told}");
+        }
+        assert_eq!(std::fs::read_dir(base.path()).unwrap().count(), 0);
     }
 
     /// A device that carries the image already is the one mounted, and stays attached when the mount

@@ -315,6 +315,9 @@ deliberate: the mount point exists only while mounted and lives on a tmpfs, so c
 would provision gigabytes into RAM and report an empty store as the truth. The refusal says how
 out: [`sbx doctor`](doctor), or any launch, run from your desktop session mounts the volume, and
 `sbx storage unuse` goes back to the plain directory, leaving the volume's data in it.
+An image that is not there, on a disk that is not mounted for instance, stops sbx too: the refusal
+names it, and nothing mounts until it is back at that path.
+
 A pointer (`storage.toml`) that cannot be read stops sbx the same way, but its refusal claims no
 volume, since none was read: it names the pointer to repair, or to remove, which
 `sbx storage unuse` does where it can.

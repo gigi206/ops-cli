@@ -1101,6 +1101,52 @@ fn an_unreadable_volume_pointer_is_refused_without_claiming_a_volume() {
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
+/// A volume pointer whose image is not there is refused as that, on a disk that is not mounted as
+/// in a directory that is there: no lock is made beside it or missed, udisks is asked nothing, and
+/// the way out is not a session that would mount it.
+#[test]
+fn a_followed_image_that_is_not_there_is_refused_as_absent() {
+    let root = TmpDir::prefixed("st", "absent");
+    let bin = root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let calls = root.join("calls.log");
+    udisks_stand_in(&bin, &calls, "exit 1");
+    let data_home = root.join("data");
+    std::fs::create_dir_all(data_home.join("sbx")).unwrap();
+    let held = root.join("held");
+    std::fs::create_dir(&held).unwrap();
+    let mut failed = Vec::new();
+    for (dir, disk) in [(&held, false), (&root.join("disk"), true)] {
+        let image = dir.join("vol.btrfs").display().to_string();
+        std::fs::write(
+            data_home.join("sbx/storage.toml"),
+            format!("image = {image:?}\n"),
+        )
+        .unwrap();
+        let out = common::isolated_sbx("st-")
+            .arg("store")
+            .env("PATH", &bin)
+            .env("XDG_DATA_HOME", &data_home)
+            .env_remove("SBX_DATA_DIR")
+            .output()
+            .expect("spawn sbx store");
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        if out.status.code() != Some(1)
+            || !err.contains(&format!("whose image is not there: {image} does not exist"))
+            || !err.contains("`sbx storage unuse`")
+            || err.contains("is its disk mounted?") != disk
+            || err.contains("cannot lock")
+            || err.contains("sbx doctor")
+        {
+            failed.push((out.status.code(), err));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+    let made = std::fs::read_dir(&held).unwrap().count();
+    assert!(made == 0 && !root.join("disk").exists(), "{made} made");
+    assert!(!calls.exists(), "udisks was asked");
+}
+
 /// A volume pointer that names an image which cannot be mounted is refused as that: the refusal
 /// says the data is in a volume, and sends the user to the session that can mount it. The
 /// `udisksctl` here is a stand-in that refuses, so nothing is attached or mounted.
