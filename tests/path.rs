@@ -247,27 +247,36 @@ fn path_rejects_an_unknown_flag() {
 /// the exit code is the only thing separating "nothing is configured here" from "sbx declined the
 /// directory you named, and said so on stderr". The corner that needs its own case is a refused
 /// `$SBX_DATA_DIR` with no default base behind it: nothing resolves, so a check that only asks
-/// whether a default base exists calls the refusal an absence.
+/// whether a default base exists calls the refusal an absence. It is refused as it is written, or
+/// once its links are followed.
 #[test]
 fn path_fails_when_the_data_directory_was_refused_rather_than_absent() {
     let fx = Project::new("path");
-    let out = fx
-        .cmd(&["path"])
-        .env("SBX_DATA_DIR", "rel/data")
-        .env_remove("XDG_DATA_HOME")
-        .env_remove("HOME")
-        .output()
-        .expect("spawn sbx");
-    assert!(
-        !out.status.success(),
-        "a refused data directory must not exit 0:\n{}",
-        String::from_utf8_lossy(&out.stdout)
-    );
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        err.contains("SBX_DATA_DIR must be an absolute path"),
-        "the refusal says which directory and why:\n{err}"
-    );
+    let to_the_root = fx.scratch().join("root");
+    std::os::unix::fs::symlink("/", &to_the_root).expect("a link");
+    let to_the_root = to_the_root.to_str().expect("utf-8 fixture path");
+    for (named, why) in [
+        ("rel/data", "SBX_DATA_DIR must be an absolute path"),
+        (to_the_root, "below `/`"),
+    ] {
+        let out = fx
+            .cmd(&["path"])
+            .env("SBX_DATA_DIR", named)
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("HOME")
+            .output()
+            .expect("spawn sbx");
+        assert!(
+            !out.status.success(),
+            "a refused data directory must not exit 0:\n{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains(why),
+            "the refusal says which directory and why:\n{err}"
+        );
+    }
 }
 
 /// An exported `SBX_DATA_DIR` wins over the `XDG_DATA_HOME` a fixture names, so a suite run on a

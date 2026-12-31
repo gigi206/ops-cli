@@ -390,7 +390,8 @@ fn refusal_unspoken() -> bool {
 }
 
 /// Whether [`Layout::from_env`] answering `None` means sbx **refused** a data directory rather
-/// than simply finding none.
+/// than simply finding none. Asked once it did: of an environment it has a layout for, the answer
+/// says nothing.
 ///
 /// `from_env` collapses three outcomes into one `None`: no `$HOME`/XDG base at all, a directory
 /// sbx refused (an override that is relative or overlong, or a derived path too long for the
@@ -425,12 +426,11 @@ fn relative_home_refused(xdg: Option<&OsStr>, home: Option<&OsStr>) -> bool {
 /// Pure core of [`data_dir_refused`], mirroring [`data_dir_from`]'s split so the decision is
 /// testable without touching the environment.
 ///
-/// Two ways to be a refusal. A non-empty `$SBX_DATA_DIR` that fails [`check_data_dir_override`] is
-/// one outright — that is the refusal `from_env` speaks before it returns `None`, and it is
-/// invisible to the default base, which never sees the override. Otherwise any environment that
-/// names a default data directory at all is one too: once a base resolves, every remaining way
-/// `from_env` declines — the unmountable volume and the overlong resolved path — is a refusal it
-/// has already reported.
+/// Three ways to be a refusal. A non-empty `$SBX_DATA_DIR` that fails [`check_data_dir_override`]
+/// is one outright, and so is a relative `$HOME` the lookup reached: neither yields a directory.
+/// Otherwise any environment that names one is a refusal too, an override included: once a base
+/// resolves, every remaining way `from_env` declines — the unmountable volume, and the resolved
+/// path that is overlong or a root — is a refusal it has already reported.
 fn refusal_from(sbx: Option<&OsStr>, xdg: Option<&OsStr>, home: Option<&OsStr>) -> bool {
     if let Some(sbx) = sbx.filter(|s| !s.is_empty())
         && check_data_dir_override(sbx).is_err()
@@ -444,7 +444,7 @@ fn refusal_from(sbx: Option<&OsStr>, xdg: Option<&OsStr>, home: Option<&OsStr>) 
     if relative_home_refused(xdg, home) {
         return true;
     }
-    data_dir_from(None, xdg, home).is_some()
+    data_dir_from(sbx, xdg, home).is_some()
 }
 
 /// Whether `$SBX_DATA_DIR` is what selected the data directory. Surfaced by `doctor` so a
@@ -860,8 +860,9 @@ mod tests {
         let overlong = "/".to_string() + &"x".repeat(DATA_DIR_MAX);
         assert!(refusal_from(Some(OsStr::new(&overlong)), None, None));
 
-        // An override sbx accepts is not a refusal: `from_env` returns a layout for it.
-        assert!(!refusal_from(Some(OsStr::new("/vol/data")), None, None));
+        // An override accepted as it is written and declined once its links are followed:
+        // `from_env` has a layout for any other, and is not asked about.
+        assert!(refusal_from(Some(OsStr::new("/vol/data")), None, None));
         // A relative `$HOME` is a refusal, not an absence: the environment named a directory and
         // sbx declined it. Reporting "(no base)" and exiting 0 would tell a script the opposite.
         assert!(refusal_from(None, None, Some(OsStr::new("rel/home"))));
