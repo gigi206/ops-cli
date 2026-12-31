@@ -898,6 +898,70 @@ fn a_file_is_told_gone_or_brought_in_when_the_page_cannot_be_read_after_it() {
     assert_eq!(stage.browser.wrong(), Vec::<String>::new());
 }
 
+/// The time a rule has left changes each second towards its end, and nothing else of its row does:
+/// the button the keyboard is on stays, whatever comes and goes around it.
+#[test]
+fn the_button_of_a_rule_stays_while_its_time_runs() {
+    let mut machine = None;
+    let Some(mut stage) = Stage::on(|desk| {
+        machine
+            .insert(Machine::on(&desk.project()))
+            .data
+            .path()
+            .into()
+    }) else {
+        return;
+    };
+    let machine = machine.unwrap();
+    let me = machine.get("live", serde_json::json!({}))["sessions"][0].clone();
+    let does = |call: &str, verdict: &str, rule: &str, seconds: u64| {
+        let of = serde_json::json!({ "pid": me["pid"], "start": me["start"], "about": "network",
+            "verdict": verdict, "rule": rule, "seconds": seconds });
+        machine.get(call, of);
+    };
+    does("give", "allow", "old.test", 59);
+    does("give", "allow", "one.test", 59);
+    does("give", "allow", "two.test", 59);
+    does("give", "deny", "ads.test", 59);
+    unfolds(&mut stage.browser, std::process::id());
+    let (rows, button) = (
+        "[...document.querySelectorAll('.given:not(.flows) li')]",
+        "sbx.named('Take back https://two.test')",
+    );
+    let left = format!("{button}.closest('li').innerText.match(/(\\d+) s left/)?.[1]");
+    stage.browser.until(&format!("{button} && {left}"));
+    stage.browser.tells(&format!(
+        "globalThis.former = {button}, former.focus(), globalThis.then = {left}"
+    ));
+    // The times run, and a rule goes from before it as another comes.
+    stage.browser.until(&format!("{left} !== then"));
+    assert_eq!(
+        stage.browser.tells("document.activeElement === former"),
+        true
+    );
+    does("forget", "allow", "old.test", 0);
+    does("give", "allow", "for.test", 3600);
+    stage.browser.until(&format!(
+        "{rows}.map((row) => row.querySelector('code').innerText).join() \
+         === 'https://one.test,https://two.test,https://for.test,https://ads.test'"
+    ));
+    assert_eq!(
+        stage.browser.tells("document.activeElement === former"),
+        true
+    );
+
+    // Taken back, it leaves the keyboard on the one that takes its place.
+    stage.browser.press("Enter");
+    stage.browser.reads("It decides nothing any more");
+    assert_eq!(
+        stage
+            .browser
+            .tells("document.activeElement.getAttribute('aria-label')"),
+        "Take back https://for.test"
+    );
+    assert_eq!(stage.browser.wrong(), Vec::<String>::new());
+}
+
 /// The same of a rule given to a session, and taken back. Its card says that it is out of date.
 #[test]
 fn a_rule_given_to_a_session_is_told_so_when_it_cannot_be_read_after_it() {
@@ -928,6 +992,19 @@ fn a_rule_given_to_a_session_is_told_so_when_it_cannot_be_read_after_it() {
         .until("sbx.named('Take back https://api.test')");
     stage.browser.presses("Take back https://api.test");
     stage.browser.reads("It decides nothing any more");
+    // It is not offered again, and the keyboard goes on from there.
+    assert_eq!(
+        stage
+            .browser
+            .tells("sbx.named('Take back https://api.test') ?? 'gone'"),
+        "gone"
+    );
+    assert_eq!(
+        stage
+            .browser
+            .tells("document.activeElement === sbx.field('Rule')"),
+        true
+    );
     stage
         .browser
         .reads("This may be out of date. the console is busy");
