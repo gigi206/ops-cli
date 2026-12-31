@@ -5058,8 +5058,8 @@ mod tests {
     /// A refresh under a denying launch answers for what resolved, and is not held back by what did
     /// not: armed as the launch arms it ([`renewing`]), each credential is asked of the source of
     /// its own declaration, and the one that never resolved is asked of none. Nor does a source that
-    /// fails afterwards hold back the others: its credential keeps the value in force, and goes on
-    /// being watched for it.
+    /// fails afterwards hold back the others: its credential keeps the value in force. A value goes
+    /// on being watched for while it is in force and once it is replaced, the newest last.
     #[test]
     fn a_refresh_under_a_denying_launch_is_not_held_back_by_the_credential_that_failed() {
         let _lock = env_lock();
@@ -5096,30 +5096,30 @@ mod tests {
                 .collect();
             (values, watched)
         };
-        let of = |first: &str, last: &str| {
+        let of = |first: &str, last: &str, replaced: &[&str]| {
+            let watched = [first, last].into_iter().chain(replaced.iter().copied());
             (
                 vec![format!("Bearer {first}"), format!("Bearer {last}")],
-                vec![first.to_owned(), last.to_owned()],
+                watched.map(str::to_owned).collect(),
             )
         };
-        assert_eq!(
-            in_force(),
-            of("first-credential-value", "last-credential-value")
-        );
+        let (first, last) = ("first-credential-value", "last-credential-value");
+        assert_eq!(in_force(), of(first, last, &[]));
 
         let _new = EnvVar::set("SBX_TEST_EGRESS_DENY_LAST", "last-credential-renewed");
         assert!(refresh.on_refusal(&[1]), "the credential at the end");
-        assert_eq!(
-            in_force(),
-            of("first-credential-value", "last-credential-renewed")
-        );
+        assert_eq!(in_force(), of(first, "last-credential-renewed", &[last]));
 
         let _gone = EnvVar::unset("SBX_TEST_EGRESS_DENY_LAST");
         let _newer = EnvVar::set("SBX_TEST_EGRESS_DENY_FIRST", "first-credential-renewed");
         assert!(refresh.on_refusal(&[0]), "whatever became of the other");
         assert_eq!(
             in_force(),
-            of("first-credential-renewed", "last-credential-renewed")
+            of(
+                "first-credential-renewed",
+                "last-credential-renewed",
+                &[last, first]
+            )
         );
     }
 
