@@ -609,6 +609,24 @@ pub(crate) fn verdict_exec(mode: u32, file_uid: u32, euid: u32) -> Result<(), St
     Ok(())
 }
 
+/// The most characters of a plugin's version a listing shows, and a publish takes.
+pub(crate) const VERSION_SHOWN: usize = 64;
+
+/// The most characters of a plugin's description a listing shows, and a publish takes.
+pub(crate) const DESCRIPTION_SHOWN: usize = crate::sandbox::lens::DETAIL_MAX;
+
+/// `version`, a manifest's or a store's, as a listing shows it: cut past [`VERSION_SHOWN`], so that
+/// its length, which its author chooses, takes nothing beside it out of sight. For what is shown
+/// alone: two versions are compared whole.
+pub(crate) fn shown_version(version: &str) -> String {
+    crate::sandbox::lens::cut(version, VERSION_SHOWN)
+}
+
+/// `description` as a listing shows it, cut past [`DESCRIPTION_SHOWN`] as [`shown_version`] is.
+pub(crate) fn shown_description(description: &str) -> String {
+    crate::sandbox::lens::cut(description, DESCRIPTION_SHOWN)
+}
+
 /// The host-side least-privilege grant a resolver runs under: the host programs it runs, the
 /// extra read-only paths it needs, the host environment variables to pass through, and whether
 /// it may reach the network. The runner supplies a structural environment (a minimal PATH, a

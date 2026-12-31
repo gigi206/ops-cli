@@ -260,10 +260,12 @@ fn drift_wording(have: &str, listed: &str) -> String {
     if have.is_empty() || listed.is_empty() {
         return "installed, the store lists a different build".to_string();
     }
-    if have == listed {
+    let (same, order) = (have == listed, crate::version::version_order(have, listed));
+    let (have, listed) = (plugins::shown_version(have), plugins::shown_version(listed));
+    if same {
         return format!("installed v{have}, the store lists a different build of v{listed}");
     }
-    match crate::version::version_order(have, listed) {
+    match order {
         Some(std::cmp::Ordering::Less) => format!("update available: v{have} → v{listed}"),
         Some(std::cmp::Ordering::Greater) => {
             format!("ahead of the store: installed v{have}, listed v{listed}")
@@ -654,7 +656,11 @@ impl InstalledIndex {
             // No digest on one side (a record predating them, or a source that pins none): fall
             // back to reporting the version strings without claiming a direction.
             if !listed.is_empty() && !have.is_empty() && listed != have {
-                return Standing::OtherBuild(format!("installed v{have}, listed v{listed}"));
+                return Standing::OtherBuild(format!(
+                    "installed v{}, listed v{}",
+                    plugins::shown_version(have),
+                    plugins::shown_version(listed)
+                ));
             }
             return Standing::Installed;
         }
@@ -740,8 +746,8 @@ fn plugins_list(json: bool) -> ExitCode {
                 .map(|p| with_record(&layout, p.dir_name(), serde_json::json!({
                     "name": p.name,
                     "scheme": p.scheme,
-                    "version": p.version,
-                    "description": p.description,
+                    "version": p.version.as_deref().map(plugins::shown_version),
+                    "description": p.description.as_deref().map(plugins::shown_description),
                     "network": p.sandbox.network,
                     "healthy": p.check_exec().is_ok(),
                 })))
@@ -750,8 +756,8 @@ fn plugins_list(json: bool) -> ExitCode {
                 .brokers()
                 .map(|p| with_record(&layout, p.dir_name(), serde_json::json!({
                     "name": p.name,
-                    "version": p.version,
-                    "description": p.description,
+                    "version": p.version.as_deref().map(plugins::shown_version),
+                    "description": p.description.as_deref().map(plugins::shown_description),
                     "framing": p.broker.framing.token(),
                     "max_frame": p.broker.max_frame,
                     "inspect_replies": p.broker.inspect_replies,
@@ -763,8 +769,8 @@ fn plugins_list(json: bool) -> ExitCode {
                 .signers()
                 .map(|p| with_record(&layout, p.dir_name(), serde_json::json!({
                     "name": p.name,
-                    "version": p.version,
-                    "description": p.description,
+                    "version": p.version.as_deref().map(plugins::shown_version),
+                    "description": p.description.as_deref().map(plugins::shown_description),
                     "network": p.sandbox.network,
                     "healthy": p.check_exec().is_ok(),
                 })))
@@ -818,7 +824,7 @@ fn plugins_list(json: bool) -> ExitCode {
             };
             out!("  {n}{}://{r}  {n}{}{r}", p.scheme, p.name);
             if let Some(v) = &p.version {
-                out!("  v{v}");
+                out!("  v{}", plugins::shown_version(v));
             }
             out!("  {dim}{net}{r}");
             print_health(&layout, p.dir_name(), p.check_exec(), &pal);
@@ -837,7 +843,7 @@ fn plugins_list(json: bool) -> ExitCode {
         for p in registry.brokers() {
             out!("  {n}{}{r}", p.name);
             if let Some(v) = &p.version {
-                out!("  v{v}");
+                out!("  v{}", plugins::shown_version(v));
             }
             out!(
                 "  {dim}{} frames, max {} bytes{r}",
@@ -866,7 +872,7 @@ fn plugins_list(json: bool) -> ExitCode {
         for p in registry.signers() {
             out!("  {n}{}{r}", p.name);
             if let Some(v) = &p.version {
-                out!("  v{v}");
+                out!("  v{}", plugins::shown_version(v));
             }
             out!("  {dim}sets {}{r}", p.signer.sets_headers.join(", "));
             if p.signer.reads_secret {
@@ -1398,7 +1404,7 @@ fn plugins_store_add(args: &[OsString]) -> ExitCode {
             let labels: Vec<(String, String)> = cat
                 .plugins
                 .values()
-                .map(|e| (catalogue_label(e), e.version.clone()))
+                .map(|e| (catalogue_label(e), plugins::shown_version(&e.version)))
                 .collect();
             let plugins: Vec<(&str, &str, &str)> = cat
                 .plugins
@@ -2232,12 +2238,12 @@ fn print_listed(
             }
         );
         if let Some(v) = e.version.filter(|v| !v.is_empty()) {
-            out!("  v{v}");
+            out!("  v{}", plugins::shown_version(v));
         }
         let standing = installed.standing(e.name, e.scheme, e.version, e.sha256, store);
         outln!("{}", standing.marker(pal));
         if let Some(d) = e.description.filter(|d| !d.is_empty()) {
-            outln!("{indent}  {dim}{d}{r}");
+            outln!("{indent}  {dim}{}{r}", plugins::shown_description(d));
         }
     }
     shown
@@ -2257,7 +2263,7 @@ fn print_delisted(
         shown += 1;
         out!("{indent}{}{name}{}", pal.name, pal.reset);
         if let Some(v) = plugin.version.as_deref().filter(|v| !v.is_empty()) {
-            out!("  v{v}");
+            out!("  v{}", plugins::shown_version(v));
         }
         outln!("  {}[{}]{}", pal.warn, plugin.withdrawn(), pal.reset);
     }
@@ -2421,8 +2427,8 @@ fn plugins_store_list(only_installed: bool, only_store: Option<&str>, json: bool
                             "name": e.name,
                             "kind": e.kind.token(),
                             "scheme": e.scheme,
-                            "version": e.version,
-                            "description": e.description,
+                            "version": e.version.map(plugins::shown_version),
+                            "description": e.description.map(plugins::shown_description),
                             "sha256": e.sha256,
                             "state": told.map(|(state, _)| state),
                             "why": told.and_then(|(_, why)| why),
@@ -2450,7 +2456,7 @@ fn plugins_store_list(only_installed: bool, only_store: Option<&str>, json: bool
                     .delisted(name, catalogue)
                     .map(|(name, plugin)| serde_json::json!({
                         "name": name,
-                        "version": plugin.version,
+                        "version": plugin.version.as_deref().map(plugins::shown_version),
                         "why": plugin.withdrawn(),
                         "other_key": plugin.other_key,
                     }))
@@ -2915,9 +2921,13 @@ fn plugins_upgrade(args: &[OsString]) -> ExitCode {
                 } else if have.is_empty() || listed.is_empty() {
                     format!("from store '{}'", v.store)
                 } else if have == listed {
-                    format!("to a new build of v{listed}")
+                    format!("to a new build of v{}", plugins::shown_version(listed))
                 } else {
-                    format!("v{have} → v{listed}")
+                    format!(
+                        "v{} → v{}",
+                        plugins::shown_version(have),
+                        plugins::shown_version(listed)
+                    )
                 };
                 let verb = if v.current {
                     "put back"
@@ -3320,8 +3330,8 @@ fn resolver_document(p: &plugins::ResolverPlugin) -> serde_json::Value {
         "name": p.name,
         "kind": "resolver",
         "scheme": p.scheme,
-        "version": p.version,
-        "description": p.description,
+        "version": p.version.as_deref().map(plugins::shown_version),
+        "description": p.description.as_deref().map(plugins::shown_description),
         "exec": p.exec.display().to_string(),
         "healthy": p.check_exec().is_ok(),
         "grant": grant_document(&p.sandbox, state_dir),
@@ -3340,8 +3350,8 @@ fn broker_document(p: &plugins::broker::BrokerPlugin) -> serde_json::Value {
     serde_json::json!({
         "name": p.name,
         "kind": "broker",
-        "version": p.version,
-        "description": p.description,
+        "version": p.version.as_deref().map(plugins::shown_version),
+        "description": p.description.as_deref().map(plugins::shown_description),
         "exec": p.exec.display().to_string(),
         "healthy": p.check_exec().is_ok(),
         "grant": grant_document(&p.sandbox, None),
@@ -3367,8 +3377,8 @@ fn signer_document(p: &plugins::signer::SignerPlugin) -> serde_json::Value {
     serde_json::json!({
         "name": p.name,
         "kind": "signer",
-        "version": p.version,
-        "description": p.description,
+        "version": p.version.as_deref().map(plugins::shown_version),
+        "description": p.description.as_deref().map(plugins::shown_description),
         "exec": p.exec.display().to_string(),
         "healthy": p.check_exec().is_ok(),
         "grant": grant_document(&p.sandbox, None),
@@ -3411,7 +3421,10 @@ fn print_about(
         v.map(crate::sandbox::lens::sanitize_detail)
             .unwrap_or_else(|| absent.to_string())
     };
-    outln!("  version:     {}", sanitized(about.version, "(unset)"));
+    outln!(
+        "  version:     {}",
+        plugins::shown_version(&sanitized(about.version, "(unset)"))
+    );
     outln!("  description: {}", sanitized(about.description, "(none)"));
     outln!(
         "  origin:      {}",
@@ -4559,6 +4572,39 @@ mod tests {
             .marker(&plain()),
             "  [ahead of the store: installed v1.0.0, listed v0.9.0]"
         );
+    }
+
+    /// Two versions too long to be shown whole are cut, and compared whole: one that differs past
+    /// what is shown is another version, with a digest to tell the builds apart or without.
+    #[test]
+    fn versions_are_compared_whole_and_shown_cut() {
+        let long = |end: &str| format!("1{}.{end}", ".9".repeat(2500));
+        let (have, listed) = (long("1"), long("2"));
+        let cut = plugins::shown_version(&have);
+        assert_eq!(cut, plugins::shown_version(&listed));
+        assert_eq!(cut.chars().count(), plugins::VERSION_SHOWN);
+        for (listed, said) in [
+            (&listed, format!("update available: v{cut} → v{cut}")),
+            (
+                &have,
+                format!("installed v{cut}, the store lists a different build of v{cut}"),
+            ),
+        ] {
+            assert_eq!(drift_wording(&have, listed), said);
+        }
+        let origin = Origin::Store {
+            store: "mine".to_string(),
+            url: None,
+            key: None,
+            sha256: None,
+        };
+        let index = index(&[("kp", "kp", origin, Some(&have))]);
+        let standing = |listed: &str| index.standing("kp", None, Some(listed), None, "mine");
+        assert_eq!(
+            standing(&listed),
+            Standing::OtherBuild(format!("installed v{cut}, listed v{cut}"))
+        );
+        assert_eq!(standing(&have), Standing::Installed);
     }
 
     #[test]

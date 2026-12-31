@@ -2816,6 +2816,129 @@ fn the_plugin_a_store_listing_names_as_holder_is_written_out() {
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
+/// The author of a plugin chooses the length of its version and its description, and a store
+/// chooses that of those it lists. Every command that shows one shows its start alone, in a
+/// document as on a terminal, so that nothing it stands beside is taken out of sight.
+#[test]
+fn a_version_and_a_description_are_shown_to_a_length() {
+    if !common::git_works() {
+        skip_incapable!("skipping: no working git on PATH");
+        return;
+    }
+    let version = format!("1.{}", "9".repeat(5000));
+    let description = "d".repeat(5000);
+    let shown = (
+        format!("1.{}…", "9".repeat(61)),
+        format!("{}…", "d".repeat(199)),
+    );
+    // What `args` prints holds neither whole, and the start of each it is said to show.
+    let told = |args: &[&str], home: &Path, shows: (usize, usize)| {
+        let (code, out, err) = run_both(args, home);
+        assert_eq!(code, 0, "{args:?}: {out}{err}");
+        let both = format!("{out}{err}");
+        assert!(!both.contains(&"9".repeat(62)), "{args:?}");
+        assert!(!both.contains(&"d".repeat(200)), "{args:?}");
+        let times = (
+            both.matches(&shown.0).count(),
+            both.matches(&shown.1).count(),
+        );
+        assert_eq!(times, shows, "{args:?}: {both}");
+    };
+    let lengthen = |source: &Path| {
+        let manifest = source.join("plugin.toml");
+        let text = std::fs::read_to_string(&manifest).unwrap();
+        let kept: String = (text.lines().filter(|line| !line.starts_with("version=")))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        let text = format!("version=\"{version}\"\ndescription=\"{description}\"\n{kept}");
+        std::fs::write(&manifest, text).unwrap();
+    };
+
+    // Of each kind, from its manifest alone.
+    let home = TmpDir::new("plugins");
+    let src = TmpDir::new("plugins");
+    for source in [
+        local_plugin(src.path(), "kp", "kp"),
+        local_broker(src.path(), "br", ""),
+        local_signer(src.path(), "sg", "X-Sig", ""),
+    ] {
+        lengthen(&source);
+        install(&source, home.path());
+    }
+    told(&["plugins", "list"], home.path(), (3, 3));
+    told(&["plugins", "list", "--json"], home.path(), (3, 3));
+    for name in ["kp", "br", "sg"] {
+        told(&["plugins", "info", name], home.path(), (1, 1));
+        told(&["plugins", "info", name, "--json"], home.path(), (1, 1));
+    }
+
+    // From a store, whose catalogue is signed here: a publish refuses both.
+    let home = TmpDir::new("plugins");
+    let repo = TmpDir::new("plugins");
+    let plugins = repo.path().join("plugins");
+    versioned_plugin(&plugins, "kp", "kp", "1.0.0", "one");
+    let key_file = home.path().join("signing-key");
+    let (url, key) = signed_store(home.path(), repo.path(), &key_file, None);
+    let add = [
+        "plugins", "store", "add", "--name", "mine", "--url", &url, "--key", &key,
+    ];
+    run(&add, home.path());
+    run(&["plugins", "store", "install", "mine", "kp"], home.path());
+
+    // The store at revision `rev`: `entry` is what its catalogue holds.
+    let list = |rev: u64, entry: &str| {
+        use aws_lc_rs::signature::Ed25519KeyPair;
+        let text = format!("rev = {rev}\n{entry}");
+        let pair = Ed25519KeyPair::from_pkcs8(&std::fs::read(&key_file).unwrap()).unwrap();
+        let signature: String = (pair.sign(text.as_bytes()).as_ref().iter())
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        std::fs::write(repo.path().join("catalogue.toml"), text).unwrap();
+        std::fs::write(repo.path().join("catalogue.toml.sig"), signature).unwrap();
+        common::git_run(repo.path(), &["add", "-A"]);
+        common::git_run(repo.path(), &["commit", "-qm", "list"]);
+    };
+    // The entry of the plugin as its tree is now, whose digest an install elsewhere records.
+    let entry = |version: &str, description: &str| {
+        let elsewhere = TmpDir::new("plugins");
+        install(&plugins.join("kp"), elsewhere.path());
+        let record = elsewhere.path().join("sbx/plugins/.origins/kp.toml");
+        let record: toml::Table = std::fs::read_to_string(record).unwrap().parse().unwrap();
+        format!(
+            "[plugin.kp]\ntype = \"resolver\"\nscheme = \"kp\"\nversion = \"{version}\"\n\
+             description = \"{description}\"\npath = \"plugins/kp\"\nsha256 = {}\n",
+            record["sha256"]
+        )
+    };
+    lengthen(&plugins.join("kp"));
+    list(2, &entry(&version, &description));
+    told(&add, TmpDir::new("plugins").path(), (1, 0));
+    run(&["plugins", "store", "update", "mine"], home.path());
+    told(&["plugins", "store", "list"], home.path(), (2, 1));
+    told(&["plugins", "store", "list", "--json"], home.path(), (2, 1));
+    told(&["plugins", "store", "info", "mine"], home.path(), (2, 1));
+    told(&["plugins", "upgrade", "--dry-run"], home.path(), (1, 0));
+    told(&["plugins", "upgrade"], home.path(), (1, 0));
+
+    // Another build under the version that is in place, then a version that differs from it past
+    // what is shown, then no plugin at all.
+    versioned_plugin(&plugins, "kp", "kp", &version, "two");
+    list(3, &entry(&version, ""));
+    run(&["plugins", "store", "update", "mine"], home.path());
+    told(&["plugins", "upgrade"], home.path(), (1, 0));
+    let next = format!("{version}8");
+    versioned_plugin(&plugins, "kp", "kp", &next, "three");
+    list(4, &entry(&next, ""));
+    run(&["plugins", "store", "update", "mine"], home.path());
+    told(&["plugins", "upgrade", "--dry-run"], home.path(), (2, 0));
+    told(&["plugins", "upgrade"], home.path(), (2, 0));
+    list(5, "");
+    run(&["plugins", "store", "update", "mine"], home.path());
+    let installed = ["plugins", "store", "list", "--installed"];
+    told(&installed, home.path(), (1, 0));
+    told(&[&installed[..], &["--json"]].concat(), home.path(), (1, 0));
+}
+
 /// What a store lists is the answer of `store info`, and of what is installed from it: a catalogue
 /// that cannot be read fails both, and so does the configuration of a store for the second. A
 /// listing of what the stores offer goes on with the others. The reason is said each time, and is

@@ -46,7 +46,8 @@ brokers     = []                   # broker plugins whose fenced socket replaces
   warning: a misspelled grant must never read as granted. `version`/`description`
   are display-only: `sbx` never acts on the version, which it compares only to
   word a store listing's markers and an upgrade's report; what a store installs is
-  decided by the digest.
+  decided by the digest. Wherever a plugin is listed, a version is cut to 64
+  characters and a description to 200, in `--json` too.
 - `[sandbox]` declares only the resolver-specific extra; the runner supplies the
   structural environment (a minimal `PATH`, a read-only host userland, `HOME`,
   and, under `network`, DNS/TLS files) on top of it.

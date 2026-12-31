@@ -4195,7 +4195,10 @@ pub(super) const PAGES: &[Page] = &[
             `.git` under `plugins/` is refused for the same reason, in a repository or not: git\n\
             records a commit for the directory that holds one, and none of its files. The commit it\n\
             recorded stays after the `.git` is deleted, and is refused until the files take its\n\
-            place.",
+            place.\n\
+            \n\
+            A version over 64 characters or a description over 200 is refused as well: a listing\n\
+            would show it cut.",
     },
     Page {
         path: &["plugins", "store", "update"],

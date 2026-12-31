@@ -524,6 +524,25 @@ pub(crate) fn publish(dir: &Path, key_path: &Path, rev: Option<u64>) -> Result<P
                 previous.path, p.name
             ));
         }
+        // Refused here and not where a catalogue is read: a store published with one is shown cut
+        // and still installs, and its author is the one who can shorten it.
+        for (field, value, shown) in [
+            ("version", p.version, crate::plugins::VERSION_SHOWN),
+            (
+                "description",
+                p.description,
+                crate::plugins::DESCRIPTION_SHOWN,
+            ),
+        ] {
+            let long = value.map_or(0, |value| value.chars().count());
+            if long > shown {
+                return Err(format!(
+                    "refusing to publish — the `{field}` of `{}` is {long} characters long, and a \
+                     listing shows {shown} at most (shorten it in its plugin.toml)",
+                    p.name
+                ));
+            }
+        }
         // What the publish confirmation shows, spelled here rather than by the renderer: a resolver
         // by the namespace it answers for, `scheme://` and all, and a broker by its type — it has
         // no namespace to name, and a `broker://` would read as one it claimed.
@@ -4811,6 +4830,42 @@ mod tests {
             "{err}"
         );
         assert!(!key.exists());
+    }
+
+    /// A version or a description longer than a listing shows is refused, by the field and the
+    /// plugin, and nothing is written; one of exactly that length is signed, whatever its bytes.
+    #[test]
+    fn publish_refuses_a_text_a_listing_would_cut() {
+        let outer = crate::testutil::TmpDir::new();
+        let repo = outer.path().join("store");
+        let key = outer.path().join("key");
+        let manifest = repo.join("plugins/pass/plugin.toml");
+        for (field, was, most) in [
+            ("version", "0.1.0", crate::plugins::VERSION_SHOWN),
+            (
+                "description",
+                "a test resolver",
+                crate::plugins::DESCRIPTION_SHOWN,
+            ),
+        ] {
+            for (long, taken) in [(most + 1, false), (most, true)] {
+                write_source_plugin(&repo, "pass", "secret-store");
+                let text = std::fs::read_to_string(&manifest).unwrap();
+                std::fs::write(&manifest, text.replace(was, &"é".repeat(long))).unwrap();
+                let done = publish(&repo, &key, None);
+                assert_eq!(done.is_ok(), taken, "{field} {long}: {:?}", done.err());
+                if let Err(why) = done {
+                    assert!(
+                        why.contains(&format!("`{field}` of `pass` is {long} ")),
+                        "{why}"
+                    );
+                    assert!(why.contains(&format!("shows {most} at most")), "{why}");
+                    assert!(!repo.join(CATALOGUE).exists() && !key.exists(), "{field}");
+                }
+            }
+            std::fs::remove_file(repo.join(CATALOGUE)).unwrap();
+            std::fs::remove_file(&key).unwrap();
+        }
     }
 
     /// A catalogue is keyed by the manifest `name`, and the map that builds it would take the last

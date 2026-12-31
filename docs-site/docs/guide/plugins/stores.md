@@ -296,9 +296,10 @@ directory, one plugin per subdirectory, pins each by its
 `dir_digest`, and builds and signs `catalogue.toml` with `--rev` (monotonic, so
 consumers refuse a rollback). A publish refuses an empty tree, a subdirectory without
 a `plugin.toml`, two plugins sharing one name, an executable its owner may not execute
-(git keeps that executable bit and no other, so no clone could run it), and a field a
+(git keeps that executable bit and no other, so no clone could run it), a field a
 consumer would refuse (such as a description carrying one of the characters above),
-named by plugin and field. In a git repository it also refuses the files git ignores under
+named by plugin and field, and a version over 64 characters or a description over 200, which a
+listing would show cut. In a git repository it also refuses the files git ignores under
 `plugins/`, a `__pycache__` or an editor's leftovers: the digest would cover them and no clone
 would hold them, so every consumer would refuse the plugin. A `.git` anywhere under `plugins/`, as
 in a plugin cloned in place, is refused for the same reason, whether the store is in git yet or not:
