@@ -2675,19 +2675,21 @@ mod tests {
         // Which of the two verbs refuses on `lock`. A question locks what it asks for a moment, which
         // a neighbouring test's fork may copy.
         let refuses = |lock: &Path, expected: [bool; 2]| {
+            let named = |said: &Option<String>| {
+                said.as_ref()
+                    .is_some_and(|s| s.contains(&*lock.to_string_lossy()))
+            };
             let mut said = [None, None];
             crate::testutil::once_forks_let_go(|| {
                 said = [
                     use_refusal(&dir, image, true),
                     migrate_refusal(&dir, &volume),
                 ];
-                said.each_ref().map(Option::is_some) == expected
+                said.each_ref().map(named) == expected
+                    && said.each_ref().map(Option::is_some) == expected
             });
-            let named = said.each_ref().map(|said| {
-                said.as_ref()
-                    .is_some_and(|s| s.contains(&*lock.to_string_lossy()))
-            });
-            assert_eq!(named, expected, "{said:?}");
+            assert_eq!(said.each_ref().map(named), expected, "{said:?}");
+            assert_eq!(said.each_ref().map(Option::is_some), expected);
         };
         for (lock, refused) in locks.iter().zip([[true, true], [false, true]]) {
             refuses(lock, [false, false]);
