@@ -620,14 +620,15 @@ fn expr_digest(expr: &str) -> String {
 /// probe, never followed, exactly as [`select_marked_output`] does).
 ///
 /// Recording the target is what keeps the stamp honest about a gcroot it does not own alone. The
-/// same out-link is written by provisioners that stamp ([`provision_flake`], [`provision_expr`])
-/// and by ones that do not ([`provision_licensed`], the `nix:` path) — `[packages]` roots every
-/// entry at `<gcroots>/<name>` whatever backend it declares — so a package moved from `flake:` to
-/// `nix:` and back would find its own digest still stamped over an out-link the nix build had
-/// repointed, and serve nixpkgs' output under the flake package's name without ever building the
-/// flake. A digest alone cannot see that: it describes the expression, and the expression did not
-/// change. Binding it to the target it described makes the reuse answer for the whole claim, and
-/// it holds against any future writer of a gcroot rather than against the ones known today.
+/// same out-link is written by every provisioner ([`provision_flake`], [`provision_expr`],
+/// [`provision_licensed`]), the last without a stamp when its reference is not pinned —
+/// `[packages]` roots every entry at `<gcroots>/<name>` whatever backend it declares — so a package
+/// moved from `flake:` to `nix:` and back would find its own digest still stamped over an out-link
+/// the nix build had repointed, and serve nixpkgs' output under the flake package's name without
+/// ever building the flake. A digest alone cannot see that: it describes the expression, and the
+/// expression did not change. Binding it to the target it described makes the reuse answer for the
+/// whole claim, and it holds against any future writer of a gcroot rather than against the ones
+/// known today.
 ///
 /// A stamp from before this shape carries the digest alone, mismatches, and rebuilds once. That is
 /// the only direction this can fail in: it forfeits a short-circuit, never serves a wrong output.

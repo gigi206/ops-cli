@@ -694,6 +694,14 @@ pub(crate) struct TreeRoots {
 /// share one per-project store). A `deb-<name>` / `appimage-<name>` name is a prebuilt build
 /// output; every other name is a `nix:` package (or a hole provision).
 ///
+/// A build leaves one out-link for each output it installs, `<name>` for the default one and
+/// `<name>-<output>` for any other, and need not install the default one: `util-linux` rooted as
+/// `ul` leaves `ul-bin` and `ul-man`. Each counts as the root `ul`, which the build's
+/// `<name>.expr` stamp beside them names: a link past a stamped name and a `-` is that build's,
+/// unless a stamp of its own says it is another's. A package built without a stamp, which a build
+/// leaves out when it cannot write it or its reference is not pinned, is therefore taken for an
+/// output of one whose name its own begins with, until it is built again.
+///
 /// A root is a **leaf** out-link, so a sub-*directory* is not one:
 /// [`nixhub::provision`](crate::sandbox::nixhub::provision) roots the tree's `nix:` mise tools one
 /// level down, in the `nix-tools/` directory it keeps apart from the native `[packages]` roots so
@@ -737,8 +745,9 @@ pub(crate) fn gcroot_names(data_dir: &Path, tree_id: &str) -> io::Result<TreeRoo
     })
 }
 
-/// The out-link names in one launch's directory `dir`, sorted, by the rule [`gcroot_names`] states.
+/// The names rooted in one launch's directory `dir`, sorted, by the rule [`gcroot_names`] states.
 fn launch_root_names(dir: &Path) -> io::Result<Vec<String>> {
+    use io::ErrorKind::{NotADirectory, NotFound};
     let unread = |e: io::Error| {
         io::Error::new(
             e.kind(),
@@ -747,80 +756,75 @@ fn launch_root_names(dir: &Path) -> io::Result<Vec<String>> {
     };
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        // No launch rooted anything there. `NotADirectory` is an old package's out-link where the
+        // apps' directory goes, a root of no app.
+        Err(e) if matches!(e.kind(), NotFound | NotADirectory) => return Ok(Vec::new()),
         Err(e) => return Err(unread(e)),
     };
-    let mut names = Vec::new();
+    let mut links = Vec::new();
+    let mut stamped = std::collections::BTreeSet::new();
     for entry in entries {
         let entry = entry.map_err(unread)?;
-        if entry.file_type().map_err(unread)?.is_dir() {
+        let kind = entry.file_type().map_err(unread)?;
+        if kind.is_dir() {
             continue;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !name.ends_with(".expr") {
-            names.push(name);
+        match name.strip_suffix(".expr") {
+            Some(build) if kind.is_file() => _ = stamped.insert(build.to_string()),
+            Some(_) => {}
+            None => links.push(name),
         }
     }
-    names.sort();
-    Ok(names)
+    let build_of = |link: &str| {
+        let mut ends = link.rmatch_indices('-').map(|(at, _)| &link[..at]);
+        let build = ends.find(|build| stamped.contains(*build));
+        build.filter(|_| !stamped.contains(link)).map(String::from)
+    };
+    let roots = links
+        .into_iter()
+        .map(|link| build_of(&link).unwrap_or(link));
+    let roots: std::collections::BTreeSet<String> = roots.collect();
+    Ok(roots.into_iter().collect())
 }
 
 /// Which project trees have realized the `nix:` package named `name` for the app `app` — its
 /// per-tree "installed" signal, the analogue of [`prebuilt_pin_trees`] for the prebuilt backends. A
 /// `nix:` package builds host-side into the shared store and is seeded into each project's own
-/// store, gcrooted per tree in the app's directory,
-/// `<data>/gcroots/projects/<id>/apps/<app>/<name>`
-/// ([`crate::sandbox::packages::launch_roots_dir`]; the launch keys the gcroot on the package's
-/// declared name). The app's directory alone is asked: another app, or the project's own launch,
-/// may give that name to another program. Each tree is asked for that one entry, a root by the rule
-/// [`gcroot_names`] lists them by, rather than listed and sorted whole. Returns the matching tree
-/// ids, sorted.
+/// store, gcrooted per tree in the app's directory ([`crate::sandbox::packages::launch_roots_dir`];
+/// the launch keys the gcroot on the package's declared name). The app's directory alone is asked:
+/// another app, or the project's own launch, may give that name to another program. What it roots
+/// is told by the rule [`gcroot_names`] states. Returns the matching tree ids, sorted.
 ///
 /// Read-only; an absent gcroots dir is simply no trees. A gcroots dir, or a tree in it, that cannot
 /// be read is an error naming it, as in [`gcroot_names`]: a tree missing from the answer would
 /// report a built package as not built.
 pub(crate) fn nix_built_trees(data_dir: &Path, app: &str, name: &str) -> io::Result<Vec<String>> {
-    // A name no root can carry matches none, and is never joined to a path; nor is an app's name
-    // that is not one path component.
-    let component =
-        |part: &str| !part.is_empty() && !part.contains('/') && part != "." && part != "..";
-    if !component(app) || !component(name) || name.ends_with(".expr") {
+    // An app's name that is not one path component is never joined to a path.
+    if app.is_empty() || app.contains('/') || app == "." || app == ".." {
         return Ok(Vec::new());
     }
     let projects = super::packages::all_project_roots(&data_dir.join("gcroots"));
-    let unread = |dir: &Path, e: io::Error| {
+    let unread = |e: io::Error| {
         io::Error::new(
             e.kind(),
-            format!("cannot read {}: {e}", crate::diag::visible_path(dir)),
+            format!("cannot read {}: {e}", crate::diag::visible_path(&projects)),
         )
     };
     let trees = match std::fs::read_dir(&projects) {
         Ok(trees) => trees,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(unread(&projects, e)),
+        Err(e) => return Err(unread(e)),
     };
     let mut ids = Vec::new();
     for tree in trees {
-        let tree = tree.map_err(|e| unread(&projects, e))?;
-        if !tree.file_type().map_err(|e| unread(&projects, e))?.is_dir() {
+        let tree = tree.map_err(unread)?;
+        if !tree.file_type().map_err(unread)?.is_dir() {
             continue;
         }
-        let root = tree
-            .path()
-            .join(super::packages::APP_ROOTS)
-            .join(app)
-            .join(name);
-        match std::fs::symlink_metadata(root) {
-            Ok(meta) if !meta.is_dir() => ids.push(tree.file_name().to_string_lossy().into_owned()),
-            Ok(_) => {}
-            // No directory of the app's: nothing it launched there. `NotADirectory` is an old
-            // package's out-link where the apps' directory goes, a root of no app.
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                ) => {}
-            Err(e) => return Err(unread(&tree.path(), e)),
+        let roots = tree.path().join(super::packages::APP_ROOTS).join(app);
+        if launch_root_names(&roots)?.iter().any(|root| root == name) {
+            ids.push(tree.file_name().to_string_lossy().into_owned());
         }
     }
     ids.sort();
@@ -1794,6 +1798,54 @@ mod tests {
         assert_eq!(gcroot_names(data, "absent").unwrap(), TreeRoots::default());
     }
 
+    /// What a build installs beside its default output, or in its place, is that build's root and
+    /// no other's: told by its stamp, for a listing as for a package asked about, and not taken
+    /// from a package whose name begins the same way.
+    #[test]
+    fn the_outputs_of_one_build_are_one_root() {
+        let scratch = crate::testutil::TmpDir::new();
+        let data = scratch.path();
+        let app = data.join("gcroots/projects/t1/apps/demo");
+        std::fs::create_dir_all(&app).unwrap();
+        for link in [
+            "ul-bin",
+            "ul-man",
+            "gcc",
+            "gcc-man",
+            "gcc-wrapper-lib",
+            "old-tool",
+        ] {
+            std::os::unix::fs::symlink(format!("/nix/store/hash-{link}"), app.join(link)).unwrap();
+        }
+        // A stamp is a file: a link of that name is another package's out-link.
+        std::os::unix::fs::symlink("/nix/store/hash-old", app.join("old.expr")).unwrap();
+        for stamp in ["ul", "gcc", "gcc-wrapper"] {
+            std::fs::write(app.join(format!("{stamp}.expr")), b"x").unwrap();
+        }
+        let roots = ["gcc", "gcc-wrapper", "old-tool", "ul"];
+        assert_eq!(gcroot_names(data, "t1").unwrap().all, roots);
+        for name in roots {
+            assert_eq!(
+                nix_built_trees(data, "demo", name).unwrap(),
+                ["t1"],
+                "{name}"
+            );
+        }
+        for name in ["old", "ul-bin", "gcc-wrapper-lib", "u"] {
+            assert!(
+                nix_built_trees(data, "demo", name).unwrap().is_empty(),
+                "{name}"
+            );
+        }
+
+        // A build with a name of its own is not another's output, however the names begin, once its
+        // stamp says so. Without one it is taken for an output.
+        let gcc_man = || nix_built_trees(data, "demo", "gcc-man").unwrap();
+        assert!(gcc_man().is_empty());
+        std::fs::write(app.join("gcc-man.expr"), b"x").unwrap();
+        assert_eq!(gcc_man(), ["t1"]);
+    }
+
     /// Each app's roots are read from its own directory: listed with the project's, and never
     /// taken for what the project's own launch built.
     #[test]
@@ -2032,20 +2084,12 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        // Nor is a name no root can carry, which is never joined below a tree: joined, this one
-        // would look below the `.expr` stamp, a plain file. Nor an app's name that is not one
-        // path component.
+        // Nor is a name no root can carry.
         assert!(
             nix_built_trees(data, "demo", "chromium.expr/bin")
                 .unwrap()
                 .is_empty()
         );
-        for app in ["", ".", "..", "demo/chromium"] {
-            assert!(
-                nix_built_trees(data, app, "chromium").unwrap().is_empty(),
-                "{app:?}"
-            );
-        }
         // A package no tree built, and an absent gcroots dir, are both empty.
         assert!(nix_built_trees(data, "demo", "ripgrep").unwrap().is_empty());
         assert!(
@@ -2068,6 +2112,12 @@ mod tests {
         std::os::unix::fs::symlink("/nix/store/hash-cowsay", tree.join("core")).unwrap();
         assert_eq!(nix_built_trees(data, "alpha", "core").unwrap(), ["t1"]);
         assert!(nix_built_trees(data, "beta", "core").unwrap().is_empty());
+        // Nor does a name that is not one path component lead to a directory that is no app's.
+        std::os::unix::fs::symlink("/nix/store/hash-hello", tree.join("apps/core")).unwrap();
+        for app in ["", ".", "..", "alpha/.."] {
+            let built = nix_built_trees(data, app, "core").unwrap();
+            assert!(built.is_empty(), "{app:?}: {built:?}");
+        }
 
         let old = data.join("gcroots/projects/t2");
         std::fs::create_dir_all(&old).unwrap();
