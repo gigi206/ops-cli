@@ -2470,7 +2470,9 @@ pub(super) const PAGES: &[Page] = &[
             \n\
             It refuses while a sandbox is still running from the data directory or from the\n\
             volume, while a launch still setting up, an `sbx upgrade` step or an `sbx gc` is at\n\
-            work in one, and when either cannot be told; `--force` does not waive that.",
+            work in one, and when either cannot be told; `--force` does not waive that. It\n\
+            refuses too while `$SBX_DATA_DIR` is set, since sbx would read the directory it names\n\
+            and not the volume.",
     },
     Page {
         path: &["storage", "use"],

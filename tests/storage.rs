@@ -617,6 +617,70 @@ fn status_says_when_the_environment_names_the_data_directory() {
     assert_eq!(json["in_use"], false, "{json}");
 }
 
+/// The verbs that say where sbx keeps its data from then on say too that `$SBX_DATA_DIR` has it
+/// read elsewhere, and `migrate`, which would copy a directory sbx does not read, refuses.
+#[test]
+fn the_storage_verbs_say_when_the_environment_names_the_data_directory() {
+    let root = TmpDir::prefixed("st", "verbs");
+    let bin = root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    udisks_stand_in(&bin, &root.join("calls.log"), "exit 1");
+    let data_home = root.join("data");
+    let plain = data_home.join("sbx");
+    std::fs::create_dir_all(plain.join("store")).unwrap();
+    let image = root.join("vol.btrfs");
+    std::fs::write(&image, b"").unwrap();
+    let pointer = plain.join("storage.toml");
+    let named = root.join("named");
+    std::fs::create_dir(&named).unwrap();
+    let said = |args: &[&str], dir: Option<&Path>| {
+        let mut cmd = common::isolated_sbx("st-");
+        cmd.arg("storage")
+            .args(args)
+            .env("PATH", &bin)
+            .env("XDG_DATA_HOME", &data_home)
+            .env_remove("SBX_DATA_DIR");
+        if let Some(dir) = dir {
+            cmd.env("SBX_DATA_DIR", dir);
+        }
+        let out = cmd.output().expect("spawn sbx storage");
+        let text = [out.stdout, out.stderr].concat();
+        let text = String::from_utf8_lossy(&text).into_owned();
+        (out.status.code(), text)
+    };
+    let line = format!("`$SBX_DATA_DIR` names {}, which", named.display());
+    let follow = || {
+        std::fs::write(&pointer, format!("image = \"{}\"\n", image.display())).unwrap();
+    };
+    let mut wrong = Vec::new();
+    for (what, args, followed, code) in [
+        ("unuse", ["unuse"], true, 0),
+        ("unuse with none followed", ["unuse"], false, 0),
+        ("down", ["down"], true, 0),
+        ("migrate", ["migrate"], false, 1),
+    ] {
+        for (dir, tells) in [(Some(named.as_path()), true), (None, false)] {
+            let _ = std::fs::remove_file(&pointer);
+            if followed {
+                follow();
+            }
+            let (ended, text) = said(&args, dir);
+            if ended != Some(code) || text.contains(&line) != tells {
+                wrong.push(format!("{what}, variable set: {tells}: {ended:?}\n{text}"));
+            }
+        }
+    }
+    // Named by the variable, the directory `migrate` copies would be read empty once set aside.
+    let _ = std::fs::remove_file(&pointer);
+    let (ended, text) = said(&["migrate"], Some(&plain));
+    let line = format!("`$SBX_DATA_DIR` names {}, which", plain.display());
+    if ended != Some(1) || !text.contains(&line) {
+        wrong.push(format!("migrate of the directory named: {ended:?}\n{text}"));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert!(plain.join("store").is_dir());
+}
+
 /// `sbx storage up` that attached a loop device and then could not mount it, or mounted it where
 /// this process cannot see it, leaves no loop device behind: udisks attaches without autoclear
 /// (measured: `/sys/block/loopN/loop/autoclear` reads 0, and the device stays attached), so a device

@@ -365,7 +365,9 @@ mounts nothing, so an adopted volume that is not mounted yet, after a reboot for
 `$SBX_DATA_DIR` is read in place of the pointer, and `--json` carries the directory it names as
 `overridden_by` whenever it is set. A volume holding that directory is the one in use, adopted or
 not. When the directory is outside the volume, `status` says so instead of the last line above, and
-**type** describes that directory.
+**type** describes that directory. `use`, `unuse` and `down` say it too, after what they changed,
+since it takes effect only where the variable is not set. And `migrate` refuses as long as the
+variable is set, whatever it names, before it copies anything: sbx would not read the volume.
 
 `status`, `up` and `down` warn on stderr when the volume pointer (`storage.toml`) exists but cannot
 be read, rather than reporting the volume as not adopted: every launch refuses on such a pointer,

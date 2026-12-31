@@ -482,16 +482,63 @@ fn down(args: Vec<OsString>) -> ExitCode {
         && followed_image(&dir).as_deref() == Some(image.as_path())
     {
         let pal = style::Palette::for_stream(std::io::stdout().is_terminal());
+        let overridden = store::data_dir_override();
         outln!(
             "\n{}",
-            style::prose(
-                "note: sbx is still set to use this volume, so the next command will mount \
-                     it again.\n      `sbx storage unuse` stops that.",
-                &pal
-            )
+            style::prose(&still_set_note(overridden.as_deref()), &pal)
         );
     }
     ExitCode::SUCCESS
+}
+
+/// What `down` adds of a volume the pointer still names, `overridden` being the directory
+/// `$SBX_DATA_DIR` has sbx read instead, which mounts nothing.
+fn still_set_note(overridden: Option<&Path>) -> String {
+    let again = match overridden {
+        None => "so the next command will mount it again".to_string(),
+        Some(dir) => format!(
+            "and will mount it again, but not while {}, which sbx reads instead",
+            named_by_environment(dir)
+        ),
+    };
+    format!(
+        "note: sbx is still set to use this volume, {again}.\n      `sbx storage unuse` stops that."
+    )
+}
+
+/// The directory `$SBX_DATA_DIR` names, for a sentence that goes on with what follows from it.
+fn named_by_environment(dir: &Path) -> String {
+    format!("`$SBX_DATA_DIR` names {}", shown_path(dir))
+}
+
+/// What a verb adds once it has said that sbx reads its data from `read`, where `overridden`, the
+/// directory `$SBX_DATA_DIR` names, has it read another one.
+fn read_instead_line(read: &Path, overridden: Option<&Path>) -> Option<String> {
+    let dir = overridden.filter(|dir| !reads_from(read, true, Some(dir)))?;
+    Some(format!(
+        "{}, which sbx reads instead for as long as it is set.",
+        named_by_environment(dir)
+    ))
+}
+
+/// Print [`read_instead_line`] where there is one to print.
+fn say_what_is_read_instead(read: &Path) {
+    if let Some(line) = read_instead_line(read, store::data_dir_override().as_deref()) {
+        let pal = style::Palette::for_stream(std::io::stdout().is_terminal());
+        outln!("{}", style::prose(&line, &pal));
+    }
+}
+
+/// Why `migrate` refuses while `$SBX_DATA_DIR` names `read`: sbx would read that directory and not
+/// the volume. The directory `dir` that `migrate` copies is no exception: set aside once copied, it
+/// would be read empty.
+fn overridden_migration(dir: &Path, read: &Path) -> String {
+    format!(
+        "{}, which sbx reads whatever volume it follows, and `migrate` copies {}\n\
+         \x20      unset the variable first if that is the data to migrate",
+        named_by_environment(read),
+        shown_path(dir)
+    )
 }
 
 /// `sbx storage use`: record that sbx's data lives in the volume, so every later command
@@ -530,6 +577,7 @@ fn use_volume(args: Vec<OsString>) -> ExitCode {
         shown_path(&mount_point)
     );
     outln!("it is mounted automatically from now on — no environment variable needed.");
+    say_what_is_read_instead(&mount_point);
     ExitCode::SUCCESS
 }
 
@@ -623,6 +671,9 @@ fn migrate(args: Vec<OsString>) -> ExitCode {
     let shown = diag::visible_path(&dir);
     let pal = style::Palette::for_stream(std::io::stdout().is_terminal());
 
+    if let Some(read) = store::data_dir_override() {
+        return fail(overridden_migration(&dir, &read));
+    }
     // The guard before a write, so it may not read an unreadable pointer as an absent one: that
     // is exactly how the pointer of an adopted volume gets overwritten while the volume still
     // holds the data.
@@ -1225,6 +1276,7 @@ fn unuse_volume(args: Vec<OsString>) -> ExitCode {
     let back = match storage::read_pointer(&dir) {
         Ok(None) => {
             outln!("sbx is not using a volume.");
+            say_what_is_read_instead(&dir);
             return ExitCode::SUCCESS;
         }
         Ok(Some(image)) => command_on("use", &image),
@@ -1234,6 +1286,7 @@ fn unuse_volume(args: Vec<OsString>) -> ExitCode {
         return fail(format!("cannot clear the volume record: {e}"));
     }
     outln!("{}", back_to_dir_line(&dir));
+    say_what_is_read_instead(&dir);
     let pal = style::Palette::for_stream(std::io::stdout().is_terminal());
     outln!(
         "{}",
@@ -1686,8 +1739,8 @@ fn status_next_step(mounted: bool, adopted: bool, in_use: bool, overridden: bool
 /// What `status` says of a volume sbx does not read because `$SBX_DATA_DIR` names `dir`.
 fn overridden_line(dir: &Path, adopted: bool) -> String {
     format!(
-        "not in use — `$SBX_DATA_DIR` names {}, which sbx reads instead{}",
-        shown_path(dir),
+        "not in use — {}, which sbx reads instead{}",
+        named_by_environment(dir),
         if adopted {
             "; without it, sbx uses this volume"
         } else {
@@ -2340,6 +2393,10 @@ mod tests {
                 image_path(Some(PathBuf::from(format!("rel\n{forged}")))).expect_err("relative"),
             ),
             (
+                "whatever volume it follows",
+                overridden_migration(&held, &broken),
+            ),
+            (
                 "already holds store",
                 use_refusal(&held, &image, false).expect("a held directory"),
             ),
@@ -2847,6 +2904,46 @@ mod tests {
             "{said}"
         );
         assert!(!overridden_line(Path::new("/other"), false).contains("without it"));
+    }
+
+    /// What a verb says of where sbx reads its data gives way to `$SBX_DATA_DIR`, which decides
+    /// alone, and stands where the variable names that very place, by whatever path.
+    #[test]
+    fn the_directory_the_environment_names_is_told_where_it_is_another_one() {
+        let base = crate::testutil::TmpDir::new();
+        let read = base.path().join("sbx");
+        let other = base.path().join("other");
+        for dir in [read.join("inside"), other.clone()] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let link = base.path().join("link");
+        std::os::unix::fs::symlink(&read, &link).unwrap();
+        for same in [None, Some(&read), Some(&link), Some(&read.join("inside"))] {
+            let same = same.map(PathBuf::as_path);
+            assert_eq!(read_instead_line(&read, same), None, "{same:?}");
+        }
+
+        let forged = "sbx: note: forged";
+        let broken = PathBuf::from(format!("/d/o\n{forged}"));
+        for dir in [&other, &broken] {
+            let shown = shown_path(dir);
+            let said = read_instead_line(&read, Some(dir)).expect("another directory");
+            let refused = overridden_migration(&read, dir);
+            let note = still_set_note(Some(dir));
+            for (text, count) in [(&said, 1), (&refused, 2), (&note, 2)] {
+                assert!(
+                    text.contains(&format!("`$SBX_DATA_DIR` names {shown}, which"))
+                        && text.lines().count() == count,
+                    "{text}"
+                );
+            }
+            assert!(
+                refused.contains(&format!("copies {}", shown_path(&read))),
+                "{refused}"
+            );
+            assert!(!note.contains("next command"), "{note}");
+        }
+        assert!(still_set_note(None).contains("the next command will mount it again"));
     }
 
     /// A volume whose session registry cannot be read is refused like any other, with the way to
