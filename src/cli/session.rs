@@ -664,6 +664,32 @@ fn not_followed(id: u32, why: &str) -> String {
     format!("sbx: {why} — whether session {id} still runs is not known, so its log is not followed")
 }
 
+/// What `live` answers of the session, then the end of its log: the window a reading is answered
+/// from, whether it holds all the reading needs, and the length the log had.
+///
+/// In that order, for the reason [`follow_log`] gives: a session that writes its last words and
+/// exits between the two would be said exited over a log read without them, and nothing reads it
+/// again. With the state asked first, a session that has exited has its whole log in front of the
+/// reading, and one still running is asked again by whoever follows it.
+///
+/// `--all` with no limit copies the whole file, so it needs no window at all, only the header for
+/// the note, which a pass of its own reads without holding anything. Asking for one anyway would
+/// grow it to [`TAIL_WINDOW_MAX`] hunting a header these bytes are not used for. The file is still
+/// touched, so a log that is not there is explained rather than printed empty.
+fn first_look<L>(
+    path: &Path,
+    parsed: &LogsArgs,
+    live: impl FnOnce() -> L,
+) -> (L, std::io::Result<(Vec<u8>, bool, u64)>) {
+    let live = live();
+    let read = if parsed.limit.is_some() || !parsed.all {
+        tail_window(path, parsed.id, parsed.limit, !parsed.all)
+    } else {
+        std::fs::metadata(path).map(|m| (Vec::new(), false, m.len()))
+    };
+    (live, read)
+}
+
 /// `sbx session logs <id> [-f] [-n <N>] [--all]`: show a detached session's output.
 ///
 /// The id is resolved straight to the log file, **not** through the session registry. That is the
@@ -728,16 +754,7 @@ fn logs_cmd(args: &[OsString]) -> ExitCode {
         }
     };
 
-    // `--all` with no limit copies the whole file, so it needs no window at all — only the header
-    // for the note, which the fallback below reads without holding anything. Asking for one anyway
-    // would grow it to `TAIL_WINDOW_MAX` hunting a header these bytes are not used for.
-    let windowed = parsed.limit.is_some() || !parsed.all;
-    let read = if windowed {
-        tail_window(&path, parsed.id, parsed.limit, !parsed.all)
-    } else {
-        // Still touch the file, so a log that is not there is explained rather than printed empty.
-        std::fs::metadata(&path).map(|m| (Vec::new(), false, m.len()))
-    };
+    let (live, read) = first_look(&path, &parsed, || session_is_live(data_dir, parsed.id));
     let (window, complete, end) = match read {
         Ok(w) => w,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -746,8 +763,6 @@ fn logs_cmd(args: &[OsString]) -> ExitCode {
         Err(e) => return unreadable(e),
     };
 
-    // Sample liveness before printing, so the note describes the state the output belongs to.
-    let live = session_is_live(data_dir, parsed.id);
     let (in_window, session_body) = last_session(&window, parsed.id);
     // At most one forward pass, and only when the window did not bring the header back: the note
     // needs the header and the streaming arm below needs the offset, and they are the same look.
@@ -1053,6 +1068,43 @@ mod tests {
         let path = dir.join("222.log");
         std::fs::write(&path, &log).unwrap();
         (path, log.into_bytes())
+    }
+
+    /// The last words of a session that ends while its log is asked for are part of the reading
+    /// that calls it exited, whichever way the log is read: nothing prints them afterwards.
+    #[test]
+    fn a_session_that_ends_as_its_log_is_asked_for_is_read_to_its_last_words() {
+        let dir = crate::testutil::TmpDir::new();
+        let path = dir.join("222.log");
+        let shapes = [
+            ("222", true),
+            ("222 -n 1", true),
+            ("222 --all -n 1", true),
+            ("222 --all", false),
+        ];
+        for (args, windowed) in shapes {
+            let args: Vec<OsString> = args.split(' ').map(OsString::from).collect();
+            let parsed = parse_logs_args(&args).unwrap();
+            std::fs::write(&path, header_line(222, 1_000)).unwrap();
+            let (state, read) = first_look(&path, &parsed, || {
+                use std::io::Write as _;
+                let mut log = std::fs::File::options().append(true).open(&path).unwrap();
+                log.write_all(b"last words\n").unwrap();
+                "exited"
+            });
+            let (window, complete, end) = read.unwrap();
+            assert_eq!(state, "exited", "{args:?}");
+            assert_eq!(
+                end,
+                std::fs::metadata(&path).unwrap().len(),
+                "{args:?}: the reading goes to the end of the log"
+            );
+            assert_eq!(
+                (complete, window.ends_with(b"last words\n")),
+                (windowed, windowed),
+                "{args:?}: a window holds them, and a copy of the whole file holds no window"
+            );
+        }
     }
 
     /// A window from the end answers exactly what reading the whole file answered, and stops well
