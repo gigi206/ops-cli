@@ -2267,7 +2267,9 @@ pub(crate) struct PrunedVersion {
 /// `wanted` holds the version specs the activations that govern this pool carry. A spec is resolved *against the pool*: mise
 /// writes `latest`, `2` and `2.1` as symlinks beside the version directory they name, so a spec is
 /// matched by following the entry it names rather than by comparing strings, and a pool whose
-/// `latest` points elsewhere does not keep a version alive under that name.
+/// `latest` points elsewhere does not keep a version alive under that name. A pool may hold no such
+/// link: `2` then keeps what mise would take for it, the versions that begin with `2.` or `2-`, and
+/// a name such as `latest` keeps every version, since nothing here says which one it is.
 ///
 /// A tool with **no** spec, or one that is unknown ([`ToolSpecs`]), is left entirely alone. Having no spec does not mean nothing wants it: it
 /// equally means the activation that does was not among the files read, and deleting on that
@@ -2317,26 +2319,6 @@ pub(crate) fn prune_stale_versions(
             continue;
         };
         let tool_dir = PathBuf::from(format!("/proc/self/fd/{}", tool_fd.as_raw_fd()));
-        // Each spec names an entry in the tool's directory: the version itself, or an alias link to
-        // it. Reading the link is what makes `latest` mean the version it currently points at.
-        let mut live: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-        for spec in specs {
-            if swept.covers(&tool_rel.join(spec)) {
-                continue;
-            }
-            let named = tool_dir.join(spec);
-            match std::fs::read_link(&named) {
-                Ok(target) => {
-                    if let Some(v) = target.file_name() {
-                        live.insert(v.to_string_lossy().into_owned());
-                    }
-                }
-                Err(_) if named.is_dir() => {
-                    live.insert(spec.clone());
-                }
-                Err(_) => {}
-            }
-        }
         // The version directories are read from disk here rather than taken from the model, whose
         // names are sanitised for display: sanitising is not reversible, so a name that is not
         // sanitise-stable would be joined to a path that does not exist — never removed, yet named
@@ -2356,17 +2338,23 @@ pub(crate) fn prune_stale_versions(
             .map(|v| v.file_name())
             .collect();
         versions.sort();
-        for version in versions {
+        let asked = specs
+            .iter()
+            .filter(|spec| !swept.covers(&tool_rel.join(spec)));
+        let Some(live) = versions_asked_for(&tool_dir, &versions, asked) else {
+            continue;
+        };
+        for version in &versions {
             let name = version.to_string_lossy();
-            let version_rel = tool_rel.join(&version);
-            if live.contains(name.as_ref()) || swept.covers(&version_rel) {
+            let version_rel = tool_rel.join(version);
+            if live.contains(version) || swept.covers(&version_rel) {
                 continue;
             }
-            let version_dir = tool_dir.join(&version);
+            let version_dir = tool_dir.join(version);
             let already = swept.inside(&version_rel, &version_dir);
             let bytes = tree_usage_without(&version_dir, &already).bytes;
             if apply {
-                let removed = remove_whole(&tool_fd, &version);
+                let removed = remove_whole(&tool_fd, version);
                 // After a removal that failed too: the version may have left its name all the same.
                 drop_dangling_aliases(&tool_fd);
                 if let Err(e) = removed {
@@ -2383,6 +2371,37 @@ pub(crate) fn prune_stale_versions(
         }
     }
     taken
+}
+
+/// Which of the `versions` installed in a tool's directory `tool_dir` the `specs` ask for, by the
+/// rule [`prune_stale_versions`] states; `None` when one of them does not say which.
+fn versions_asked_for<'a>(
+    tool_dir: &Path,
+    versions: &[std::ffi::OsString],
+    specs: impl Iterator<Item = &'a String>,
+) -> Option<std::collections::BTreeSet<std::ffi::OsString>> {
+    let mut live = std::collections::BTreeSet::new();
+    for spec in specs {
+        // The version itself, or an alias link to it. Reading the link is what makes `latest` mean
+        // the version it currently points at.
+        let named = match std::fs::read_link(tool_dir.join(spec)) {
+            Ok(target) => target.file_name().map(std::ffi::OsStr::to_os_string),
+            Err(_) => Some(spec.into()),
+        };
+        if let Some(version) = named.filter(|named| versions.contains(named)) {
+            live.insert(version);
+        } else if spec.starts_with(|c: char| c.is_ascii_digit()) {
+            let of_it = |version: &&std::ffi::OsString| {
+                let version = version.to_string_lossy();
+                let rest = version.strip_prefix(spec.as_str());
+                rest.is_some_and(|rest| rest.starts_with(['.', '-']))
+            };
+            live.extend(versions.iter().filter(of_it).cloned());
+        } else {
+            return None;
+        }
+    }
+    Some(live)
 }
 
 /// Remove the alias symlinks in a tool's install directory whose target no longer exists. mise
@@ -4540,6 +4559,35 @@ mod tests {
             pruned.iter().map(|p| &p.version).collect::<Vec<_>>()
         );
         assert!(installs.join("demo-tool/3.1.4").exists());
+    }
+
+    /// A pool does not always hold the link an activation names. A name that is no version then
+    /// keeps every version, one of them being what it means, and the start of a version keeps those
+    /// mise would take for it. A whole version that is not installed keeps nothing: the pool is
+    /// behind, and what it holds is what the sweep is for.
+    #[test]
+    fn stale_prune_keeps_what_a_name_with_no_link_may_mean() {
+        let held = ["0.2.2-rc.1", "0.3.0-rc.5", "0.31.0"];
+        let gone = |links: &[(&str, &str)], spec: &str| {
+            let tmp = TmpDir::new();
+            pool_with(&tmp.path().join("installs"), "demo-tool", &held, links);
+            let wanted = asking("demo-tool", &[spec]);
+            let none = Swept::default();
+            let rel = Path::new("installs");
+            let pruned = prune_stale_versions(tmp.path(), rel, &wanted, false, &none).gone;
+            let versions: Vec<_> = pruned.into_iter().map(|p| p.version).collect();
+            versions
+        };
+        let nothing: [&str; 0] = [];
+        assert_eq!(gone(&[], "latest"), nothing);
+        assert_eq!(gone(&[], "lts"), nothing);
+        assert_eq!(gone(&[], "0.3"), ["0.2.2-rc.1", "0.31.0"]);
+        assert_eq!(gone(&[], "0.3.0"), ["0.2.2-rc.1", "0.31.0"]);
+        assert_eq!(gone(&[], "0.4.0"), held);
+        // A link to a version that is not there says no more than none.
+        assert_eq!(gone(&[("latest", "0.4.0")], "latest"), nothing);
+        assert_eq!(gone(&[("0", "0.4.0")], "0"), nothing);
+        assert_eq!(gone(&[("0", "0.31.0")], "0"), ["0.2.2-rc.1", "0.3.0-rc.5"]);
     }
 
     /// A tool with no spec at all is left alone. Having no spec does not prove nothing wants it: it

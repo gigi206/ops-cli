@@ -731,9 +731,10 @@ home answers for more than one project: a cage takes a tool from it before insta
 the mise file of every project the app has a pool in is read for it too. An alias such as
 `latest` or `2` is resolved **against the pool**, by following the link mise wrote beside the
 version, rather than compared as text: a pool whose `latest` points at the version an activation
-names is asking for it. `prefix:2` is read as `2`. A version written in a form that does not say
-which entry of the pool it means (`ref:main`, `sub-1:27`, a `path`, a template) keeps every version
-of that tool.
+names is asking for it. Where the pool holds no such link, `2` keeps the versions that begin with
+`2.` or `2-`. `prefix:2` is read as `2`. A version written in a form that does not say
+which entry of the pool it means (`latest` with no link, `ref:main`, `sub-1:27`, a `path`, a
+template) keeps every version of that tool.
 
 Plain `prune` takes an undeclared tool out of the activation record, and `--drop` can take the
 record itself. It is read before either, so a version it names is kept by this run, applied or

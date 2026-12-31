@@ -2951,11 +2951,13 @@ pub(super) const PAGES: &[Page] = &[
             declared and current, while an older version of it sits in a per-project pool that\n\
             nothing reaches any more. The activations read are the app's own record, which is\n\
             app-global, and the project's mise file, where a `mise use` without `-g` writes; an\n\
-            alias (`latest`, `2`) is resolved against the pool rather than matched as text. A tool\n\
-            no activation mentions **at all** is left alone: that means the file asking for it may\n\
-            simply not have been read, and a pool whose project directory is gone is skipped for\n\
-            the same reason (`sbx projects rm --dead` is the verb for those trees). A file that\n\
-            says what to keep and cannot be read leaves the pool alone too, and the sweep fails.\n\
+            alias (`latest`, `2`) is resolved against the pool rather than matched as text. Where\n\
+            the pool has no link for one, `2` keeps the versions that begin with `2.` or `2-`, and\n\
+            `latest` keeps every version. A tool no activation mentions **at all** is left alone:\n\
+            that means the file asking for it may simply not have been read, and a pool whose\n\
+            project directory is gone is skipped for the same reason (`sbx projects rm --dead` is\n\
+            the verb for those trees). A file that says what to keep and cannot be read leaves the\n\
+            pool alone too, and the sweep fails.\n\
             \n\
             For a per-project pool a third source is read: the activation record of every other app\n\
             that has run in that project, whether or not it installed anything there. Where the\n\
