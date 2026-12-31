@@ -104,14 +104,28 @@ fn reason(status: u16) -> &'static str {
     }
 }
 
+/// What `act` comes to, which is given what is left of the time until `by`. A console that is
+/// suspended has what it waits for interrupted when it goes on: it is taken up again.
+fn in_time(by: Instant, mut act: impl FnMut(Duration) -> io::Result<usize>) -> io::Result<usize> {
+    loop {
+        let left = by.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        match act(left) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            done => return done,
+        }
+    }
+}
+
 /// Read into `buf` what is left of the time until `by` allows, or say the client was too slow.
 fn read_by(mut stream: &TcpStream, buf: &mut [u8], by: Instant) -> Result<usize, Response> {
-    let slow = || Response::refusal(400, "the request took too long to arrive");
-    let left = by.saturating_duration_since(Instant::now());
-    if left.is_zero() || stream.set_read_timeout(Some(left)).is_err() {
-        return Err(slow());
-    }
-    stream.read(buf).map_err(|_| slow())
+    in_time(by, |left| {
+        stream.set_read_timeout(Some(left))?;
+        stream.read(buf)
+    })
+    .map_err(|_| Response::refusal(400, "the request took too long to arrive"))
 }
 
 /// Read the head of the one request `stream` carries. `Ok(None)` when the client left without
@@ -184,17 +198,14 @@ pub(super) fn read_body(
 /// Write `bytes` in what is left of the time until `by`, however little of them is taken at a time.
 fn write_by(mut stream: &TcpStream, mut bytes: &[u8], by: Instant) -> io::Result<()> {
     while !bytes.is_empty() {
-        let left = by.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(io::ErrorKind::TimedOut.into());
+        let taken = in_time(by, |left| {
+            stream.set_write_timeout(Some(left))?;
+            stream.write(bytes)
+        })?;
+        if taken == 0 {
+            return Err(io::ErrorKind::WriteZero.into());
         }
-        stream.set_write_timeout(Some(left))?;
-        match stream.write(bytes) {
-            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-            Ok(n) => bytes = &bytes[n..],
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e),
-        }
+        bytes = &bytes[taken..];
     }
     Ok(())
 }
@@ -326,6 +337,75 @@ mod tests {
                 assert_eq!(read.map(|read| read.head.target), Some("/".into()), "{cut}");
             });
         }
+    }
+
+    /// The time is that of all the turns together, which an act that is always interrupted does not
+    /// put off.
+    #[test]
+    fn what_is_interrupted_is_taken_up_again_until_its_time_is_up() {
+        let mut turns = 0;
+        let interrupted = || io::Error::from(io::ErrorKind::Interrupted);
+        let done = in_time(Instant::now() + REQUEST_WITHIN, |_| {
+            turns += 1;
+            if turns < 3 { Err(interrupted()) } else { Ok(7) }
+        });
+        assert_eq!((done.unwrap(), turns), (7, 3));
+
+        let mut turns = 0;
+        let ends = in_time(Instant::now() + Duration::from_millis(20), |_| {
+            turns += 1;
+            assert!(turns < 5_000, "it goes on past its time");
+            std::thread::sleep(Duration::from_millis(1));
+            Err(interrupted())
+        });
+        assert_eq!(ends.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        let late = in_time(Instant::now(), |_| panic!("begun past its time"));
+        assert_eq!(late.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    }
+
+    /// A console suspended by its terminal and brought back serves the connection it was waiting
+    /// on, whether a part of the request had come or none.
+    #[test]
+    fn a_request_is_read_across_a_suspension_of_the_console() {
+        let ran =
+            crate::testutil::run_alone(concat!(module_path!(), "::reads_as_it_is_interrupted"));
+        assert!(ran.ended_well(), "{}{}", ran.stdout, ran.stderr);
+    }
+
+    #[test]
+    #[ignore = "run alone, in a process that a signal of its own interrupts"]
+    fn reads_as_it_is_interrupted() {
+        use std::os::unix::thread::JoinHandleExt as _;
+        extern "C" fn nothing(_: libc::c_int) {}
+        crate::testutil::when_run_alone(|_| {
+            // It ends a wait that has a limit, as the end of a suspension does.
+            //
+            // SAFETY: the handler does nothing, and the process is this test's own.
+            unsafe {
+                libc::signal(libc::SIGUSR1, nothing as *const () as libc::sighandler_t);
+            }
+            let request = b"GET /page HTTP/1.1\r\nHost: x\r\n\r\n";
+            for come in [0, 10] {
+                let (mut client, served) = connected();
+                client.write_all(&request[..come])?;
+                let reads = std::thread::spawn(move || read_head(&served));
+                for _ in 0..20 {
+                    std::thread::sleep(Duration::from_millis(10));
+                    // SAFETY: the thread is joined below, so it is there.
+                    let sent = unsafe { libc::pthread_kill(reads.as_pthread_t(), libc::SIGUSR1) };
+                    assert_eq!(sent, 0);
+                }
+                // What a read that gave up had closed takes no more.
+                let _ = client.write_all(&request[come..]);
+                let read = reads.join().unwrap().ok().flatten();
+                assert_eq!(
+                    read.map(|read| read.head.target),
+                    Some("/page".into()),
+                    "{come}"
+                );
+            }
+            Ok(())
+        });
     }
 
     #[test]
