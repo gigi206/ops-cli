@@ -225,8 +225,12 @@ Honest limits:
   entry](../configuration/fs#read-only-without-an-entry-the-project-config-and-git), unless
   a trusted layer sets `git_writable`. See [where the protection
   stops](../concepts/security-model#where-the-protection-stops) for the carriers that stay open.
-- A **directory renamed** while the session runs keeps its old path in the feed for later writes
-  under it: the event still fires, only its reported path can be stale.
+- A **directory renamed** or moved within the project is followed to its new path, where the feed
+  lists all it holds as created. One moved into a filtered tree or out of the project is no longer
+  watched. Moved again before the feed has read the first move, a write made in it in between shows
+  only in that listing.
+- The **project's own directory**, if you rename or move it while a session runs, stays watched, but
+  a directory made or moved in it since is not. sbx warns of it once, and the feed says so.
 - The feed watches the **project tree on disk**, so it reports every writer to it: if two sessions
   share one project, each also sees the other's writes. For the intended single-agent run this is
   exactly "what the agent wrote".

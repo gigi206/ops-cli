@@ -32,9 +32,13 @@
 //! - The watch stops [`DEPTH_MAX`] directories below the root, and at a path longer than
 //!   [`PATH_LEN_MAX`], which is surfaced with a one-time warning: what is written below is not
 //!   reported, and the depth is the agent's to choose.
-//! - A **directory renamed after start** keeps its pre-rename path in the watch map (move-cookie
-//!   pairing is deferred), so a subsequent write under it reports the *old* path prefix until that
-//!   directory is next re-walked. The event still fires; only its reported path can be stale.
+//! - A **directory moved after start** is followed to its new path where that is watched, and what
+//!   it holds is reported there as created. One moved into a filtered tree or out of the project is
+//!   let go of, with the directories below it. Moved again before the observer has read the first
+//!   move, it is let go of in between, and a write made in it then shows only in that listing.
+//! - The **project's own directory moved** on the host while the session runs stays watched, but a
+//!   directory made or moved in it since is not, which is surfaced with a one-time warning: each is
+//!   reached from the path the project had at launch.
 //! - The watch is on the **project tree on disk**, not on the cage: it reports every writer to that
 //!   tree, so if two sessions run on one project each also sees the other's writes. For the intended
 //!   single-agent case this is exactly "what the agent wrote".
@@ -44,6 +48,7 @@ use std::ffi::{CString, OsStr};
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -150,7 +155,7 @@ impl FsWatcher {
         let mut watcher = Watcher {
             fd,
             root: root.canonicalize()?,
-            wd_paths: HashMap::new(),
+            watched: HashMap::new(),
             ring,
             warned: Warned::new(),
             ends: Arc::clone(&ends),
@@ -192,6 +197,7 @@ struct Warned {
     overflow: AtomicBool,
     unwatched: AtomicBool,
     deep: AtomicBool,
+    moved: AtomicBool,
 }
 
 impl Warned {
@@ -201,6 +207,7 @@ impl Warned {
             overflow: AtomicBool::new(false),
             unwatched: AtomicBool::new(false),
             deep: AtomicBool::new(false),
+            moved: AtomicBool::new(false),
         }
     }
 
@@ -251,6 +258,15 @@ impl Warned {
         );
     }
 
+    fn warn_moved_once(&self, ring: &FsRing) {
+        Self::once(
+            &self.moved,
+            ring,
+            "the project's directory was moved while the session runs — writes in a directory made \
+             or moved since are missing from the file feed",
+        );
+    }
+
     fn warn_overflow_once(&self, ring: &FsRing) {
         Self::once(
             &self.overflow,
@@ -287,6 +303,12 @@ fn through(fd: BorrowedFd<'_>) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}", fd.as_raw_fd()))
 }
 
+/// The device and inode of the directory `fd` holds.
+fn identity(fd: BorrowedFd<'_>) -> io::Result<(u64, u64)> {
+    let meta = std::fs::metadata(through(fd))?;
+    Ok((meta.dev(), meta.ino()))
+}
+
 /// Install a watch on the directory `dir` holds, returning its watch descriptor.
 ///
 /// It takes a descriptor rather than a path because `inotify_add_watch` takes only a path, which the
@@ -316,11 +338,22 @@ fn add_watch(inotify: BorrowedFd<'_>, dir: BorrowedFd<'_>) -> io::Result<i32> {
 struct Watcher {
     fd: OwnedFd,
     root: PathBuf,
-    wd_paths: HashMap<i32, PathBuf>,
+    watched: HashMap<i32, WatchedDir>,
     ring: Arc<FsRing>,
     warned: Warned,
     /// By when the watch has to be over, set once the cage has ended.
     ends: Arc<OnceLock<Instant>>,
+}
+
+/// A directory with a watch on it.
+struct WatchedDir {
+    /// Where it was found, the path the feed reports what happens in it under.
+    path: PathBuf,
+    /// The path it was found at before that one, until the event of its own move is read. One that
+    /// moved along with a directory above has no such event, and keeps it.
+    was: Option<PathBuf>,
+    /// Its device and inode, which tell it from another directory given that path since.
+    id: (u64, u64),
 }
 
 impl Watcher {
@@ -337,13 +370,14 @@ impl Watcher {
         self.add_tree(&start, emit);
     }
 
-    /// Add watches over the subtree rooted at `start`, recording each in `wd_paths`. Iterative (an explicit
-    /// stack, so a deep tree cannot overflow the thread stack). With `emit`, a synthetic `create` event is
-    /// pushed for every entry found — used when a directory appears *after* start, so a file created in it
-    /// before its watch was installed is still reported (the inotify create race); the initial walk passes
-    /// `false` so the pre-existing project is not replayed as writes. On a watch-descriptor exhaustion the
-    /// walk stops and warns once; the directories already watched keep working. It stops too, for the
-    /// loop to say so, when the watch is [out of time](Self::out_of_time).
+    /// Add watches over the subtree rooted at `start`, recording each in `watched`. Iterative (an
+    /// explicit stack, so a deep tree cannot overflow the thread stack). With `emit`, a synthetic
+    /// `create` event is pushed for every entry found — used when a directory appears *after*
+    /// start, so a file created in it before its watch was installed is still reported (the inotify
+    /// create race); the initial walk passes `false` so the pre-existing project is not replayed as
+    /// writes. On a watch-descriptor exhaustion the walk stops and warns once; the directories
+    /// already watched keep working. It stops too, for the loop to say so, when the watch is [out
+    /// of time](Self::out_of_time).
     ///
     /// A symlink is never traversed. Each directory is held by a descriptor opened one component at a
     /// time from the root with every link refused ([`super::cagedir::hold_beneath`]), and the watch
@@ -387,9 +421,17 @@ impl Watcher {
                     continue;
                 }
             };
-            match add_watch(self.fd.as_fd(), held.as_fd()) {
-                Ok(wd) => {
-                    self.wd_paths.insert(wd, dir.clone());
+            let watch = identity(held.as_fd())
+                .and_then(|id| Ok((add_watch(self.fd.as_fd(), held.as_fd())?, id)));
+            match watch {
+                Ok((wd, id)) => {
+                    let path = dir.clone();
+                    let was = match self.watched.remove(&wd) {
+                        Some(before) if before.path == path => before.was,
+                        Some(before) => Some(before.path),
+                        None => None,
+                    };
+                    self.watched.insert(wd, WatchedDir { path, was, id });
                 }
                 Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => {
                     self.warned.warn_limit_once(&self.ring);
@@ -449,10 +491,10 @@ impl Watcher {
         }
     }
 
-    /// Handle one inotify event: update the watch map, add watches for a new directory (and rescan it for
-    /// the create race), and push a reportable change into the ring. `wd_paths` maps a watch descriptor to
-    /// the directory it watches, so the event's `name` (a leaf within that directory) resolves to a full
-    /// path.
+    /// Handle one inotify event: update the watch map, add watches for a new directory (and rescan
+    /// it for the create race), and push a reportable change into the ring. `watched` maps a watch
+    /// descriptor to the directory it watches, so the event's `name` (a leaf within that directory)
+    /// resolves to a full path.
     fn handle_event(&mut self, wd: i32, mask: u32, name: &OsStr) {
         if mask & libc::IN_Q_OVERFLOW != 0 {
             self.warned.warn_overflow_once(&self.ring);
@@ -460,15 +502,19 @@ impl Watcher {
         }
         // The kernel removed this watch (its directory was deleted, moved, or unmounted): forget it.
         if mask & libc::IN_IGNORED != 0 {
-            self.wd_paths.remove(&wd);
+            self.watched.remove(&wd);
             return;
         }
         // A self-event on the watched directory: the parent directory's own `IN_DELETE`/`IN_MOVED_FROM`
         // already reports the removal, so nothing extra is emitted here.
-        if mask & (libc::IN_DELETE_SELF | libc::IN_MOVE_SELF) != 0 {
+        if mask & libc::IN_DELETE_SELF != 0 {
             return;
         }
-        let Some(dir) = self.wd_paths.get(&wd).cloned() else {
+        if mask & libc::IN_MOVE_SELF != 0 {
+            self.let_go_of_moved(wd);
+            return;
+        }
+        let Some(WatchedDir { path: dir, .. }) = self.watched.get(&wd) else {
             return;
         };
         if name.is_empty() {
@@ -494,6 +540,60 @@ impl Watcher {
             Class::Rename => push_rel(&self.ring, rel, FsKind::Rename),
             Class::Ignore => {}
         }
+    }
+
+    /// Stop watching what the move of the directory of `wd` left at the paths the feed reported it
+    /// under: itself and the directories below it, but for those that are where the feed says.
+    ///
+    /// Where it was moved to a directory that is watched, the event of that directory came first,
+    /// and the walk it started gave a new path to all it reached: what is left at the old one is
+    /// what lies past the depth it goes to, or in a directory it could not read. A filtered tree
+    /// and what is outside the project are not watched, so nothing has a new path, and all of it
+    /// is left. Both are looked at, since the kernel can have dropped the event of a move before
+    /// this one. Another directory can have been given the old path since, and be watched there.
+    ///
+    /// The project's own directory stays watched: it is what every path is told from.
+    fn let_go_of_moved(&mut self, wd: i32) {
+        let Some(moved) = self.watched.get_mut(&wd) else {
+            return;
+        };
+        let mut from: Vec<PathBuf> = moved.was.take().into_iter().collect();
+        let moved = &self.watched[&wd];
+        if !self.is_in_place(moved) {
+            if moved.path == self.root {
+                self.warned.warn_moved_once(&self.ring);
+                return;
+            }
+            from.push(moved.path.clone());
+        }
+        if from.is_empty() {
+            return;
+        }
+        let below = |path: &Path| from.iter().any(|from| path.starts_with(from));
+        let left = self.watched.iter().filter(|(_, w)| below(&w.path));
+        let left: Vec<i32> = left.map(|(wd, _)| *wd).collect();
+        for wd in left {
+            if self.out_of_time() {
+                return;
+            }
+            if self.is_in_place(&self.watched[&wd]) {
+                continue;
+            }
+            // SAFETY: the descriptor is a live inotify instance. A watch the kernel has already
+            // dropped is refused, which leaves nothing to undo.
+            unsafe { libc::inotify_rm_watch(self.fd.as_raw_fd(), wd) };
+            self.watched.remove(&wd);
+        }
+    }
+
+    /// Whether the path `watched` was found at still leads to it.
+    fn is_in_place(&self, watched: &WatchedDir) -> bool {
+        let Ok(rel) = watched.path.strip_prefix(&self.root) else {
+            return false;
+        };
+        super::cagedir::hold_beneath(&self.root, rel)
+            .and_then(|held| identity(held.as_fd()))
+            .is_ok_and(|id| id == watched.id)
     }
 
     /// Parse one read buffer of packed inotify events and handle each, as far as there is
@@ -869,7 +969,7 @@ mod tests {
             // SAFETY: the descriptor just returned, owned here and closed once, on drop.
             fd: unsafe { OwnedFd::from_raw_fd(fd) },
             root: root.to_path_buf(),
-            wd_paths: HashMap::new(),
+            watched: HashMap::new(),
             ring: ring.clone(),
             warned: Warned::new(),
             ends: Arc::new(OnceLock::new()),
@@ -914,19 +1014,27 @@ mod tests {
         let ring = Arc::new(FsRing::new(100));
         let mut watcher = bare_watcher(&root, &ring);
         watcher.walk_root(false);
-        let watched = watcher.wd_paths.len();
+        let watched = watcher.watched.len();
         std::fs::write(root.join("e.txt"), b"z").unwrap();
         let mut buf = vec![0u8; 4096];
         // SAFETY: read into our owned buffer, as the drain does.
         let n = unsafe { libc::read(watcher.fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
         let waiting = &buf[..usize::try_from(n).expect("an event waits")];
 
+        let at = root.join("d");
+        let d = watcher.watched.iter().find(|(_, w)| w.path == at);
+        let d = *d.expect("a watch on it").0;
+
         watcher.ends.set(Instant::now()).unwrap();
         watcher.parse_buffer(waiting);
+        std::fs::rename(&at, root.join("target")).unwrap();
+        watcher.let_go_of_moved(d);
+        assert_eq!(watcher.watched.len(), watched);
+        std::fs::rename(root.join("target"), &at).unwrap();
         std::fs::create_dir(root.join("d").join("deeper")).unwrap();
-        watcher.wd_paths.clear();
+        watcher.watched.clear();
         watcher.add_tree(&root.join("d"), true);
-        assert!(watcher.wd_paths.is_empty(), "{watched} watched before");
+        assert!(watcher.watched.is_empty(), "{watched} watched before");
         watcher.event_loop();
         assert!(ring.snapshot(None).events.is_empty());
         assert!(says_it_fell_behind(&ring));
@@ -994,7 +1102,7 @@ mod tests {
             let mut watcher = bare_watcher(&root, &ring);
             watcher.add_tree(&start, true);
             assert!(
-                watcher.wd_paths.is_empty(),
+                watcher.watched.is_empty(),
                 "{}: no watch is recorded for a path that leaves the project tree",
                 start.display()
             );
@@ -1030,12 +1138,272 @@ mod tests {
             .collect();
         seen.sort();
         assert_eq!(seen, ["late/deeper", "late/f.txt"]);
-        let mut watched: Vec<&PathBuf> = watcher.wd_paths.values().collect();
+        let mut watched: Vec<&PathBuf> = watcher.watched.values().map(|w| &w.path).collect();
         watched.sort();
         assert_eq!(
             watched,
             [&root.join("late"), &root.join("late").join("deeper")]
         );
+    }
+
+    /// What is written in a directory that was moved is reported where it is: under its new path,
+    /// or not at all once it is where nothing is watched, and never under a path that is no longer
+    /// its own. A directory given that path since is watched as itself.
+    #[test]
+    fn a_moved_directory_is_not_reported_where_it_was() {
+        let written = |steps: &[&[(&str, &str)]]| {
+            let project = TmpDir::new();
+            let base = project.path().canonicalize().unwrap();
+            let root = base.join("p");
+            std::fs::create_dir_all(root.join("src/deep")).unwrap();
+            std::fs::create_dir_all(root.join("node_modules")).unwrap();
+            let ring = Arc::new(FsRing::new(1000));
+            let mut watcher = bare_watcher(&root, &ring);
+            watcher.walk_root(false);
+            let mut buf = vec![0u8; 16 * 1024];
+            // Each step is read before the next one is made.
+            for step in steps {
+                for (from, to) in *step {
+                    match (*from, *to) {
+                        ("write", file) => std::fs::write(root.join(file), "x").unwrap(),
+                        ("make", dir) => std::fs::create_dir_all(root.join(dir)).unwrap(),
+                        (from, to) => std::fs::rename(root.join(from), root.join(to)).unwrap(),
+                    }
+                }
+                assert!(matches!(watcher.drain(&mut buf), Drain::Empty));
+            }
+            let mut writes: Vec<String> = (ring.snapshot(None).events.iter())
+                .filter(|e| e.kind == FsKind::Write)
+                .map(|e| e.path.clone())
+                .collect();
+            writes.dedup();
+            let mut watched: Vec<_> = (watcher.watched.values())
+                .map(|w| {
+                    w.path
+                        .strip_prefix(&root)
+                        .unwrap()
+                        .to_str()
+                        .unwrap()
+                        .to_string()
+                })
+                .collect();
+            watched.sort();
+            // The kernel holds a watch for each and no other: they are counted against the user.
+            let held = format!("/proc/self/fdinfo/{}", watcher.fd.as_raw_fd());
+            let held = std::fs::read_to_string(held).unwrap();
+            assert_eq!(held.matches("inotify wd:").count(), watched.len(), "{held}");
+            (writes.join(" "), watched.join(" "))
+        };
+        let away = |to| -> [(&str, &str); 1] { [("src", to)] };
+        let (filtered, outside) = (away("node_modules/src"), away("../src"));
+        let inside = [
+            ("write", "node_modules/src/f"),
+            ("write", "node_modules/src/deep/g"),
+        ];
+        // The last write is of the root itself, which is watched all along.
+        let last = [("write", "end")];
+        assert_eq!(
+            written(&[&filtered, &inside, &last]),
+            ("end".into(), "".into())
+        );
+        let inside = [("write", "../src/f"), ("write", "../src/deep/g")];
+        assert_eq!(
+            written(&[&outside, &inside, &last]),
+            ("end".into(), "".into())
+        );
+
+        // Within the tree, whether or not the move was read before what follows it.
+        let renamed = [("src", "lib")];
+        let inside = [("write", "lib/f"), ("write", "lib/deep/g")];
+        let followed = (
+            "lib/f lib/deep/g end".to_string(),
+            " lib lib/deep".to_string(),
+        );
+        assert_eq!(written(&[&renamed, &inside, &last]), followed);
+        assert_eq!(
+            written(&[&[renamed[0], inside[0], inside[1]], &last]),
+            followed
+        );
+
+        // One that moved along with it, then moves away by itself.
+        let alone = [("lib/deep", "node_modules/deep")];
+        let inside = [("write", "node_modules/deep/g"), ("write", "lib/f")];
+        let itself = ("lib/f end".to_string(), " lib".to_string());
+        assert_eq!(written(&[&renamed, &alone, &inside, &last]), itself);
+
+        // Moved again before the first move is read: what it holds is listed where it is.
+        let twice = [("src", "lib"), ("write", "lib/f"), ("lib", "lib2")];
+        let inside = [("write", "lib2/deep/g")];
+        let itself = ("lib2/deep/g end".to_string(), " lib2 lib2/deep".to_string());
+        assert_eq!(written(&[&twice, &inside, &last]), itself);
+
+        // Another directory of the name, made before the move is read.
+        let taken = [filtered[0], ("make", "src/deep")];
+        let inside = [
+            ("write", "src/deep/new"),
+            ("write", "node_modules/src/deep/g"),
+        ];
+        let itself = ("src/deep/new end".to_string(), " src src/deep".to_string());
+        assert_eq!(written(&[&taken, &inside, &last]), itself);
+
+        // And back.
+        let back = [("node_modules/src", "src")];
+        let inside = [("write", "src/f"), ("write", "src/deep/g")];
+        let itself = (
+            "src/f src/deep/g end".to_string(),
+            " src src/deep".to_string(),
+        );
+        assert_eq!(written(&[&filtered, &back, &inside, &last]), itself);
+        let both = [filtered[0], back[0]];
+        assert_eq!(written(&[&both, &inside, &last]), itself);
+
+        // The directory above was looked through anew, and found the other one, before the move.
+        let taken = [
+            ("src", "lib"),
+            ("lib", "src"),
+            ("src/deep", "node_modules/deep"),
+            ("make", "src/deep"),
+        ];
+        let inside = [("write", "src/deep/new"), ("write", "node_modules/deep/g")];
+        let itself = ("src/deep/new end".to_string(), " src src/deep".to_string());
+        assert_eq!(written(&[&taken, &inside, &last]), itself);
+    }
+
+    /// A directory moved further down takes some of what it holds below the depth the watch covers:
+    /// that is let go of, and not reported at the path it had above.
+    #[test]
+    fn a_directory_moved_below_the_depth_watched_is_let_go_of() {
+        // Into a directory watched already, and into one that two walks reach before the move is
+        // read.
+        for watched_before in [true, false] {
+            let project = TmpDir::new();
+            let root = project.path().canonicalize().unwrap();
+            let chain = |under: &str, n: usize| root.join(format!("{under}{}", "/d".repeat(n)));
+            std::fs::create_dir_all(chain("src", DEPTH_MAX - 1)).unwrap();
+            let ring = Arc::new(FsRing::new(1000));
+            let mut watcher = bare_watcher(&root, &ring);
+            let mut buf = vec![0u8; 16 * 1024];
+            if !watched_before {
+                watcher.walk_root(false);
+            }
+            std::fs::create_dir(root.join("in")).unwrap();
+            std::fs::rename(root.join("in"), root.join("as")).unwrap();
+            std::fs::rename(root.join("as"), root.join("in")).unwrap();
+            if watched_before {
+                watcher.walk_root(false);
+            }
+            std::fs::rename(root.join("src"), root.join("in/src")).unwrap();
+            assert!(matches!(watcher.drain(&mut buf), Drain::Empty));
+            for n in [DEPTH_MAX - 1, DEPTH_MAX - 2] {
+                std::fs::write(chain("in/src", n).join("f"), "x").unwrap();
+            }
+            assert!(matches!(watcher.drain(&mut buf), Drain::Empty));
+            let events = ring.snapshot(None).events;
+            let written = events.iter().filter(|e| e.kind == FsKind::Write);
+            let written: Vec<&str> = written.map(|e| e.path.as_str()).collect();
+            let last = chain("in/src", DEPTH_MAX - 2).join("f");
+            let last = last.strip_prefix(&root).unwrap().to_str().unwrap();
+            assert_eq!(written, [last], "{watched_before}");
+        }
+    }
+
+    /// A directory watched at the path another one had is watched all along: what is written in it
+    /// before the other's move is read is reported as written.
+    #[test]
+    fn a_directory_in_the_place_of_a_moved_one_stays_watched() {
+        let project = TmpDir::new();
+        let root = project.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("src/deep")).unwrap();
+        std::fs::create_dir(root.join("node_modules")).unwrap();
+        let ring = Arc::new(FsRing::new(1000));
+        let mut watcher = bare_watcher(&root, &ring);
+        watcher.walk_root(false);
+        let moved = |from: &str, to: &str| {
+            std::fs::rename(root.join(from), root.join(to)).unwrap();
+        };
+        moved("src", "lib");
+        moved("lib", "src");
+        moved("src/deep", "node_modules/deep");
+        std::fs::create_dir(root.join("src/deep")).unwrap();
+        // Room for one event with a name, so what follows the walk that finds the new directory is
+        // still to be read.
+        let mut one = [0u8; 32];
+        let deep = root.join("src/deep");
+        while watcher.watched.values().filter(|w| w.path == deep).count() < 2 {
+            // SAFETY: read into our owned buffer, as the drain does.
+            let n =
+                unsafe { libc::read(watcher.fd.as_raw_fd(), one.as_mut_ptr().cast(), one.len()) };
+            let n = usize::try_from(n).expect("an event waits");
+            watcher.parse_buffer(&one[..n]);
+        }
+        std::fs::write(deep.join("f"), "x").unwrap();
+        assert!(matches!(watcher.drain(&mut one), Drain::Empty));
+        let events = ring.snapshot(None).events;
+        let written = events
+            .iter()
+            .any(|e| e.kind == FsKind::Write && e.path == "src/deep/f");
+        assert!(written, "{events:?}");
+        assert_eq!(
+            watcher.watched.values().filter(|w| w.path == deep).count(),
+            1
+        );
+    }
+
+    /// The kernel drops events once its queue is full, which the cage can bring about. A move whose
+    /// own event was dropped does not keep the directory watched through the next one.
+    #[test]
+    fn a_move_whose_event_was_dropped_does_not_hide_the_next() {
+        let project = TmpDir::new();
+        let root = project.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("src/deep")).unwrap();
+        std::fs::create_dir(root.join("node_modules")).unwrap();
+        let ring = Arc::new(FsRing::new(1000));
+        let mut watcher = bare_watcher(&root, &ring);
+        watcher.walk_root(false);
+        let mut buf = vec![0u8; 16 * 1024];
+        std::fs::rename(root.join("src"), root.join("lib")).unwrap();
+        // Read and dropped, all but the event of the directory that received it.
+        // SAFETY: read into our owned buffer, as the drain does.
+        let n = unsafe { libc::read(watcher.fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+        assert!(n > 0, "events wait");
+        watcher.add_tree(&root.join("lib"), true);
+        std::fs::rename(root.join("lib"), root.join("node_modules/lib")).unwrap();
+        assert!(matches!(watcher.drain(&mut buf), Drain::Empty));
+        let watched: Vec<&PathBuf> = watcher.watched.values().map(|w| &w.path).collect();
+        assert_eq!(watched, [&root]);
+    }
+
+    /// The project's own directory, moved by its owner while the session runs, stays watched, and
+    /// the feed says once what it cannot follow any more.
+    #[test]
+    fn the_project_moved_as_a_whole_stays_watched() {
+        let project = TmpDir::new();
+        let base = project.path().canonicalize().unwrap();
+        let (root, moved) = (base.join("p"), base.join("q"));
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let ring = Arc::new(FsRing::new(1000));
+        let mut watcher = bare_watcher(&root, &ring);
+        watcher.walk_root(false);
+        let mut buf = vec![0u8; 16 * 1024];
+        std::fs::rename(&root, &moved).unwrap();
+        assert!(matches!(watcher.drain(&mut buf), Drain::Empty));
+        std::fs::write(moved.join("src/f"), "x").unwrap();
+        assert!(matches!(watcher.drain(&mut buf), Drain::Empty));
+        let events = ring.snapshot(None).events;
+        assert!(events.iter().any(|e| e.path == "src/f"), "{events:?}");
+        let said = |ring: &FsRing| {
+            let gaps = ring.snapshot(None).gaps;
+            gaps.iter()
+                .filter(|gap| gap.said.contains("project's directory was moved"))
+                .count()
+        };
+        assert_eq!(said(&ring), 1);
+        // Moved back, it is followed as before.
+        std::fs::rename(&moved, &root).unwrap();
+        std::fs::create_dir(root.join("new")).unwrap();
+        assert!(matches!(watcher.drain(&mut buf), Drain::Empty));
+        assert!(watcher.watched.values().any(|w| w.path == root.join("new")));
+        assert_eq!(said(&ring), 1);
     }
 
     /// A chain of directories is watched down to a depth and a path length, and what is below is
@@ -1057,18 +1425,14 @@ mod tests {
             let ring = Arc::new(FsRing::new(100));
             let mut watcher = bare_watcher(&root, &ring);
             watcher.walk_root(false);
-            assert_eq!(
-                watcher.wd_paths.len(),
-                watched + 1,
-                "the root and the chain"
-            );
+            assert_eq!(watcher.watched.len(), watched + 1, "the root and the chain");
             assert!(!watcher.warned.deep.load(Ordering::Relaxed));
 
             (watched..watched + 3).for_each(grow);
             for start in [watched, watched + 1] {
                 let mut watcher = bare_watcher(&root, &ring);
                 watcher.add_tree(&root.join(chain(start)), true);
-                assert_eq!(watcher.wd_paths.len(), usize::from(start == watched));
+                assert_eq!(watcher.watched.len(), usize::from(start == watched));
                 assert!(watcher.warned.deep.load(Ordering::Relaxed));
                 assert!(!watcher.warned.unwatched.load(Ordering::Relaxed));
             }
@@ -1095,8 +1459,8 @@ mod tests {
         watcher.walk_root(false);
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        assert!(watcher.wd_paths.values().any(|p| *p == root));
-        assert!(!watcher.wd_paths.values().any(|p| *p == locked));
+        assert!(watcher.watched.values().any(|w| w.path == root));
+        assert!(!watcher.watched.values().any(|w| w.path == locked));
         assert!(
             watcher.warned.unwatched.load(Ordering::Relaxed),
             "the directory left unwatched is warned about"
