@@ -166,11 +166,11 @@ silently: one warning names the value, the other names the file.
 A value that **restricts** is not dropped on its own, because the file without it
 would allow more than it says. `proc.deny`, `fs` and its `deny`, `readonly` and
 `scan`, `network.deny`, `network.reserve` and each destination in it,
-`network.websocket_secret`, `ssh_agent.confirm`, a task's `spawn` and the task defaults'
-`nonce`, at the top of the file or under an app, would each fall back to the permissive
-end: nothing denied, no path closed, a reserved destination open to every program, a
-secret relayed out through a WebSocket, signing without a prompt, a task command free to
-run anything, placeholders a command could forge. So would the `deny` of `[apps.network]`, and
+`network.websocket_secret`, `ssh_agent.confirm`, a task's `spawn`, its `exec` and each section
+of it, and the task defaults' `nonce`, at the top of the file or under an app, would each fall
+back to the permissive end: nothing denied, no path closed, a reserved destination open to every
+program, a secret relayed out through a WebSocket, signing without a prompt, a task command free
+to run anything, placeholders a command could forge. So would the `deny` of `[apps.network]`, and
 an app's `use`, whose [bundles](bundles) may carry a `deny`.
 
 `binds` may make read-only a path a layer below mounts writable. An entry whose `mode` is a

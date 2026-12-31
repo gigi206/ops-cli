@@ -3016,8 +3016,9 @@ const MAX_RECOVERED_FIELDS: usize = 4;
 /// A list or a switch whose absence is its permissive end: a `deny`, `readonly` or `scan` list
 /// falls to empty, `network.reserve` and each entry of it to a destination open to every program,
 /// `ssh_agent.confirm` to signing unasked, `network.websocket_secret` to relaying a secret seen
-/// leaving through a WebSocket, a task's `spawn` to no exec supervision at all, the task defaults'
-/// `nonce` to placeholders a command can forge; a single mistake in
+/// leaving through a WebSocket, a task's `spawn` to no exec supervision at all, its `exec` and each
+/// section of it to a task that runs without any where the section would refuse it, the task
+/// defaults' `nonce` to placeholders a command can forge; a single mistake in
 /// `proc.deny = ["sh", 5]` launched `enforce` with nothing denied. An `[apps.network]` falls to no
 /// `deny` for any app of the project, and an app's `use` to its bundles' `deny` and `reserve` left
 /// out with their tools. And a posture, whose absence
@@ -3091,6 +3092,8 @@ const WIDENING_DROPS: &[&[&str]] = &[
     &["task"],
     &["task", "*"],
     &["task", "*", "spawn"],
+    &["task", "*", "exec"],
+    &["task", "*", "exec", "*"],
     &["task", "defaults", "nonce"],
 ];
 
@@ -3715,6 +3718,27 @@ header = \"X-B\"
                 "[app.a.task.t]\ncmd = [\"make\"]\nspawn = 5\n",
                 "app.a.task.t.spawn",
             ),
+            // With no `spawn` beside it the section refuses its task, which runs unbounded without.
+            (
+                "[task.t]\ncmd = [\"make\"]\nexec = \"git\"\n",
+                "task.t.exec",
+            ),
+            (
+                "[task.t]\ncmd = [\"make\"]\nexec = [\"git\"]\n",
+                "task.t.exec",
+            ),
+            (
+                "[task.t]\ncmd = [\"make\"]\n\n[task.t.exec]\ngit = [\"ssh\"]\n",
+                "task.t.exec.git",
+            ),
+            (
+                "[task.t]\ncmd = [\"make\"]\n\n[[task.t.exec.git]]\nspawn = [\"ssh\"]\n",
+                "task.t.exec.git[0]",
+            ),
+            (
+                "[app.a.task.t]\ncmd = [\"make\"]\nexec.git = \"ssh\"\n",
+                "app.a.task.t.exec.git",
+            ),
             ("network = 5\n", "network"),
             (
                 "[network]\nmode = 7\nallow = [\"a.test\"]\n",
@@ -3892,7 +3916,7 @@ header = \"X-B\"
                 &["task", "*"],
                 &[
                     "description cmd params secret inject env env_allow stdout stderr timeout",
-                    "max_output unmask output exec allow deny network packages from_bundle rest",
+                    "max_output unmask output allow deny network packages from_bundle rest",
                 ],
             ),
         ];
@@ -4093,6 +4117,12 @@ mod layer_properties {
             "spawn",
             &["[\"git\"]", "\"git\"", "[]"],
             &["5", "[\"git\", 5]"],
+            true,
+        ),
+        (
+            "exec",
+            &["{ git = { spawn = [\"ssh\"] } }", "{}"],
+            &["\"git\"", "[\"git\"]"],
             true,
         ),
         ("network", &["[\"api.test\"]"], &["\"api.test\""], false),
@@ -4307,7 +4337,8 @@ mod layer_properties {
                 | ["gui" | "gpu" | "audio" | "dbus" | "allow_insecure_http"]
                 | ["ssh_agent"]
                 | ["ssh_agent", "confirm"]
-                | ["task", _, "spawn"]
+                | ["task", _, "spawn" | "exec"]
+                | ["task", _, "exec", _]
                 | ["secret" | "task"]
                 | ["secret" | "task", _]
                 | ["task", "defaults", "nonce"]

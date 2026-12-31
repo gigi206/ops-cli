@@ -161,6 +161,10 @@ same reason, and so do `sbx config unset` and `sbx config rm` for a `spawn` entr
 still needs: take the section out first. A graph is written from the command down, `spawn` and then
 the sections it reaches.
 
+A section is a table with its own `spawn`. Written as a value, `exec.git = ["ssh"]`, it costs the
+whole file, as a `spawn` of the wrong type does: without it the task could run more than the file
+says ([Forward compatibility](../configuration/#forward-compatibility)).
+
 A pattern written as a path (`/nix/store/*/bin/git`) may still appear in a `spawn` list, where the
 answer is only yes or no. It just cannot *address* a node, the program it admits then has no section,
 and may run nothing.
