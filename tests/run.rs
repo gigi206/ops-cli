@@ -11300,7 +11300,8 @@ fn a_trusted_gpu_posture_grants_the_render_node_and_sys_to_the_cage() {
     let state = TmpDir::prefixed("r", "gpu-state");
 
     std::fs::write(project.path().join(".sbx.toml"), b"gpu = true\n").unwrap();
-    let check = "test -e /dev/dri && echo DRI-PRESENT || echo DRI-ABSENT; \
+    let check = "for f in /dev/dri/* /sys/*; do echo \"HAS=$f\"; done; \
+                 test -e /dev/dri && echo DRI-PRESENT || echo DRI-ABSENT; \
                  test -e /sys/class/drm && echo SYS-PRESENT || echo SYS-ABSENT; \
                  test -n \"$LIBGL_DRIVERS_PATH\" && echo ENV-SET || echo ENV-UNSET";
 
@@ -11359,6 +11360,14 @@ fn a_trusted_gpu_posture_grants_the_render_node_and_sys_to_the_cage() {
         stdout.contains("SYS-PRESENT"),
         "the trusted `gpu = true` posture must bind the /sys DRM subtree into the cage:\n{stdout}"
     );
+    // Never a primary node, which carries the display of the machine, nor the rest of `/sys`.
+    for held in stdout.lines().filter_map(|line| line.strip_prefix("HAS=")) {
+        let granted = match held.strip_prefix("/dev/dri/") {
+            Some(node) => node.starts_with("renderD"),
+            None => ["/sys/dev", "/sys/class", "/sys/devices"].contains(&held),
+        };
+        assert!(granted, "`gpu = true` must not grant {held}:\n{stdout}");
+    }
     // A mesa that could not be fetched degrades to software rendering rather than failing the
     // launch, so its absence is not asserted against. It is counted all the same: `cargo test`
     // keeps a passing test's stderr to itself, and a line printed here is read by no run.

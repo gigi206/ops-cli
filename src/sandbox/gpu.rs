@@ -648,6 +648,11 @@ pub(crate) fn nvidia_wiring(
 /// GPU device directories, never all of `/sys`. Best-effort — a path absent on this host is
 /// simply not returned (a cage that then finds no usable GPU falls back to software, as before).
 pub(crate) fn drm_sys_paths() -> Vec<PathBuf> {
+    drm_sys_paths_in(Path::new("/sys"))
+}
+
+/// [`drm_sys_paths`], read under `sys`.
+fn drm_sys_paths_in(sys: &Path) -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> = Vec::new();
     let mut push_unique = |p: PathBuf| {
         if !paths.contains(&p) {
@@ -660,8 +665,8 @@ pub(crate) fn drm_sys_paths() -> Vec<PathBuf> {
     // non-GPU symlink targets dangle in the cage. `/sys/dev/char` does expose the *names* (major:minor)
     // of every host char device (a hardware-fingerprint leak, but no device contents, since only the
     // GPU device directories are bound); `drmGetDevices2()` walks it, so the whole small dir is bound.
-    for fixed in ["/sys/dev/char", "/sys/class/drm"] {
-        let p = PathBuf::from(fixed);
+    for fixed in ["dev/char", "class/drm"] {
+        let p = sys.join(fixed);
         if p.exists() {
             push_unique(p);
         }
@@ -672,7 +677,7 @@ pub(crate) fn drm_sys_paths() -> Vec<PathBuf> {
     // subtree). Canonicalized so the relative symlinks in the two index directories resolve inside
     // the cage. Connector nodes (`card1-DP-1`, …) are skipped — they resolve to a subpath of a
     // device already covered.
-    if let Ok(entries) = std::fs::read_dir("/sys/class/drm") {
+    if let Ok(entries) = std::fs::read_dir(sys.join("class/drm")) {
         for node in entries.flatten() {
             if !is_drm_node(&node.file_name().to_string_lossy()) {
                 continue;
@@ -1041,6 +1046,8 @@ mod tests {
         let platforms = root.join("usr/share/egl/egl_external_platform.d");
         std::fs::create_dir_all(&platforms).expect("stage the platform directory");
         std::fs::write(platforms.join("10_nvidia_wayland.json"), b"{}").expect("stage one");
+        // Another vendor's, which the flag gives no account of.
+        std::fs::write(platforms.join("10_other.json"), b"{}").expect("stage another's");
         std::os::unix::fs::symlink(
             "/nonexistent/15_nvidia_gbm.json",
             platforms.join("15_nvidia_gbm.json"),
@@ -1217,6 +1224,51 @@ mod tests {
             assert!(nvidia_bridge_in(root.path(), arch).is_some(), "{arch}");
             assert!(nvidia_bridge_in(root.path(), other).is_none(), "{other}");
         }
+    }
+
+    /// The driver is found wherever a distribution keeps it.
+    #[test]
+    fn the_nvidia_bridge_is_found_in_each_directory_a_distribution_uses() {
+        for dir in ["usr/lib64", "usr/lib", "run/opengl-driver/lib"] {
+            let root = crate::testutil::TmpDir::new();
+            let lib = root.join(dir).join(NVIDIA_VENDOR_LIB);
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+            std::fs::write(&lib, b"").unwrap();
+            let bridge = nvidia_bridge_in(root.path(), "x86_64").expect(dir);
+            assert!(bridge.libs.iter().any(|(src, _)| *src == lib), "{dir}");
+        }
+    }
+
+    /// Of `/sys`, a cage is given the two index directories and the device behind each DRM node,
+    /// once, whatever nodes it has; nothing for a connector, and nothing of another device.
+    #[test]
+    fn the_sys_paths_are_the_two_indexes_and_the_devices_of_the_nodes() {
+        let sys = crate::testutil::TmpDir::new();
+        let sys = sys.path().canonicalize().unwrap();
+        let (gpu, disk) = (
+            sys.join("devices/pci/0000:01"),
+            sys.join("devices/pci/0000:02"),
+        );
+        for dir in ["dev/char", "class/drm", "class/block", "kernel"] {
+            std::fs::create_dir_all(sys.join(dir)).unwrap();
+        }
+        std::fs::create_dir_all(&disk).unwrap();
+        for node in ["card1", "renderD128", "card1-DP-1"] {
+            let at = gpu.join("drm").join(node);
+            std::fs::create_dir_all(&at).unwrap();
+            let device = if node == "card1-DP-1" {
+                "../card1"
+            } else {
+                "../.."
+            };
+            std::os::unix::fs::symlink(device, at.join("device")).unwrap();
+            std::os::unix::fs::symlink(&at, sys.join("class/drm").join(node)).unwrap();
+        }
+        assert_eq!(
+            drm_sys_paths_in(&sys),
+            [sys.join("dev/char"), sys.join("class/drm"), gpu]
+        );
+        assert!(drm_sys_paths_in(&sys.join("absent")).is_empty());
     }
 
     /// A GLVND that cannot be provisioned costs the NVIDIA card its dispatch and is named; the mesa
