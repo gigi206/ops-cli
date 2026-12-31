@@ -660,14 +660,16 @@ pub(crate) fn prepare(
     roots: &[PathBuf],
 ) -> io::Result<ProjectStore> {
     let store_dir = store_dir_for(layout, project_id);
+    // Before the first `nix-store` run, and before the early return below: `sbx gc` runs its own
+    // `nix-store` calls on this store once this returns, so the check covers those too. Before the
+    // walk to `store` as well: it gives back what the cage may have taken from the directories on
+    // the way, and that walk cannot enter one without its search bit.
+    ensure_nix_state(&store_dir)?;
     // Component-wise rather than `create_dir_all`, and held: everything under `store_dir/nix` is
     // bound read-write into the cage, so a component may be a symlink the cage left pointing
     // anywhere, or one it swaps in while this seed runs. See [`hold_dir_chain`]; the seed below
     // copies the whole base closure into this directory.
     let project_paths = hold_dir_chain(&store_dir, "store")?;
-    // Before the first `nix-store` run, and before the early return below: `sbx gc` runs its own
-    // `nix-store` calls on this store once this returns, so the check covers those too.
-    ensure_nix_state(&store_dir)?;
 
     // Enumerate the closure to copy and register. Passing no roots would make
     // `--dump-db` dump the *whole* shared database, so an empty request seeds
@@ -4019,6 +4021,34 @@ mod tests {
         assert_eq!(mode(&nix.join("var/nix/db")), 0o700);
         assert_eq!(mode(&nix.join("var/nix/gcroots")), 0o750);
         assert_eq!(mode(&path), 0o555, "a store path is read-only by design");
+    }
+
+    /// A store whose `nix/` the cage closed to its owner is prepared all the same: it is on the way
+    /// to the directory the seed is copied into.
+    #[test]
+    fn a_store_closed_to_its_owner_is_prepared() {
+        let base = TmpDir::new();
+        let layout = Layout::under(base.path());
+        let nowhere = Path::new("/nonexistent");
+        let engine = Engine::for_tests(nowhere, nowhere);
+        // Once with nothing there yet.
+        prepare(&engine, &layout, "p1", &[]).unwrap();
+        let nix = store_dir_for(&layout, "p1").join("nix");
+        let set = |mode| std::fs::set_permissions(&nix, std::fs::Permissions::from_mode(mode));
+        let mut refused = Vec::new();
+        for mode in [0o000, 0o600] {
+            set(mode).unwrap();
+            if nix.join("store").symlink_metadata().is_ok() {
+                set(0o700).unwrap();
+                skip_incapable!("skipping: this process enters a directory without a search bit");
+                return;
+            }
+            if let Err(why) = prepare(&engine, &layout, "p1", &[]) {
+                refused.push(format!("{mode:o}: {why}"));
+            }
+            set(0o700).unwrap();
+        }
+        assert!(refused.is_empty(), "{refused:#?}");
     }
 
     /// The paths a seed names lie under sbx's data directory, which the environment places, and a
