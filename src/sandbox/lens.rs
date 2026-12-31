@@ -1770,6 +1770,31 @@ mod tests {
         );
     }
 
+    /// A program outside this process's PID namespace, as every one of a cage is, gets no byte from
+    /// a lens's socket, which answers the same line from inside it.
+    #[test]
+    fn a_lens_answers_no_program_of_another_pid_namespace() {
+        let dir = crate::testutil::TmpDir::new();
+        let socket = dir.join("lens.sock");
+        let listener = UnixListener::bind(&socket).expect("bind");
+        std::thread::spawn(move || {
+            let _ = serve(listener, |_| "ok\n".to_string());
+        });
+        let told = match crate::testutil::asked_from_another_pid_namespace(&socket, "LOG\n") {
+            Ok(told) => told,
+            Err(why) => {
+                skip_incapable!("skipping the foreign client of a lens: {why}");
+                return;
+            }
+        };
+        assert_eq!(told, "", "it was answered");
+        let mut conn = UnixStream::connect(&socket).expect("connect");
+        conn.write_all(b"LOG\n").expect("ask");
+        let mut reply = String::new();
+        conn.read_to_string(&mut reply).expect("the answer");
+        assert_eq!(reply, "ok\n", "the lens serves");
+    }
+
     /// Past [`super::conncap::CONTROL_CONNS`] a connection is closed unanswered rather than given a thread,
     /// and a slot given back serves the next reader. Without the ceiling, peers that connect and say
     /// nothing pin one thread each for [`IO_TIMEOUT`], with nothing bounding how many.

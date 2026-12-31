@@ -4252,6 +4252,53 @@ mod tests {
         assert_eq!(report("BYPASSED 198.18.0.7 443", &log, None), "ok\n");
     }
 
+    /// A program outside this process's PID namespace, as every one of a cage is, decides nothing
+    /// over the control socket: the rule it sends is not kept and it gets no byte back, where the
+    /// same line from inside the namespace is answered and kept.
+    #[test]
+    fn a_program_of_another_pid_namespace_is_given_no_say_over_the_network() {
+        use std::io::{Read, Write};
+        let data = crate::testutil::TmpDir::new();
+        let sock = data.path().join("control.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let manual = Arc::new(ManualRules::new());
+        let planes = Planes {
+            state: Arc::new(PendingState::new()),
+            manual: manual.clone(),
+            log: Arc::new(LogRing::new(LOG_RING_CAP)),
+            flows: Arc::new(FlowRegistry::new()),
+            capture: None,
+        };
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        thread::spawn(move || {
+            let _ = serve(listener, planes, stop);
+        });
+        let line = "REMEMBER ALLOW https://example.com\n";
+        let kept = || {
+            let mut asked = UnixStream::connect(&sock).unwrap();
+            asked.write_all(b"RULES\n").unwrap();
+            let mut rules = String::new();
+            asked.read_to_string(&mut rules).unwrap();
+            assert!(rules.ends_with("ok\n"), "{rules:?}");
+            rules.contains("example.com")
+        };
+        let told = match crate::testutil::asked_from_another_pid_namespace(&sock, line) {
+            Ok(told) => told,
+            Err(why) => {
+                skip_incapable!("skipping the foreign client of the network control: {why}");
+                return;
+            }
+        };
+        assert_eq!(told, "", "it was answered");
+        assert!(!kept(), "its rule was kept");
+        let mut ours = UnixStream::connect(&sock).unwrap();
+        ours.write_all(line.as_bytes()).unwrap();
+        let mut reply = String::new();
+        ours.read_to_string(&mut reply).unwrap();
+        assert!(reply.starts_with("ok"), "{reply:?}");
+        assert!(kept(), "the same line is one the socket takes");
+    }
+
     /// The control socket serves at most its ceiling at once: past it a connection is closed
     /// unanswered, and a slot given back is served again.
     #[test]

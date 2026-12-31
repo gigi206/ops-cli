@@ -898,18 +898,7 @@ pub(crate) fn served_from_another_pid_namespace(
         "`env_lock()` is held on this thread, which would wait for itself"
     );
     let environment = env_lock();
-    let child = std::process::Command::new("unshare")
-        .args([
-            "-Urp",
-            "--kill-child",
-            "--mount-proc",
-            "python3",
-            "-I",
-            "-c",
-            SERVE,
-        ])
-        .env("SBX_TEST_SOCKET", socket)
-        .stdin(std::process::Stdio::null())
+    let child = in_another_pid_namespace(SERVE, socket)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
@@ -924,6 +913,67 @@ pub(crate) fn served_from_another_pid_namespace(
         false => {
             Err("no listener came up under `unshare -Urp` (no user namespaces, or no python3)")
         }
+    }
+}
+
+/// `script`, run by `python3` in a PID namespace of its own (`unshare -Urp`) and given the path of
+/// `socket` as [`served_from_another_pid_namespace`] says.
+fn in_another_pid_namespace(script: &str, socket: &Path) -> std::process::Command {
+    let mut command = std::process::Command::new("unshare");
+    command
+        .args(["-Urp", "--kill-child", "--mount-proc"])
+        .args(["python3", "-I", "-c", script])
+        .env("SBX_TEST_SOCKET", socket)
+        .stdin(std::process::Stdio::null());
+    command
+}
+
+/// What a program in a PID namespace of its own, as one of a cage is, reads from the server at
+/// `socket` once it has sent it `line`, until that server ends the connection: nothing where it was
+/// closed unanswered. `Err` says why no such program runs on this host; one that runs and reaches
+/// no server is a failed test.
+///
+/// It starts under [`env_lock`], which the caller must not hold, for the reason
+/// [`served_from_another_pid_namespace`] gives.
+pub(crate) fn asked_from_another_pid_namespace(
+    socket: &Path,
+    line: &str,
+) -> Result<String, &'static str> {
+    const ASK: &str = "import os,socket,sys\n\
+        s=socket.socket(socket.AF_UNIX); out=sys.stdout.buffer\n\
+        out.write(b'runs\\n'); out.flush()\n\
+        s.connect(os.environb[b'SBX_TEST_SOCKET']); out.write(b'connected\\n')\n\
+        try:\n    s.sendall(os.environb[b'SBX_TEST_LINE'])\n    \
+        while True:\n        got=s.recv(4096)\n        if not got: break\n        out.write(got)\n\
+        except OSError: pass\n";
+    assert_eq!(
+        ENV_LOCKS_HELD.with(std::cell::Cell::get),
+        0,
+        "`env_lock()` is held on this thread, which would wait for itself"
+    );
+    let _environment = env_lock();
+    if std::process::Command::new("unshare")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        return Err("`unshare` cannot run");
+    }
+    let mut command = in_another_pid_namespace(ASK, socket);
+    let ran = run_within(
+        command.env("SBX_TEST_LINE", line),
+        "a client of another namespace",
+    );
+    let Some(said) = ran.stdout.strip_prefix("runs\n") else {
+        return Err("no program runs under `unshare -Urp` (no user namespaces, or no python3)");
+    };
+    match said.strip_prefix("connected\n") {
+        Some(answer) => Ok(answer.to_string()),
+        None => panic!(
+            "it reached no server at {}: {}",
+            socket.display(),
+            ran.stderr
+        ),
     }
 }
 

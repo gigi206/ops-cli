@@ -3783,6 +3783,27 @@ fn a_status_answered_with_an_error_is_reported_and_not_read_as_idle() {
     assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
 }
 
+/// The host's own socket of the plane answers no program outside this process's PID namespace, as
+/// every one of a cage is: it is where an invocation is stopped and its result read back.
+#[test]
+fn the_hosts_task_socket_answers_no_program_of_another_pid_namespace() {
+    let data = TmpDir::new();
+    let Some(plane) = plane_at(data.path(), std::process::id(), vec![probe_task()], None) else {
+        skip_incapable!("skipping: bash, socat or head is not on PATH");
+        return;
+    };
+    let socket = &plane.log_socket;
+    let told = match crate::testutil::asked_from_another_pid_namespace(socket, "STATUS\n") {
+        Ok(told) => told,
+        Err(why) => {
+            skip_incapable!("skipping the foreign client of the task log: {why}");
+            return;
+        }
+    };
+    assert_eq!(told, "", "it was answered");
+    read_status(socket).expect("the same request from this namespace is answered");
+}
+
 /// A plane socket served from another PID namespace, as a cage would serve one it put where a
 /// session's belongs, is refused before anything is written to it by every verb asked from the
 /// host, on the host-only socket and on the cage's alike. The plane the environment names, reached
