@@ -1645,29 +1645,30 @@ pub(crate) fn run_merged(args: &[OsString]) -> ExitCode {
         for (name, gaps) in &gaps {
             warn_gaps(&format!("logs: {name}"), pid, gaps);
         }
-        for (name, e) in &cut {
-            crate::cli::warn_unanswered(
-                "logs",
-                pid,
-                e,
-                &format!(
-                    "its {name} rows are not shown{}",
-                    if follow {
-                        " until a poll gets them whole"
-                    } else {
-                        ""
-                    }
-                ),
-            );
-        }
     }
 
-    // Named on standard error whatever the format, with the record and what failed: the header says
-    // only that the feed is missing, and `--json` writes no header.
+    // Named on standard error whatever the format, with what failed: the header says only that the
+    // feed is missing, it goes where the rows go, and `--json` writes none. A view that ends here
+    // without one of its feeds exits 1, as a listing that could not read a session does.
+    for (name, e) in &cut {
+        crate::cli::warn_unanswered(
+            "logs",
+            pid,
+            e,
+            &format!(
+                "its {name} rows are not shown{}",
+                if follow {
+                    " until a poll gets them whole"
+                } else {
+                    ""
+                }
+            ),
+        );
+    }
     for (name, why) in &unreadable {
         diag::error(&format!("sbx: logs: {name}: {why}"));
     }
-    let shown = if unreadable.is_empty() {
+    let shown = if unreadable.is_empty() && cut.is_empty() {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
@@ -1715,8 +1716,7 @@ pub(crate) fn run_merged(args: &[OsString]) -> ExitCode {
     // collected and closed the view with a verdict about a session whose record it was holding.
     //
     // A feed that stops answering in full is named on standard error, once for each run of such
-    // polls. One cut at the first read was named already, in the header or under `--json` on
-    // standard error, so its run started there.
+    // polls. One cut at the first read was named there already, so its run started there.
     let mut unanswering = crate::cli::Unanswering::new();
     for (name, _) in &cut {
         unanswering.stalled(*name);

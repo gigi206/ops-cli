@@ -146,9 +146,11 @@ is evicted only once it fills more than half of its feed.
 [`[observe] record`](../configuration/observe) keeps what the ring lets go of, up to the size it
 stops at.
 
-At the first read, a feed that did not answer in full while another feed answered is shown as such,
-in the header or, under `--json`, on standard error, and `--follow` asks it again from the start of
-its ring, showing its events once a poll gets them whole. A view where no feed answered in full at
+At the first read, a feed that did not answer in full while another feed answered is named on
+standard error and in the header, which `--json` does not write, and the view exits
+[1](../reference/exit-codes#a-listing-that-could-not-read-a-session-exits-1): its rows are not all
+of the session's. `--follow` asks that feed again from the start of its ring instead, shows its
+events once a poll gets them whole, and exits 0. A view where no feed answered in full at
 the first read refuses with exit 2, with or without `--follow`, and so do `sbx proc logs`, `sbx fs
 logs` and `sbx ssh-agent logs` when their one feed did not.
 

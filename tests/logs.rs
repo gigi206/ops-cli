@@ -195,6 +195,29 @@ fn run_view(cmd: &mut Command) -> std::process::Output {
         .unwrap_or_else(|| panic!("the view {shown} did not end within 60 s"))
 }
 
+/// The merged view of two feeds, one of which did not answer in full: exit 1, the feed that is
+/// missing named on standard error, and standard output returned.
+fn read_beside_an_unanswered_feed(data: &Path, args: &[&str], missing: &str) -> String {
+    let out = run_view(
+        common::isolated_sbx("")
+            .args(args)
+            .env("XDG_DATA_HOME", data),
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{args:?}: {stderr}");
+    for said in [
+        "did not answer in full",
+        &format!("its {missing} rows are not shown"),
+    ] {
+        assert_eq!(
+            stderr.matches(said).count(),
+            1,
+            "{args:?}: {said}: {stderr}"
+        );
+    }
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
 /// Run one lens's `logs` view against a session whose socket is being served, and return stdout.
 fn read_feed(data: &Path, args: &[&str]) -> String {
     let out = run_view(
@@ -768,8 +791,10 @@ fn a_follow_goes_on_past_a_poll_its_session_answers_with_an_error() {
 }
 
 /// A feed of the merged view that did not answer in full at the first read is asked again by the
-/// follow, from the start of its ring, rather than dropped for the rest of it; the header says so,
-/// and the polls that go on not answering do not name it again. Its rows are shown once it answers.
+/// follow, from the start of its ring, rather than dropped for the rest of it. It is named on
+/// standard error once, whatever the format, and the polls that go on not answering do not name it
+/// again; the header says it is asked again. Its rows are shown once it answers, and the follow
+/// exits 0.
 #[test]
 fn a_merged_follow_asks_again_a_feed_that_did_not_answer_at_first() {
     for json in [false, true] {
@@ -822,26 +847,18 @@ fn a_merged_follow_asks_again_a_feed_that_did_not_answer_at_first() {
             ["LOG", "LOG after=0"],
             "{args:?}: asked again from the start of its ring"
         );
-        if json {
-            // No header under `--json`: the feed is named on standard error, once, and the refused
-            // poll continues that run.
-            assert_eq!(times_named(&stderr), 1, "{args:?}: {stderr}");
-            assert!(
-                stderr.contains("its proc rows are not shown until a poll gets them whole"),
-                "{args:?}: {stderr}"
-            );
-        } else {
+        assert_eq!(times_named(&stderr), 1, "{args:?}: {stderr}");
+        assert!(
+            stderr.contains("its proc rows are not shown until a poll gets them whole"),
+            "{args:?}: {stderr}"
+        );
+        if !json {
             assert!(
                 stdout.contains(
                     "proc: its answer did not arrive in full, so none of it is shown until a \
                      poll gets it whole"
                 ),
                 "the header says the feed is asked again: {stdout}"
-            );
-            assert_eq!(
-                times_named(&stderr),
-                0,
-                "the header named it already, and the refused poll continues that run: {stderr}"
             );
             assert!(stdout.contains(&format!("session {pid} ended")), "{stdout}");
         }
@@ -1181,7 +1198,8 @@ fn a_feed_whose_answer_is_cut_short_is_named_and_shows_nothing() {
     );
     let pid = pid.to_string();
 
-    let out = read_feed(data, &["logs", &pid, "--feed", "fs,proc"]);
+    let both = ["logs", &pid, "--feed", "fs,proc"];
+    let out = read_beside_an_unanswered_feed(data, &both, "proc");
     assert!(
         out.contains("src/whole.rs"),
         "the whole answer is shown: {out}"
@@ -1193,6 +1211,12 @@ fn a_feed_whose_answer_is_cut_short_is_named_and_shows_nothing() {
     assert!(
         out.contains("proc: its answer did not arrive in full, so none of it is shown"),
         "the cut feed is named: {out}"
+    );
+    let json = [&both[..], &["--json"]].concat();
+    let out = read_beside_an_unanswered_feed(data, &json, "proc");
+    assert!(
+        out.contains("src/whole.rs") && !out.contains("cut-short"),
+        "{out}"
     );
 
     for args in [
@@ -1236,7 +1260,8 @@ fn a_feed_whose_session_refuses_the_reader_is_named_as_unanswered() {
     serve_refusal(data, "proc", pid);
     let pid = pid.to_string();
 
-    let out = read_feed(data, &["logs", &pid, "--feed", "fs,proc"]);
+    let both = ["logs", &pid, "--feed", "fs,proc"];
+    let out = read_beside_an_unanswered_feed(data, &both, "proc");
     assert!(
         out.contains("src/whole.rs"),
         "the whole answer is shown: {out}"

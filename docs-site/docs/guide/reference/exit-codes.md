@@ -83,7 +83,9 @@ time. Such a listing never says there is nothing to show, since that would read 
 holding nothing. A session with no control socket, or with one nothing serves any more, has gone or
 never ran that plane, and is not named. `sbx proc pending`, `sbx proc rules` and
 `sbx net rules --source session` also name, and exit 1 for, one whose socket is there and refuses
-them for another reason.
+them for another reason. [`sbx logs`](../cli/logs), which reads one session's feeds side by side,
+does the same for a feed that did not answer in full: it shows the others, names that one, and exits
+1.
 
 A listing narrowed to the current project or to an app with `-a` learns which sessions those are
 from the session registry, and one that cannot read the registry says so and exits 1 rather than
