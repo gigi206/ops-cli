@@ -2472,7 +2472,15 @@ pub(super) const PAGES: &[Page] = &[
             volume, while a launch still setting up, an `sbx upgrade` step or an `sbx gc` is at\n\
             work in one, and when either cannot be told; `--force` does not waive that. It\n\
             refuses too while `$SBX_DATA_DIR` is set, since sbx would read the directory it names\n\
-            and not the volume.",
+            and not the volume.\n\
+            \n\
+            What it copies is the plain directory, never a volume. To move a volume to another\n\
+            disk, copy its image: stop every session, `sbx storage down`, `sbx storage unuse`,\n\
+            `cp -p --sparse=always` the image to its new place, then `sbx storage use --image`\n\
+            the copy. To move the data into another volume, create that one, mount both with\n\
+            `sbx storage up`, copy what the first holds into it with `cp -a`, and once that has\n\
+            ended without an error, `sbx storage use --force --image` the second and\n\
+            `sbx storage down --image` the first.",
     },
     Page {
         path: &["storage", "use"],

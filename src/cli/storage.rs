@@ -679,9 +679,7 @@ fn migrate(args: Vec<OsString>) -> ExitCode {
     // holds the data.
     match storage::read_pointer(&dir) {
         Ok(None) => {}
-        Ok(Some(_)) => {
-            return fail("sbx already uses a volume — `sbx storage unuse` first if you meant to");
-        }
+        Ok(Some(followed)) => return fail(migrates_no_volume(&dir, &followed)),
         Err(e) => {
             return fail(format!(
                 "cannot read the volume pointer ({e}) — refusing to adopt over it"
@@ -772,6 +770,20 @@ fn migrate(args: Vec<OsString>) -> ExitCode {
     // After the set-aside, which takes everything but the pointer with it, the record included.
     decided_by_hand(&dir);
     ExitCode::SUCCESS
+}
+
+/// Why `migrate` refuses while sbx follows the volume of the image `followed`. The data sbx reads
+/// is in that volume, and what `migrate` copies is the plain directory `dir`, which holds little or
+/// nothing then: sent to `unuse` first without a word of it, someone who moves to another volume
+/// would see a copy verified and find none of their projects in it.
+fn migrates_no_volume(dir: &Path, followed: &Path) -> String {
+    format!(
+        "sbx already uses {}, and `migrate` copies the plain directory {}, not what a volume holds\n\
+         \x20      `sbx storage migrate --help` says how to move a volume; run `sbx storage unuse` \
+         first if the plain directory is what you mean to copy",
+        shown_path(followed),
+        shown_path(dir)
+    )
 }
 
 /// A migration that stopped before the switch: what to say, and what it leaves of the volume.
@@ -2392,6 +2404,11 @@ mod tests {
                 "--image must be an absolute path",
                 image_path(Some(PathBuf::from(format!("rel\n{forged}")))).expect_err("relative"),
             ),
+            ("copies the plain directory", {
+                let text = migrates_no_volume(&held, &volume);
+                assert_eq!(text.lines().count(), 2, "{text}");
+                text
+            }),
             (
                 "whatever volume it follows",
                 overridden_migration(&held, &broken),
@@ -2536,6 +2553,16 @@ mod tests {
         let other = Path::new("/vol/other.btrfs");
         let refusal = use_refusal(&dir, other, false).expect("another volume is followed");
         assert!(refusal.contains("already uses"), "{refusal}");
+        let dir = tmp.path().join("switching");
+        let detached = tmp.path().join("detached.btrfs");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(&detached, b"").unwrap();
+        storage::write_pointer(&dir, &detached).unwrap();
+        assert_eq!(
+            use_refusal(&dir, other, true),
+            None,
+            "--force switches from a volume nothing runs from"
+        );
 
         // The volume followed now cannot say whether it is mounted, so whether a sandbox runs from
         // it is unknown too: here its image path holds a directory.

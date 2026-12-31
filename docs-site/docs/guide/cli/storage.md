@@ -532,6 +532,40 @@ link: a sandbox writes its home, so the volume's old tree may hold links to anyw
 does not match the original's stops the copy. What lands there cannot be told from what was there, so
 it is not counted again.
 
+Moving a volume to another disk is copying its image, which is all there is of it. The volume is
+taken down first and no longer followed, so that nothing mounts it on the way:
+
+```sh
+sbx session stop --all
+sbx storage down
+sbx storage unuse
+cp -p --sparse=always ~/.local/share/sbx-storage.btrfs /mnt/ssd/sbx.btrfs
+sbx storage use --image /mnt/ssd/sbx.btrfs
+```
+
+`--sparse=always` keeps the copy to what the volume holds, where an `mv` to another disk may write
+the whole [logical size](#choosing-the-size) out. Remove the first image once sbx has started from
+the copy, not before, and never have both mounted: they carry the same identifier.
+
+`migrate` copies the plain data directory, never a volume, and refuses while sbx follows one. Moving
+the data into another volume, a larger one for instance, is a copy between the two:
+
+```sh
+sbx session stop --all
+sbx storage init --image /mnt/ssd/sbx.btrfs --size 500G --label sbx-large
+sbx storage up                                        # says where the first one is mounted
+sbx storage up --image /mnt/ssd/sbx.btrfs             # and the other one
+cp -a /run/media/you/sbx-storage/. /run/media/you/sbx-large/ \
+  && sbx storage use --image /mnt/ssd/sbx.btrfs --force
+sbx storage down --image ~/.local/share/sbx-storage.btrfs
+```
+
+`cp -a` keeps what a nix store depends on, its hard links among them, but writes out in full what
+two projects share on the first volume, so size the second from what `du -sh` says of the first, not
+from what `status` does. It ends with an error on a file it cannot read, which an agent may have
+made in its home: `use` is not run then. Nothing checks this copy as `migrate` checks its own, so
+keep the first image until your projects start from the second.
+
 Living with it:
 
 ```sh

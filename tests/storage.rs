@@ -681,6 +681,58 @@ fn the_storage_verbs_say_when_the_environment_names_the_data_directory() {
     assert!(plain.join("store").is_dir());
 }
 
+/// Taken down and then no longer followed, a volume is mounted by neither verb, nor by the next one
+/// that reads the data directory: its image can be copied.
+#[test]
+fn a_volume_taken_down_and_no_longer_followed_stays_detached() {
+    let root = TmpDir::prefixed("st", "still");
+    let bin = root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let calls = root.join("calls.log");
+    udisks_stand_in(&bin, &calls, "exit 1");
+    let data_home = root.join("data");
+    std::fs::create_dir_all(data_home.join("sbx")).unwrap();
+    let image = root.join("vol.btrfs");
+    std::fs::write(&image, b"").unwrap();
+    let pointer = data_home.join("sbx/storage.toml");
+    std::fs::write(&pointer, format!("image = \"{}\"\n", image.display())).unwrap();
+    for verb in ["down", "unuse", "status"] {
+        let (code, out, err) = storage(&data_home, &bin, &[verb]);
+        assert_eq!(code, Some(0), "`{verb}`: {out}{err}");
+    }
+    assert!(!pointer.exists());
+    let said = std::fs::read_to_string(&calls).unwrap_or_default();
+    assert!(
+        !said.contains("loop-setup"),
+        "a volume was attached: {said}"
+    );
+}
+
+/// `migrate` copies the plain directory, which holds next to nothing once a volume is followed. It
+/// says so, naming both, rather than send whoever changes volume to copy that directory.
+#[test]
+fn migrate_says_that_it_copies_no_volume() {
+    let root = TmpDir::prefixed("st", "novol");
+    let data_home = root.join("data");
+    let plain = data_home.join("sbx");
+    std::fs::create_dir_all(&plain).unwrap();
+    let followed = root.join("followed.btrfs").display().to_string();
+    let pointer = format!("image = \"{followed}\"\n");
+    std::fs::write(plain.join("storage.toml"), &pointer).unwrap();
+    let other = root.join("other.btrfs").display().to_string();
+    let (code, out, err) = storage(&data_home, &data_home, &["migrate", "--image", &other]);
+    assert_eq!(code, Some(1), "{out}{err}");
+    let plain = plain.display().to_string();
+    assert!(
+        err.contains(&format!(
+            "sbx already uses {followed}, and `migrate` copies"
+        )) && err.contains(&format!(
+            "the plain directory {plain}, not what a volume holds"
+        )),
+        "{err}"
+    );
+}
+
 /// `sbx storage up` that attached a loop device and then could not mount it, or mounted it where
 /// this process cannot see it, leaves no loop device behind: udisks attaches without autoclear
 /// (measured: `/sys/block/loopN/loop/autoclear` reads 0, and the device stays attached), so a device
