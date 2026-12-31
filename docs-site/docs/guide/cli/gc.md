@@ -35,8 +35,9 @@ See also: [`sbx store`](store) · [`sbx projects`](projects) · [Garbage collect
 - `--optimise`: deduplicates rather than collects: see [Deduplication](#deduplication) below.
 - `--all`: also collects the shared store: the closures no live project or locked
   channel revision still roots: under an exclusive lock, and sweeps the **unpacked distribution
-  images** nothing names any more, the **per-launch runtime files** of launches that are gone
-  and what [an unfinished removal](#unfinished-removals) left (see below).
+  images** nothing names any more, the **per-launch runtime files** of launches that are gone,
+  and what [an unfinished removal](#unfinished-removals) or an
+  [unfinished volume creation](#unfinished-volume-creations) left (see below).
 
 Before it collects, `sbx gc` provisions what the project declares, as a launch does, so that the
 sweep keeps it. A package declared since the last launch is downloaded or built, in a dry run too,
@@ -68,8 +69,9 @@ and says which on stderr:
   holding this project cannot be ruled out. The same refusal appears when a sandbox really
   is running here: stop it first, see [`sbx session`](session).
 - **`--all`**: the per-launch runtime files, the distribution trees and what an unfinished
-  removal left stay where they are, for the same reason. The **shared** store is still collected, because it is keyed by what the
-  nix roots hold rather than by which project is live.
+  removal or volume creation left stay where they are, for the same reason. The **shared** store is
+  still collected, because it is keyed by what the nix roots hold rather than by which project is
+  live.
 
 The verbs that only report are not gated: [`sbx projects`](projects) still lists every
 tree, with the state `unknown` in place of a `live`/`idle` finding nothing established.
@@ -207,6 +209,14 @@ name is whole, and a launch never takes a store path or a tool that is half gone
 What such a removal leaves is removed by the next launch of that project, which reads none of it,
 or by running the removal again. `sbx gc --all` counts what is left in every project and app, and
 `--prune` removes it. A tree a launch or a removal is working on is passed over.
+
+## Unfinished volume creations
+
+On a host without `mkfs.btrfs`, creating a [volume](storage) provisions `btrfs-progs` in
+`<data>/storage-tools`, and removes it once the volume is formatted. Interrupted before that, by a
+Ctrl-C during the first launch for example, it leaves a few hundred megabytes that only the next
+creation would clear. `sbx gc --all` counts them and `--prune` removes them, unless a creation is at
+work there.
 
 ## Distribution image trees
 

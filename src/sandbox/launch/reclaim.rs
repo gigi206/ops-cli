@@ -167,6 +167,17 @@ fn runtime_housekeeping(
         );
     }
 
+    // A nixpkgs source and what was built from it: nothing else takes it before another volume is
+    // created, which may never happen.
+    if let Some(bytes) = crate::storage::sweep_tool_store(layout.data_dir(), prune) {
+        let verb = if prune { "removed" } else { "would be removed" };
+        outln!(
+            "{h}sbx gc:{r} unfinished volume creation — the btrfs-progs it left {verb}, {n}{}{r} \
+             freed.",
+            crate::sandbox::human_bytes(bytes)
+        );
+    }
+
     let stale = crate::sandbox::gc::sweep_runtime_dirs(layout.data_dir(), prune);
     if stale.is_empty() {
         return;

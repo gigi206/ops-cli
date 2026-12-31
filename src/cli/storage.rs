@@ -3342,6 +3342,7 @@ mod tests {
             "ssh-agent",
             "web",
             "mise-stage",
+            "storage-tools",
             "flake-inline",
             "logs",
         ];

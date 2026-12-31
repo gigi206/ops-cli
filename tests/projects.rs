@@ -1599,6 +1599,34 @@ fn gc_all_removes_what_an_unfinished_removal_left() {
     assert!(!text(&out).contains("unfinished"), "{}", text(&out));
 }
 
+/// The btrfs-progs a volume creation cut short left is counted by `sbx gc --all` and removed by
+/// `--prune`: on a host that has settled where its data lives, no creation comes to clear it.
+#[test]
+fn gc_all_removes_what_an_unfinished_volume_creation_left() {
+    let fx = Project::new("projects");
+    let tools = fx.data_home.path().join("sbx/storage-tools");
+    let left = tools.join("store/f");
+    std::fs::create_dir_all(tools.join("store")).unwrap();
+    std::fs::write(&left, vec![b'x'; 8192]).unwrap();
+
+    let told = "unfinished volume creation — the btrfs-progs it left";
+    let out = fx.run(&["gc", "--all"]);
+    let said = text(&out);
+    assert!(
+        said.contains(&format!("{told} would be removed, ")),
+        "{said}"
+    );
+    assert!(left.is_file(), "{said}");
+
+    let out = fx.run(&["gc", "--all", "--prune"]);
+    let said = text(&out);
+    assert!(said.contains(&format!("{told} removed, ")), "{said}");
+    assert!(!tools.exists(), "{said}");
+
+    let out = fx.run(&["gc", "--all", "--prune"]);
+    assert!(!text(&out).contains("volume creation"), "{}", text(&out));
+}
+
 /// Under `--all` a project store that was not swept does not fail a run that collected the shared
 /// one. Where neither was, the run says so by its exit, and never that the collection ran: what
 /// keeps both from being read here is the directory of the project trees.

@@ -233,10 +233,6 @@ pub(crate) use projects::{
     projects_list, projects_rm, projects_show, rm_apply as projects_rm_apply,
 };
 pub(crate) use projectstore::PROJECT_MARKER;
-/// The `flock` a lock file's guard is taken with, owner-only and closed on exec, saying what it
-/// waits for. Re-exported for the channel locks' writer guard
-/// ([`crate::store::hold_lock_for_write`]), so the two take their turns one way.
-pub(crate) use projectstore::flock_at;
 #[cfg(test)]
 pub(crate) use projectstore::hold_project_store;
 /// The lock a launch still setting up, an `sbx upgrade` step or a collection holds under a data
@@ -246,6 +242,11 @@ pub(crate) use projectstore::reflink_verdict;
 /// The store lock a writer of a lock in a project's tree holds, shared, and its type
 /// ([`crate::store::hold_lock_for_write`]).
 pub(crate) use projectstore::{ProjectStoreLock, hold_store_of_lock};
+/// The `flock` a lock file's guard is taken with, owner-only and closed on exec, saying what it
+/// waits for. Re-exported for the channel locks' writer guard
+/// ([`crate::store::hold_lock_for_write`]), so the two take their turns one way, and without its
+/// wait for the sweep of a tool store ([`crate::storage::sweep_tool_store`]).
+pub(crate) use projectstore::{flock_at, try_flock_at};
 pub(crate) use proxy::child::main as run_proxy;
 pub(crate) use proxy::{
     AddrRefusal, ServedRequest, builtin_allow_rules, folded_header_name, header_name_eq,

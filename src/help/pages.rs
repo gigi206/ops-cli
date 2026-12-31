@@ -2317,7 +2317,8 @@ pub(super) const PAGES: &[Page] = &[
                 "--all",
                 "also collect the shared store across every project (orphaned closures), and\n\
                  sweep the unpacked distribution images nothing names any more, the runtime\n\
-                 files of launches that are gone and what an unfinished removal left",
+                 files of launches that are gone and what an unfinished removal or volume\n\
+                 creation left",
             ),
             ("--prune", "actually reclaim (default is a dry run)"),
             (
@@ -2337,7 +2338,8 @@ pub(super) const PAGES: &[Page] = &[
             behind when a cage ended on a signal rather than exiting cleanly. Every launch already\n\
             sweeps those files, so this matters for a data directory nothing launches from any more.\n\
             So it does for what an interrupted `sbx projects rm` or `sbx app rm --purge` left aside,\n\
-            which a launch of the project removes as well.\n\
+            which a launch of the project removes as well, and for the btrfs-progs that a volume\n\
+            creation cut short left (see `sbx help storage`).\n\
             Per-session egress statistics are never swept — they are what `sbx net stats` reads;\n\
             `sbx net stats --reset` is their purge.\n\
             \n\

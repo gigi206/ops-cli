@@ -198,6 +198,12 @@ const DATA_ENTRIES: &[Entry] = &[
         enumerate: Enumerate::None,
     },
     Entry {
+        label: "storage-tools/",
+        rel: "storage-tools",
+        desc: "btrfs-progs provisioned to format a volume, removed once it is formatted",
+        enumerate: Enumerate::None,
+    },
+    Entry {
         label: "flake-inline/",
         rel: "flake-inline",
         desc: "staged inline `[flakes.*]` sources, one content-keyed directory each",

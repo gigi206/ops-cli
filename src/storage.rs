@@ -1925,6 +1925,27 @@ impl ToolStore {
     }
 }
 
+/// Remove, or in a dry run count, the tool store that a volume creation cut short left in the data
+/// directory `data`: the bytes it holds, or `None` where there is none to take. That creation may
+/// have been the last one, and only the next would clear it.
+///
+/// One whose lock is held is another creation's, and stays. It is looked for before the lock is
+/// taken, which makes the lock's file, so that a data directory that never held one gets none; and
+/// again under it, since the creation that held it removes it before it lets go.
+pub(crate) fn sweep_tool_store(data: &Path, prune: bool) -> Option<u64> {
+    let dir = data.join(TOOL_STORE);
+    let there = || dir.symlink_metadata().is_ok_and(|meta| meta.is_dir());
+    if !there() {
+        return None;
+    }
+    let _held = crate::sandbox::try_flock_at(&lock_path(&dir), true).ok()??;
+    if !there() {
+        return None;
+    }
+    let bytes = crate::sandbox::gc::tree_size(&dir);
+    (!prune || crate::sandbox::gc::force_remove_dir_all(&dir).is_ok()).then_some(bytes)
+}
+
 /// What a volume creation says when it cannot remove the [`ToolStore`] it formatted from. The
 /// store sits in the data directory, whose path the environment spells, so it is written out.
 fn tool_store_left_behind(dir: &Path, e: &io::Error) -> String {
@@ -4489,6 +4510,49 @@ this line has no separator at all
             "the tool store outlived the format it served"
         );
         drop(ToolStore::claim(&data).expect("claimed again"));
+    }
+
+    /// What a volume creation cut short left of its tool store is counted, then removed, unless
+    /// another creation is at work on it. Where there is none, nothing is made to look for it.
+    #[test]
+    fn a_tool_store_left_behind_is_swept_unless_a_creation_holds_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = crate::testutil::TmpDir::new();
+        let data = base.path().join("sbx");
+        std::fs::create_dir_all(&data).unwrap();
+        assert_eq!(sweep_tool_store(&data, true), None);
+        assert_eq!(std::fs::read_dir(&data).unwrap().count(), 0);
+
+        let left = data.join("storage-tools");
+        let bin = left.join("store/nix/store/x-btrfs-progs/bin");
+        let leave = || {
+            std::fs::create_dir_all(&bin).unwrap();
+            std::fs::write(bin.join("mkfs.btrfs"), vec![b'x'; 8192]).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o555)).unwrap();
+        };
+        let creation = ToolStore::claim(&data).expect("claimed");
+        leave();
+        assert_eq!(sweep_tool_store(&data, true), None, "a creation holds it");
+        assert!(bin.join("mkfs.btrfs").is_file());
+        drop(creation);
+
+        leave();
+        let bytes = crate::sandbox::gc::tree_size(&left);
+        // The lock was let go just before each question, and a neighbouring test's fork may hold a
+        // copy of it for a moment.
+        let swept = |prune: bool| {
+            let mut told = None;
+            crate::testutil::once_forks_let_go(|| {
+                told = sweep_tool_store(&data, prune);
+                told.is_some()
+            });
+            told
+        };
+        assert_eq!(swept(false), Some(bytes));
+        assert!(bin.join("mkfs.btrfs").is_file(), "a dry run removed it");
+        assert_eq!(swept(true), Some(bytes));
+        assert!(left.symlink_metadata().is_err());
+        assert_eq!(sweep_tool_store(&data, true), None);
     }
 
     #[test]
