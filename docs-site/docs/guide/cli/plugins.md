@@ -44,11 +44,12 @@ fails makes the exit code non-zero, with the plugin already in place.
 has; a plugin with no recorded digest is reported as `no digest recorded` without failing. When a
 plugin directory cannot be read, what is installed is not known: `verify` and `upgrade` without a
 name, and `store list --installed`, answer for the others, say so and exit 1. A name that `verify`
-or `upgrade` does not find among the others is then not called unknown, and exits 1 too. `upgrade`
-also exits 1 when the cached catalogue of a plugin's store cannot be read, since whether it lists
-another build is not known. A plugin its store no longer lists, or one with no recorded digest,
-cannot be compared either: `upgrade <name>` exits 1 for it, and an `upgrade` of them all names it
-and goes on.
+or `upgrade` does not find among the others is then not called unknown, and exits 1 too. The cached
+catalogue of a store that cannot be read exits 1 as well for `store info`, for `store list
+--installed`, and for an `upgrade` of a plugin that came from it, since what the store lists is not
+known; `store list` says it and exits 0. A plugin its store no longer lists, or one with no
+recorded digest, cannot be compared either: `upgrade <name>` exits 1 for it, and an `upgrade` of
+them all names it and goes on.
 
 `info` and `verify` write what a manifest and the host's config chose as text, as
 [`sbx config show`](config) writes a config: a control character, a character that reorders a
@@ -68,8 +69,10 @@ plugins claim, `info` emits `"kind": "conflict"` with their directories under `p
 `store list` gives each store's `url` and pinned `key`, and marks an unconfirmed key as a field
 rather than as the `[key not confirmed elsewhere]` bracket. As in every listing, the `url` leaves out
 a user name or a password it holds. It lists no stores as an empty array rather than as the line
-telling you how to add one, and `--installed` keeps the entries the listing keeps. Each entry carries
-a `state`, and in `why` the words the listing shows in brackets:
+telling you how to add one, and `--installed` keeps the entries the listing keeps. For a store
+whose catalogue cannot be read, `catalogue_readable` is false, `catalogue_error` says why, and
+`plugins` is empty. Each entry carries a `state`, and in `why` the words the listing shows in
+brackets:
 
 | `state` | The entry |
 |---|---|

@@ -1790,7 +1790,8 @@ fn plugins_store_install(args: &[OsString]) -> ExitCode {
 
 /// `sbx plugins store info <name>`: a configured remote store in detail — its origin URL, the
 /// pinned public key, the accepted catalogue revision, and each plugin it lists. Reads only the
-/// owner-only cache (trusted by location): no fetch, no network.
+/// owner-only cache (trusted by location): no fetch, no network. What it lists is the answer, so a
+/// catalogue that cannot be read fails it.
 fn plugins_store_info(name: Option<&str>) -> ExitCode {
     let Some(name) = name else {
         diag::error(&format!(
@@ -1848,7 +1849,10 @@ fn plugins_store_info(name: Option<&str>) -> ExitCode {
             );
             outln!("  {dim}(install one with: sbx plugins store install {name} <plugin>){r}");
         }
-        Err(why) => diag::warn(&format!("cannot read the cached catalogue: {why}")),
+        Err(why) => {
+            diag::error(&format!("sbx: store '{name}': {why}"));
+            return ExitCode::FAILURE;
+        }
     }
     ExitCode::SUCCESS
 }
@@ -2249,13 +2253,10 @@ fn plugins_store_list(only_installed: bool, only_store: Option<&str>, json: bool
     };
     let installed = InstalledIndex::scan(&layout);
     // What is installed is the whole of what `--installed` asks, so the command fails when that
-    // could not all be read. Without the flag the listing still answers what the stores offer.
+    // could not all be read, nor what a store lists. Without the flag the listing still answers
+    // what the stores it could read offer.
     let untold = !installed.whole;
-    let code = if untold && only_installed {
-        ExitCode::FAILURE
-    } else {
-        ExitCode::SUCCESS
-    };
+    let mut unread = untold;
     let pal = style::Palette::for_stream(std::io::stdout().is_terminal());
     let (h, n, dim, r) = (pal.head, pal.name, pal.dim, pal.reset);
 
@@ -2319,11 +2320,16 @@ fn plugins_store_list(only_installed: bool, only_store: Option<&str>, json: bool
             let cfg = match stores::read_configured(&layout, name) {
                 Ok(cfg) => cfg,
                 Err(why) => {
+                    unread = true;
                     diag::warn(&format!("store '{}': {why}", diag::visible(name)));
                     continue;
                 }
             };
             let catalogue = stores::cached_catalogue(&layout, name);
+            if let Err(why) = &catalogue {
+                unread = true;
+                diag::warn(&format!("store '{name}': {why}"));
+            }
             let entries: Vec<serde_json::Value> = match &catalogue {
                 Ok(cat) => listed_from_catalogue(cat)
                     .iter()
@@ -2367,6 +2373,7 @@ fn plugins_store_list(only_installed: bool, only_store: Option<&str>, json: bool
                 // gate on.
                 "key_unconfirmed": cfg.tofu,
                 "catalogue_readable": catalogue.is_ok(),
+                "catalogue_error": catalogue.as_ref().err(),
                 "plugins": entries,
             }));
         }
@@ -2376,64 +2383,72 @@ fn plugins_store_list(only_installed: bool, only_store: Option<&str>, json: bool
         ) {
             return code;
         }
-        return code;
-    }
-    outln!("{h}configured plugin stores{r} (update with: sbx plugins store update <name>):");
-    for name in &names {
-        // A name refused here is a directory of `<data>/stores` held to nothing yet: written out,
-        // as the JSON listing writes it.
-        let cfg = match stores::read_configured(&layout, name) {
-            Ok(cfg) => cfg,
-            Err(why) => {
-                diag::warn(&format!("store '{}': {why}", diag::visible(name)));
-                continue;
-            }
-        };
-        let catalogue = stores::cached_catalogue(&layout, name);
-        let detail = match &catalogue {
-            Ok(cat) => {
-                let count = cat.plugins.len();
-                format!("{count} plugin{}", if count == 1 { "" } else { "s" })
-            }
-            Err(_) => "catalogue unreadable".to_string(),
-        };
-        // What is missing is a *second source* for the key, not verification as such: the catalogue
-        // is signature-checked against this key on every fetch. The marker states the gap; the line
-        // under it names the command that closes it, because a flag with no way out is one a user
-        // learns to scroll past. A key the user supplied needs neither.
-        let marker = if cfg.tofu {
-            format!("  {}[key not confirmed elsewhere]{r}", pal.warn)
-        } else {
-            String::new()
-        };
-        outln!(
-            "  {n}{name}{r}  {dim}(rev {}, {detail}){r}{marker}",
-            cfg.locked_rev
-        );
-        if cfg.tofu {
+    } else {
+        outln!("{h}configured plugin stores{r} (update with: sbx plugins store update <name>):");
+        for name in &names {
+            // A name refused here is a directory of `<data>/stores` held to nothing yet: written
+            // out, as the JSON listing writes it.
+            let cfg = match stores::read_configured(&layout, name) {
+                Ok(cfg) => cfg,
+                Err(why) => {
+                    unread = true;
+                    diag::warn(&format!("store '{}': {why}", diag::visible(name)));
+                    continue;
+                }
+            };
+            let catalogue = stores::cached_catalogue(&layout, name);
+            let detail = match &catalogue {
+                Ok(cat) => {
+                    let count = cat.plugins.len();
+                    format!("{count} plugin{}", if count == 1 { "" } else { "s" })
+                }
+                Err(_) => "catalogue unreadable".to_string(),
+            };
+            // What is missing is a *second source* for the key, not verification as such: the
+            // catalogue is signature-checked against this key on every fetch. The marker states the
+            // gap; the line under it names the command that closes it, because a flag with no way
+            // out is one a user learns to scroll past. A key the user supplied needs neither.
+            let marker = if cfg.tofu {
+                format!("  {}[key not confirmed elsewhere]{r}", pal.warn)
+            } else {
+                String::new()
+            };
             outln!(
-                "    {dim}(confirm its key with: sbx plugins store verify {name} \
-                 --key <the key you obtained>){r}"
+                "  {n}{name}{r}  {dim}(rev {}, {detail}){r}{marker}",
+                cfg.locked_rev
             );
-        }
-        match &catalogue {
-            Ok(cat) => {
-                let shown = print_listed(
-                    &listed_from_catalogue(cat),
-                    name,
-                    &installed,
-                    only_installed,
-                    "    ",
-                    &pal,
+            if cfg.tofu {
+                outln!(
+                    "    {dim}(confirm its key with: sbx plugins store verify {name} \
+                 --key <the key you obtained>){r}"
                 );
-                if shown > 0 || code == ExitCode::SUCCESS {
-                    print_store_footer(shown, only_installed, "    ", name, &pal);
+            }
+            match &catalogue {
+                Ok(cat) => {
+                    let shown = print_listed(
+                        &listed_from_catalogue(cat),
+                        name,
+                        &installed,
+                        only_installed,
+                        "    ",
+                        &pal,
+                    );
+                    if shown > 0 || !untold || !only_installed {
+                        print_store_footer(shown, only_installed, "    ", name, &pal);
+                    }
+                }
+                Err(why) => {
+                    unread = true;
+                    diag::warn(&format!("store '{name}': {why}"));
                 }
             }
-            Err(why) => diag::warn(&format!("store '{name}': {why}")),
         }
     }
-    code
+    if unread && only_installed {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
 }
 
 /// The plugins the arguments of `rm` name, each once, or the usage exit having said what they do

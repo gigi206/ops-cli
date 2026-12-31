@@ -2439,6 +2439,49 @@ fn the_plugin_a_store_listing_names_as_holder_is_written_out() {
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
+/// What a store lists is the answer of `store info`, and of what is installed from it: a catalogue
+/// that cannot be read fails both, and so does the configuration of a store for the second. A
+/// listing of what the stores offer goes on with the others. The reason is said each time, and is
+/// in the document.
+#[test]
+fn a_catalogue_that_cannot_be_read_fails_what_asks_what_it_lists() {
+    let home = TmpDir::new("plugins");
+    let store = home.path().join("sbx/stores/mine");
+    std::fs::create_dir_all(store.join("checkout")).unwrap();
+    let key = "ab".repeat(32);
+    let configured = format!("url = \"https://example.org/x\"\npubkey = \"{key}\"\n");
+    std::fs::write(store.join("store.toml"), &configured).unwrap();
+    let catalogue = store.join("checkout/catalogue.toml");
+    let verbs = [
+        (&["plugins", "store", "info", "mine"][..], 1),
+        (&["plugins", "store", "list", "--installed"], 1),
+        (&["plugins", "store", "list", "--installed", "--json"], 1),
+        (&["plugins", "store", "list"], 0),
+        (&["plugins", "store", "list", "--json"], 0),
+    ];
+    for (written, exits) in [("rev = 1\n", false), ("not a catalogue", true)] {
+        std::fs::write(&catalogue, written).unwrap();
+        for (args, exit) in verbs {
+            let (code, out, err) = run_both(args, home.path());
+            assert_eq!(code, if exits { exit } else { 0 }, "{args:?}: {out}{err}");
+            assert_eq!(err.contains("catalogue"), exits, "{args:?}: {err}");
+            if args.contains(&"--json") {
+                let told: serde_json::Value = serde_json::from_str(&out).unwrap();
+                let told = &told["stores"][0];
+                assert_eq!(told["catalogue_readable"], !exits, "{told:#}");
+                let why = told["catalogue_error"].as_str();
+                assert_eq!(why.is_some(), exits, "{told:#}");
+                assert!(why.is_none_or(|why| err.contains(why)), "{told:#}{err}");
+            }
+        }
+    }
+    std::fs::write(store.join("store.toml"), "not toml at all [").unwrap();
+    for (args, exit) in &verbs[1..] {
+        let (code, out, err) = run_both(args, home.path());
+        assert_eq!(code, *exit, "{args:?}: {out}{err}");
+    }
+}
+
 /// A configured store whose configuration cannot be read is said by the JSON listing as by the
 /// human one, rather than left out of the document without a word.
 #[test]
@@ -3156,6 +3199,7 @@ fn no_listing_shows_what_opens_the_repository_of_a_store() {
         "stores/mine/store.toml",
         &format!("url = \"{url}\"\npubkey = \"{key}\"\ntrust = \"tofu\"\n"),
     );
+    write("stores/mine/checkout/catalogue.toml", "rev = 1\n");
     local_plugin(&data.join("plugins"), "vault", "kp");
     write(
         "plugins/.origins/vault.toml",

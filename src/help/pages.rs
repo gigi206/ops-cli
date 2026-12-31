@@ -4131,7 +4131,10 @@ pub(super) const PAGES: &[Page] = &[
             place, or names what holds its name or scheme otherwise — two stores can list a\n\
             plugin of the same name, but only one can hold it. A name matching no configured\n\
             store is an error naming the ones there are, since an empty listing would read as\n\
-            'this store offers nothing'. No fetch, no network.",
+            'this store offers nothing'. No fetch, no network.\n\
+            \n\
+            What cannot be read is said, and `--installed` then exits 1: what is installed from\n\
+            that store is not known.",
     },
     Page {
         path: &["plugins", "store", "add"],
@@ -4250,7 +4253,8 @@ pub(super) const PAGES: &[Page] = &[
         details: "Its origin URL, the pinned public key, whether that key was supplied or merely\n\
             accepted on first use, the accepted revision, and each plugin it lists, marked as\n\
             installed from this store or blocked by what holds the name or scheme. Reads only\n\
-            the owner-only cache: no fetch, no network.",
+            the owner-only cache: no fetch, no network. Exits 1 when that catalogue cannot be\n\
+            read.",
     },
     Page {
         path: &["plugins", "store", "rm"],
