@@ -1197,18 +1197,25 @@ pub(crate) fn dispatch(name: &str, rest: Vec<OsString>) -> ExitCode {
         "task" | "tasks" => task::task_cmd(&rest),
         "secret" | "secrets" => secret::secret_cmd(&rest),
         "plugins" => plugins::plugins_cmd(&rest),
-        other => {
-            diag::error(&unknown_command(other));
-            diag::hint("Run `sbx --help` for the list of commands.");
-            ExitCode::from(2)
-        }
+        other => refuse_command(OsStr::new(other)),
     }
 }
 
+/// Refuse the command `name`, which sbx does not have, with a pointer to the ones it has.
+pub(crate) fn refuse_command(name: &OsStr) -> ExitCode {
+    diag::error(&unknown_command(name));
+    diag::hint("Run `sbx --help` for the list of commands.");
+    ExitCode::from(2)
+}
+
 /// The refusal for a command name sbx does not have, with the name as typed made visible: it is
-/// echoed back from argv, and a newline in it would print as a line sbx never wrote.
-fn unknown_command(name: &str) -> String {
-    format!("sbx: unknown command '{}'", diag::visible(name))
+/// echoed back from argv, and a newline in it would print as a line sbx never wrote. One that is
+/// not UTF-8 is named by its debug form, as [`unknown_subcommand`] names a word.
+fn unknown_command(name: &OsStr) -> String {
+    match name.to_str() {
+        Some(word) => format!("sbx: unknown command '{}'", diag::visible(word)),
+        None => format!("sbx: unknown command {name:?}"),
+    }
 }
 
 #[cfg(test)]
@@ -1678,7 +1685,7 @@ mod tests {
     #[test]
     fn an_unknown_command_is_quoted_without_its_control_bytes() {
         assert_eq!(
-            super::unknown_command("fo\no\u{1b}[31m"),
+            super::unknown_command("fo\no\u{1b}[31m".as_ref()),
             "sbx: unknown command 'fo\\x0ao\\x1b[31m'"
         );
     }

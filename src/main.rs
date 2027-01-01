@@ -132,20 +132,22 @@ fn run() -> ExitCode {
         unsafe { pathfind::narrow_path() };
     }
     let rest: Vec<OsString> = args.collect();
-    let name = match cmd.as_deref().and_then(|s| s.to_str()) {
+    let name = match cmd.as_deref().map(|word| word.to_str().ok_or(word)) {
         // No command at all is a usage error; an explicit help request is not. Both render
         // the same command list — to stderr/exit 2 for the error, to stdout/exit 0 for help.
         None => {
             err!("{}", help::top_level_usage());
             return ExitCode::from(2);
         }
-        Some("help" | "--help" | "-h") => return help::dispatch(&rest),
+        // No command has a name that is not text. Said of the word, which is no missing command.
+        Some(Err(word)) => return cli::refuse_command(word),
+        Some(Ok("help" | "--help" | "-h")) => return help::dispatch(&rest),
         // The spellings other tools answer to, resolved to the verb that carries the page rather
         // than handled here: `version` then reaches the help interception below and the dispatch
         // like any other command, so `sbx --version --help` renders a page and `sbx -V foo`
         // refuses its extra argument by the one rule every verb refuses one by.
-        Some("--version" | "-V") => "version",
-        Some(name) => name,
+        Some(Ok("--version" | "-V")) => "version",
+        Some(Ok(name)) => name,
     };
 
     // A known command carrying a help flag shows the page for the deepest command path it
