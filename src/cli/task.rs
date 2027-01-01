@@ -1509,9 +1509,9 @@ pub(crate) fn format_elapsed(ms: u64) -> String {
 /// `sbx task stop <invocation|operation> [--session <id>]`: end one running invocation.
 ///
 /// Named either way, because both are things a person has in front of them: the id `sbx task status`
-/// shows, or the operation's own name when only one invocation of it is running. A number is read as
-/// an id first — an operation named `42` would be reachable through `status` — and a name matching
-/// several running invocations is an error listing them rather than a guess at which to end.
+/// shows, or the operation's own name when only one invocation of it is running. A number is an id,
+/// since no operation is named by one, and a name matching several running invocations is an error
+/// listing them rather than a guess at which to end.
 fn task_stop(args: &[OsString]) -> ExitCode {
     let listing = match listing_args(args, "stop") {
         Ok(l) => l,
@@ -2852,8 +2852,7 @@ mod tests {
         assert!(!ambiguous_across_sessions("7", 0));
         // A name declared in several sessions still reads across them, the others named in a note.
         assert!(!ambiguous_across_sessions("nightly-dump", 2));
-        // A numeric token is an id first, everywhere this surface reads one (`task stop` says so
-        // too), so an operation that looks like a number is held to the id's rule.
+        // A number is an id whatever it is: no operation is named by one.
         assert!(ambiguous_across_sessions("42", 3));
     }
 }

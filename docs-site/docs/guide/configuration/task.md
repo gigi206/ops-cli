@@ -83,9 +83,10 @@ Declared as a `[task.defaults]` sub-table rather than bare keys beside the entri
 never be swallowed by whichever task table happens to precede it in the file. A task can therefore
 not be named `defaults`. A name is 1 to 64 letters, digits, `.`, `_` or `-`, and is neither `.` nor
 `..`. Nor can it begin with `-`: every `sbx task` verb reads such an argument as an option, so the
-operation could never be named on the command line. A `timeout` takes `"30s"`, `"5m"`, `"2h"` or
-bare seconds, up to one year (`8760h`), and may never be zero. A `max_output` takes bytes with an
-optional `B` / `KiB` / `MiB` / `K` / `M` suffix (`"64KiB"`, `"1MiB"`, `"4096"`), and must be
+operation could never be named on the command line. Nor can it be a number: the verbs that take an
+invocation or an operation read one as the id of an invocation. A `timeout` takes `"30s"`, `"5m"`,
+`"2h"` or bare seconds, up to one year (`8760h`), and may never be zero. A `max_output` takes bytes
+with an optional `B` / `KiB` / `MiB` / `K` / `M` suffix (`"64KiB"`, `"1MiB"`, `"4096"`), and must be
 positive.
 
 The table is read at the top level of the global config and of a trusted project's `.sbx.toml`. Under

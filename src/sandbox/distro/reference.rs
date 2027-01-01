@@ -112,8 +112,9 @@ pub(crate) fn parse(locator: &str) -> Option<ImageRef> {
 }
 
 /// A registry host: something that looks like one (a dot, or `localhost`), with an optional
-/// numeric port. Required to look like a host so a locator cannot be a bare repository the
-/// registry client would complete on its own.
+/// port, which is digits alone and no more than a port can be: the fetch reads it as one. The host
+/// has to look like one so that a locator cannot be a bare repository the registry client would
+/// complete on its own.
 fn valid_registry(registry: &str) -> bool {
     let (host, port) = registry
         .split_once(':')
@@ -129,7 +130,8 @@ fn valid_registry(registry: &str) -> bool {
     }) {
         return false;
     }
-    !port.is_some_and(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()))
+    // `parse` alone reads a leading `+`.
+    port.is_none_or(|p| p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok())
 }
 
 /// A repository path: one or more lowercase segments. No empty segment, and no `.` or `..`, which

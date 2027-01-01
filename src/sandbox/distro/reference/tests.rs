@@ -38,9 +38,13 @@ fn a_port_is_part_of_the_registry_not_a_tag_separator() {
     // Rebuilt with its port, as it was written.
     let written = "oci:registry.example.com:8443/team/base:2024a";
     assert_eq!(parse(written).expect("valid").locator(), written);
-    // A port is digits, and there is one.
+    // A port is digits, there is one, and it is no greater than a port can be.
+    assert!(parse("oci:localhost:65535/img:1").is_some());
     for bad in [
         "oci:localhost:abc/img:1",
+        "oci:localhost:/img:1",
+        "oci:localhost:+80/img:1",
+        "oci:localhost:65536/img:1",
         "oci:registry.example.com:5000:1/img:1",
     ] {
         assert_eq!(parse(bad), None, "`{bad}` must not parse");

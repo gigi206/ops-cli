@@ -17813,18 +17813,26 @@ fn a_malformed_credential_reference_drops_the_credential_and_keeps_the_image() {
     // The image is the larger decision of the two: a locator that resolves anonymously still runs,
     // and one that does not fails at the registry naming the image. Dropping the image here would
     // put the cage on a different userland than the config names.
-    let r = resolve_no_plugins(
-        raw_distro_table(Some("oci:docker.io/library/debian:10"), Some("TOKEN")),
-        None,
-    );
-    assert_eq!(r.distro.as_deref(), Some("oci:docker.io/library/debian:10"));
-    assert!(r.distro_auth.is_none());
-    assert_eq!(r.warnings.len(), 1, "{:?}", r.warnings);
-    assert!(
-        r.warnings[0].contains("ignoring the `distro` credential"),
-        "{:?}",
-        r.warnings
-    );
+    // The warning names the file the credential is written in.
+    let table = || raw_distro_table(Some("oci:docker.io/library/debian:10"), Some("TOKEN"));
+    for (file, global, project) in [
+        ("sbx.toml", table(), None),
+        (
+            ".sbx.toml",
+            RawConfig::default(),
+            Some((table(), TrustState::Trusted)),
+        ),
+    ] {
+        let r = resolve_no_plugins(global, project);
+        assert_eq!(r.distro.as_deref(), Some("oci:docker.io/library/debian:10"));
+        assert!(r.distro_auth.is_none());
+        assert_eq!(r.warnings.len(), 1, "{:?}", r.warnings);
+        assert!(
+            r.warnings[0].starts_with(&format!("{file}: ignoring the `distro` credential: ")),
+            "{file}: {:?}",
+            r.warnings
+        );
+    }
 }
 
 #[test]

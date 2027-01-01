@@ -278,21 +278,30 @@ pub(crate) fn display_argv(argv: &[String]) -> String {
 ///
 /// The words before the script are written the way [`display_argv`] writes them, so the summary
 /// is a prefix of the display rather than a second reading of it. The count is of the value's own
-/// line breaks, which include a script's blank lines. Derived here, from the argv, because the
-/// roster's display string is escaped for the terminal (a newline becomes `\x0a`) and the
-/// renderer cannot tell a script's line break from those four characters. `--json` carries `cmd`
-/// alone, the full text this summarises.
+/// lines, a script's blank ones included: the break a script ends with starts none. Derived here,
+/// from the argv, because the roster's display string is escaped for the terminal (a newline
+/// becomes `\x0a`) and the renderer cannot tell a script's line break from those four characters.
+/// `--json` carries `cmd` alone, the full text this summarises.
 fn command_summary(argv: &[String]) -> Option<String> {
     let script = argv.iter().position(|word| word.contains('\n'))?;
     let head = display_argv(&argv[..script]);
     let lines = 1 + argv[script..]
         .iter()
-        .map(|word| word.matches('\n').count())
+        .map(|word| {
+            word.strip_suffix('\n')
+                .unwrap_or(word)
+                .matches('\n')
+                .count()
+        })
         .sum::<usize>();
+    let lines = match lines {
+        1 => "1 line".to_string(),
+        n => format!("{n} lines"),
+    };
     Some(if head.is_empty() {
-        format!("({lines} lines)")
+        format!("({lines})")
     } else {
-        format!("{head} ({lines} lines)")
+        format!("{head} ({lines})")
     })
 }
 
@@ -2615,7 +2624,16 @@ mod tests {
         let argv = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
         assert_eq!(
             command_summary(&argv(&["bash", "-c", "set -e\nagent --serve\n"])),
-            Some("bash -c (3 lines)".to_string())
+            Some("bash -c (2 lines)".to_string())
+        );
+        // A line that ends is one line, and a blank one at the end is a line of its own.
+        assert_eq!(
+            command_summary(&argv(&["sh", "-c", "agent --serve\n"])),
+            Some("sh -c (1 line)".to_string())
+        );
+        assert_eq!(
+            command_summary(&argv(&["sh", "-c", "set -e\n\nagent\n\n", "sh", "a\n"])),
+            Some("sh -c (4 lines)".to_string())
         );
         // A script with no program before it still names its size.
         assert_eq!(

@@ -3427,7 +3427,14 @@ fn resolve(
                 // still runs, and one that does not fails at the registry naming the image. Dropping
                 // the image here would put the cage on a different userland than the config names,
                 // which is the larger surprise of the two.
-                warnings.push(format!("ignoring the `distro` credential: {why}"));
+                let source = match distro_origin {
+                    Provenance::Project => PROJECT_CONFIG,
+                    // A declaration comes from a file: no one-shot override takes this table.
+                    Provenance::Global | Provenance::Override | Provenance::Default => {
+                        GLOBAL_CONFIG
+                    }
+                };
+                warnings.push(format!("{source}: ignoring the `distro` credential: {why}"));
                 (Some(locator), None)
             }
         },

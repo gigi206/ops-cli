@@ -1003,6 +1003,16 @@ fn validate_task_name(name: &str) -> Result<(), String> {
              so the operation could never be named on the command line"
         ));
     }
+    // The verbs that take an invocation or an operation (`show`, `status`, `logs`, `stop`) read a
+    // number as an invocation's id, so an operation named that way would start and never be found
+    // by its name. A number too large to be an id is held to the same rule, which is the simpler
+    // one to state.
+    if name.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!(
+            "`{name}` is not a task name — `sbx task` reads a number as the id of an invocation, \
+             so the operation could not be asked about by its name"
+        ));
+    }
     Ok(())
 }
 
@@ -3236,6 +3246,19 @@ mod tests {
             assert_eq!(validate_task_name(&name), Err(said.to_string()), "{name}");
         }
         assert_eq!(validate_task_name(&"a".repeat(64)), Ok(()));
+    }
+
+    /// A number names an invocation, so no operation takes one for its name. One digit among
+    /// letters names an operation like any other.
+    #[test]
+    fn a_task_is_not_named_by_a_number() {
+        for name in ["42", "0", "99999999999999999999999"] {
+            let why = validate_task_name(name).expect_err(name);
+            assert!(why.contains("the id of an invocation"), "{name}: {why}");
+        }
+        for name in ["4x", "v2", "1.2", "2026-build", "4_2"] {
+            assert_eq!(validate_task_name(name), Ok(()), "{name}");
+        }
     }
 
     #[test]

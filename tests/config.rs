@@ -381,7 +381,7 @@ fn config_show_names_a_script_command_by_shape() {
     let out = fx.run_ok(&["config", "show"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
-        stdout.contains("scripted: bash -c (3 lines)"),
+        stdout.contains("scripted: bash -c (2 lines)"),
         "the compact roster must name the script by its shape:\n{stdout}"
     );
     assert!(
