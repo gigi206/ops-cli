@@ -2791,10 +2791,11 @@ mod tests {
         assert_eq!(failed, (Err("no mount".to_string()), false, None));
     }
 
-    /// The first-launch adoption asks again before the pointer, after a format and a mount during
-    /// which another launch could fill the directory.
+    /// What the first-launch adoption asks before it creates anything, and [`mount_and_point`]
+    /// again before the pointer: a directory filled meanwhile, or a registry that cannot be read,
+    /// refuses it.
     #[test]
-    fn the_first_launch_adoption_asks_again_before_the_pointer() {
+    fn a_directory_filled_meanwhile_refuses_the_first_launch_adoption() {
         let tmp = crate::testutil::TmpDir::new();
         assert_eq!(adopt_refusal(tmp.path()), None);
         std::fs::create_dir(tmp.path().join("projects")).unwrap();
