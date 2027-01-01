@@ -530,8 +530,8 @@ mod tests {
         CredentialSet {
             injections: vec![
                 HeaderInjection {
-                    by_other: crate::config::ByOther::Bare,
-                    by: Vec::new(),
+                    by_other: crate::config::ByOther::Deny,
+                    by: vec!["/usr/bin/curl".to_string()],
                     rule,
                     form: Form::Fixed {
                         header: "X-Api-Key".to_string(),
@@ -714,6 +714,29 @@ mod tests {
         };
         let e = CredentialSet::decode(without).err().expect("refused");
         assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            e.to_string()
+                .contains("the document names 1 signers, and 0 were handed over"),
+            "{e}"
+        );
+    }
+
+    /// An injection signed by a plugin past the ones handed over is refused, as many of them as the
+    /// document itself lists: an injection names its plugin by its place among them.
+    #[test]
+    fn an_injection_naming_a_signer_past_those_handed_over_is_refused() {
+        let (process, _plugin) = stand_in();
+        let mut transfer = full_set(&process).encode().unwrap();
+        let text = String::from_utf8(transfer.bytes).unwrap();
+        let named = "\"signer\":0";
+        assert_eq!(text.matches(named).count(), 2, "{text}");
+        transfer.bytes = text.replacen(named, "\"signer\":1", 1).into_bytes();
+        let e = CredentialSet::decode(transfer).err().expect("refused");
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            e.to_string(),
+            "credentials: signer `demo-sigv4` names plugin 1, and 1 were handed over"
+        );
     }
 
     /// A descriptor handed over beyond the signers the document names is refused as well, on the
