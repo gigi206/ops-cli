@@ -2210,6 +2210,75 @@ mod fixture_root_tests {
         assert_eq!(asked(&marked).unwrap(), "file: marked: unspecified\n");
     }
 
+    /// How many capability probes `text` writes, and the line of each that starts `sbx run` through
+    /// a launcher naming no directory and names none itself; the line of one whose end is not
+    /// found, as an error. `sbx(&[…])` is such a launcher in a file that imports `common::sbx`, and
+    /// one of the file's own making in any other.
+    fn probes_without_a_directory(text: &str) -> Result<(usize, Vec<usize>), usize> {
+        let mut bare = vec![
+            "sbx()",
+            "isolated_sbx(",
+            "sbx_command(",
+            "common::sbx(",
+            "sbx_isolated(",
+        ];
+        let imports = text.split("use common::").skip(1);
+        let mut imported = imports.filter_map(|rest| rest.split(';').next());
+        let word = |c: char| !c.is_ascii_alphanumeric() && c != '_';
+        if imported.any(|names| names.split(word).any(|name| name == "sbx")) {
+            bare.push("sbx(&[");
+        }
+        // Built at runtime, so a file that quotes this guard does not match its needle.
+        let needle = format!("probe_{}!(", "or_skip");
+        let (mut read, mut lines) = (0, Vec::new());
+        for (at, _) in text.match_indices(&needle) {
+            let line = text[..at].matches('\n').count() + 1;
+            let open = at + needle.len() - 1;
+            let close = super::closing_delimiter(text.as_bytes(), open).ok_or(line)?;
+            let probe = &text[open..=close];
+            read += 1;
+            if probe.contains("\"run\"")
+                && bare.iter().any(|launcher| probe.contains(launcher))
+                && !probe.contains(".current_dir(")
+            {
+                lines.push(line);
+            }
+        }
+        Ok((read, lines))
+    }
+
+    /// The guard below reads each probe of a file, and the launcher a file imports by its own name.
+    #[test]
+    fn a_probe_is_read_by_the_launcher_it_starts() {
+        let probe = |launch: &str| format!("probe_{}!(\"x\", {launch});\n", "or_skip");
+        let imported = "use common::{sbx, sh};\n";
+        for (text, read) in [
+            ("fn a() {}\n".to_string(), Ok((0, vec![]))),
+            (probe("sbx().args([\"run\"])"), Ok((1, vec![1]))),
+            (
+                probe("sbx().args([\"run\"]).current_dir(&p)"),
+                Ok((1, vec![])),
+            ),
+            (probe("sbx().args([\"doctor\"])"), Ok((1, vec![]))),
+            (probe("sbx(&[\"run\"])"), Ok((1, vec![]))),
+            (
+                format!(
+                    "{imported}{}{}",
+                    probe("run_in(&p)"),
+                    probe("sbx(&[\"run\"])")
+                ),
+                Ok((2, vec![3])),
+            ),
+            (
+                format!("use common::{{sbx_command}};\n{}", probe("sbx(&[\"run\"])")),
+                Ok((1, vec![])),
+            ),
+            (format!("\nprobe_{}!(\"x\", (\n", "or_skip"), Err(2)),
+        ] {
+            assert_eq!(probes_without_a_directory(&text), read, "{text}");
+        }
+    }
+
     /// Every capability probe that starts `sbx run` through a launcher naming no directory names
     /// one of its own.
     ///
@@ -2221,39 +2290,26 @@ mod fixture_root_tests {
     /// alone.
     #[test]
     fn a_launch_probe_runs_in_a_directory_of_its_own() {
-        const BARE: [&str; 5] = [
-            "sbx()",
-            "isolated_sbx(",
-            "sbx_command(",
-            "common::sbx(",
-            "sbx_isolated(",
-        ];
         let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
-        // Built at runtime, so a file that quotes this guard does not match its needle.
-        let needle = format!("probe_{}!(", "or_skip");
         let mut offenders = Vec::new();
+        let mut read = 0;
         for file in super::files_under(&tests, &["rs"]) {
             let Some(text) = super::read_listed(&file) else {
                 continue;
             };
-            for (at, _) in text.match_indices(&needle) {
-                let open = at + needle.len() - 1;
-                let Some(close) = super::closing_delimiter(text.as_bytes(), open) else {
-                    continue;
-                };
-                let probe = &text[open..=close];
-                if probe.contains("\"run\"")
-                    && BARE.iter().any(|launcher| probe.contains(launcher))
-                    && !probe.contains(".current_dir(")
-                {
-                    let name = file
-                        .strip_prefix(&tests)
-                        .expect("a file listed under `tests/`");
-                    let line = text[..at].matches('\n').count() + 1;
-                    offenders.push(format!("{}:{line}", name.display()));
-                }
-            }
+            let name = file
+                .strip_prefix(&tests)
+                .expect("a file listed under `tests/`")
+                .display();
+            let (probes, bare) = probes_without_a_directory(&text)
+                .unwrap_or_else(|line| panic!("{name}:{line}: a probe whose end is not found"));
+            read += probes;
+            offenders.extend(bare.iter().map(|line| format!("{name}:{line}")));
         }
+        assert!(
+            read > 100,
+            "only {read} probes read: this looks for a macro the suites no longer call"
+        );
         assert!(
             offenders.is_empty(),
             "a probe starts `sbx run` where the suite runs, so the crate's own configuration \
