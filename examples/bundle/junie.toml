@@ -48,10 +48,15 @@ set -eu
 root="$(mise where 'npm:@jetbrains/junie')"
 j="$root/node_modules/@jetbrains/junie"
 [ -d "$j" ] || j="$root/lib/node_modules/@jetbrains/junie"
-# Guard on a version's CONTENTS, not on any path the vendor script creates early. Measured, twice:
-# the script writes the launcher shim first, then creates `versions/<v>/`, then downloads into it —
-# so a failed download leaves both the shim AND an empty version directory behind, and a guard
-# keyed on either skips the retry forever while the launch dies with "No version found".
+# Guard on what a FINISHED install leaves, not on any path the vendor script creates early. The
+# script writes the launcher shim first, then creates `versions/<v>/`, downloads `junie.zip` into
+# it, unpacks it there, removes the archive, and points `current` at the version last of all. So one
+# cut short leaves the shim, a version directory holding the archive, or no `current`, and a guard
+# keyed on the shim or on the directory skips the retry forever while the launch dies with "No
+# version found".
+#
+# `current` is asked to exist and not to name this version: the launcher updates itself and points
+# it at a newer one, which a stricter guard would answer by downloading this one at every launch.
 #
 # And on THIS version's directory, not on any. The downloaded build is versioned by `junieVersion`,
 # a field of the shim's own package.json and NOT its npm version (3013.5 against 3013.5.0), so a
@@ -68,7 +73,9 @@ if [ -n "$want" ]; then
 else
   probe="$HOME/.local/share/junie/versions"; depth=2
 fi
-if [ -z "$(find "$probe" -mindepth "$depth" -print -quit 2>/dev/null)" ] || [ -n "${SBX_UPGRADE:-}" ]; then
+if [ -z "$(find "$probe" -mindepth "$depth" -print -quit 2>/dev/null)" ] ||
+  [ -e "$probe/junie.zip" ] ||
+  [ ! -e "$HOME/.local/share/junie/current" ] || [ -n "${SBX_UPGRADE:-}" ]; then
   echo "junie: running the vendor install step mise's --ignore-scripts skipped (downloads the release) …" >&2
   node "$j/postinstall.js"
 fi

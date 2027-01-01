@@ -47,9 +47,12 @@ repo_url="https://github.com/bytedance/trae-agent.git"
 # The guard RUNS the tool's interpreter rather than testing the entry point. The tool's venv links
 # its `bin/python` into the nix store, so an interpreter that moves — which is what `sbx upgrade nix`
 # followed by a collection does — leaves `trae-cli` and its venv in place around a dead link: a guard
-# keyed on `-x "$bin_link"` passes forever while every launch ends on "bad interpreter". Running it
-# covers the absent, the half-created and the stale install at once.
-if ! "$venv/bin/python" -c '' 2>/dev/null || [ -n "${SBX_UPGRADE:-}${TRAE_SBX_UPDATE:-}" ]; then
+# keyed on `-x "$bin_link"` alone passes forever while every launch ends on "bad interpreter".
+# Running it covers the absent and the stale install. The entry point is asked for as well: `uv`
+# creates the venv first and places `trae-cli` last, so an install cut short between the two leaves
+# an interpreter that runs beside no tool.
+if ! "$venv/bin/python" -c '' 2>/dev/null || [ ! -x "$bin_link" ] ||
+  [ -n "${SBX_UPGRADE:-}${TRAE_SBX_UPDATE:-}" ]; then
   # A stale venv is removed rather than repaired, and `--force` below lets the install replace the
   # entry point that venv leaves behind in `~/.local/bin`.
   rm -rf "$src" "$venv"

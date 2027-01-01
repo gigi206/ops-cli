@@ -41,9 +41,10 @@
 # is what keeps this step honest.
 #
 # The guard is the step's own, and it must be: sbx runs a `provision` on every launch and does not
-# remember that one succeeded. Keying on the artifact also self-heals — after `sbx upgrade mise`
-# rolls openfox into a fresh install directory the marker is absent again, so the binding is fetched
-# again for the new tree.
+# remember that one succeeded. It LOADS the binding rather than looking for the file: a binding is
+# compiled for one major version of Node, and `sbx upgrade nix` moves Node under a file that stays
+# where it is. Loading it answers for that roll and for `sbx upgrade mise`, which puts openfox in a
+# fresh install directory that has no binding yet.
 provision = [
     "bash",
     "-c",
@@ -62,7 +63,7 @@ fi
 marker="$bs/build/Release/better_sqlite3.node"
 # `sbx app upgrade openfox` raises SBX_UPGRADE to ask for a re-install; without it the guard
 # below keeps the fetch to once.
-if [ ! -e "$marker" ] || [ -n "${SBX_UPGRADE:-}" ]; then
+if ! node -e 'new (require(process.argv[1]))(":memory:")' "$bs" 2>/dev/null || [ -n "${SBX_UPGRADE:-}" ]; then
   echo "openfox: fetching the better-sqlite3 binding that mise's --ignore-scripts skips …" >&2
   # `prebuild-install` is run DIRECTLY rather than through `npm rebuild`, because the pnpm-style
   # layout links no `node_modules/.bin`: npm cannot find the helper its own install script names,

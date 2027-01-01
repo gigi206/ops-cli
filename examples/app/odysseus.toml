@@ -40,7 +40,7 @@
 #     sbx app run odysseus --env ODYSSEUS_SBX_UPDATE=1
 # which fetches `main`, hard-resets the checkout, and re-installs the dependencies
 # (the install is keyed on the commit, so it re-runs exactly when the source moved).
-# Your data lives outside the checkout and is untouched.
+# Your data is in the checkout's `data/`, which git ignores, and is untouched.
 #
 # FIRST LAUNCH IS HEAVY — it clones the repo and installs `requirements.txt`
 # (a few hundred MiB of wheels over the bundle's PyPI lane, minutes on first run). The

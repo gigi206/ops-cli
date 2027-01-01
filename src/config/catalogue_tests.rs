@@ -1712,6 +1712,207 @@ fn the_trae_install_step_reinstalls_a_tool_whose_interpreter_is_gone() {
 
     // 3. A roll re-installs the same sound install regardless.
     assert!(installs(true), "the roll left the install as it found it");
+
+    // 4. An install cut short once the venv was made: its interpreter runs, and no tool is there.
+    std::fs::create_dir_all(venv.join("bin")).unwrap();
+    let _ = std::fs::remove_file(&interpreter);
+    std::os::unix::fs::symlink(stubs.join("interpreter"), &interpreter).unwrap();
+    std::fs::remove_file(home.join(".local/bin/trae-cli")).unwrap();
+    assert!(
+        installs(false),
+        "the step took a venv without the tool for a finished install"
+    );
+}
+
+/// A shipped install step, run as it ships against a stand-in home and stand-in programs.
+struct InstallStep {
+    script: String,
+    tmp: TmpDir,
+}
+
+impl InstallStep {
+    fn of(bundle: &str) -> Self {
+        let step = Self {
+            script: shipped_install_step(bundle),
+            tmp: TmpDir::new(),
+        };
+        std::fs::create_dir_all(step.home("")).unwrap();
+        std::fs::create_dir_all(step.tmp.path().join("programs")).unwrap();
+        step
+    }
+
+    /// `path` in the home the step runs in.
+    fn home(&self, path: &str) -> std::path::PathBuf {
+        self.tmp.path().join("home").join(path)
+    }
+
+    /// Writes an empty file at `path` of the home, with the directories above it.
+    fn has(&self, path: &str) {
+        std::fs::create_dir_all(self.home(path).parent().unwrap()).unwrap();
+        std::fs::write(self.home(path), "").unwrap();
+    }
+
+    /// Answers for the program `name` with the bash script `body`, in which `$CALLS` is the file
+    /// [`InstallStep::runs`] gives back.
+    fn answers(&self, name: &str, body: &str) -> std::path::PathBuf {
+        let program = self.tmp.path().join("programs").join(name);
+        let bash = program_on_path("bash");
+        let calls = crate::testutil::sh_word(&self.tmp.path().join("calls"));
+        let script = format!("#!{}\nCALLS={calls}\n{body}\n", bash.display());
+        crate::testutil::write_executable(&program, &script);
+        program
+    }
+
+    /// One launch: whether the step succeeded, and what the programs wrote in `$CALLS` meanwhile.
+    fn runs(&self, upgrade: bool) -> (bool, String) {
+        let calls = self.tmp.path().join("calls");
+        std::fs::write(&calls, "").unwrap();
+        let path = before_host_path(&self.tmp.path().join("programs"));
+        let mut run = shipped_script(&self.script, &self.home(""), &path);
+        run.env("SBX_UPGRADE", if upgrade { "1" } else { "" });
+        let out = crate::testutil::run_within(&mut run, "the shipped step");
+        (
+            out.status.success(),
+            std::fs::read_to_string(&calls).unwrap(),
+        )
+    }
+}
+
+/// Junie's own installer downloads its archive into the directory of the version, and points
+/// `current` at it last: one cut short is started again, and a launcher that updated itself since
+/// is left alone.
+#[test]
+fn the_junie_install_step_takes_up_an_install_that_was_cut_short() {
+    let step = InstallStep::of("junie");
+    step.has("mise/node_modules/@jetbrains/junie/package.json");
+    step.answers("mise", "echo \"$HOME/mise\"");
+    step.answers(
+        "node",
+        "case \"$1\" in -p) echo 3110.7 ;; *) echo installer >> \"$CALLS\" ;; esac",
+    );
+    let (again, left) = ((true, "installer\n".to_string()), (true, String::new()));
+    let data = ".local/share/junie";
+
+    assert_eq!(step.runs(false), again, "nothing is installed");
+    std::fs::create_dir_all(step.home(&format!("{data}/versions/3110.7"))).unwrap();
+    assert_eq!(step.runs(false), again, "the directory is empty");
+    step.has(&format!("{data}/versions/3110.7/junie.zip"));
+    assert_eq!(step.runs(false), again, "the download was cut short");
+    step.has(&format!("{data}/versions/3110.7/junie/bin/junie"));
+    assert_eq!(step.runs(false), again, "the archive was being unpacked");
+    std::os::unix::fs::symlink(
+        step.home(&format!("{data}/versions/3110.7")),
+        step.home(&format!("{data}/current")),
+    )
+    .unwrap();
+    assert_eq!(
+        step.runs(false),
+        again,
+        "a newer archive was being unpacked"
+    );
+    std::fs::remove_file(step.home(&format!("{data}/versions/3110.7/junie.zip"))).unwrap();
+    step.has(&format!("{data}/versions/3110.7/junie/lib/junie.zip"));
+    assert_eq!(step.runs(false), left, "a finished install was done again");
+
+    std::fs::remove_file(step.home(&format!("{data}/current"))).unwrap();
+    assert_eq!(step.runs(false), again, "no version was made current");
+    step.has(&format!("{data}/versions/3200.1/junie/bin/junie"));
+    std::os::unix::fs::symlink(
+        step.home(&format!("{data}/versions/3200.1")),
+        step.home(&format!("{data}/current")),
+    )
+    .unwrap();
+    assert_eq!(
+        step.runs(false),
+        left,
+        "a launcher that updated itself was undone"
+    );
+    assert_eq!(step.runs(true), again, "a roll left the install as it was");
+
+    // A roll of the package asks for a version whose directory was made and nothing more, beside
+    // the one that is current.
+    let asked = step.home(&format!("{data}/versions/3110.7"));
+    std::fs::remove_dir_all(&asked).unwrap();
+    std::fs::create_dir(&asked).unwrap();
+    assert_eq!(step.runs(false), again, "the version asked for is empty");
+}
+
+/// A clone cut short does not stand for the checkout, a venv cut short does not stand for a venv,
+/// and a checkout whose workspace holds data is never removed.
+#[test]
+fn the_odysseus_install_step_takes_up_an_install_that_was_cut_short() {
+    let step = InstallStep::of("odysseus");
+    let git = |ends: &str| {
+        let body = format!(
+            "case \"$1\" in\n\
+             clone) echo clone >> \"$CALLS\"; for d; do :; done; case \"$d\" in https://*) d=odysseus ;; esac\n\
+             mkdir -p \"$d/src\"; {ends}\n\
+             echo 'from typing import List' > \"$d/src/agent_loop.py\"; : > \"$d/setup.py\" ;;\n\
+             rev-parse) echo abc ;;\n\
+             esac"
+        );
+        step.answers("git", &body);
+    };
+    let interpreter = step.answers("interpreter", "exit 0");
+    let venv = format!(
+        "[ \"$2\" = venv ] || exit 0\necho venv >> \"$CALLS\"\nmkdir -p .venv/bin\n\
+         ln -s {} .venv/bin/python\n[ -e \"$HOME/cut\" ] && exit 1\n: > .venv/bin/activate",
+        crate::testutil::sh_word(&interpreter)
+    );
+    step.answers("python", &venv);
+    step.answers("uv", "echo \"uv $3\" >> \"$CALLS\"");
+
+    git("exit 1");
+    assert_eq!(step.runs(false), (false, "clone\n".to_string()));
+    git("");
+    step.has("cut");
+    assert_eq!(step.runs(false), (false, "clone\nvenv\n".to_string()));
+    std::fs::remove_file(step.home("cut")).unwrap();
+    let whole = "venv\nuv -r\nuv chromadb\n";
+    assert_eq!(step.runs(false), (true, whole.to_string()));
+    assert_eq!(
+        step.runs(false),
+        (true, String::new()),
+        "a finished install"
+    );
+
+    step.has("odysseus/data/app.db");
+    step.answers("git", "exit 1");
+    assert!(!step.runs(false).0, "the step went on without git");
+    assert!(
+        step.home("odysseus/data/app.db").exists(),
+        "a git that fails cost the workspace its data"
+    );
+}
+
+/// The binding is compiled for one major version of Node: the step fetches it again when the Node
+/// of the cage does not load the one that is there.
+#[test]
+fn the_openfox_install_step_fetches_a_binding_its_node_does_not_load() {
+    let step = InstallStep::of("openfox");
+    step.has("mise/node_modules/better-sqlite3/package.json");
+    step.has("mise/node_modules/prebuild-install/bin.js");
+    step.answers("mise", "echo \"$HOME/mise\"");
+    step.answers(
+        "node",
+        "built=\"$HOME/mise/node_modules/better-sqlite3/build/Release/better_sqlite3.node\"\n\
+         now=$(cat \"$HOME/node-major\")\n\
+         case \"$1\" in\n\
+         -e) [ \"$3\" = \"$HOME/mise/node_modules/better-sqlite3\" ] && [ \"$(cat \"$built\")\" = \"$now\" ] ;;\n\
+         *) echo fetched >> \"$CALLS\"; mkdir -p \"${built%/*}\"; printf %s \"$now\" > \"$built\" ;;\n\
+         esac",
+    );
+    let (again, left) = ((true, "fetched\n".to_string()), (true, String::new()));
+    std::fs::write(step.home("node-major"), "24").unwrap();
+    assert_eq!(step.runs(false), again, "no binding is there");
+    assert_eq!(
+        step.runs(false),
+        left,
+        "a binding that loads was fetched again"
+    );
+    std::fs::write(step.home("node-major"), "26").unwrap();
+    assert_eq!(step.runs(false), again, "the binding is for another Node");
+    assert_eq!(step.runs(true), again, "a roll left the binding as it was");
 }
 
 /// Reasonix reads its provider key from a file of its own and never from the environment, so each

@@ -66,8 +66,13 @@ PRELUDE
 
 # Clone the curated `main` branch (upstream marks `dev` as possibly-unstable and the repo default
 # really is `dev`, so the branch is pinned explicitly); reuse the persistent app home afterwards.
+# The clone takes its name once it is complete, so one cut short is started again at the next launch
+# instead of standing for the checkout. Nothing here removes a checkout that has its name: the
+# workspace keeps its database and its settings in `odysseus/data`.
 if [ ! -d odysseus ]; then
-  git clone -b main --depth 1 https://github.com/odysseus-dev/odysseus.git
+  rm -rf odysseus.part
+  git clone -b main --depth 1 https://github.com/odysseus-dev/odysseus.git odysseus.part
+  mv odysseus.part odysseus
 fi
 cd odysseus
 
@@ -78,8 +83,9 @@ cd odysseus
 #     sbx app upgrade odysseus
 # For one launch only, the app-specific ask does the same:
 #     sbx app run odysseus --env ODYSSEUS_SBX_UPDATE=1
-# `reset --hard` discards the local patch below (re-applied right after) and any other in-tree edit;
-# app DATA lives outside the checkout, so nothing you own is lost.
+# `reset --hard` discards the local patch below (re-applied right after) and any other edit of a
+# tracked file. Your data is in the checkout's `data/`, which upstream's `.gitignore` names, so the
+# reset leaves it alone.
 if [ -n "${SBX_UPGRADE:-}${ODYSSEUS_SBX_UPDATE:-}" ]; then
   echo "sbx: refreshing the Odysseus checkout …" >&2
   git fetch --depth 1 origin main
@@ -101,11 +107,12 @@ fi
 # symlink into the nix store, so an interpreter that moves — which is what `sbx upgrade nix` does —
 # leaves the directory in place around a dead link: a guard keyed on `-d .venv` passes forever
 # while every `uv pip install` below fails with "Broken symlink at .venv/bin/python3", and the app
-# never starts again. Running it covers the absent, the half-created and the stale venv at once.
+# never starts again. Running it covers the absent and the stale venv, and `bin/activate`, which
+# `python -m venv` writes last, tells one whose creation was cut short.
 # The rebuild takes the stamp with it: a fresh venv holds no packages, and a stamp left behind
 # would skip the install and leave the app importing modules that are no longer there.
 stamp="$HOME/.odysseus-installed-rev"
-if ! .venv/bin/python -c '' 2>/dev/null; then
+if ! .venv/bin/python -c '' 2>/dev/null || [ ! -e .venv/bin/activate ]; then
   rm -rf .venv "$stamp"
   python -m venv .venv
 fi

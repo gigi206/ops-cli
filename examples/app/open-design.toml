@@ -64,10 +64,11 @@ cd "$ROOT"
 # whatever `main` was on the first launch.  Refresh it deliberately, one launch at a time:
 #     sbx app run open-design --env OPEN_DESIGN_SBX_UPDATE=1
 # `--env` is an authoritative one-shot override read on the HOST, so the version moves only
-# when you ask.  `reset --hard` discards in-tree edits; your designs and app-config.json live
-# under $OD_DATA_DIR, outside the checkout, and are untouched.  The variable is READ WITH A
-# DEFAULT because that override is the only thing that ever sets it: this wrapper runs under
-# `set -u`, where an undefended read of an unset name aborts the launch before any work starts.
+# when you ask.  `reset --hard` discards the edits of tracked files and leaves the rest alone, your
+# designs and app-config.json among it.  They live under $OD_DATA_DIR, IN the checkout: removing
+# that directory to start afresh removes them too.  The variable is READ WITH A DEFAULT because
+# that override is the only thing that ever sets it: this wrapper runs under `set -u`, where an
+# undefended read of an unset name aborts the launch before any work starts.
 if [ -n "${OPEN_DESIGN_SBX_UPDATE:-}" ]; then
     echo "sbx: refreshing the Open Design checkout (OPEN_DESIGN_SBX_UPDATE is set)" >&2
     git fetch --depth=1 origin main
