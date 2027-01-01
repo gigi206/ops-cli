@@ -2538,29 +2538,55 @@ mod tests {
         drop(slots);
     }
 
+    /// Both ends of a link whose supervisor, starting its threads with `threads`, names the
+    /// programs that hold a connection, and was told the hash of `exe`.
+    fn naming(
+        exe: &std::path::Path,
+        threads: fn(&str) -> std::thread::Builder,
+    ) -> (Link, Supervisor) {
+        let identify = Identify::seeded([1; 32], [2; 32], 18043, &[(exe, [9; 32])]);
+        let (down, up) = wire::Socket::pair().unwrap();
+        let identify = Some(Arc::new(identify));
+        let (supervisor, _reader) =
+            supervise(down, default_judge(), None, None, identify, threads).unwrap();
+        let (link, _proxy_reader) = attend(up, None).unwrap();
+        (link, supervisor)
+    }
+
+    /// A program to name past the walks the supervisor does at once, and one whose walk gets no
+    /// thread, are answered with no name there and then: the proxy waits for an answer, and no
+    /// other comes. The walk that got no thread gives its place back.
+    #[test]
+    fn a_program_whose_walk_cannot_start_has_no_name() {
+        use std::sync::atomic::Ordering;
+        let this = std::path::Path::new("/proc/self/exe");
+        let (ours, _theirs) = UnixStream::pair().unwrap();
+
+        let (link, supervisor) = naming(this, named_thread);
+        let walks = &supervisor.side.naming;
+        let slots: Vec<_> = (0..NAMING_MAX)
+            .map(|_| NamingSlot::take(walks).expect("a free slot"))
+            .collect();
+        let asked = Instant::now();
+        assert_eq!(link.identify(&ours, None), None);
+        assert!(asked.elapsed() < IDENTIFY_WAIT, "answered, not waited out");
+        drop(slots);
+        assert!(link.identify(&ours, None).is_some());
+
+        let (link, supervisor) = naming(this, refused_thread);
+        let asked = Instant::now();
+        assert_eq!(link.identify(&ours, None), None);
+        assert!(asked.elapsed() < IDENTIFY_WAIT, "answered, not waited out");
+        assert_eq!(supervisor.side.naming.load(Ordering::SeqCst), 0);
+    }
+
     /// The connection the proxy asks to have named crosses as its descriptor, and the supervisor
     /// names what holds its other end: here this very process, whose executable the walker was
     /// told the hash of. A supervisor that names no program answers with no name.
     #[test]
     fn a_connection_to_name_crosses_and_is_named_after_what_holds_it() {
         let this = std::path::Path::new("/proc/self/exe");
-        let identify = Arc::new(Identify::seeded(
-            [1; 32],
-            [2; 32],
-            18043,
-            &[(this, [9; 32])],
-        ));
-        let (down, up) = wire::Socket::pair().unwrap();
-        let (_supervisor, _reader) = supervise(
-            down,
-            default_judge(),
-            None,
-            None,
-            Some(identify),
-            named_thread,
-        )
-        .unwrap();
-        let (link, _proxy_reader) = attend(up, None).unwrap();
+        let (link, _supervisor) = naming(this, named_thread);
         let (ours, _theirs) = UnixStream::pair().unwrap();
         let named = link.identify(&ours, None).expect("this process is named");
         assert_eq!(named.sha256, "09".repeat(32));
@@ -2925,6 +2951,8 @@ mod tests {
         Refresh,
         Check,
         Connect,
+        /// Hands over the connection whose program it asks the name of.
+        Identify,
         /// A message the supervisor cannot read, which ends the link.
         Unreadable,
     }
@@ -2937,6 +2965,7 @@ mod tests {
         Cleared,
         Connection,
         Refusal,
+        Name,
         /// Something no question of the proxy's is answered with.
         Other,
     }
@@ -2950,6 +2979,7 @@ mod tests {
                     | (Asks::Refresh, Answered::Set)
                     | (Asks::Check, Answered::Cleared | Answered::Refusal)
                     | (Asks::Connect, Answered::Connection | Answered::Refusal)
+                    | (Asks::Identify, Answered::Name)
             )
         }
     }
@@ -3036,6 +3066,10 @@ mod tests {
                     (Asks::Connect, id, doc(&connect))
                 }
             ),
+            id().prop_map(move |id| {
+                let identify = ToSupervisor::Identify { id, stated: None };
+                (Asks::Identify, id, doc(&identify))
+            }),
             // A park cut one byte short.
             (id(), text()).prop_map(move |(id, path)| {
                 let mut cut = doc(&ToSupervisor::Park {
@@ -3061,11 +3095,12 @@ mod tests {
 
         /// Whatever the proxy sends, each question it asks is answered under its own id, in the
         /// form that question takes, and nothing else is: a park with a verdict, a refresh with a
-        /// set or none, a check or a connection with a clearance or a refusal. Past a message the
-        /// supervisor cannot read the link ends instead, whatever was left unanswered: the proxy
-        /// reads its end, the reader returns why, a push is refused, and no request stays queued
-        /// for an operator. Asked under a policy that admits by default and a resolver that
-        /// resolves nothing, so every check reaches the resolver and nothing is dialled.
+        /// set or none, a check or a connection with a clearance or a refusal, a program to name
+        /// with a name or none. Past a message the supervisor cannot read the link ends instead,
+        /// whatever was left unanswered: the proxy reads its end, the reader returns why, a push is
+        /// refused, and no request stays queued for an operator. Asked under a policy that admits
+        /// by default and a resolver that resolves nothing, so every check reaches the resolver and
+        /// nothing is dialled.
         #[test]
         fn every_question_the_proxy_asks_is_answered_under_its_id_or_the_link_ends(
             sent in proptest::collection::vec(up_messages(), 0..10),
@@ -3106,6 +3141,7 @@ mod tests {
                             Ok(ToProxy::Checked { id }) => (id, Answered::Cleared),
                             Ok(ToProxy::Connected { id, .. }) => (id, Answered::Connection),
                             Ok(ToProxy::Refused { id, .. }) => (id, Answered::Refusal),
+                            Ok(ToProxy::Identified { id, .. }) => (id, Answered::Name),
                             _ => (0, Answered::Other),
                         };
                         if heard.send(answer).is_err() {
@@ -3116,9 +3152,16 @@ mod tests {
             }
             let mut unanswered = Vec::new();
             let mut read_to_the_end = true;
+            let (client, _held) = UnixStream::pair().unwrap();
             for (asks, id, doc) in &sent {
                 // Sent past an unreadable message too, where nothing is read any more.
-                let _ = proxy.send_up(doc.as_bytes());
+                let _ = match asks {
+                    Asks::Identify => {
+                        let fd = std::os::fd::AsRawFd::as_raw_fd(&client);
+                        proxy.send_raw(doc.as_bytes(), &[fd])
+                    }
+                    _ => proxy.send_up(doc.as_bytes()),
+                };
                 match asks {
                     Asks::Unreadable => read_to_the_end = false,
                     Asks::Nothing => {}

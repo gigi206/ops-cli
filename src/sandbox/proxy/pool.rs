@@ -429,6 +429,27 @@ mod tests {
         );
     }
 
+    /// What waits to be used again is bounded, for one destination and for them all: a connection
+    /// offered past either is closed, and the ones already waiting stay. Which destinations there
+    /// are is the cage's to choose.
+    #[test]
+    fn the_connections_kept_are_bounded_by_destination_and_in_all() {
+        let pool = UpstreamPool::new(Duration::from_secs(3600));
+        let offer = |host: &str| {
+            let key = PoolKey::new(host, 443, &[], 0);
+            pool.park(key, connected(|_| {}), Duration::from_secs(5));
+            pool.len()
+        };
+        for nth in 1..=MAX_PER_KEY {
+            assert_eq!(offer("one.test"), nth);
+        }
+        assert_eq!(offer("one.test"), MAX_PER_KEY);
+        for nth in MAX_PER_KEY..MAX_PARKED {
+            assert_eq!(offer(&format!("h{nth}.test")), nth + 1);
+        }
+        assert_eq!(offer("last.test"), MAX_PARKED);
+    }
+
     /// The residual a peek at the socket cannot see: the relay's own read, taking the end of the
     /// message, took in the start of a record past it whose rest has not arrived. The kernel holds
     /// nothing and rustls has nothing to decrypt, and the connection is still not quiet.

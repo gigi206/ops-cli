@@ -559,6 +559,26 @@ mod tests {
             );
         }
         assert!(judge.connect(&asked, Some(1), 0).is_ok());
+        let kept: Vec<u64> = locked(&judge.kept).iter().map(|kept| kept.id).collect();
+        assert_eq!(kept, [1, 5], "the oldest without an allow goes first");
+    }
+
+    /// The allows waiting for the request they were given for are bounded, since the requests are
+    /// the cage's to park: past the bound the oldest is let go, and its request refused.
+    #[test]
+    fn the_allows_waiting_for_their_request_are_bounded() {
+        let judge = judge(&[], DefaultAction::Ask, vec![IpAddr::from(LOOPBACK)]);
+        let most = crate::sandbox::control::ASK_PENDING_CAP;
+        for nth in 0..=most {
+            judge.grant(&format!("h{nth}.test"), 443);
+        }
+        assert_eq!(locked(&judge.grants).len(), most);
+        let check = |nth: usize| {
+            let asked = Asked::inspected(&format!("h{nth}.test"), 443, "GET", "/");
+            judge.check(nth as u64, &asked)
+        };
+        assert_eq!(check(0), Err(ConnectRefusal::Supervisor));
+        assert_eq!((check(1), check(most)), (Ok(()), Ok(())));
     }
 
     /// A connection takes from the check it names only what that check was for: named by a

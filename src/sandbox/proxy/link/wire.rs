@@ -668,6 +668,35 @@ mod tests {
         );
     }
 
+    /// The supervisor's reader takes the one descriptor a message may hand over, and refuses a
+    /// message that hands over more, closing each as the refusal returns.
+    #[test]
+    fn a_message_up_hands_over_one_descriptor_at_most() {
+        for handed in 1..=3 {
+            let (supervisor, proxy) = Socket::pair().unwrap();
+            let (reads, writes): (Vec<_>, Vec<_>) = (0..handed).map(|_| pipe()).unzip();
+            let sent: Vec<RawFd> = writes.iter().map(AsRawFd::as_raw_fd).collect();
+            raw(&proxy, b"{}", &sent);
+            drop(writes);
+            let mut buf = vec![0; MAX_UP];
+            let read = supervisor.recv_up_into(&mut buf);
+            if handed == 1 {
+                let (len, fd) = read.unwrap().unwrap();
+                assert!(len == 2 && fd.is_some() && !reads_the_end(&reads[0]));
+                continue;
+            }
+            assert_eq!(
+                read.unwrap_err().to_string(),
+                "link: a message handing over more than one descriptor",
+                "{handed}"
+            );
+            assert!(
+                reads.iter().all(reads_the_end),
+                "a copy of one of {handed} descriptors is open on the supervisor's side"
+            );
+        }
+    }
+
     /// A message up longer than the supervisor reads is refused, even when what it did read parses:
     /// trailing spaces after a whole document are still a document.
     #[test]
