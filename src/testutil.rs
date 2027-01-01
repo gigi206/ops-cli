@@ -2183,6 +2183,33 @@ mod fixture_root_tests {
         );
     }
 
+    /// What a person has git ignore, or mark, in every repository of theirs is no part of the one a
+    /// fixture builds: a file it commits would be left out of it.
+    #[test]
+    fn a_fixtures_git_reads_neither_the_ignores_nor_the_attributes_of_the_person() {
+        let _env = super::env_lock();
+        let dir = super::TmpDir::new();
+        let person = dir.join("person/git");
+        std::fs::create_dir_all(&person).unwrap();
+        std::fs::write(person.join("ignore"), "*\n").unwrap();
+        std::fs::write(person.join("attributes"), "* marked\n").unwrap();
+        let _config = super::EnvVar::set("XDG_CONFIG_HOME", dir.join("person"));
+        let asked = |args: &[&str]| {
+            let out = super::git().current_dir(dir.path()).args(args).output()?;
+            assert!(out.status.success(), "{args:?}: {out:?}");
+            Ok::<_, std::io::Error>(String::from_utf8(out.stdout).unwrap())
+        };
+        if asked(&["init", "-q", "repo"]).is_err() {
+            skip_incapable!("skipping what a fixture's git reads: git does not run here");
+            return;
+        }
+        std::fs::write(dir.join("repo/file"), "x").unwrap();
+        let read = ["-C", "repo", "status", "--porcelain"];
+        assert_eq!(asked(&read).unwrap(), "?? file\n");
+        let marked = ["-C", "repo", "check-attr", "marked", "file"];
+        assert_eq!(asked(&marked).unwrap(), "file: marked: unspecified\n");
+    }
+
     /// Every capability probe that starts `sbx run` through a launcher naming no directory names
     /// one of its own.
     ///

@@ -42,13 +42,17 @@ pub fn pin_host_git_over(
         .env("GIT_CONFIG_NOSYSTEM", "1")
 }
 
-/// The `git` a fixture builds its repository with, held as [`pin_host_git`] says.
+/// The `git` a fixture builds its repository with, held as [`pin_host_git`] says, and from the
+/// `git/ignore` and `git/attributes` of the person as well: git reads the two under
+/// `XDG_CONFIG_HOME` whatever its configuration files are, and a fixture that commits what they
+/// ignore would leave it out. A command that starts sbx is given a configuration directory of its
+/// own, so only this one takes the variable away.
 ///
 /// A fixture that commits names its identity on the command line or in the environment, since the
 /// configuration it is held from supplies none. Even `git --version` reads that configuration, and
 /// one git cannot parse would answer that git is absent.
 pub fn git() -> std::process::Command {
     let mut cmd = std::process::Command::new("git");
-    pin_host_git(&mut cmd);
+    pin_host_git(&mut cmd).env("XDG_CONFIG_HOME", "/dev/null");
     cmd
 }
