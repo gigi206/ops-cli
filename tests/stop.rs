@@ -3,7 +3,8 @@
 //! The headline property: stopping a **supervised** session (the `network = "deny"` path,
 //! where the registered pid is the sbx supervisor rather than bubblewrap itself) tears the whole
 //! cage down — the supervisor exits *and* no in-cage process is left orphaned. That is the path
-//! where teardown is non-trivial: it relies on bubblewrap dying with its parent. A session whose
+//! where teardown is non-trivial: the cage is another process than the one recorded. It ends with
+//! its supervisor too when nothing stops it in order, as on a `kill -9`. A session whose
 //! registered pid is the cage's own, which a launch without a network becomes, is stopped in
 //! `tests/detach.rs`. Skipped, not failed, where the host cannot sandbox.
 //!
@@ -14,7 +15,7 @@
 mod common;
 use common::fixture::TmpDir;
 use common::procs::{
-    FingerprintCleanup, any_sleeping_for, becomes_the_cage, egress_socket_exists,
+    FingerprintCleanup, any_sleeping_for, becomes_the_cage, comm_of, egress_socket_exists,
     kill_sleeping_for, lists_pid, parse_detach_pid, pids_sleeping_for, wait_until,
 };
 use common::pty::{Pty, Reaped, controlled_through};
@@ -557,14 +558,56 @@ fn wait_for_session(data: &Path, pid: u32, deadline: Instant) -> Option<PathBuf>
     None
 }
 
+/// A supervisor killed outright, which puts nothing away and signals nobody, takes its cage with
+/// it: bubblewrap is started to die with its parent.
+#[test]
+fn a_cage_ends_with_the_sbx_that_is_killed() {
+    const FP: &str = "300.373";
+    let project = TmpDir::prefixed("s", "dies-proj");
+    let data = TmpDir::prefixed("s", "dies-data");
+    let state = TmpDir::prefixed("s", "dies-state");
+    let _sweep = FingerprintCleanup(vec![FP]);
+    probe_or_skip!(
+        "a killed supervisor e2e",
+        sandbox_probe(project.path(), data.path(), state.path())
+    );
+    let mut agent = KillOnDrop(
+        sbx()
+            .args(["run", "--", "sleep", FP])
+            .current_dir(project.path())
+            .env("XDG_DATA_HOME", data.path())
+            .env("XDG_STATE_HOME", state.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sbx run"),
+    );
+    let pid = agent.0.id();
+    assert!(
+        wait_until(Instant::now() + Duration::from_secs(60), || {
+            any_sleeping_for(FP)
+        }),
+        "the agent never ran"
+    );
+    assert_eq!(comm_of(pid), "sbx", "the launch supervises its cage");
+
+    agent.0.kill().expect("kill sbx alone");
+    agent.0.wait().expect("reap sbx");
+    assert!(
+        wait_until(Instant::now() + Duration::from_secs(10), || {
+            !any_sleeping_for(FP)
+        }),
+        "the cage outlived the sbx that supervised it"
+    );
+}
+
 #[test]
 fn stop_tears_down_a_supervised_app_session() {
     // A trusted app with a network allowlist runs supervised: the registered pid is the sbx
-    // supervisor, and the cage (bubblewrap + the `sleep`) is its child, kept alive only by
-    // `--die-with-parent`. `sbx session stop` of that pid must take the whole thing down. Teeth: the
-    // in-cage `sleep 300.337` is running before the stop and gone after — an orphan would survive
-    // only if the supervisor were killed without the cage following, the failure mode this path
-    // alone can exhibit. The unusual sleep duration is a unique fingerprint in the host's process
+    // supervisor, and the cage (bubblewrap + the `sleep`) is its child. `sbx session stop` of that
+    // pid must take the whole thing down. Teeth: the in-cage `sleep 300.337` is running before the
+    // stop and gone after. The unusual sleep duration is a unique fingerprint in the host's process
     // table.
     let project = TmpDir::prefixed("s", "sup-proj");
     let data = TmpDir::prefixed("s", "sup-data");

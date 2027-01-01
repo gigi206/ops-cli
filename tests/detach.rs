@@ -55,7 +55,7 @@ fn sandbox_probe(project: &Path, data: &Path, state: &Path) -> Output {
 
 /// Best-effort teardown so a panicking assertion never leaks a background daemon — which, unlike a
 /// foreground child, is reparented to init and cannot be reaped by the test. On drop it `sbx session stop`s
-/// each known session pid (the clean path, which `--die-with-parent` propagates to the cage) and
+/// each known session pid (the clean path, which takes the cage down with it) and
 /// then SIGKILLs any host process still carrying a fingerprint, as a backstop.
 ///
 /// Each stop is bounded and cannot panic, through [`finish_within`]: the drop runs while a failed
@@ -239,7 +239,7 @@ fn detach_runs_an_agent_in_the_background_then_stop_ends_it() {
 
     is_marked_and_logged(project.path(), data.path(), state.path(), sup_pid);
 
-    // `sbx session stop` tears it down: stopping the supervisor takes the cage with it (`--die-with-parent`).
+    // `sbx session stop` tears it down, the cage with the supervisor.
     let stopped = sbx_run(
         project.path(),
         data.path(),

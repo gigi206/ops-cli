@@ -389,14 +389,14 @@ fn waits_for_its_terminal(stat: &str) -> Option<bool> {
 /// window is a `poll` on that descriptor rather than a poll of `/proc`: the exit is reported as
 /// it happens, for the pinned process alone.
 ///
-/// The cage is torn down by killing not only the recorded process but its whole descendant
-/// subtree. Killing the recorded pid alone is *not* reliable: on the allowlist path it is a
-/// supervisor whose death is meant to cascade to bubblewrap through `--die-with-parent`, but
-/// when the cage runs inside a transient systemd resource-limit scope that parent-death cascade
-/// is racy and can leave the agent running. So the stop snapshots the subtree first and SIGKILLs
-/// any survivor directly — killing bubblewrap (pid 1 of the cage's pid namespace) makes the
-/// kernel reap everything left inside it. The exec path (recorded pid == bubblewrap) is covered
-/// by the same sweep.
+/// The cage is torn down by killing not only the recorded process but its whole descendant subtree.
+/// Killing the recorded pid alone is *not* reliable: on the allowlist path it is a supervisor whose
+/// death cascades to bubblewrap through `--die-with-parent`, and bubblewrap arms that signal on the
+/// cage's init only at the end of the init's setup, so a supervisor killed in the first moments of
+/// a launch leaves the agent running. So the stop snapshots the subtree first and SIGKILLs any
+/// survivor directly — killing bubblewrap (pid 1 of the cage's pid namespace) makes the kernel reap
+/// everything left inside it. The exec path (recorded pid == bubblewrap) is covered by the same
+/// sweep.
 ///
 /// A session is stopped by [`Session::stop`], which leaves its agent the time to end. Here the
 /// process recorded is signalled at once, which suits one that is not the supervisor of a session:
