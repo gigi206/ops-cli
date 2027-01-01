@@ -98,11 +98,10 @@ gui = "wayland"
 gpu = true
 dbus = true
 
-# Your host Goose config/login, mounted read-write at its real absolute path (so the caged app
-# shares your host login/state). `binds` is a security field, honored only because this profile
-# lives in your trusted config dir. Uncommented, the bind appears at that host path and not under
-# the cage's `$HOME` (`/home/sandbox`), so the app keeps its isolated home and reaches these files
-# only by their absolute path.
+# Your host Goose config, mounted read-write at its real absolute path. `binds` is a security field,
+# honored only because this profile lives in your trusted config dir. Uncommented, the bind appears
+# at that host path and not under the cage's `$HOME` (`/home/sandbox`), so the app keeps its
+# isolated home and reaches these files only by their absolute path.
 #binds = [
 #    { path = "~/.config/goose", mode = "rw" },
 #]

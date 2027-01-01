@@ -135,12 +135,13 @@ exec uvicorn app:app --host 127.0.0.1 --port 7000 "$@"
 # honored because this profile lives in your trusted config dir.
 forward = [7000]
 
-# Your host Odysseus data, mounted read-write at its real absolute path, so the cage
-# shares your existing workspace (db, uploads, settings) instead of the app's isolated
-# home. `binds` is a security field, honored only because this profile is trusted by
-# location. Uncomment and point it at your clone's ./data (or wherever you keep it);
-# without it, data lives under the app's isolated home (the default). The checkout itself
-# is the bundle's install step (`sbx bundle odysseus`), which a bind here does not replace.
+# A host directory of Odysseus data, such as a clone's `./data`, mounted read-write at
+# its real absolute path. `binds` is a security field, honored only because this profile
+# lives in your trusted config dir. Uncommented, the bind appears at that host path and
+# not under the cage's `$HOME` (`/home/sandbox`), so the app keeps its isolated home and
+# reaches these files only by their absolute path. The workspace's own data (db,
+# uploads, settings) stays in that home, and the checkout itself is the bundle's install
+# step (`sbx bundle odysseus`), which a bind here does not replace.
 #binds = [
 #    { path = "~/odysseus-data", mode = "rw" },
 #]

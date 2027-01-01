@@ -180,13 +180,16 @@ home_scope = "global"
 # select it in Open Design's Settings → Execution mode.
 use = ["opencode"]
 
-# To reuse a host OpenCode login instead of an API key, uncomment this bind: it deliberately
-# exposes only your OpenCode config directory, rather than reserving a global callback port.
-# `binds` is a security field, honored only because this profile lives in your trusted config dir.
-# It MUST stay at the TOP LEVEL — written below a `[table]` header it would parse as that table's
-# key, be dropped as unknown, and silently expose nothing.
+# Your host OpenCode config and sessions, mounted read-write at its real absolute path. `binds` is a
+# security field, honored only because this profile lives in your trusted config dir. Uncommented,
+# the bind appears at that host path and not under the cage's `$HOME` (`/home/sandbox`), so the app
+# keeps its isolated home and reaches these files only by their absolute path. The agent's own login
+# is made in the cage and kept in that home. It MUST stay at the TOP LEVEL — written below a
+# `[table]` header it would parse as that table's key, be dropped as unknown, and silently expose
+# nothing.
 #binds = [
-#    { path = "~/.config/opencode", mode = "rw" },
+#    { path = "~/.config/opencode", mode = "rw" },       # config
+#    { path = "~/.local/share/opencode", mode = "rw" },  # auth + sessions (SQLite)
 #]
 
 [packages]

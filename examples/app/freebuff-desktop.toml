@@ -151,6 +151,16 @@ use = ["freebuff-desktop"]
 
 # No `[packages]` table here, and no `[appimage.freebuff]` resolver: both come from the bundle.
 
+# Your host Freebuff desktop settings and session, mounted read-write at its real absolute path.
+# `binds` is a security field, honored only because this profile lives in your trusted config dir.
+# Uncommented, the bind appears at that host path and not under the cage's `$HOME`
+# (`/home/sandbox`), so the app keeps its isolated home and reaches these files only by their
+# absolute path.
+#binds = [
+#    { path = "~/.config/Freebuff", mode = "rw" },          # window, session and cookies
+#    { path = "~/.config/freebuff-desktop", mode = "rw" },  # projects and state
+#]
+
 # Where a web link opens: the in-cage Chromium. One declaration covers both ways a link is opened —
 # a tool calling `xdg-open` and an Electron app calling the portal under `dbus = true` — and sbx
 # freezes the routing, so nothing running in the cage can answer a sign-in link in its place.
@@ -212,14 +222,6 @@ mute = [
 # Codebuff account, or GitHub/Google). The token persists in the app's dedicated, persistent, isolated home
 # (`home_scope = "global"` → one login, shared across projects). There is no [secret] block because no HTTP
 # header key is injected host-side.
-
-# Optional: your host Freebuff/Codebuff setup, mounted at its real absolute path. `binds` is a
-# security field, honored only because this profile lives in your trusted config dir. Uncommented,
-# the bind appears at that host path and not under the cage's `$HOME` (`/home/sandbox`), so the app
-# keeps its isolated home and reaches these files only by their absolute path.
-#binds = [
-#    { path = "~/.config/codebuff", mode = "rw" },
-#]
 
 # OPTIONAL direct-OpenRouter BYOK (commented). By default Freebuff authenticates to a CODEBUFF account and
 # routes ALL model traffic through Codebuff's backend — there is no provider key to inject, so this block

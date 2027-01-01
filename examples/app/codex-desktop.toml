@@ -197,12 +197,12 @@ gpu = true
 audio = true
 dbus = true
 
-# Your host Codex config, mounted read-write at its real absolute path (so the caged app shares your
-# host settings and login state). `binds` is a security field, honored only because this profile
-# lives in your trusted config dir. The app reads `$CODEX_HOME`, defaulting to `~/.codex`, and its
-# user config is `~/.codex/config.toml` — read out of the shipped artifact, so the DIRECTORY is
-# confirmed; whether sharing it with the host is what you want is your call, and the app's isolated
-# home (the default) keeps the two apart.
+# Your host Codex config, mounted read-write at its real absolute path. `binds` is a security field,
+# honored only because this profile lives in your trusted config dir. Uncommented, the bind appears
+# at that host path and not under the cage's `$HOME` (`/home/sandbox`), so the app keeps its
+# isolated home and reaches these files only by their absolute path. The app reads the directory
+# `$CODEX_HOME` names, and `~/.codex` without it: to have it use your host settings and login, name
+# the host directory there as well, by its absolute path, in the `[env]` table below.
 #binds = [
 #    { path = "~/.codex", mode = "rw" },
 #]

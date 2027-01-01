@@ -183,7 +183,7 @@ allow = [
 # BYOK API key (commented, headless) — the in-cage placeholder lets `muse` start
 # and issue its first request; the egress proxy strips it and substitutes the real
 # key, read on the HOST (as $META_API_KEY), on the wire to `api.meta.ai`.
-# META_API_KEY = "sbx-placeholder-replaced-by-the-egress-proxy"
+#META_API_KEY = "sbx-placeholder-replaced-by-the-egress-proxy"
 
 #[secret."api.meta.ai"]
 #from = "env://META_API_KEY"

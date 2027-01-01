@@ -2650,6 +2650,11 @@ fn a_shipped_profile_with_audio_says_what_its_network_policy_does_not_cover() {
 /// The catalogue as the loader resolves it: every shipped app, with the shipped groups declared and
 /// the shipped bundles folded in.
 fn shipped_apps() -> super::Resolved {
+    shipped_apps_as(|_, text| text)
+}
+
+/// [`shipped_apps`] with each app's profile as `written` gives it, from its name and its text.
+fn shipped_apps_as(written: impl Fn(&str, String) -> String) -> super::Resolved {
     let toml_files = |dir: &str| -> Vec<(String, Vec<u8>)> {
         shipped_files(dir)
             .into_iter()
@@ -2670,7 +2675,8 @@ fn shipped_apps() -> super::Resolved {
     }
     let mut global = schema::parse(text.as_bytes()).expect("the groups parse as a global config");
     for (name, bytes) in toml_files("examples/app") {
-        let app = schema::parse_app(&bytes).unwrap_or_else(|e| panic!("app {name}: {e}"));
+        let text = written(&name, String::from_utf8(bytes).unwrap());
+        let app = schema::parse_app(text.as_bytes()).unwrap_or_else(|e| panic!("app {name}: {e}"));
         global.app.insert(name, app);
     }
     // Each app's `use = [<bundle>, …]` folds in as the loader folds it, so a rule an app takes from
@@ -2720,6 +2726,137 @@ fn the_shipped_catalogue_loads_whole_and_refuses_by_default() {
         .collect();
     assert!(refused.is_empty(), "{refused:#?}");
     assert_eq!(resolved.apps.len(), shipped_files("examples/app").len());
+}
+
+/// The lines of a profile one is invited to uncomment, as the blocks they stand in: a `#` with
+/// nothing between it and a key, a table or an entry of a list, which a sentence has a space after.
+/// A key its block already has is another choice for it, and a block of its own.
+fn commented_blocks(text: &str) -> Vec<std::ops::RangeInclusive<usize>> {
+    let key_of = |line: &str| -> Option<String> {
+        let (key, _) = line.split_once(" = ")?;
+        let named = |c: char| c.is_ascii_alphanumeric() || "_-.".contains(c);
+        (!key.is_empty() && key.chars().all(named)).then(|| key.to_string())
+    };
+    let mut blocks: Vec<std::ops::RangeInclusive<usize>> = Vec::new();
+    let (mut keys, mut in_list, mut going) = (Vec::new(), false, false);
+    for (at, line) in text.lines().enumerate() {
+        let Some(said) = line.trim_start().strip_prefix('#') else {
+            (in_list, going) = (false, false);
+            continue;
+        };
+        let key = key_of(said).filter(|_| !in_list);
+        let entry = line.starts_with(' ') && said.starts_with(['"', '{']);
+        if !(in_list || entry || said.starts_with('[') || said == "]" || key.is_some()) {
+            going = false;
+            continue;
+        }
+        if said.starts_with('[') {
+            keys.clear();
+        }
+        let another = key.as_ref().is_some_and(|key| keys.contains(key));
+        match blocks.last_mut() {
+            Some(block) if going && !another => *block = *block.start()..=at,
+            _ => {
+                keys.clear();
+                blocks.push(at..=at);
+            }
+        }
+        going = true;
+        in_list = (in_list || said.trim_end().ends_with("= [")) && said != "]";
+        keys.extend(key);
+    }
+    blocks
+}
+
+/// What a shipped profile offers to uncomment holds as it is written once it is uncommented: a key
+/// under the table it belongs to, and a block that parses. A block below another table's header
+/// would be read as keys of that one, and give nothing.
+///
+/// A key the profile already sets is what the block is another choice for, and gives way to it.
+/// What stands between `<` and `>` is the reader's to replace, and any name does here.
+#[test]
+fn every_block_a_shipped_profile_offers_to_uncomment_is_read_as_it_is_meant() {
+    let uncommented = |text: &str, block: &std::ops::RangeInclusive<usize>| -> String {
+        let lines: Vec<&str> = text.lines().collect();
+        let offered: Vec<String> = lines[block.clone()]
+            .iter()
+            .map(|line| line.replacen('#', "", 1).replace(['<', '>'], ""))
+            .collect();
+        let set = |line: &str| {
+            let key = line.split_once(" = ").map(|(key, _)| key);
+            key.is_some_and(|key| offered[0].starts_with(&format!("{key} = ")))
+        };
+        let (before, after) = (&lines[..*block.start()], &lines[block.end() + 1..]);
+        let kept = |lines: &[&str]| -> Vec<String> {
+            lines
+                .iter()
+                .filter(|line| !set(line))
+                .map(|line| line.to_string())
+                .collect()
+        };
+        [kept(before), offered.clone(), kept(after)]
+            .concat()
+            .join("\n")
+    };
+    let mut wrong = Vec::new();
+    let mut tried = 0;
+    for nth in 0.. {
+        let more = std::cell::Cell::new(0);
+        let resolved = shipped_apps_as(|_, text| match commented_blocks(&text).get(nth) {
+            Some(block) => {
+                more.set(more.get() + 1);
+                uncommented(&text, block)
+            }
+            None => text,
+        });
+        if more.get() == 0 {
+            break;
+        }
+        tried += more.get();
+        wrong.extend(resolved.warnings.iter().cloned());
+        for (name, app) in &resolved.apps {
+            let said = app.refusals.iter().chain(&app.warnings);
+            wrong.extend(said.map(|said| format!("{name}, block {}: {said}", nth + 1)));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert!(tried >= 200, "only {tried} blocks were tried");
+}
+
+/// A profile that offers a directory of the host's own copy of the app says where it lands: at its
+/// host path, which is not where the app looks for its files in the cage. A person who takes it for
+/// a shared login would open those files to the cage and have nothing for it.
+///
+/// A directory of work is told to the app by that very path, and says nothing of it.
+#[test]
+fn a_shipped_profile_says_where_the_host_files_it_offers_to_bind_appear() {
+    let (mut offers, mut wrong) = (0, Vec::new());
+    for path in shipped_files("examples/app") {
+        let text = std::fs::read_to_string(&path).expect("read the profile");
+        let lines: Vec<&str> = text.lines().collect();
+        let Some(at) = lines.iter().position(|line| *line == "#binds = [") else {
+            continue;
+        };
+        if lines[at + 1].contains("\"~/work") {
+            continue;
+        }
+        offers += 1;
+        let said = lines[..at].iter().rev();
+        let mut said: Vec<&str> = said.map_while(|line| line.strip_prefix("# ")).collect();
+        said.reverse();
+        let said = said.join(" ");
+        let told = ["that host path", "those host paths"]
+            .iter()
+            .any(|at| said.contains(&format!("at {at} and not under the cage's `$HOME`")));
+        let promised = ["shares your", "share your", "shares the same login"]
+            .iter()
+            .any(|promise| said.contains(promise));
+        if !told || promised {
+            wrong.push(format!("{}: {said}", path.file_name().unwrap().display()));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert!(offers >= 50, "only {offers} profiles were read");
 }
 
 /// Every shipped app's egress policy, by app name, as [`shipped_apps`] resolves it: what a launch

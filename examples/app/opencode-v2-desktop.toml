@@ -111,13 +111,12 @@ gui = "wayland"
 gpu = true
 dbus = true
 
-# Your host opencode config/auth, mounted read-write at its real absolute path (so the GUI shares
-# the same login/sessions as your host opencode). `binds` is a security field, honored only
-# because this profile lives in your trusted config dir. Uncommented, the bind appears at that
-# host path and not under the cage's `$HOME` (`/home/sandbox`), so the app keeps its isolated
-# home and reaches these files only by their absolute path. V2 reads the same locations as v1,
-# so a shared bind serves both lines — but converted native-v2 shapes must not be read back by
-# v1 (see the migration guide above).
+# Your host opencode config and sessions, mounted read-write at its real absolute path. `binds` is a
+# security field, honored only because this profile lives in your trusted config dir. Uncommented,
+# the bind appears at that host path and not under the cage's `$HOME` (`/home/sandbox`), so the app
+# keeps its isolated home and reaches these files only by their absolute path. V2 reads the same
+# locations as v1, but converted native-v2 shapes must not be read back by v1 (see the migration
+# guide above).
 #binds = [
 #    { path = "~/.config/opencode", mode = "rw" },       # config
 #    { path = "~/.local/share/opencode", mode = "rw" },  # auth + sessions (SQLite)

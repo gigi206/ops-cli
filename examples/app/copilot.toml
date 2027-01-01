@@ -76,7 +76,7 @@ exec copilot "$@"
 # at that host path and not under the cage's `$HOME` (`/home/sandbox`), so the app keeps its
 # isolated home and reaches these files only by their absolute path.
 #binds = [
-#    { path = "~/.config/copilot", mode = "rw" },
+#    { path = "~/.copilot", mode = "rw" },
 #]
 
 # --- The agent's requirements come from its bundle ------------------------------------------------

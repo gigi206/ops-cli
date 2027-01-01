@@ -38,10 +38,10 @@ contract = { arg = "--append-system-prompt-file" }
 # the network from the host. See "Sound server modules" in docs-site/docs/guide/configuration/audio.md.
 audio = true
 
-# Your host Claude config, mounted read-write at its real absolute path. `binds` is a
-# security field, honored only because this profile lives in your trusted config dir;
-# `mode = "rw"` lets the caged claude write back to these host files (login refresh,
-# history, project state).
+# Your host Claude config, mounted read-write at its real absolute path. `binds` is a security
+# field, honored only because this profile lives in your trusted config dir. Uncommented, the bind
+# appears at that host path and not under the cage's `$HOME` (`/home/sandbox`), so the app keeps its
+# isolated home and reaches these files only by their absolute path.
 #binds = [
 #    { path = "~/.claude", mode = "rw" },
 #    { path = "~/.claude.json", mode = "rw" },
@@ -81,9 +81,9 @@ use = ["claude-code"]
 # rule below. `deny` always wins; the `*.` wildcard covers the apex plus every regional intake host.
 [network]
 mode = "deny"
-# deny = [
-#     "*.datadoghq.com:*",  # Datadog telemetry / operational logs
-# ]
+#deny = [
+#    "*.datadoghq.com:*",  # Datadog telemetry / operational logs
+#]
 # The agent's OWN hosts are NOT listed here — they arrive with its bundle (`use` above) and are
 # unioned into this list at resolution. Check what that adds with `sbx bundle claude-code`, and what
 # the launch ends up with via `sbx config show --app claude-code`.
@@ -99,9 +99,9 @@ allow = [
 # $ANTHROPIC_API_KEY (or a resolver, e.g. sops://secrets.yaml#anthropic) and swapped onto the wire by
 # the egress proxy; it never enters the cage — the in-cage value stays a placeholder.
 [env]
-# ANTHROPIC_API_KEY = "sk-ant-sbx-placeholder-replaced-by-the-egress-proxy"
+#ANTHROPIC_API_KEY = "sk-ant-sbx-placeholder-replaced-by-the-egress-proxy"
 
-# [secret."api.anthropic.com"]
-# from = "env://ANTHROPIC_API_KEY"
-# header = "x-api-key"
-# type = "raw"
+#[secret."api.anthropic.com"]
+#from = "env://ANTHROPIC_API_KEY"
+#header = "x-api-key"
+#type = "raw"

@@ -45,10 +45,9 @@
 # CREDENTIAL POSTURE — an account key, NOT a header-injectable provider key. Command
 # Code's `cmd login` opens a browser to `auth.openai.com` (the standard OAuth path
 # for the vendor's auth flow) — the empty netns can't honour that callback, so the
-# practical headless path is to pre-authenticate on the HOST and bind the resulting
-# `~/.commandcode/auth.json` into the cage (an MCP-API-token-shaped file, generated
-# at `https://commandcode.ai/settings/api-keys` — paste it into the terminal during
-# `cmd login` to skip the browser step). `cmd status` confirms the session.
+# headless path is to run `cmd login` in the cage and paste the account key that
+# `https://commandcode.ai/settings/api-keys` generates, which skips the browser step.
+# The session is kept in the app's isolated home. `cmd status` confirms it.
 #
 # Providers — Command Code supports many BYOK routes for the underlying LLM
 # (Anthropic, OpenAI, Google, xAI, DeepSeek, Qwen, Kimi, GLM, MiniMax, etc.) PLUS its
@@ -124,14 +123,11 @@ exec cmd "$@"
     "cmd",
 ]
 
-# Your host Command Code config/auth, mounted read-write at its real absolute path. `binds` is a
-# security field, honored only because this profile lives in your trusted config dir; `mode =
-# "rw"` lets the caged `cmd` read and write these host files (auth.json, taste profile, skills,
-# history). Uncommented, the bind appears at that host path and not under the cage's `$HOME`
-# (`/home/sandbox`), so the app keeps its isolated home and reaches these files only by their
-# absolute path. The auth.json is the API-key file — pre-authenticate on the HOST (`cmd login`
-# there; paste the API key from `https://commandcode.ai/settings/api-keys` to skip the browser),
-# then bind.
+# Your host Command Code config (auth.json, taste profile, skills, history), mounted read-write at
+# its real absolute path. `binds` is a security field, honored only because this profile lives in
+# your trusted config dir. Uncommented, the bind appears at that host path and not under the cage's
+# `$HOME` (`/home/sandbox`), so the app keeps its isolated home and reaches these files only by
+# their absolute path.
 #binds = [
 #    { path = "~/.commandcode", mode = "rw" },
 #]

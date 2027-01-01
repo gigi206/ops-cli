@@ -90,9 +90,8 @@
 # entirely: `/offline-mode` runs llama.cpp IN-PROCESS
 # (the binary is statically linked) so the loopback is not needed for
 # inference, but `/offline-mode` DOES fetch GGUF weights from `huggingface.co`
-# to the cage's home; that egress arrives with the bundle (`@huggingface-hub`). If you keep weights
-# pre-staged in `~/.ante/models/`, the cage picks them up via the bind
-# (uncomment) and skips the network fetch entirely.
+# to the cage's home; that egress arrives with the bundle (`@huggingface-hub`). They are kept in the
+# app's isolated home, so one fetch serves every later launch.
 #
 # CONFIG + STATE — `~/.ante/` (per the install script: `INSTALL_DIR` defaults
 # to `~/.ante/bin/`; config + data live under `~/.ante/` after first launch —
@@ -153,12 +152,10 @@ exec ante "$@"
     "ante",
 ]
 
-# Your host Ante config/models, mounted read-write at their real absolute paths. `binds` is a
-# security field, honored only because this profile lives in your trusted config dir; `mode =
-# "rw"` lets the caged `ante` read and write these host files (config, sessions, history,
-# pre-staged local models). Uncommented, the bind appears at that host path and not under the
-# cage's `$HOME` (`/home/sandbox`), so the app keeps its isolated home and reaches these files
-# only by their absolute path.
+# Your host Ante config and models, mounted read-write at their real absolute paths. `binds` is a
+# security field, honored only because this profile lives in your trusted config dir. Uncommented,
+# the bind appears at that host path and not under the cage's `$HOME` (`/home/sandbox`), so the app
+# keeps its isolated home and reaches these files only by their absolute path.
 #binds = [
 #    { path = "~/.ante", mode = "rw" },
 #]

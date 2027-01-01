@@ -92,9 +92,10 @@ exec sigit "$@"
 ]
 
 # Your host siGit model cache, mounted read-write at its real absolute path. `binds` is a security
-# field, honored only because this profile lives in your trusted config dir. Uncomment to reuse a
-# model you have already downloaded on the host instead of paying for a second copy in the app's
-# isolated home (the default) — check upstream's cache location for your platform first.
+# field, honored only because this profile lives in your trusted config dir. Uncommented, the bind
+# appears at that host path and not under the cage's `$HOME` (`/home/sandbox`), so the app keeps its
+# isolated home and reaches these files only by their absolute path. Check upstream's cache location
+# for your platform first.
 #binds = [
 #    { path = "~/.cache/sigit", mode = "rw" },
 #]

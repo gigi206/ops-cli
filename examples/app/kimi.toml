@@ -26,10 +26,11 @@
 # Two authentication paths are supported:
 #
 #  - **Kimi Code OAuth** (default): run `sbx app run kimi`, then `/login` inside the
-#    cage and choose "Kimi Code". The CLI opens the OAuth URL in your host
-#    browser; the provider redirects to a localhost callback. The resulting
-#    token persists in the app's isolated `$HOME` (`~/.kimi/credentials/`), so
-#    login is a one-time step. The bundle's allowlist opens the OAuth runtime hosts.
+#    cage and choose "Kimi Code". The CLI asks the provider for a device code
+#    and waits for you to approve it in a browser of yours; nothing is called
+#    back into the cage. The resulting token persists in the app's isolated
+#    `$HOME` (under `~/.kimi-code/`), so login is a one-time step. The bundle's
+#    allowlist opens the OAuth runtime hosts.
 #  - **Kimi Platform API key** (header-injected): set `$KIMI_API_KEY` (or
 #    `MOONSHOT_API_KEY`) on the host and uncomment the `[secret."api.kimi.com"]`
 #    block below. The egress proxy injects the key on the wire to
@@ -105,7 +106,7 @@ exec kimi "$@"
 # (`/home/sandbox`), so the app keeps its isolated home and reaches these files only by their
 # absolute path.
 #binds = [
-#    { path = "~/.kimi", mode = "rw" },
+#    { path = "~/.kimi-code", mode = "rw" },
 #]
 
 # --- The agent's requirements come from its bundle ------------------------------------------------
@@ -163,7 +164,7 @@ mute = [
 # start and issue the request; the proxy strips it and substitutes the real key
 # on the wire to api.kimi.com.
 [env]
-# KIMI_API_KEY = "sk-sbx-placeholder-replaced-by-the-egress-proxy"
+#KIMI_API_KEY = "sk-sbx-placeholder-replaced-by-the-egress-proxy"
 
 #[secret."api.kimi.com"]
 #from = "env://KIMI_API_KEY"

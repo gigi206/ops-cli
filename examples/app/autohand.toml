@@ -52,10 +52,9 @@
 # endpoint and persists the session in the app's isolated home (the `AUTOHAND_*
 # env vars — `AUTOHAND_API_URL`, `AUTOHAND_AUTH_URL`, `AUTOHAND_HOME`,
 # `AUTOHAND_CONFIG` — let you override the API host and config directory; the
-# default API host is `api.autohand.ai`). The headless path is to pre-authenticate
-# on the HOST and bind the resulting config dir into the cage (the config dir
-# lives at `AUTOHAND_CONFIG`/`AUTOHAND_HOME` or, by default, under the app's
-# isolated home — the bind below covers both common paths).
+# default API host is `api.autohand.ai`). The bind below does not carry a login
+# made on the HOST into the cage: it appears at the host path, where the agent
+# looks only if one of these variables names it.
 #
 # Providers — the first-party `code.autohand.ai` is the conservative default and
 # is what the allowlist opens; Autohand also supports many BYOK routes for the
@@ -98,13 +97,10 @@ cmd = "autohand"
 # writes its own `contract`, or has none.
 contract = { arg = "--append-system-prompt-file" }
 
-# Your host Autohand config/auth, mounted read-write at its real absolute paths. `binds` is a
-# security field, honored only because this profile lives in your trusted config dir; `mode =
-# "rw"` lets the caged `autohand` read and write these host files (config, auth, history).
-# Uncommented, the bind appears at that host path and not under the cage's `$HOME`
-# (`/home/sandbox`), so the app keeps its isolated home and reaches these files only by their
-# absolute path. Pre-authenticate on the HOST (`autohand login` there), then bind the config
-# directory; the headless cage has no browser for the OAuth flow.
+# Your host Autohand config, mounted read-write at its real absolute paths. `binds` is a security
+# field, honored only because this profile lives in your trusted config dir. Uncommented, the bind
+# appears at that host path and not under the cage's `$HOME` (`/home/sandbox`), so the app keeps its
+# isolated home and reaches these files only by their absolute path.
 #binds = [
 #    { path = "~/.config/autohand", mode = "rw" },
 #    { path = "~/.autohand",       mode = "rw" },
