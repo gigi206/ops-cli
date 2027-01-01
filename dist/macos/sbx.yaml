@@ -43,9 +43,11 @@ param:
   #
   #   limactl create --name sbx --param release=v1.2.3 --param sha256=<digest> dist/macos/sbx.yaml
   #
-  # Only a fixed tag can carry one: `latest` is rewritten on every push, so a digest pinned against
-  # it would refuse the next boot. That is the pairing to reach for when a guest must install the
-  # bytes you checked rather than the bytes the release currently holds.
+  # Give it with a fixed tag: `latest` is rewritten on every push, so a guest created after the next
+  # one finds other bytes under that name and refuses them. A guest that has installed the pinned
+  # build stays at it, whatever the release does. That is the pairing to reach for when a guest must
+  # install the bytes you checked rather than the bytes the release currently holds. A leading
+  # `sha256:` and capital letters name the same digest.
   sha256: ""
 
 vmType: "vz"
@@ -184,7 +186,8 @@ provision:
       # asset as well as a corrupted transfer. An unpinned one is the release's `.sha256`, fetched
       # from the origin that serves the binary: it catches the transfer and nothing more, which is
       # why build.rs's pinned constant is the stronger rule and this says so.
-      pinned="{{.Param.sha256}}"
+      pinned="$(printf '%s' "{{.Param.sha256}}" | tr '[:upper:]' '[:lower:]')"
+      pinned="${pinned#sha256:}"
       if [ -n "$pinned" ]; then
         want="$pinned"
       else
@@ -214,9 +217,14 @@ provision:
       # it as it stands: the check line is built here instead.
       got="$(sha256sum "$tmp/sbx" | cut -d' ' -f1)"
       if [ "$want" != "$got" ]; then
-        echo "$asset sha256 mismatch (got $got, expected $want); the rolling release may have" >&2
-        echo "been rewritten between the two fetches, so re-run the provisioning rather than" >&2
-        echo "trusting these bytes" >&2
+        echo "$asset sha256 mismatch (got $got, expected $want)" >&2
+        if [ -n "$pinned" ]; then
+          echo "these are not the bytes pinned with --param sha256=: check that digest, and that it" >&2
+          echo "was taken from {{.Param.release}} for this architecture" >&2
+        else
+          echo "the rolling release may have been rewritten between the two fetches, so re-run the" >&2
+          echo "provisioning rather than trusting these bytes" >&2
+        fi
         exit 1
       fi
 

@@ -1066,6 +1066,52 @@ mod tests {
                 assert_eq!(asked(), "", "{release} {sha256}: held at its build");
             }
 
+            // Bytes that are not the expected ones are refused for what they were held to, and the
+            // build already there stays. The digest of a pin is read however it is written.
+            let marker = kept.join("installed.sha256");
+            std::fs::remove_file(&marker)?;
+            let refused = |sha256: &str| {
+                let out = Command::new("bash")
+                    .args(["-c", &installing("v1.2.3", sha256)])
+                    .env("PATH", &path)
+                    .env("SERVED", &served)
+                    .current_dir(dir)
+                    .output()
+                    .unwrap();
+                let said = String::from_utf8_lossy(&out.stderr).into_owned();
+                assert_eq!(out.status.code(), Some(1), "{sha256}: {said}");
+                assert!(!marker.exists(), "{sha256}: {said}");
+                said
+            };
+            let other = "0".repeat(64);
+            let said = refused(&other);
+            assert!(
+                said.contains(&format!("got {digest}, expected {other}"))
+                    && said.contains("pinned with --param sha256=")
+                    && said.contains("taken from v1.2.3")
+                    && !said.contains("re-run"),
+                "{said}"
+            );
+            for arch in ["x86_64", "aarch64"] {
+                std::fs::write(served.join(format!("sbx-linux-{arch}.sha256")), &other)?;
+            }
+            let said = refused("");
+            assert!(
+                said.contains("the rolling release may have been rewritten")
+                    && !said.contains("--param"),
+                "{said}"
+            );
+            for written in [format!("sha256:{digest}"), digest.to_uppercase()] {
+                provision("v1.2.3", &written);
+                assert_eq!(
+                    std::fs::read_to_string(&marker)?.trim(),
+                    digest,
+                    "{written}"
+                );
+                std::fs::remove_file(&marker)?;
+            }
+            dated(old)?;
+
             // A template that records no release says neither which it follows nor when it looked.
             std::fs::remove_file(kept.join("release"))?;
             let said = asked();
