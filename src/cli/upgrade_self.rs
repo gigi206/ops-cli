@@ -1010,8 +1010,16 @@ mod tests {
     }
 
     #[test]
-    fn the_asset_is_the_one_install_sh_fetches_for_this_architecture() {
+    fn the_asset_and_its_address_are_the_ones_install_sh_fetches() {
         let script = include_str!("../../install.sh");
+        let addresses = Source::github("$REPO");
+        for (name, address) in [
+            ("DEFAULT_BASE", addresses.download),
+            ("DEFAULT_API", addresses.api),
+        ] {
+            let line = format!("{name}=\"{address}\"");
+            assert!(script.lines().any(|said| said == line), "no `{line}`");
+        }
         assert!(script.contains("asset=\"sbx-linux-$(release_arch)\""));
         assert!(matches!(
             asset().as_str(),

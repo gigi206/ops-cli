@@ -233,13 +233,15 @@ impl Release {
         self.calls_in("launchbin")
     }
 
-    /// A directory holding a `limactl` that appends each call to [`Release::lima_calls`], and
-    /// lists an instance named `sbx` when `FAKE_LIMA_EXISTS` is set.
+    /// A directory holding a `limactl` that appends each call to [`Release::lima_calls`], lists an
+    /// instance named `sbx` when `FAKE_LIMA_EXISTS` is set, and fails at the verb `FAKE_LIMA_FAILS`
+    /// names.
     fn fake_limactl(&self) -> PathBuf {
         let bin = self.root.join("limabin");
         let body = format!(
             "#!/bin/sh\necho \"$*\" >> \"$(dirname \"$0\")/{CALLS}\"\n\
-             case \"$1\" in list) [ -z \"${{FAKE_LIMA_EXISTS:-}}\" ] || echo sbx ;; esac\n"
+             case \"$1\" in list) [ -z \"${{FAKE_LIMA_EXISTS:-}}\" ] || echo sbx ;; esac\n\
+             [ \"$1\" != \"${{FAKE_LIMA_FAILS:-}}\" ]\n"
         );
         put_executable(&bin.join("limactl"), &body);
         bin
@@ -265,6 +267,26 @@ impl Release {
         let body = format!(
             "#!/bin/sh\necho \"$*\" >> \"$(dirname \"$0\")/{CALLS}\"\nPATH=/usr/bin:/bin\n\
              exec curl \"$@\"\n"
+        );
+        put_executable(&bin.join("curl"), &body);
+        bin
+    }
+
+    /// A directory holding a `curl` that appends the address it is asked for to
+    /// [`Release::curl_calls`] and answers it from the fixture: what GitHub serves under a
+    /// repository's releases, its API and its raw files is what the fixture holds under `download`,
+    /// `api` and `source`.
+    fn curl_of_github(&self) -> PathBuf {
+        let bin = self.root.join("curlbin");
+        let body = format!(
+            "#!/bin/sh\nhere=$(dirname \"$0\")\n\
+             while [ $# -gt 1 ]; do [ \"$1\" != -o ] || to=$2; shift; done\n\
+             echo \"$1\" >> \"$here/{CALLS}\"\n\
+             case \"$1\" in\n\
+             https://github.com/*) at=download/${{1#*/releases/download/}} ;;\n\
+             https://api.github.com/*) at=api/${{1#*/releases/}} ;;\n\
+             https://raw.githubusercontent.com/*) at=source/${{1#https://*/*/*/}} ;;\n\
+             *) exit 1 ;;\nesac\ncp \"$here/../$at\" \"$to\"\n"
         );
         put_executable(&bin.join("curl"), &body);
         bin
@@ -406,6 +428,224 @@ fn the_newest_stable_release_is_installed_by_default_and_checked() {
     );
 }
 
+/// The addresses asked for when none is given are GitHub's for the repository sbx is released from,
+/// or for the one `SBX_REPO` names, whole.
+#[test]
+fn the_addresses_are_githubs_for_the_repository() {
+    let no_address = [
+        ("SBX_DOWNLOAD_BASE", ""),
+        ("SBX_RELEASES_API", ""),
+        ("SBX_SOURCE_BASE", ""),
+    ];
+    for (named, repo) in [
+        (None, "gigi206/ops-cli"),
+        (Some(("SBX_REPO", "some-one/a.fork")), "some-one/a.fork"),
+    ] {
+        let api = format!("https://api.github.com/repos/{repo}/releases/latest");
+        let asset = format!("https://github.com/{repo}/releases/download/v2.0.0/sbx-linux-x86_64");
+        let raw = format!("https://raw.githubusercontent.com/{repo}/v2.0.0");
+        let linux = [api.clone(), asset.clone(), format!("{asset}.sha256")];
+        let macos = [
+            api,
+            format!("{raw}/dist/macos/sbx.yaml"),
+            format!("{raw}/dist/macos/sbx"),
+            format!("{raw}/dist/macos/sbx-bridge"),
+            format!("{raw}/dist/macos/sbx-notify.applescript"),
+            format!("{raw}/assets/sbx.png"),
+        ];
+        for (kernel, wanted) in [("Linux", &linux[..]), ("Darwin", &macos)] {
+            let fx = Release::new();
+            fx.announce("v2.0.0");
+            fx.publish("v2.0.0", "sbx-linux-x86_64", FAKE_SBX, None);
+            fx.publish_macos("v2.0.0");
+            let env: Vec<(&str, &str)> = no_address.into_iter().chain(named).collect();
+            let run = fx.run(
+                &script(),
+                &env,
+                &[
+                    &fx.curl_of_github(),
+                    &fx.fake_mac_tools(&[]),
+                    &fx.fake_launchctl(),
+                    &fx.fake_limactl(),
+                    &fx.fake_uname(kernel, "x86_64"),
+                ],
+            );
+            assert_eq!(run.code, Some(0), "{kernel}, {repo}: {}", run.text);
+            assert_eq!(fx.curl_calls(), wanted, "{kernel}, {repo}");
+            assert!(fx.installed().exists());
+        }
+    }
+}
+
+/// An `sbx` that runs is replaced under it: it goes on from the file it was started from.
+#[test]
+fn a_running_sbx_is_replaced_and_runs_on() {
+    let fx = Release::new();
+    fx.announce("v2.0.0");
+    fx.publish("v2.0.0", "sbx-linux-x86_64", FAKE_SBX, None);
+    let installed = fx.installed();
+    // A program of the machine's own, which the kernel refuses to have written over while it runs,
+    // as it would sbx, and not a script, which it lets be.
+    put(
+        &installed,
+        std::fs::read("/bin/sh").expect("read the shell"),
+    );
+    std::fs::set_permissions(&installed, std::fs::Permissions::from_mode(0o755)).unwrap();
+    common::settle_program(&installed);
+    let mut running = Command::new(&installed)
+        .args(["-c", "read -r line; echo \"heard $line\""])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("start what is installed");
+
+    let run = fx.run(&script(), &[], &[&fx.fake_uname("Linux", "x86_64")]);
+    let mut stdin = running.stdin.take().expect("a piped stdin");
+    let heard = stdin.write_all(b"the end\n");
+    drop(stdin);
+    let out = running.wait_with_output().expect("wait for it");
+    assert_eq!(run.code, Some(0), "{}", run.text);
+    assert_eq!(std::fs::read_to_string(&installed).unwrap(), FAKE_SBX);
+    heard.expect("what was running still reads");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "heard the end\n");
+}
+
+/// A download that is the one published and does not run on this machine is not installed, and the
+/// `sbx` that is there stays: one that fails, one the kernel cannot start, one that is not sbx.
+#[test]
+fn a_download_that_does_not_run_leaves_what_is_installed() {
+    for body in [
+        "#!/bin/sh\nexit 1\n",
+        "#!/no/such/interpreter\n",
+        "#!/bin/sh\necho something else\n",
+    ] {
+        let fx = Release::new();
+        fx.announce("v2.0.0");
+        fx.publish("v2.0.0", "sbx-linux-x86_64", body, None);
+        put_executable(&fx.installed(), FAKE_SBX);
+        let run = fx.run(&script(), &[], &[&fx.fake_uname("Linux", "x86_64")]);
+        assert_eq!(run.code, Some(1), "{body:?}: {}", run.text);
+        assert!(
+            run.text.contains("does not run here") && !run.text.contains("sbx-install: installed"),
+            "{body:?}: {}",
+            run.text
+        );
+        assert_eq!(std::fs::read_to_string(fx.installed()).unwrap(), FAKE_SBX);
+        assert_eq!(
+            entries(fx.installed().parent().unwrap()),
+            ["sbx"],
+            "{body:?}"
+        );
+    }
+}
+
+/// What is told of the version is its first line: a binary that says more is installed as well.
+#[test]
+fn the_version_told_is_one_line() {
+    let fx = Release::new();
+    fx.announce("v2.0.0");
+    let body = "#!/bin/sh\necho sbx 9.9.9\necho built elsewhere\n";
+    fx.publish("v2.0.0", "sbx-linux-x86_64", body, None);
+    let run = fx.run(&script(), &[], &[&fx.fake_uname("Linux", "x86_64")]);
+    assert_eq!(run.code, Some(0), "{}", run.text);
+    let told = format!("installed sbx 9.9.9 at {}\n", fx.installed().display());
+    assert!(run.text.contains(&told), "{}", run.text);
+}
+
+/// The line this crate's own binary answers `--version` with is one the script takes for sbx's: a
+/// release whose answer it did not know would be refused on every machine.
+#[test]
+fn the_sbx_this_crate_builds_is_taken_for_one() {
+    let fx = Release::new();
+    fx.announce("v2.0.0");
+    let sbx = common::sh_word(env!("CARGO_BIN_EXE_sbx"));
+    let body = format!("#!/bin/sh\n[ \"$1\" = --version ] || exit 0\nexec {sbx} \"$@\"\n");
+    fx.publish("v2.0.0", "sbx-linux-x86_64", &body, None);
+    let run = fx.run(&script(), &[], &[&fx.fake_uname("Linux", "x86_64")]);
+    assert_eq!(run.code, Some(0), "{}", run.text);
+    let told = concat!("installed sbx ", env!("CARGO_PKG_VERSION"), " at ");
+    assert!(run.text.contains(told), "{}", run.text);
+}
+
+/// What is installed is run while the script is still being read, and hears nothing of it: neither
+/// the run that tries it nor the one that checks the host.
+#[test]
+fn what_is_installed_hears_nothing_of_the_script() {
+    let fx = Release::new();
+    fx.announce("v2.0.0");
+    let body = FAKE_SBX.replacen(
+        "#!/bin/sh\n",
+        "#!/bin/sh\nread -r heard && echo \"$1 heard $heard\" >&2\n",
+        1,
+    );
+    fx.publish("v2.0.0", "sbx-linux-x86_64", &body, None);
+    // More than a shell takes from a pipe at once, so some is left there while the script runs.
+    let script = [script(), b"# the script goes on\n".repeat(1024)].concat();
+    let run = fx.run(&script, &[], &[&fx.fake_uname("Linux", "x86_64")]);
+    assert_eq!(run.code, Some(0), "{}", run.text);
+    assert!(
+        run.text.contains("doctor ran") && !run.text.contains("heard"),
+        "{}",
+        run.text
+    );
+}
+
+/// A directory where the binary goes would take it in under another name, so it is refused, on
+/// either system, before anything is fetched.
+#[test]
+fn a_directory_in_the_place_of_sbx_is_refused() {
+    for kernel in ["Linux", "Darwin"] {
+        let fx = Release::new();
+        fx.announce("v2.0.0");
+        fx.publish("v2.0.0", "sbx-linux-x86_64", FAKE_SBX, None);
+        fx.publish_macos("v2.0.0");
+        put(&fx.installed().join("kept"), "");
+        let run = fx.run(
+            &script(),
+            &[],
+            &[
+                &fx.recording_curl(),
+                &fx.fake_limactl(),
+                &fx.fake_uname(kernel, "x86_64"),
+            ],
+        );
+        assert_eq!(run.code, Some(1), "{kernel}: {}", run.text);
+        assert!(
+            run.text.contains("is a directory"),
+            "{kernel}: {}",
+            run.text
+        );
+        assert_eq!(entries(&fx.installed()), ["kept"], "{kernel}");
+        assert!(
+            fx.curl_calls().is_empty(),
+            "{kernel}: {:?}",
+            fx.curl_calls()
+        );
+    }
+}
+
+/// An `sbx` that a shell would find before the one installed is named.
+#[test]
+fn another_sbx_first_on_path_is_named() {
+    let fx = Release::new();
+    fx.announce("v2.0.0");
+    fx.publish("v2.0.0", "sbx-linux-x86_64", FAKE_SBX, None);
+    let other = fx.root.join("other");
+    put_executable(&other.join("sbx"), FAKE_SBX);
+    let bin = fx.home().join(".local/bin");
+    let run = fx.run(
+        &script(),
+        &[],
+        &[&other, &bin, &fx.fake_uname("Linux", "x86_64")],
+    );
+    assert_eq!(run.code, Some(0), "{}", run.text);
+    let named = format!(
+        "another sbx comes first on PATH: {}",
+        other.join("sbx").to_string_lossy()
+    );
+    assert!(run.text.contains(&named), "{}", run.text);
+}
+
 #[test]
 fn a_directory_already_on_path_gets_no_hint() {
     let fx = Release::new();
@@ -440,6 +680,14 @@ fn with_no_stable_release_nothing_is_installed_and_the_way_out_is_named() {
     let run = fx.run(&script(), &[], &[]);
     assert_ne!(run.code, Some(0), "{}", run.text);
     assert!(run.text.contains("named no tag"), "{}", run.text);
+    assert!(!fx.installed().exists());
+
+    // A tag that is no tag would be spliced into the addresses.
+    fx.announce("../v2");
+    let run = fx.run(&script(), &[], &[]);
+    assert_eq!(run.code, Some(1), "{}", run.text);
+    let said = "the newest release's tag is not a release tag: '../v2'";
+    assert!(run.text.contains(said), "{}", run.text);
     assert!(!fx.installed().exists());
 }
 
@@ -500,6 +748,9 @@ fn a_download_that_does_not_match_its_checksum_installs_nothing() {
         FAKE_SBX,
         Some(&"0".repeat(64)),
     );
+    // One that is installed already stays as it is.
+    let before = FAKE_SBX.replace("9.9.9", "1.0.0");
+    put_executable(&fx.installed(), &before);
     let run = fx.run(&script(), &[], &[&fx.fake_uname("Linux", "x86_64")]);
     assert_ne!(run.code, Some(0), "{}", run.text);
     assert!(
@@ -507,12 +758,23 @@ fn a_download_that_does_not_match_its_checksum_installs_nothing() {
         "{}",
         run.text
     );
-    assert!(!fx.installed().exists());
+    assert_eq!(std::fs::read_to_string(fx.installed()).unwrap(), before);
     let left = entries(&fx.home().join(".local/bin"));
+    assert_eq!(left, ["sbx"], "no partial file is left in the directory");
+
+    let fx = Release::new();
+    fx.announce("v2.0.0");
+    fx.publish("v2.0.0", "sbx-linux-x86_64", FAKE_SBX, None);
+    let sum = fx.root.join("download/v2.0.0/sbx-linux-x86_64.sha256");
+    std::fs::remove_file(sum).unwrap();
+    let run = fx.run(&script(), &[], &[&fx.fake_uname("Linux", "x86_64")]);
+    assert_eq!(run.code, Some(1), "{}", run.text);
     assert!(
-        left.is_empty(),
-        "no partial file is left in the directory: {left:?}"
+        run.text.contains("could not download ") && run.text.contains("x86_64.sha256"),
+        "{}",
+        run.text
     );
+    assert!(!fx.installed().exists());
 
     for malformed in ["abc", &"G".repeat(64), ""] {
         let fx = Release::new();
@@ -764,6 +1026,24 @@ fn on_macos_the_guest_is_created_and_the_wrapper_installed() {
         "{calls:?}"
     );
     assert!(run.text.contains("doctor ran"), "{}", run.text);
+}
+
+/// A guest that is not there, or does not run, leaves nothing for a wrapper to reach.
+#[test]
+fn on_macos_a_guest_that_cannot_be_made_or_started_ends_the_install() {
+    for verb in ["create", "start"] {
+        let fx = Release::new();
+        fx.publish_macos("latest");
+        let run = fx.run(
+            &script(),
+            &[("SBX_VERSION", "latest"), ("FAKE_LIMA_FAILS", verb)],
+            &[&fx.fake_limactl(), &fx.fake_uname("Darwin", "arm64")],
+        );
+        assert_eq!(run.code, Some(1), "{verb}: {}", run.text);
+        let said = format!("limactl could not {verb} the instance 'sbx'");
+        assert!(run.text.contains(&said), "{}", run.text);
+        assert!(!fx.installed().exists(), "{verb}");
+    }
 }
 
 #[test]

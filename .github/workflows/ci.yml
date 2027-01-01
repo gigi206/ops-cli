@@ -204,8 +204,8 @@ jobs:
                 TESTS_CHANGED+=("$stem")
                 ;;
               install.sh)
-                # Nothing in the crate reads the installer: its own suite is what runs it, and a
-                # change to the script alone selects nothing else.
+                # Its own suite is what runs the installer. A unit test reads it too, for the
+                # addresses `sbx upgrade self` shares with it, and every run plays the unit tests.
                 TESTS_CHANGED+=("install")
                 ;;
             esac

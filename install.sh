@@ -37,7 +37,9 @@
 #
 # Nothing runs as root and no shell startup file is edited: when the directory is not on PATH,
 # the line to add is printed instead. The checksum comes from the same release as the binary, so
-# it catches a download that was corrupted or cut short, not a release that was tampered with.
+# it catches a download that was corrupted or cut short, not a release that was tampered with. The
+# binary is then run once with `--version`, and one that does not run here is not installed: the sbx
+# that was there stays.
 # The macOS template and wrapper carry no checksum: they are read from the repository at the
 # release's tag, the same origin this script is read from, and are trusted as far as it is.
 #
@@ -115,14 +117,16 @@ resolve_version() {
     fi
 }
 
-# Place the file $1 at $dir/sbx, executable. Written beside its destination and renamed over it,
-# so the directory never holds a partial file and a running sbx keeps the file it was started
-# from.
-place() {
+# Copy the file $1 beside $dir/sbx, executable, for `settle` to rename over it: the directory never
+# holds a partial sbx, and a running one keeps the file it was started from.
+stage() {
     mkdir -p "$dir"
     partial="$dir/.sbx.install.$$"
     cp "$1" "$partial"
     chmod 0755 "$partial"
+}
+
+settle() {
     mv -f "$partial" "$dir/sbx"
     partial=""
 }
@@ -177,8 +181,18 @@ install_linux() {
     [ "$actual" = "$expected" ] || die "checksum mismatch for $asset: expected $expected, got \
 $actual; nothing was installed"
 
-    place "$tmp/sbx"
-    say "installed $("$dir/sbx" --version) at $dir/sbx"
+    stage "$tmp/sbx"
+    # Before it takes the place of the sbx that is there, if any. Its standard input is closed for
+    # the reason `run_doctor` gives.
+    built=$("$partial" --version </dev/null) || built=""
+    built=$(printf '%s\n' "$built" | head -n 1)
+    case "$built" in
+        "sbx "*) ;;
+        *) die "the downloaded $asset does not run here (see any error above); $dir/sbx was left \
+as it was" ;;
+    esac
+    settle
+    say "installed $built at $dir/sbx"
     path_hint
     run_doctor
 }
@@ -341,7 +355,8 @@ a few minutes"
 ~/.lima/$LIMA_INSTANCE"
     fi
 
-    place "$tmp/sbx"
+    stage "$tmp/sbx"
+    settle
     say "installed the sbx wrapper at $dir/sbx; run sbx from a directory under ~/$projects"
     install_agents "$tmp/sbx-bridge" "$bridge_dir"
     install_notifier
@@ -372,6 +387,9 @@ main() {
         /*) ;;
         *) die "SBX_INSTALL_DIR must be an absolute path, not '$dir'" ;;
     esac
+    # A file renamed over a directory goes into it.
+    [ ! -d "$dir/sbx" ] || die "$dir/sbx is a directory; move it away, or set SBX_INSTALL_DIR to \
+another directory"
     kernel=$(uname -s)
     case "$kernel" in
         Linux | Darwin) ;;

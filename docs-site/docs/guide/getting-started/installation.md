@@ -59,6 +59,9 @@ corrupted or cut short, not a release that was tampered with: that one would car
 matching checksum. The script is also written so that a download of it cut short runs
 nothing, since everything it does is one function called on its last line.
 
+On Linux the binary is run once with `--version` before it takes its place, so one that does not
+run on this machine is not installed, and the `sbx` that was there stays.
+
 ### What the binary is made of
 
 Each release carries a software bill of materials (SBOM) beside each binary, named after it:
