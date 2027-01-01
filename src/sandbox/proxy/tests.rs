@@ -111,6 +111,64 @@ fn connect_to(path: &std::path::Path) -> UnixStream {
     sock
 }
 
+/// A proxy serving `ctx` on a socket of its own, in the directory that is removed with what this
+/// returns.
+fn serving(ctx: Arc<ProxyCtx>) -> (TmpDir, std::path::PathBuf) {
+    let dir = TmpDir::new();
+    let path = dir.join("proxy.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    thread::spawn(move || {
+        let _ = serve(
+            listener,
+            ctx,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+    });
+    (dir, path)
+}
+
+/// Opens a tunnel to `connect_host:connect_port` on the proxy listening on `path`, and the TLS
+/// session a client runs inside it. The server name of the session is `sni_host`, which is sent
+/// independently of the `CONNECT`, so a test can mismatch them.
+fn open_tunnel(
+    path: &std::path::Path,
+    proxy_ca: CertificateDer<'static>,
+    connect_host: &str,
+    sni_host: &str,
+    connect_port: u16,
+) -> io::Result<StreamOwned<ClientConnection, UnixStream>> {
+    let sock = open_raw_tunnel(path, connect_host, connect_port)?;
+    let mut roots = RootCertStore::empty();
+    roots.add(proxy_ca).unwrap();
+    let client_config = client_tls(roots);
+    let name = ServerName::try_from(sni_host.to_string()).unwrap();
+    let conn = ClientConnection::new(Arc::new(client_config), name).map_err(io::Error::other)?;
+    Ok(StreamOwned::new(conn, sock))
+}
+
+/// Opens a tunnel to `connect_host:connect_port` on the proxy listening on `path`, which accepts
+/// it.
+fn open_raw_tunnel(
+    path: &std::path::Path,
+    connect_host: &str,
+    connect_port: u16,
+) -> io::Result<UnixStream> {
+    let mut sock = connect_to(path);
+    write!(
+        sock,
+        "CONNECT {connect_host}:{connect_port} HTTP/1.1\r\n\r\n"
+    )
+    .unwrap();
+    sock.flush().unwrap();
+    // Nothing follows the blank line until the client speaks.
+    let established = read_until_blank(&mut sock)?;
+    assert!(
+        established.contains("200 Connection established"),
+        "CONNECT not accepted: {established:?}"
+    );
+    Ok(sock)
+}
+
 /// The first connection an upstream stand-in is given, its reads bounded by [`UPSTREAM_WAIT`], or
 /// nothing once that long has passed without one.
 ///
@@ -444,16 +502,7 @@ fn through_proxy(
     request: &[u8],
 ) -> io::Result<String> {
     let _settle = super::events::Settle(ctx.events.clone());
-    let dir = TmpDir::new();
-    let path = dir.join("proxy.sock");
-    let listener = UnixListener::bind(&path).unwrap();
-    thread::spawn(move || {
-        let _ = serve(
-            listener,
-            ctx,
-            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        );
-    });
+    let (_dir, path) = serving(ctx);
     through_listening_proxy(
         &path,
         proxy_ca,
@@ -474,27 +523,7 @@ pub(in crate::sandbox) fn through_listening_proxy(
     connect_port: u16,
     request: &[u8],
 ) -> io::Result<String> {
-    let mut sock = connect_to(path);
-    write!(
-        sock,
-        "CONNECT {connect_host}:{connect_port} HTTP/1.1\r\n\r\n"
-    )
-    .unwrap();
-    sock.flush().unwrap();
-    // read the cleartext CONNECT reply up to the blank line (nothing follows until we speak TLS)
-    let established = read_until_blank(&mut sock)?;
-    assert!(
-        established.contains("200 Connection established"),
-        "CONNECT not accepted: {established:?}"
-    );
-
-    let mut roots = RootCertStore::empty();
-    roots.add(proxy_ca).unwrap();
-    let client_config = client_tls(roots);
-    // the TLS SNI is sent independently of the CONNECT host, so a test can mismatch them
-    let name = ServerName::try_from(sni_host.to_string()).unwrap();
-    let conn = ClientConnection::new(Arc::new(client_config), name).map_err(io::Error::other)?;
-    let mut tls = StreamOwned::new(conn, sock);
+    let mut tls = open_tunnel(path, proxy_ca, connect_host, sni_host, connect_port)?;
     tls.write_all(request)?;
     tls.flush().ok();
     let mut br = BufReader::new(&mut tls);
@@ -595,16 +624,7 @@ fn through_proxy_clean_close(
     request: &[u8],
 ) -> io::Result<String> {
     let _settle = super::events::Settle(ctx.events.clone());
-    let dir = TmpDir::new();
-    let path = dir.join("proxy.sock");
-    let listener = UnixListener::bind(&path).unwrap();
-    thread::spawn(move || {
-        let _ = serve(
-            listener,
-            ctx,
-            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        );
-    });
+    let (_dir, path) = serving(ctx);
     let mut sock = connect_to(&path);
     write!(
         sock,
@@ -755,16 +775,7 @@ fn through_proxy_websocket(
     connect_port: u16,
 ) -> io::Result<String> {
     let _settle = super::events::Settle(ctx.events.clone());
-    let dir = TmpDir::new();
-    let path = dir.join("proxy.sock");
-    let listener = UnixListener::bind(&path).unwrap();
-    thread::spawn(move || {
-        let _ = serve(
-            listener,
-            ctx,
-            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        );
-    });
+    let (_dir, path) = serving(ctx);
     let mut sock = connect_to(&path);
     write!(
         sock,
@@ -935,16 +946,7 @@ fn a_credential_sent_in_the_clear_is_told_each_time() {
 /// plaintext response the proxy relayed (or its refusal).
 fn through_cleartext(ctx: Arc<ProxyCtx>, request: &[u8]) -> io::Result<String> {
     let _settle = super::events::Settle(ctx.events.clone());
-    let dir = TmpDir::new();
-    let path = dir.join("proxy.sock");
-    let listener = UnixListener::bind(&path).unwrap();
-    thread::spawn(move || {
-        let _ = serve(
-            listener,
-            ctx,
-            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        );
-    });
+    let (_dir, path) = serving(ctx);
     let mut sock = connect_to(&path);
     sock.write_all(request)?;
     sock.flush().ok();
@@ -2061,16 +2063,7 @@ fn an_open_websocket_holds_no_body_budget() {
     );
     let observer = Arc::clone(&ctx);
 
-    let dir = TmpDir::new();
-    let path = dir.join("proxy.sock");
-    let listener = UnixListener::bind(&path).unwrap();
-    thread::spawn(move || {
-        let _ = serve(
-            listener,
-            ctx,
-            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        );
-    });
+    let (_dir, path) = serving(ctx);
     let mut sock = connect_to(&path);
     write!(
         sock,
@@ -2167,16 +2160,7 @@ fn through_proxy_ws_bytes(
     connect_port: u16,
 ) -> io::Result<Vec<u8>> {
     let _settle = super::events::Settle(ctx.events.clone());
-    let dir = TmpDir::new();
-    let path = dir.join("proxy.sock");
-    let listener = UnixListener::bind(&path).unwrap();
-    thread::spawn(move || {
-        let _ = serve(
-            listener,
-            ctx,
-            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        );
-    });
+    let (_dir, path) = serving(ctx);
     let mut sock = connect_to(&path);
     write!(
         sock,
@@ -2294,16 +2278,7 @@ fn through_proxy_ws_read_exact(
     n: usize,
 ) -> io::Result<Vec<u8>> {
     let _settle = super::events::Settle(ctx.events.clone());
-    let dir = TmpDir::new();
-    let path = dir.join("proxy.sock");
-    let listener = UnixListener::bind(&path).unwrap();
-    thread::spawn(move || {
-        let _ = serve(
-            listener,
-            ctx,
-            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        );
-    });
+    let (_dir, path) = serving(ctx);
     let mut sock = connect_to(&path);
     write!(
         sock,
@@ -3554,16 +3529,7 @@ fn an_absolute_form_websocket_handshake_opens_no_websocket() {
         .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([127, 0, 0, 1])]))),
     );
     let _settle = super::events::Settle(ctx.events.clone());
-    let dir = TmpDir::new();
-    let path = dir.join("proxy.sock");
-    let listener = UnixListener::bind(&path).unwrap();
-    thread::spawn(move || {
-        let _ = serve(
-            listener,
-            ctx,
-            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        );
-    });
+    let (_dir, path) = serving(ctx);
     let mut sock = connect_to(&path);
     let port = addr.port();
     sock.write_all(
@@ -4461,16 +4427,7 @@ fn through_proxy_repeatedly(
     requests: &[&[u8]],
 ) -> io::Result<Vec<String>> {
     let _settle = super::events::Settle(ctx.events.clone());
-    let dir = TmpDir::new();
-    let path = dir.join("proxy.sock");
-    let listener = UnixListener::bind(&path).unwrap();
-    thread::spawn(move || {
-        let _ = serve(
-            listener,
-            ctx,
-            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        );
-    });
+    let (_dir, path) = serving(ctx);
     let mut roots = RootCertStore::empty();
     roots.add(proxy_ca).unwrap();
     let client_config = Arc::new(client_tls(roots));
@@ -5453,36 +5410,11 @@ fn through_one_tunnel_doing(
     mut between: impl FnMut(),
 ) -> io::Result<Vec<String>> {
     let _settle = super::events::Settle(ctx.events.clone());
-    let dir = TmpDir::new();
-    let path = dir.join("proxy.sock");
-    let listener = UnixListener::bind(&path).unwrap();
-    thread::spawn(move || {
-        let _ = serve(
-            listener,
-            ctx,
-            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        );
-    });
-    let mut sock = connect_to(&path);
-    write!(
-        sock,
-        "CONNECT {connect_host}:{connect_port} HTTP/1.1\r\n\r\n"
-    )
-    .unwrap();
-    sock.flush().unwrap();
-    let established = read_until_blank(&mut sock)?;
-    assert!(
-        established.contains("200 Connection established"),
-        "CONNECT not accepted: {established:?}"
-    );
-    let mut roots = RootCertStore::empty();
-    roots.add(proxy_ca).unwrap();
-    let client_config = client_tls(roots);
-    let name = ServerName::try_from(connect_host.to_string()).unwrap();
-    let conn = ClientConnection::new(Arc::new(client_config), name).map_err(io::Error::other)?;
+    let (_dir, path) = serving(ctx);
+    let tls = open_tunnel(&path, proxy_ca, connect_host, connect_host, connect_port)?;
     // One reader for the whole session: what it pulls past one response is the next one, and a
     // reader per response would lose a pipelined one.
-    let mut br = BufReader::new(StreamOwned::new(conn, sock));
+    let mut br = BufReader::new(tls);
     if pipelined {
         for request in requests {
             br.get_mut().write_all(request)?;
@@ -13277,28 +13209,8 @@ fn through_proxy_raw(
     payload: &[u8],
 ) -> io::Result<Vec<u8>> {
     let _settle = super::events::Settle(ctx.events.clone());
-    let dir = TmpDir::new();
-    let path = dir.join("proxy.sock");
-    let listener = UnixListener::bind(&path).unwrap();
-    thread::spawn(move || {
-        let _ = serve(
-            listener,
-            ctx,
-            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        );
-    });
-    let mut sock = connect_to(&path);
-    write!(
-        sock,
-        "CONNECT {connect_host}:{connect_port} HTTP/1.1\r\n\r\n"
-    )
-    .unwrap();
-    sock.flush().unwrap();
-    let established = read_until_blank(&mut sock)?;
-    assert!(
-        established.contains("200 Connection established"),
-        "CONNECT not accepted: {established:?}"
-    );
+    let (_dir, path) = serving(ctx);
+    let mut sock = open_raw_tunnel(&path, connect_host, connect_port)?;
     sock.write_all(payload)?;
     sock.shutdown(std::net::Shutdown::Write)?;
     let mut resp = Vec::new();
@@ -13310,16 +13222,7 @@ fn through_proxy_raw(
 /// cases the proxy refuses before accepting the tunnel.
 fn splice_connect_reply(ctx: Arc<ProxyCtx>, connect_host: &str, connect_port: u16) -> String {
     let _settle = super::events::Settle(ctx.events.clone());
-    let dir = TmpDir::new();
-    let path = dir.join("proxy.sock");
-    let listener = UnixListener::bind(&path).unwrap();
-    thread::spawn(move || {
-        let _ = serve(
-            listener,
-            ctx,
-            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        );
-    });
+    let (_dir, path) = serving(ctx);
     let mut sock = connect_to(&path);
     write!(
         sock,
@@ -14604,16 +14507,7 @@ fn ws_send_from_cage(
     frame: &[u8],
     upstream_got: std::sync::mpsc::Receiver<Vec<u8>>,
 ) -> Vec<u8> {
-    let dir = TmpDir::new();
-    let path = dir.join("proxy.sock");
-    let listener = UnixListener::bind(&path).unwrap();
-    thread::spawn(move || {
-        let _ = serve(
-            listener,
-            ctx,
-            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        );
-    });
+    let (_dir, path) = serving(ctx);
     let mut sock = connect_to(&path);
     write!(
         sock,
@@ -14736,16 +14630,7 @@ fn through_proxy_ws_frames(
     connect_port: u16,
 ) -> io::Result<Vec<u8>> {
     let _settle = super::events::Settle(ctx.events.clone());
-    let dir = TmpDir::new();
-    let path = dir.join("proxy.sock");
-    let listener = UnixListener::bind(&path).unwrap();
-    thread::spawn(move || {
-        let _ = serve(
-            listener,
-            ctx,
-            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        );
-    });
+    let (_dir, path) = serving(ctx);
     let mut sock = connect_to(&path);
     write!(
         sock,
