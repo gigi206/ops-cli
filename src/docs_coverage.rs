@@ -1495,25 +1495,74 @@ fn a_check_named_by_anything_but_a_literal_is_reported() {
     assert_eq!(unread, [r#"  .check("ok", label, "x"); r"#]);
 }
 
-/// Every check `sbx doctor` can print is named on the page that explains its output.
+/// Whether the page on `doctor` explains the check `label`: a line of a sample report shows it, or
+/// the first line of a bullet under "What it checks" names it. Most of the names are ordinary words
+/// of that page, so the word anywhere else on it says nothing of the check.
+fn explains_the_check(page: &str, label: &str) -> bool {
+    let sampled = page.lines().any(|line| {
+        line.trim_start()
+            .strip_prefix("[ ok ] ")
+            .and_then(|shown| shown.strip_prefix(label))
+            .is_some_and(|rest| rest.starts_with("  "))
+    });
+    let words = |text: &str| -> Vec<String> {
+        text.split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+            .filter(|word| !word.is_empty())
+            .map(str::to_lowercase)
+            .collect()
+    };
+    let label = words(label);
+    let mut checks = page
+        .lines()
+        .skip_while(|line| *line != "## What it checks")
+        .skip(1)
+        .take_while(|line| !line.starts_with("## "));
+    sampled
+        || checks.any(|line| {
+            line.strip_prefix("- ")
+                .is_some_and(|first| words(first).windows(label.len()).any(|at| at == label))
+        })
+}
+
+/// A page that merely uses a check's name does not explain the check.
+#[test]
+fn a_check_is_explained_by_a_report_or_by_a_bullet_alone() {
+    let page = "# doctor\n\nThe store is not the sandbox.\n\n```console\n  \
+                [ ok ] nix               /nix/bin/nix\n         · the channel is held\n  \
+                [ ok ] resource limits   capped\n```\n\n\
+                ## What it checks\n\n- **The distribution image** (`distro`), when one is pinned,\n  \
+                in the store.\n- **Unprivileged user namespaces.** The boundary.\n\n\
+                ## As a document\n\n- the capture\n";
+    for (label, explained) in [
+        ("nix", true),
+        ("resource limits", true),
+        ("resource", false),
+        ("distro", true),
+        ("user namespaces", true),
+        ("store", false),
+        ("sandbox", false),
+        ("channel", false),
+        ("capture", false),
+        ("name", false),
+    ] {
+        assert_eq!(explains_the_check(page, label), explained, "{label}");
+    }
+}
+
+/// Every check `sbx doctor` can print is explained on the page about its output
+/// ([`explains_the_check`]).
 ///
 /// `doctor`'s lines are the first thing a new user reads, and the page carries both a sample run
 /// and a bullet per check. Neither is generated, so a check added to the command is a line the
-/// reader meets with nothing to look it up by: `capture` printed for three commits while the
-/// documented sample still showed the run without it. The labels are read out of the source that
-/// prints them, so this cannot pass by agreeing with a stale copy.
+/// reader meets with nothing to look it up by. The labels are read out of the source that prints
+/// them, so this cannot pass by agreeing with a stale copy.
 ///
 /// One direction only: the page may describe a check in more words than its label, and may name
 /// things that are not checks.
 #[test]
 fn every_check_doctor_prints_is_named_on_its_page() {
     // Every check goes through `Report::check(status, name, detail)`, so the name is read out of
-    // the second argument of those calls. That is a stronger scrape than the one it replaced: the
-    // labels used to be a fragment of a format string, padded by hand into a column, so a check
-    // was findable only as long as it was *spelled* like the others — four different tag spellings
-    // had to be enumerated, and a fifth would have gone unseen. A named argument cannot drift that
-    // way. What has not changed is the direction: this reads the source that prints, so it cannot
-    // pass by agreeing with a stale copy.
+    // the second argument of those calls.
     let labels = check_labels(include_str!("cli/doctor.rs")).unwrap_or_else(|unread| {
         panic!(
             "these `check` calls in src/cli/doctor.rs name their check with something this guard \
@@ -1531,8 +1580,9 @@ fn every_check_doctor_prints_is_named_on_its_page() {
         .expect("docs-site/docs/guide/getting-started/doctor.md must exist");
     for label in &labels {
         assert!(
-            page.contains(label.as_str()),
-            "`sbx doctor` prints a `{label}` line that its own page never names"
+            explains_the_check(&page, label),
+            "`sbx doctor` prints a `{label}` line that its own page neither shows in a sample \
+             report nor names at the head of a check"
         );
     }
 }
