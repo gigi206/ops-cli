@@ -2859,12 +2859,16 @@ pub(super) fn expand_bundles(
             continue;
         }
         // Accumulate the named bundles in declaration order first (later wins), then fold the
-        // result *under* the app, so the app's own entries win over every bundle uniformly.
+        // result *under* the app, so the app's own entries win over every bundle uniformly. One
+        // named twice counts once, where it is named last: read at both places, what it brings
+        // would be said to collide with itself, and its install step would run again.
+        let named = app.uses.iter().enumerate();
+        let named = named.filter(|(at, name)| !app.uses[at + 1..].contains(name));
         let mut acc = RawBundle::default();
         let mut provisions = Vec::new();
         let mut origin = FoldOrigin::default();
         let (mut notes, mut refusals) = (Vec::new(), Vec::new());
-        for name in &app.uses {
+        for (_, name) in named {
             let bundle = match resolve_use(name, bundles) {
                 Ok(bundle) => bundle,
                 Err(said) => {
@@ -4371,6 +4375,33 @@ mod tests {
         let mut fold = BundleFold::default();
         expand_bundles(&mut apps, &map, &mut fold, FoldLayer::Profile);
         (apps.remove("demo").unwrap(), fold)
+    }
+
+    /// A bundle an app names twice is read once, at the last place it is named: what it sets there
+    /// wins over the bundles before it, its step runs once, and neither it nor one that is not
+    /// declared is told of twice.
+    #[test]
+    fn a_bundle_named_twice_counts_once_where_it_is_named_last() {
+        let bundle = |text: &str| schema::parse_bundle(text.as_bytes()).expect("a bundle");
+        let mut app = schema::parse_app(b"cmd = \"demo\"\n").expect("the profile parses");
+        app.uses = ["b", "gone", "c", "b", "gone"].map(String::from).to_vec();
+        let of = |value: &str| {
+            bundle(&format!(
+                "provision = [\"{value}\"]\n[env]\nWHO = \"{value}\"\n\
+                 [task.{value}]\ncmd = [\"/bin/true\"]\n"
+            ))
+        };
+        let (app, fold) = fold_one(app, &[("b", of("b")), ("c", of("c"))]);
+
+        assert_eq!(app.env["WHO"], "b");
+        let steps: Vec<&str> = app.provisions.iter().map(|p| p.bundle.as_str()).collect();
+        assert_eq!(steps, ["c", "b"]);
+        let (notes, refusals) = (&fold.notes["demo"], &fold.refusals["demo"]);
+        assert!(
+            matches!(&refusals[..], [one] if one.contains("bundle `gone`, which is not declared")),
+            "{refusals:?}"
+        );
+        assert_eq!(notes, refusals, "nothing of `b` collides with itself");
     }
 
     /// An entry of the app's own stands over its bundle's for the same host or task name before

@@ -528,19 +528,27 @@ pub(super) fn validate_secret_name(name: &str) -> Result<&str, String> {
     if name.is_empty() {
         return Err("`name` is empty — omit it to default to the host".to_string());
     }
+    match name_fault(name) {
+        None => Ok(name),
+        Some(fault) => Err(format!(
+            "`name` {fault} (the name is rendered into output as `${{name}}`)"
+        )),
+    }
+}
+
+/// What is wrong with the length or the characters of `name`, said of it without a word on what it
+/// names: a task's is held to what a secret's is, and each caller has its own subject to put before
+/// this. An empty name has no fault here, since what to write in its place depends on the caller.
+pub(super) fn name_fault(name: &str) -> Option<String> {
     if name.chars().count() > NAME_MAX {
-        return Err(format!("`name` is longer than {NAME_MAX} characters"));
+        return Some(format!("is longer than {NAME_MAX} characters"));
     }
-    if let Some(bad) = name
+    let bad = name
         .chars()
-        .find(|c| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
-    {
-        return Err(format!(
-            "`name` contains `{bad}` — use letters, digits, `_`, `-`, or `.` \
-             (the name is rendered into output as `${{name}}`)"
-        ));
-    }
-    Ok(name)
+        .find(|c| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))?;
+    Some(format!(
+        "contains `{bad}` — use letters, digits, `_`, `-`, or `.`"
+    ))
 }
 
 /// Reduce a free-text description to one safe display line, [`crate::diag::one_line`] truncated:

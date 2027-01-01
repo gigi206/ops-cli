@@ -8000,6 +8000,27 @@ fn an_orphan_deb_table_is_ignored_with_a_warning() {
     );
 }
 
+/// A `[<backend>.<name>]` table that sets none of its fields is told that: the sentinel a `resolve`
+/// waits for in `[packages]` would mend nothing here, and in the place of the package's fixed URL
+/// would take that URL out.
+#[test]
+fn a_prebuilt_table_that_sets_nothing_is_told_so() {
+    for label in ["tarball", "deb", "appimage", "binary"] {
+        for table in ["", "main = \"\"", "libs = []", "resolve = []"] {
+            let text =
+                format!("[packages]\nx = \"binary:https://e.test/x\"\n[{label}.x]\n{table}\n");
+            let raw = schema::parse(text.as_bytes()).unwrap();
+            let r = resolve_no_plugins(raw, None);
+            let said = format!(
+                "sbx.toml: ignoring [{label}.x] — it sets nothing: its `resolve`, `libs` and \
+                 `main` are each empty or left out"
+            );
+            assert_eq!(r.warnings, [said], "{table}");
+            assert!(pkg(&r.packages, "x").is_some(), "{label} {table}");
+        }
+    }
+}
+
 /// A `[deb.<name>]` table carrying only `libs` — no `resolve`, so it decorates a package declared
 /// with a fixed URL or a `github:` locator rather than declaring one.
 fn raw_deb_libs(name: &str, locator: &str, libs: &[&str]) -> RawConfig {
@@ -20686,11 +20707,11 @@ fn what_a_bundle_folds_into_an_app_is_named_by_the_bundle() {
             format!("ignoring package `{p}sent`: `deb:resolve` needs a `[deb.{p}sent]` table"),
             format!("`{p}col` is declared as both a [packages] entry and a [flakes] table"),
             format!("ignoring inline flake `{p}fl`: the `flake` field is empty"),
-            format!("ignoring [tarball.{p}tar] — no matching"),
+            format!("ignoring [tarball.{p}tar] — it sets nothing"),
             format!("ignoring `libs` in [tarball.{p}dec] — no `{p}dec` in [packages]"),
-            format!("ignoring [deb.{p}deb] — no matching"),
-            format!("ignoring [appimage.{p}img] — no matching"),
-            format!("ignoring [binary.{p}bin] — no matching"),
+            format!("ignoring [deb.{p}deb] — it sets nothing"),
+            format!("ignoring [appimage.{p}img] — it sets nothing"),
+            format!("ignoring [binary.{p}bin] — it sets nothing"),
             format!("ignoring `[open]` entry `{p}op` — it names no program"),
             format!("ignoring `[service]` entry `{p}sv` — it names no program"),
             format!("ignoring allow entry — unrecognized entry `{p}a!!!`"),

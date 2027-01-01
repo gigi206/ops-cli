@@ -37,9 +37,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::secrets::{
-    SourceForm, expand_key, from_faults, from_refs, parse_secret_ref, ref_shape,
-    sanitize_description, source_form_of, validate_host_secret, validate_secret_name,
-    validate_secret_target,
+    SourceForm, expand_key, from_faults, from_refs, name_fault, parse_secret_ref, ref_shape,
+    sanitize_description, source_form_of, validate_host_secret, validate_secret_target,
 };
 use super::*;
 
@@ -989,7 +988,12 @@ fn validate_task_name(name: &str) -> Result<(), String> {
              output into, and this one addresses that tree's parent rather than a place inside it"
         ));
     }
-    validate_secret_name(name)?;
+    if name.is_empty() {
+        return Err("a task's name is empty — declare the task as `[task.<name>]`".to_string());
+    }
+    if let Some(fault) = name_fault(name) {
+        return Err(format!("the task's name {fault}"));
+    }
     // Every `sbx task` verb reads an argument that begins with `-` as an option, so an operation
     // named that way could be declared and never named on the command line. Checked after the
     // character set, so the name quoted here is one it admitted.
@@ -1022,7 +1026,7 @@ fn validate_params(raw: &BTreeMap<String, RawTaskParam>) -> Result<Vec<TaskParam
         // A default must itself satisfy the bound, or the task ships a value it would refuse from a
         // caller — a contradiction that would surface only at invocation.
         if let Some(d) = &default {
-            check_value(name, d, &bound)?;
+            check_value(name, d, &bound).map_err(|e| format!("the `default` of {e}"))?;
         }
         out.push(TaskParam {
             name: name.clone(),
@@ -2031,7 +2035,11 @@ mod tests {
         )]
         .into_iter()
         .collect();
-        assert!(validate(raw).unwrap_err().contains("does not match"));
+        assert_eq!(
+            validate(raw).unwrap_err(),
+            "the `default` of parameter `sql` does not match its declared pattern",
+            "the value at fault is the declaration's, which no caller sent"
+        );
     }
 
     /// A NUL is refused whatever the bound admits, and named as the parameter's.
@@ -3205,6 +3213,29 @@ mod tests {
             assert!(e.contains("reads as an option"), "{name}: {e}");
         }
         assert!(validated("db-migrate").is_ok());
+    }
+
+    /// A task's name is refused as a task's: it is the key of a table, which no `name` field gives
+    /// and no host stands in for.
+    #[test]
+    fn a_task_name_is_refused_in_the_words_of_a_task() {
+        for (name, said) in [
+            (
+                "".to_string(),
+                "a task's name is empty — declare the task as `[task.<name>]`",
+            ),
+            (
+                "a}b".to_string(),
+                "the task's name contains `}` — use letters, digits, `_`, `-`, or `.`",
+            ),
+            (
+                "a".repeat(65),
+                "the task's name is longer than 64 characters",
+            ),
+        ] {
+            assert_eq!(validate_task_name(&name), Err(said.to_string()), "{name}");
+        }
+        assert_eq!(validate_task_name(&"a".repeat(64)), Ok(()));
     }
 
     #[test]

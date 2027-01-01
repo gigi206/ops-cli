@@ -246,6 +246,8 @@ use = ["a", "b"]        # b overrides a on a key both declare
 shared-lib = "nix:ripgrep"   # and this overrides whatever either bundle said
 ```
 
+A bundle named twice in one `use` counts once, at the last place it is named.
+
 Egress entries **union** rather than override: a duplicate is not repeated. So a
 profile can adopt a bundle wholesale and still pin one of its packages. A `reserve`
 entry is keyed by its destination, like a package by its name: a later bundle's

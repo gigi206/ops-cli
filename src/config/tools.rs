@@ -688,16 +688,23 @@ pub(super) fn apply_resolvers(
         if !resolve_names.contains(&name) {
             // A table carrying only a decoration is not a resolver declaration at all: it decorates
             // a package declared with a fixed URL or a `github:` locator, and `apply_prebuilt_decor`
-            // is what reads it. Only a table that meant to resolve is a mistake here.
-            if !raw.resolve.is_empty() || (raw.libs.is_empty() && raw.main.is_empty()) {
+            // is what reads it. Only a table that meant to resolve is a mistake here, and one that
+            // sets nothing, which a sentinel would not mend.
+            let decorates = !raw.libs.is_empty() || !raw.main.is_empty();
+            if raw.resolve.is_empty() && !decorates {
+                warnings.push(format!(
+                    "{source}: ignoring {table} — it sets nothing: its `resolve`, `libs` and \
+                     `main` are each empty or left out"
+                ));
+            } else if !raw.resolve.is_empty() {
                 // A table that carries a decoration beside `resolve` keeps it: `libs` and `main`
                 // are `apply_prebuilt_decor`'s to read, and it says itself what becomes of them.
                 // So the warning names the one field ignored here, rather than the whole table
                 // while its `libs` decorate a package declared with a fixed URL.
-                let what = if raw.libs.is_empty() && raw.main.is_empty() {
-                    table
-                } else {
+                let what = if decorates {
                     format!("`resolve` in {table}")
+                } else {
+                    table
                 };
                 warnings.push(format!(
                     "{source}: ignoring {what} — no matching `{} = \"{sentinel}\"` in [packages]",
