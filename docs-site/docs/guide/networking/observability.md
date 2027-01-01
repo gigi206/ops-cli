@@ -38,7 +38,7 @@ source, reflecting the trust gate (an untrusted project's rules are dropped):
 ```bash
 sbx net rules                        # the baseline effective rules
 sbx net rules -a claude              # what `sbx app run claude` would launch with
-sbx net rules --source config        # only the .sbx.toml/global rules
+sbx net rules --source config        # only the configuration's rules
 sbx net rules --source builtin       # only the always-allowed self-equip set
 sbx net rules --source session        # rules a live ask-session remembered (--session)
 sbx net rules --expand               # unfold each @group to its hosts
@@ -55,7 +55,8 @@ tagged with its `@group` origin. `--filter <substr>` implies `--expand`, so a ho
 
 The **sources**:
 
-- `config`: the rules your `.sbx.toml`/global config declared.
+- `config`: the rules your `.sbx.toml` and your global config declare, and those the
+  [`SBX_*` variables](../configuration/overrides) bring to a launch from the same shell.
 - `builtin`, the [always-allowed self-equip hosts](modes#the-built-in-self-equip-set),
   unioned into every filtering policy regardless of trust.
 - `session`, the remembered rules of this project's live sessions, under any filtering

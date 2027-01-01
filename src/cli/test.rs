@@ -50,8 +50,9 @@ struct NetTestArgs<'a> {
     target: &'a str,
 }
 
-/// The configuration a verb that answers for a launch reports against, the three `sbx test` ones and
-/// `sbx secret check`: the project's, plus a named app's overlay, plus the ambient one-shot override.
+/// The configuration a verb that answers for a launch reports against, the three `sbx test` ones,
+/// `sbx secret` and `sbx net rules`: the project's, plus a named app's overlay, plus the ambient
+/// one-shot override.
 ///
 /// One function for them all because they answer one question in several places, and the
 /// override was missing from every `test` verb at once. Such a verb exists to predict what a launch

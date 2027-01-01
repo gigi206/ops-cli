@@ -11,20 +11,21 @@ use std::process::ExitCode;
 
 use crate::{
     ALL_NEEDS_SESSION, FOR_NEEDS_SESSION, SESSION_IGNORES_FILE_SCOPE, admit_egress_rule,
-    already_held, config_cwd, egress_dir_or_fail, fold_app_overlay, held_for, in_scope,
-    net_mode_word, pending_session_context, persist_egress_rule, report_rule_write,
-    session_scope_pids, split_for_flag, split_one_rule, split_session_flags,
+    already_held, config_cwd, egress_dir_or_fail, held_for, in_scope, net_mode_word,
+    pending_session_context, persist_egress_rule, report_rule_write, session_scope_pids,
+    split_for_flag, split_one_rule, split_session_flags,
 };
 use crate::{config, diag, sandbox, style};
 use sandbox::given::Held;
 
 use super::write_session_header;
 use crate::cli::take_back::{self, Removal, TakeBack};
+use crate::cli::test::resolved_for;
 
 /// `sbx net rules [--source config|builtin|session] [--filter <substr>] [--json]`: list the effective
-/// egress rules, each tagged by source, optionally filtered. Reflects the trust gate (an untrusted
-/// project's rules are dropped), and does no launch / nix / network — the read-only posture of
-/// `sbx config show` and `sbx test net`.
+/// egress rules, each tagged by source, optionally filtered. They are those of a launch from this
+/// shell ([`resolved_for`]): an untrusted project's are dropped, and the `SBX_*` variables count.
+/// No launch, no nix, no network — the read-only posture of `sbx config show` and `sbx test net`.
 pub(super) fn net_rules(args: &[OsString]) -> ExitCode {
     use config::view::RuleSourceView;
     let mut source: Option<RuleSourceView> = None;
@@ -99,19 +100,12 @@ pub(super) fn net_rules(args: &[OsString]) -> ExitCode {
         return net_rules_manual(&cwd, app.as_deref(), filter.as_deref(), json);
     }
 
-    let mut resolved = config::load(&cwd);
-    for w in &resolved.warnings {
-        diag::warn_config(w);
-    }
-    // Fold a named app's overlay so the rules listed are the *effective* set `sbx app <name>` would
-    // launch with (its own posture, allow/deny, credentials), not the bare baseline — the same path
-    // `sbx test net --app` uses, so the two read the same policy.
-    if let Some(name) = &app
-        && let Err(e) = fold_app_overlay(&mut resolved, name)
-    {
-        diag::error(&format!("sbx: net rules: {e}"));
-        return ExitCode::from(2);
-    }
+    // The configuration a launch from this shell has, a named app's overlay and the `SBX_*`
+    // variables included, so that the rules listed are the ones `sbx test net` decides by.
+    let resolved = match resolved_for("net rules", &cwd, app.as_ref()) {
+        Ok(resolved) => resolved,
+        Err(code) => return code,
+    };
 
     // A `--filter` is a search for a host, so it forces expansion: otherwise the substring would run
     // against a collapsed `@<group>` row and a host *inside* a group would be reported absent though

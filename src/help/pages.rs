@@ -3164,7 +3164,7 @@ pub(super) const PAGES: &[Page] = &[
             ),
             (
                 "-s, --source <src>",
-                "show only one source: config (the .sbx.toml/global rules), builtin (the always-allowed self-equip set), or session (live `--session` rules)",
+                "show only one source: config (the configuration's rules, the `SBX_*` variables' included), builtin (the always-allowed self-equip set), or session (live `--session` rules)",
             ),
             (
                 "-f, --filter <substr>",
@@ -3185,7 +3185,10 @@ pub(super) const PAGES: &[Page] = &[
             `--expand` unfolds it to its hosts, each noting its `@<group>` origin (resolve one\n\
             directly with `sbx net groups <name>`). Under `shared`/`none` there are no rules. `--app\n\
             <name>` shows what `sbx app run <name>` would launch with — the same effective policy `sbx\n\
-            test net --app` tests a URL against. `--source session` instead queries the live sessions\n\
+            test net --app` tests a URL against. The `SBX_*` variables count, as for a launch from\n\
+            the same shell, and a configuration a launch refuses exits 2.\n\
+            \n\
+            `--source session` instead queries the live sessions\n\
             for the rules loaded into their overlay with `sbx net allow|deny --session` (or a `net\n\
             pending … --session` answer) — this project's sessions by default, or `-a <app>`'s\n\
             session(s) — each with the time left when it was given one (`--for`). No launch, no nix.",

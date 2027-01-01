@@ -97,6 +97,62 @@ fn net_rules_json_emits_the_mode_and_tagged_rules() {
     assert_eq!(json["rules"][0]["source"], "Config");
 }
 
+/// The listing is the one of a launch from the same shell, an app's included: a variable that
+/// brings rules of its own shows them, one that ends the filtering leaves none, and a configuration
+/// a launch refuses has no listing.
+#[test]
+fn net_rules_reads_the_overrides_a_launch_reads() {
+    let fx = Project::new("net");
+    fx.write_global(
+        "[network]\nmode = \"deny\"\nallow = [\"api.example.test\"]\n\
+         deny = [\"tracker.example.test\"]\n",
+    );
+    fx.write_profile("tool", "cmd = [\"true\"]\n");
+    let rules = |args: &[&str], set: &[(&str, &str)]| {
+        let mut cmd = fx.cmd(&["net", "rules", "--source", "config"]);
+        let out = cmd.args(args).envs(set.iter().copied()).output();
+        let out = out.expect("spawn sbx");
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        (out.status.code(), text(&out.stdout), text(&out.stderr))
+    };
+    let set = [("SBX_NET", "deny=ads.example.test")];
+    // An app reads by default, which its own listing shows on the rule it inherits.
+    for (args, allowed) in [
+        (&[][..], "allow https://api.example.test"),
+        (
+            &["--app", "tool"],
+            "allow {GET,HEAD} https://api.example.test",
+        ),
+    ] {
+        let (exit, stdout, stderr) = rules(args, &[]);
+        assert_eq!(exit, Some(0), "{args:?}: {stderr}");
+        assert!(stdout.contains(allowed), "{stdout}");
+
+        let (exit, stdout, stderr) = rules(args, &set);
+        assert_eq!(exit, Some(0), "{args:?}: {stderr}");
+        assert!(
+            stdout.contains("deny  https://ads.example.test  (config)")
+                && !stdout.contains("api.example.test"),
+            "{args:?}: {stdout}"
+        );
+        assert!(
+            stderr.contains("do not apply to this launch: `https://tracker.example.test`"),
+            "{args:?}: what the override leaves behind is said: {stderr}"
+        );
+    }
+
+    let (exit, stdout, stderr) = rules(&[], &[("SBX_NET", "shared")]);
+    assert_eq!(exit, Some(0), "{stderr}");
+    assert!(stdout.contains("network: shared"), "{stdout}");
+
+    let (exit, stdout, stderr) = rules(&[], &[("SBX_NET", "nope")]);
+    assert_eq!(exit, Some(2), "{stdout}{stderr}");
+    assert!(
+        stdout.is_empty() && stderr.contains("sbx: net rules: "),
+        "{stderr}"
+    );
+}
+
 #[test]
 fn net_rules_under_a_non_filtering_posture_has_no_rules() {
     let fx = Project::new("net");

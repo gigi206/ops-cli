@@ -36,7 +36,9 @@ sbx net rules [-a|--app <name>] [-s|--source config|builtin|session] [-f|--filte
 Lists the allow/deny rules of the effective filtering posture, each tagged `config` or
 `builtin`, reflecting the trust gate. An inspected L7 rule shows `https://`, a raw L4
 rule shows `tcp://`; an egress group shows as one `@<name>` row (`--expand`
-unfolds it). `--app <name>` shows what `sbx app run <name>` would launch with. `--source
+unfolds it). `--app <name>` shows what `sbx app run <name>` would launch with. The listing is the
+one of a launch from the same shell: the rules the [`SBX_*` variables](../configuration/overrides)
+bring count as `config`, and a configuration a launch refuses exits 2. `--source
 session` queries the rules loaded into running sessions' live overlay, by an `allow`, `deny` or
 `mute` with `--session` or a `pending … --session` answer, in any filtering posture, names a
 session that does not answer in full, refuses the question or cannot be asked, and then exits 1

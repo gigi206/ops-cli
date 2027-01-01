@@ -423,9 +423,10 @@ posture:
 
 ## Environment footgun notice
 
-The override variables are read by `sbx run`, `sbx app run`, `sbx test`, `sbx secret` and
-`sbx config show`. `sbx mise` and `sbx upgrade` take no override and say nothing of one: to install
-a tool under another posture for once, write `sbx run --net <posture> -- mise install <tool>`.
+The override variables are read by `sbx run`, `sbx app run`, `sbx test`, `sbx secret`,
+`sbx net rules` and `sbx config show`. `sbx mise` and `sbx upgrade` take no override and say nothing
+of one: to install a tool under another posture for once, write
+`sbx run --net <posture> -- mise install <tool>`.
 
 The environment *can* set security fields, but each security field sourced from the
 **environment** prints a stderr notice: guarding against a stale `SBX_NET=shared` in
