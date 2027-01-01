@@ -663,7 +663,8 @@ pub(crate) fn parse_question(buf: &[u8]) -> Option<Question> {
     }
     let mut off = 12usize;
     let mut labels: Vec<&str> = Vec::new();
-    let mut total = 0usize;
+    // The length the protocol caps counts the root label that ends the name.
+    let mut total = 1usize;
     loop {
         let len = *buf.get(off)? as usize;
         if len == 0 {

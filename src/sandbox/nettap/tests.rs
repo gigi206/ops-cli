@@ -87,6 +87,15 @@ fn a_malformed_question_is_refused_not_parsed() {
     long_name.extend_from_slice(&1u16.to_be_bytes());
     assert!(parse_question(&long_name).is_none(), "name over 255");
 
+    // The cap is on the name as the wire holds it: each label with its length, and the root.
+    for (last, held) in [(61, true), (62, false)] {
+        let label = "a".repeat(63);
+        let name = [&label, &label, &label, &label[..last]].join(".");
+        let asked = query(&name, QTYPE_A);
+        let octets = asked.len() - 12 - 4;
+        assert_eq!(parse_question(&asked).is_some(), held, "{octets} octets");
+    }
+
     // Several questions in one message: not what a resolver in this position serves.
     let mut two = good.clone();
     two[5] = 2;
