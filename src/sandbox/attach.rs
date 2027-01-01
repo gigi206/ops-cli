@@ -595,10 +595,14 @@ pub(in crate::sandbox) fn lstat_at(
     Ok(unsafe { stat.assume_init() })
 }
 
-/// How long a resolution answered `EAGAIN` is made again before that answer stands
-/// ([`again_while_moving`]).
+/// How long a resolution answered `EAGAIN` is made again before that answer stands, once it was
+/// made [`MOVING_TRIES`] times ([`again_while_moving`]).
 pub(in crate::sandbox) const MOVING_BUDGET: std::time::Duration =
     std::time::Duration::from_millis(20);
+
+/// How many tries [`again_while_moving`] makes however long they take. A process that is suspended,
+/// or that waits for a processor, can spend [`MOVING_BUDGET`] between two of them.
+const MOVING_TRIES: u32 = 40;
 
 /// How many tries [`again_while_moving`] makes at once before it pauses between two.
 const MOVING_AT_ONCE: u32 = 4;
@@ -606,18 +610,19 @@ const MOVING_AT_ONCE: u32 = 4;
 /// The pause between two tries once [`MOVING_AT_ONCE`] have been made.
 const MOVING_PAUSE: std::time::Duration = std::time::Duration::from_micros(50);
 
-/// `resolve` made again while it answers `EAGAIN`, for [`MOVING_BUDGET`] at most.
+/// `resolve` made again while it answers `EAGAIN`, until [`MOVING_BUDGET`] is spent and
+/// [`MOVING_TRIES`] are made.
 ///
 /// A resolution confined beneath a root (`RESOLVE_IN_ROOT`) answers `EAGAIN` when a `..` it crossed
 /// may have moved under it: the kernel checks it against every rename and every mount made while
 /// the walk ran, anywhere on the host, both being counted globally rather than per namespace
 /// (`openat2(2)`). A rename settles within a try or two. The teardown of a mount namespace lands
 /// one change per mount it held, back to back, and every such walk meets `EAGAIN` for as long as it
-/// lasts, which grows with the namespace. So the bound is a time rather than a number of tries: a
-/// few tries at once, then one after each pause, until the budget is spent, after which the
-/// `EAGAIN` stands and the caller refuses. The budget outlasts the teardown of a namespace of
-/// several thousand mounts, and a host that never stops moving costs each such resolution that long
-/// before the refusal.
+/// lasts, which grows with the namespace. So the bound is a time and not only a number of tries: a
+/// few tries at once, then one after each pause, until both are spent, after which the `EAGAIN`
+/// stands and the caller refuses. The budget outlasts the teardown of a namespace of several
+/// thousand mounts, and a host that never stops moving costs each such resolution that long before
+/// the refusal.
 ///
 /// `elapsed` and `pause` are the clock, passed in so the bound is exercised without waiting on it;
 /// [`again_while_the_host_moves`] runs on the real one.
@@ -630,7 +635,7 @@ pub(in crate::sandbox) fn again_while_moving<T>(
     loop {
         tries += 1;
         match resolve() {
-            Err(libc::EAGAIN) if elapsed() < MOVING_BUDGET => {
+            Err(libc::EAGAIN) if tries < MOVING_TRIES || elapsed() < MOVING_BUDGET => {
                 if tries >= MOVING_AT_ONCE {
                     pause(MOVING_PAUSE);
                 }
@@ -641,7 +646,7 @@ pub(in crate::sandbox) fn again_while_moving<T>(
 }
 
 /// [`again_while_moving`] on the real clock, counted from the first try.
-pub(in crate::sandbox) fn again_while_the_host_moves<T>(
+fn again_while_the_host_moves<T>(
     resolve: impl FnMut() -> Result<T, libc::c_int>,
 ) -> Result<T, libc::c_int> {
     let start = std::time::Instant::now();
@@ -1311,6 +1316,26 @@ mod tests {
             spent >= MOVING_BUDGET && spent < MOVING_BUDGET + MOVING_PAUSE,
             "given up at the first try past the budget: {spent:?}"
         );
+    }
+
+    /// The time its process was kept waiting is not time the resolution had: one answered `EAGAIN`
+    /// is made again after it, as many times as it always is and no more.
+    #[test]
+    fn a_resolution_is_made_again_however_long_its_process_was_kept_waiting() {
+        for reached_at in [2, MOVING_TRIES, MOVING_TRIES + 1] {
+            let clock = StillClock::new();
+            let answer = clock.resolve(|tries| {
+                clock.now.set(clock.now.get() + MOVING_BUDGET);
+                if tries < reached_at {
+                    Err(libc::EAGAIN)
+                } else {
+                    Ok(tries)
+                }
+            });
+            let reached = (reached_at <= MOVING_TRIES).then_some(reached_at);
+            assert_eq!(answer, reached.ok_or(libc::EAGAIN), "{reached_at}");
+            assert_eq!(clock.tries.get(), reached_at.min(MOVING_TRIES));
+        }
     }
 
     /// Any answer but `EAGAIN` is the resolution's, returned from the try that gave it.
