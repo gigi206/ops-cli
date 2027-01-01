@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- Copyright (c) 2024 Jose Badeau (https://github.com/jbadeau/mise-nix)
+-- Modifications: Copyright (c) 2026 Ghislain LE MEUR
 
 function PLUGIN:BackendListVersions(ctx)
   local flake = require("flake")
@@ -49,11 +50,7 @@ function PLUGIN:BackendListVersions(ctx)
   -- end
 
   -- Use traditional nixhub.io workflow for regular package names.
-  -- platform.lua documents that RUNTIME.archType may be nil under some
-  -- mise hosts; fall back to the legacy `arch` field, then to an empty
-  -- string. Without the guard the bare `:lower()` call crashes the hook.
-  local current_os = platform.normalize_os(RUNTIME.osType)
-  local current_arch = (RUNTIME.archType or RUNTIME.arch or ""):lower()
+  local system = platform.current_system()
 
   local success, data, _response = nixhub.fetch_metadata(tool)
 
@@ -67,8 +64,7 @@ function PLUGIN:BackendListVersions(ctx)
   local versions = {}
   for _, release in ipairs(data.releases) do
     local release_version = release.version
-    if version.is_valid(release_version)
-        and version.is_compatible(release.platforms_summary, current_os, current_arch) then
+    if version.is_valid(release_version) and version.build_for(release, system) then
       table.insert(versions, release_version)
     end
   end

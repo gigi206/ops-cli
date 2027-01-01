@@ -76,31 +76,36 @@ end
 
 ---Compute a deterministic cache key for `nix print-dev-env` output.
 ---
----The key changes whenever any input that affects the resolved devenv
----changes:
----  - flake.lock            -- pins every external input
+---The key changes whenever one of these does:
+---  - the lock file          -- pins every external input
 ---  - every *.nix file       -- catches local imports (`import ./shell.nix`)
----                             that flake.lock alone cannot pin
+---                             that the lock file alone cannot pin
 ---  - flake_ref              -- "." (git+file) vs "path:." (path fetcher)
 ---  - flake_attr             -- which devShell attribute to read
 ---  - uname -m               -- the resolved nix store paths are arch-specific
 ---
+---A flake may read any other file of its tree (`rust-toolchain.toml`, say),
+---and a change to one of those leaves the key as it is: hashing the whole
+---tree would throw the environment away at every edit of a source file.
+---`MISE_NIX_NO_CACHE=1` evaluates it again.
+---
 ---Returns a 16-char lowercase hex string, or nil if hashing failed (in which
 ---case load_env() falls back to the slow path -- caching is best-effort).
 ---@param project_root string
+---@param lock_file string
 ---@param flake_ref string
 ---@param flake_attr string
 ---@return string?
-local function compute_cache_key(project_root, flake_ref, flake_attr)
+local function compute_cache_key(project_root, lock_file, flake_ref, flake_attr)
   -- find ... -prune skips .git/ and .mise-nix/ (which contains the cache
   -- itself + the nix profile symlink — both would create a feedback loop).
   -- xargs -0 cat is bounded by find output size; for typical flakes this is
   -- a handful of small files (< 100 KB total).
   local cmd_str = ([=[
     set -eu
-    cd %s
     {
-      cat flake.lock 2>/dev/null || true
+      cat %s 2>/dev/null || true
+      cd %s
       find . \( -path ./.git -o -path ./.mise-nix \) -prune -o \
         -name '*.nix' -type f -print0 \
         | sort -z | xargs -0 cat 2>/dev/null
@@ -108,7 +113,8 @@ local function compute_cache_key(project_root, flake_ref, flake_attr)
       printf '%%s\n' %s
       uname -m
     } | sha256sum | cut -c1-16
-  ]=]):format(shell.shquote(project_root),
+  ]=]):format(shell.shquote(lock_file),
+              shell.shquote(project_root),
               shell.shquote(flake_ref),
               shell.shquote(flake_attr))
 
@@ -332,7 +338,7 @@ local function load_env(options)
       if gi then gi:write("*\n"); gi:close() end
     end)
 
-    local key = compute_cache_key(project_root, flake_ref, options.flake_attr)
+    local key = compute_cache_key(project_root, lock_file, flake_ref, options.flake_attr)
     if key then
       cache_file = file.join_path(profile_dir, "devenv-cache." .. key .. ".json")
       local cached = load_from_cache(cache_file, profile_dir)

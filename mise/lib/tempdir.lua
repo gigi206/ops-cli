@@ -59,9 +59,10 @@ end
 -- Guards against TMPDIR=/ or a prefix injection crafting an absolute path.
 local function is_safe_temp_path(path)
   if not path or path == "" or path == "/" then return false end
-  local bases = { os.getenv("TMPDIR"), "/tmp", "/var/tmp" }
+  -- TMPDIR last, since it may not be set and a nil ends a list where it stands.
+  local bases = { "/tmp", "/var/tmp", os.getenv("TMPDIR") }
   for _, base in ipairs(bases) do
-    if base and base ~= "" and base ~= "/" then
+    if base ~= "" and base ~= "/" then
       -- Must be strictly under base (base + "/" + something).
       if path:sub(1, #base + 1) == base .. "/" then
         return true
@@ -74,12 +75,14 @@ end
 -- Execute `func(temp_dir)` and remove the directory afterwards — even when
 -- `func` raises. Preserves all return values from `func`.
 function M.with_temp_dir(prefix, func)
-  -- table.unpack lives at `unpack` in Lua 5.1; mirrors the fallback already
-  -- in shell.lua. Without this, running tempdir on a strict-5.1 host raises
-  -- "attempt to call a nil value (field 'unpack')".
+  -- Lua 5.1, which mise embeds, has `unpack` outside `table` and no
+  -- `table.pack`: calling either under its later name raises.
   local unpack_fn = table.unpack or unpack
+  local pack_fn = table.pack or function(...)
+    return { n = select("#", ...), ... }
+  end
   local temp_dir = M.create_temp_dir(prefix)
-  local results = table.pack(pcall(func, temp_dir))
+  local results = pack_fn(pcall(func, temp_dir))
   if is_safe_temp_path(temp_dir) then
     pcall(function() cmd.exec("rm -rf -- " .. shquote(temp_dir)) end)
   end

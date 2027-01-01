@@ -103,14 +103,7 @@ end
 
 -- Install from nixhub with automatic version resolution
 function M.from_nixhub(tool, requested_version, install_path)
-  local current_os = platform.normalize_os(RUNTIME.osType)
-  -- RUNTIME.archType is vfox-native ("amd64" / "arm64"); pass it through
-  -- unchanged. Do NOT normalize to nix-system names ("x86_64" / "aarch64")
-  -- here -- version.is_compatible matches nixhub platforms_summary strings
-  -- which use the vfox form.
-  local current_arch = RUNTIME.archType and RUNTIME.archType:lower() or ""
-  
-  local build_result = vsix.from_nixhub(tool, requested_version, current_os, current_arch)
+  local build_result = vsix.from_nixhub(tool, requested_version, platform.current_system())
   local nix_store_path = vsix.choose_best_output(build_result.outputs, tool)
   
   -- Verify the build succeeded

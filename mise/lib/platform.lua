@@ -35,9 +35,29 @@ function M.normalize_os(os)
   end
 end
 
+-- The name nix gives a machine ("x86_64-linux"), from the names mise gives its
+-- system and its processor. An unnamed processor is asked of the machine. A
+-- name that is not known here is kept as it is, and matches no release.
+function M.nix_system(os_name, arch)
+  if not arch or arch == "" then
+    local ok, machine = shell.try_exec("uname -m")
+    arch = ok and machine and machine:gsub("%s+", "") or ""
+  end
+  local arches = { amd64 = "x86_64", x64 = "x86_64", arm64 = "aarch64" }
+  local systems = { macos = "darwin" }
+  return (arches[arch] or arch) .. "-" .. (systems[os_name] or os_name)
+end
+
 -- Get the nixpkgs repository URL (configurable via environment)
 function M.get_nixpkgs_repo_url()
   return os.getenv("MISE_NIX_NIXPKGS_REPO_URL") or "https://github.com/NixOS/nixpkgs"
+end
+
+-- The nix system this runs on. mise names the processor "amd64" or "arm64" in
+-- `RUNTIME.archType`, which some hosts leave out for the older `arch`.
+function M.current_system()
+  local arch = (RUNTIME.archType or RUNTIME.arch or ""):lower()
+  return M.nix_system(M.normalize_os(RUNTIME.osType), arch)
 end
 
 -- Check if impure mode is needed for nix build

@@ -11,22 +11,18 @@ local logger = require("logger")
 
 local M = {}
 
--- Build a package from nixhub metadata
-function M.from_nixhub(tool, requested_version, current_os, current_arch)
+-- Build a package from nixhub metadata, for the nix system `system`
+function M.from_nixhub(tool, requested_version, system)
   local start_time = os.time()
   logger.debug("Starting nixhub resolution for " .. tool .. "@" .. (requested_version or "latest"))
 
   -- Resolve version to actual release
-  local release = version.resolve_version(tool, requested_version, current_os, current_arch)
+  local release = version.resolve_version(tool, requested_version, system)
   logger.debug(string.format("Version resolution took %ds", os.time() - start_time))
   
-  -- Get platform build info
-  local platform_build = release.platforms and release.platforms[1]
-  if not platform_build then
-    error(string.format(
-      "No platform build found for %s@%s on %s/%s (nixhub release lists no compatible platform)",
-      tool, release.version, current_os, current_arch))
-  end
+  -- A release is built from another revision on another system: resolving the
+  -- version kept only those with a build for this one.
+  local platform_build = version.build_for(release, system)
 
   -- Build Nix flake reference
   local repo_url = platform.get_nixpkgs_repo_url()

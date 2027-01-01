@@ -237,6 +237,34 @@ mod tests {
     use super::*;
     use crate::testutil::TmpDir;
 
+    /// What the plugin decides by itself, played on its own files by `tests/mise/plugin.lua`: the
+    /// release a request takes, the build of it, the versions it lists, and what it keeps and
+    /// removes.
+    #[test]
+    fn the_mise_plugin_decides_as_it_says() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let script = root.join("tests/mise/plugin.lua");
+        let scratch = TmpDir::new();
+        let played = std::process::Command::new("lua5.1")
+            .arg(&script)
+            .arg(root.join("mise"))
+            .arg(scratch.path())
+            .output();
+        let played = match played {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                skip_incapable!("skipping the mise plugin's own functions: no lua5.1 on PATH");
+                return;
+            }
+            played => played.expect("run the plugin's cases"),
+        };
+        let said = String::from_utf8_lossy(&played.stdout);
+        assert!(played.status.success(), "{played:?}");
+        let text = std::fs::read_to_string(&script).unwrap();
+        let cases = text.lines().filter(|l| l.starts_with("function cases."));
+        let played = said.lines().filter(|l| l.starts_with("ok "));
+        assert_eq!(played.count(), cases.count(), "{said}");
+    }
+
     #[test]
     fn register_temp_names_are_unique_per_process() {
         // Two processes both start `super::atomicfile::unique()` at 0; the pid keeps their first temp distinct, so a

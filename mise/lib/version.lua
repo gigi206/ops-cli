@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- Copyright (c) 2024 Jose Badeau (https://github.com/jbadeau/mise-nix)
+-- Modifications: Copyright (c) 2026 Ghislain LE MEUR
 
 -- Version resolution, compatibility handling, and semantic versioning
 local nixhub = require("nixhub")
@@ -67,41 +68,43 @@ function M.parse_semver(version)
   }
 end
 
--- Find the latest stable version from a list of versions
+-- Find the latest stable version from a list of versions, the newest first
 function M.find_latest_stable(versions)
-  for i = #versions, 1, -1 do
-    local parsed = M.parse_semver(versions[i])
-    if parsed.pre == "" then
-      return versions[i]
+  for _, version in ipairs(versions) do
+    if M.parse_semver(version).pre == "" then
+      return version
     end
   end
-  return versions[#versions] -- fallback to actual latest
+  return versions[1] -- fallback to actual latest
 end
 
--- Check if a release is compatible with the current platform
-function M.is_compatible(summary, os, arch)
-  summary = (summary or ""):lower()
-  if not summary:find(os, 1, true) then return false end
-  if summary:find("intel only", 1, true) and arch == "arm64" then return false end
-  if summary:find("arm only", 1, true) and arch == "amd64" then return false end
-  return true
+-- What the index lists of `release` for the nix system `system`, or nil when it
+-- has no build for it. The summary it also gives ("Linux and macOS") names no
+-- processor, and the builds are in no order of their own.
+function M.build_for(release, system)
+  for _, build in ipairs(release.platforms or {}) do
+    if build.system == system then
+      return build
+    end
+  end
+  return nil
 end
 
--- Filter releases to only compatible versions
-function M.filter_compatible_versions(releases, os, arch)
+-- Filter releases to those with a build for the nix system `system`
+function M.filter_compatible_versions(releases, system)
   local filtered = {}
   for _, release in ipairs(releases) do
-    if M.is_compatible(release.platforms_summary, os, arch) then
+    if M.build_for(release, system) then
       table.insert(filtered, release)
     end
   end
   return filtered
 end
 
--- Resolve version aliases to actual releases
+-- Resolve version aliases to actual releases. The index lists the newest first.
 function M.resolve_alias(requested_version, compatible_releases)
   if not requested_version or requested_version == "" or requested_version == "latest" then
-    return compatible_releases[#compatible_releases]
+    return compatible_releases[1]
   end
 
   if requested_version == "stable" then
@@ -116,7 +119,6 @@ function M.resolve_alias(requested_version, compatible_releases)
         return release
       end
     end
-    return compatible_releases[#compatible_releases] -- fallback
   end
 
   -- Exact version match
@@ -129,26 +131,27 @@ function M.resolve_alias(requested_version, compatible_releases)
   return nil
 end
 
--- Get and filter compatible versions for current platform
-function M.get_compatible_versions(tool, current_os, current_arch)
+-- Get the releases with a build for the nix system `system`
+function M.get_compatible_versions(tool, system)
   local success, data, response = nixhub.fetch_metadata(tool)
   nixhub.validate_metadata(success, data, tool, response)
 
-  local compatible = M.filter_compatible_versions(data.releases, current_os, current_arch)
+  local compatible = M.filter_compatible_versions(data.releases, system)
   if #compatible == 0 then
-    error(string.format("No compatible versions found for %s on %s (%s)", tool, current_os, current_arch))
+    error(string.format("No compatible versions found for %s on %s", tool, system))
   end
 
   return compatible, data
 end
 
 -- Resolve a specific version from available releases
-function M.resolve_version(tool, requested_version, current_os, current_arch)
-  local compatible_releases = M.get_compatible_versions(tool, current_os, current_arch)
+function M.resolve_version(tool, requested_version, system)
+  local compatible_releases = M.get_compatible_versions(tool, system)
   
   local release = M.resolve_alias(requested_version, compatible_releases)
   if not release then
-    error("Requested version not found or not compatible: " .. tostring(requested_version))
+    error(string.format("Requested version not found, or without a build for %s: %s",
+      system, tostring(requested_version)))
   end
   
   return release
