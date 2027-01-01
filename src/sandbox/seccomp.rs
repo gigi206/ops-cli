@@ -1134,6 +1134,61 @@ mod tests {
         );
     }
 
+    /// The calls refused outright are those the guide lists, neither more nor less: one lost from
+    /// the list the filters are built from would be given to the cage while its page says it is
+    /// not.
+    #[test]
+    fn the_calls_refused_are_those_the_guide_lists() {
+        let page = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("docs-site/docs/guide/concepts/enforcement.md");
+        let page = std::fs::read_to_string(page).unwrap();
+        // The calls of each bullet under `title`, which come after the name of what they share.
+        let listed = |title: &str| -> Vec<(String, Vec<String>)> {
+            let (_, section) = page.split_once(title).unwrap();
+            let section = section.split("\n### ").next().unwrap();
+            let bullets = section.split("\n- ").skip(1).map(|bullet| {
+                let (shared, calls) = bullet.split_once("**:").unwrap_or((bullet, bullet));
+                let calls = calls.split('`').skip(1).step_by(2).map(str::to_string);
+                (shared.to_string(), calls.collect())
+            });
+            bullets.collect()
+        };
+        let names = |calls: Vec<(&'static str, i64)>| -> BTreeSet<String> {
+            calls.iter().map(|(name, _)| name.to_string()).collect()
+        };
+
+        let mut told: BTreeSet<String> = listed("### The EPERM set")
+            .into_iter()
+            .filter(|(shared, _)| !shared.starts_with("**argument-filtered"))
+            .flat_map(|(_, calls)| calls)
+            .collect();
+        // The page names the one architecture that has the last two calls.
+        told.remove("x86_64");
+        if !cfg!(target_arch = "x86_64") {
+            told.retain(|call| !["ioperm", "iopl"].contains(&call.as_str()));
+        }
+        assert_eq!(names(eperm_unconditional_named()), told);
+
+        let mount_api = listed("### The ENOSYS set")
+            .into_iter()
+            .find(|(shared, _)| shared.contains("the new mount API"));
+        let mut told: BTreeSet<String> = mount_api.unwrap().1.into_iter().collect();
+        told.insert("clone3".to_string());
+        assert_eq!(names(enosys_named()), told);
+    }
+
+    /// The flags and requests the filters compare an argument with are the kernel's own. A call is
+    /// refused for asking one of them, so a wrong number refuses another and lets this one by. What
+    /// a cage is answered cannot tell for a mount namespace: its kernel refuses that one as well.
+    #[test]
+    fn the_arguments_refused_are_the_numbers_of_the_system() {
+        let flags = [libc::CLONE_NEWUSER, libc::CLONE_NEWNS].map(|flag| flag as u64);
+        assert_eq!([CLONE_NEWUSER, CLONE_NEWNS], flags);
+        let requests = [libc::TIOCSTI, libc::TIOCLINUX, libc::TIOCSETD]
+            .map(|request| u64::from(u32::try_from(request).expect("a request of 32 bits")));
+        assert_eq!([TIOCSTI, TIOCLINUX, TIOCSETD], requests);
+    }
+
     /// A family lifted in part is told by the calls still refused, never by what it was for: the
     /// one use the wording gives may be the very one the `allow` opened.
     #[test]
@@ -1714,18 +1769,14 @@ mod tests {
         }
     }
 
-    /// `bwrap` plus a capability-bearing user namespace, or `None` to skip. x86_64-only, like
-    /// the real-cage probes it serves.
-    #[cfg(target_arch = "x86_64")]
+    /// `bwrap` plus a capability-bearing user namespace, or `None` to skip.
     fn sandbox_prereq() -> Option<std::path::PathBuf> {
         let bwrap = crate::pathfind::find_on_path("bwrap")?;
         matches!(crate::probe_userns(), crate::Userns::Ok).then_some(bwrap)
     }
 
     /// The mount set + a `/usr/bin/python3 -c <probe>` spec for the real-cage seccomp tests: host
-    /// `/usr` bound read-only so python runs, plus `/proc`/`/dev`/tmpfs on shared net. x86_64-only
-    /// (the probes trigger raw syscalls by number).
-    #[cfg(target_arch = "x86_64")]
+    /// `/usr` bound read-only so python runs, plus `/proc`/`/dev`/tmpfs on shared net.
     fn probe_spec(probe: &str) -> super::super::spec::SandboxSpec {
         use super::super::spec::{NetPolicy, SandboxSpec};
         use std::ffi::OsString;
@@ -1748,7 +1799,6 @@ mod tests {
     /// Run `probe` under `policy`'s compiled filters in a real cage, returning its stdout — or
     /// `None` to skip (no bwrap / no capability-bearing userns / no python3). A non-zero bwrap exit
     /// is a test failure (the probe must actually run), not a skip.
-    #[cfg(target_arch = "x86_64")]
     fn run_probe(policy: &SeccompPolicy, probe: &str) -> Option<String> {
         use std::path::PathBuf;
         // Every reason to skip is said here, where the four callers' bare `return` cannot.
@@ -1785,27 +1835,29 @@ mod tests {
     /// register — and this proves it against the running kernel rather than against the emitted BPF.
     ///
     /// `ioctl` takes `cmd` as an `unsigned int`, so the top half of the register is dropped before
-    /// the kernel acts on it. A `Qword` equality against `0x5412` therefore let
-    /// `ioctl(fd, 0x1_0000_5412, …)` past the filter into a kernel that read it as `TIOCSTI` and
-    /// injected into the terminal: EPERM for the plain spelling, ENOTTY (the tty layer answering, so
-    /// the call had *arrived*) for the high-bit one. Every high bit is another spelling, so this is
+    /// the kernel acts on it. A `Qword` equality against `0x5412` would let
+    /// `ioctl(fd, 0x1_0000_5412, …)` past the filter into a kernel that reads it as `TIOCSTI` and
+    /// injects into the terminal: EPERM for the plain spelling, ENOTTY (the tty layer answering, so
+    /// the call has *arrived*) for the high-bit one. Every high bit is another spelling, so this is
     /// asserted on more than one of them.
     ///
     /// Installed in a forked child because a filter cannot be taken off a live process, and directly
     /// rather than through a cage so it runs on any host — no bwrap, no user namespaces.
-    #[cfg(target_arch = "x86_64")]
     #[test]
     fn a_denied_ioctl_request_stays_denied_with_the_high_half_set() {
-        // Answered through the exit status: EPERM is 1, and any other errno means the syscall
-        // reached the kernel. 0 says every spelling was refused.
-        const REFUSED_ALL: i32 = 0;
+        // Answered through the exit status: the place of the first spelling that got another answer
+        // than EPERM, which means the syscall reached the kernel, or this when none did.
+        const REFUSED_ALL: i32 = 42;
+        // The numbers the kernel goes by, whatever this module takes them for.
+        let [sti, linux, setd] = [libc::TIOCSTI, libc::TIOCLINUX, libc::TIOCSETD]
+            .map(|request| u64::from(u32::try_from(request).expect("a request of 32 bits")));
         let requests = [
-            TIOCSTI,
-            TIOCSTI | 0x1_0000_0000,
-            TIOCSTI | 0xffff_ffff_0000_0000,
-            TIOCLINUX | 0x1_0000_0000,
-            TIOCSETD,
-            TIOCSETD | 0x1_0000_0000,
+            sti,
+            sti | 0x1_0000_0000,
+            sti | 0xffff_ffff_0000_0000,
+            linux | 0x1_0000_0000,
+            setd,
+            setd | 0x1_0000_0000,
         ];
         // SAFETY: the child does no allocation between `fork` and `_exit` beyond the filter bytes it
         // was handed before forking, and the parent only waits for it.
@@ -1829,8 +1881,10 @@ mod tests {
                 }
                 libc::_exit(REFUSED_ALL);
             }
-            libc::WEXITSTATUS(crate::testutil::reap(pid))
+            crate::testutil::reap(pid)
         };
+        assert!(libc::WIFEXITED(status), "the child was killed: {status:#x}");
+        let status = libc::WEXITSTATUS(status);
         assert_ne!(status, 90, "the child could not set no_new_privs");
         assert_ne!(status, 91, "the child could not install the denylist");
         assert_eq!(
@@ -1981,40 +2035,54 @@ mod tests {
     /// End-to-end teeth: load the DEFAULT (mandatory) filters into a real cage and confirm the
     /// kernel enforces them — a denied core syscall returns EPERM, a bypass route (`clone3`) returns
     /// ENOSYS, the arg-filtered `clone(CLONE_NEWUSER)`/`ioctl(TIOCSTI)` are refused, and `fork` plus
-    /// the `AF_UNIX` carve-out still work. x86_64-only (raw syscall numbers).
-    #[cfg(target_arch = "x86_64")]
+    /// the `AF_UNIX` carve-out still work.
     #[test]
     fn the_real_cage_enforces_the_denylist() {
-        // keyctl=250, clone3=435, unshare=272, clone=56, ioctl=16. `clone(CLONE_NEWUSER|SIGCHLD)`
-        // and `ioctl(TIOCSTI)` exercise the *argument-filtered* rules; the EPERM action fires
-        // before the syscall runs, so the clone probe spawns no child, and `fork()` (clone without
-        // namespace flags) must still succeed.
-        let probe = "import ctypes,os,socket\n\
+        // `clone(CLONE_NEWUSER|SIGCHLD)` and `ioctl(TIOCSTI)` exercise the *argument-filtered*
+        // rules; the EPERM action fires before the syscall runs, so the clone probe spawns no
+        // child, and `fork()` (clone without namespace flags) must still succeed.
+        let probe = format!(
+            "import ctypes,os,socket\n\
              l=ctypes.CDLL(None,use_errno=True)\n\
              def e(nr,*a):\n \
               ctypes.set_errno(0); l.syscall(nr,*[ctypes.c_long(x) for x in a]); return ctypes.get_errno()\n\
-             print('keyctl',e(250,0,-3,0))\n\
-             print('clone3',e(435,0,0))\n\
-             print('unshare',e(272,0x10000000))\n\
-             print('clone_newuser',e(56,0x10000000|17,0,0,0,0))\n\
-             print('ioctl_tiocsti',e(16,0,0x5412,0))\n\
+             print('keyctl',e({keyctl},0,-3,0))\n\
+             print('clone3',e({clone3},0,0))\n\
+             print('unshare',e({unshare},{newuser}))\n\
+             print('clone_newuser',e({clone},{newuser}|{child},0,0,0,0))\n\
+             print('ioctl_tiocsti',e({ioctl},0,{tiocsti},0))\n\
              pid=os.fork()\n\
              if pid==0: os._exit(0)\n\
              os.waitpid(pid,0); print('fork','ok')\n\
-             s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM); print('afunix','ok'); s.close()\n";
+             s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM); print('afunix','ok'); s.close()\n",
+            keyctl = libc::SYS_keyctl,
+            clone3 = libc::SYS_clone3,
+            unshare = libc::SYS_unshare,
+            clone = libc::SYS_clone,
+            newuser = libc::CLONE_NEWUSER,
+            child = libc::SIGCHLD,
+            ioctl = libc::SYS_ioctl,
+            tiocsti = libc::TIOCSTI,
+        );
 
-        let Some(stdout) = run_probe(&SeccompPolicy::default(), probe) else {
+        let Some(stdout) = run_probe(&SeccompPolicy::default(), &probe) else {
             return;
         };
-        assert!(stdout.contains("keyctl 1"), "keyctl not EPERM: {stdout}");
-        assert!(stdout.contains("clone3 38"), "clone3 not ENOSYS: {stdout}");
-        assert!(stdout.contains("unshare 1"), "unshare not EPERM: {stdout}");
+        assert!(stdout.contains("keyctl 1\n"), "keyctl not EPERM: {stdout}");
         assert!(
-            stdout.contains("clone_newuser 1"),
+            stdout.contains("clone3 38\n"),
+            "clone3 not ENOSYS: {stdout}"
+        );
+        assert!(
+            stdout.contains("unshare 1\n"),
+            "unshare not EPERM: {stdout}"
+        );
+        assert!(
+            stdout.contains("clone_newuser 1\n"),
             "clone(CLONE_NEWUSER) not EPERM — the userns escape path is open: {stdout}"
         );
         assert!(
-            stdout.contains("ioctl_tiocsti 1"),
+            stdout.contains("ioctl_tiocsti 1\n"),
             "ioctl(TIOCSTI) not EPERM — terminal injection is open: {stdout}"
         );
         assert!(
@@ -2037,14 +2105,16 @@ mod tests {
     /// `EINVAL` rather than `EFAULT` is the whole of it: `clone3` rejects a size below its first
     /// version *before* it ever dereferences the pointer, so a bad size never becomes a bad
     /// address. It cannot be produced by a filter that quietly refused to load.
-    #[cfg(target_arch = "x86_64")]
     #[test]
     fn a_fully_lifted_policy_loads_in_a_real_cage() {
-        let probe = "import ctypes\n\
+        let probe = format!(
+            "import ctypes\n\
              l=ctypes.CDLL(None,use_errno=True)\n\
              def e(nr,*a):\n \
               ctypes.set_errno(0); l.syscall(nr,*[ctypes.c_long(x) for x in a]); return ctypes.get_errno()\n\
-             print('clone3',e(435,0,0))\n";
+             print('clone3',e({clone3},0,0))\n",
+            clone3 = libc::SYS_clone3,
+        );
 
         let mut policy = SeccompPolicy::default();
         for (name, _) in eperm_unconditional_named()
@@ -2058,11 +2128,11 @@ mod tests {
         }
         assert_eq!(programs(&policy).len(), 1, "one filter, the guard alone");
 
-        let Some(stdout) = run_probe(&policy, probe) else {
+        let Some(stdout) = run_probe(&policy, &probe) else {
             return;
         };
         assert!(
-            stdout.contains("clone3 22"),
+            stdout.contains("clone3 22\n"),
             "a lifted clone3 must reach the kernel and be refused on its zero-sized argument \
              (EINVAL), not answer the filter's own ENOSYS: {stdout}"
         );
@@ -2071,32 +2141,35 @@ mod tests {
     /// End-to-end teeth for a **bare** `allow` token (`xxx` — the whole-syscall form): a trusted
     /// `allow = ["ptrace"]` lifts the entire syscall, so in a real kernel `ptrace(PTRACE_TRACEME)`
     /// returns 0 (it is EPERM while denied), while an unrelated denial (`keyctl`) stays EPERM — the
-    /// lift is surgical. x86_64-only (raw syscall numbers).
-    #[cfg(target_arch = "x86_64")]
+    /// lift is surgical.
     #[test]
     fn a_bare_seccomp_allow_lifts_a_whole_syscall_in_a_real_cage() {
-        // ptrace=101 (PTRACE_TRACEME=0 → returns 0 on success), keyctl=250. `syscall` returns the
+        // `ptrace(PTRACE_TRACEME)`, which is request 0, returns 0 on success. `syscall` returns the
         // raw result; the probe prints the errno so the assertion tells a lift from a block.
-        let probe = "import ctypes\n\
+        let probe = format!(
+            "import ctypes\n\
              l=ctypes.CDLL(None,use_errno=True)\n\
              def r(nr,*a):\n \
               ctypes.set_errno(0); rv=l.syscall(nr,*[ctypes.c_long(x) for x in a]); return (rv,ctypes.get_errno())\n\
-             rv,er=r(101,0,0,0,0); print('ptrace_traceme',rv,er)\n\
-             _,er=r(250,0,-3,0); print('keyctl',er)\n";
+             rv,er=r({ptrace},0,0,0,0); print('ptrace_traceme',rv,er)\n\
+             _,er=r({keyctl},0,-3,0); print('keyctl',er)\n",
+            ptrace = libc::SYS_ptrace,
+            keyctl = libc::SYS_keyctl,
+        );
 
         let mut policy = SeccompPolicy::default();
         policy.allow(resolve_allow("ptrace").unwrap().0);
-        let Some(stdout) = run_probe(&policy, probe) else {
+        let Some(stdout) = run_probe(&policy, &probe) else {
             return;
         };
         // ptrace lifted wholesale → PTRACE_TRACEME succeeds (return 0, errno 0).
         assert!(
-            stdout.contains("ptrace_traceme 0 0"),
+            stdout.contains("ptrace_traceme 0 0\n"),
             "ptrace not lifted (expected TRACEME to succeed): {stdout}"
         );
         // An unrelated denial stays: the lift is surgical, not a blanket relaxation.
         assert!(
-            stdout.contains("keyctl 1"),
+            stdout.contains("keyctl 1\n"),
             "keyctl wrongly lifted — a bare `ptrace` must not touch it: {stdout}"
         );
     }
@@ -2105,31 +2178,35 @@ mod tests {
     /// `allow = ["ioctl:tioclinux"]` lifts *only* that request, so in a real kernel
     /// `ioctl(TIOCLINUX)` reaches the kernel (errno **not** EPERM — EFAULT/ENOTTY) while
     /// `ioctl(TIOCSTI)` — the *other* request of the *same* syscall, not lifted — stays EPERM. This
-    /// is the crux: the selector lifts one sub-rule, not the whole syscall. x86_64-only.
-    #[cfg(target_arch = "x86_64")]
+    /// is the crux: the selector lifts one sub-rule, not the whole syscall.
     #[test]
     fn a_seccomp_selector_lifts_only_the_named_sub_rule_in_a_real_cage() {
-        // ioctl=16, TIOCLINUX=0x541C, TIOCSTI=0x5412. The probe prints each errno (0 on success).
-        let probe = "import ctypes\n\
+        // The probe prints each errno (0 on success).
+        let probe = format!(
+            "import ctypes\n\
              l=ctypes.CDLL(None,use_errno=True)\n\
              def r(nr,*a):\n \
               ctypes.set_errno(0); l.syscall(nr,*[ctypes.c_long(x) for x in a]); return ctypes.get_errno()\n\
-             print('ioctl_tioclinux',r(16,0,0x541C,0))\n\
-             print('ioctl_tiocsti',r(16,0,0x5412,0))\n";
+             print('ioctl_tioclinux',r({ioctl},0,{tioclinux},0))\n\
+             print('ioctl_tiocsti',r({ioctl},0,{tiocsti},0))\n",
+            ioctl = libc::SYS_ioctl,
+            tioclinux = libc::TIOCLINUX,
+            tiocsti = libc::TIOCSTI,
+        );
 
         let mut policy = SeccompPolicy::default();
         policy.allow(resolve_allow("ioctl:tioclinux").unwrap().0);
-        let Some(stdout) = run_probe(&policy, probe) else {
+        let Some(stdout) = run_probe(&policy, &probe) else {
             return;
         };
         // ioctl:tioclinux lifted → the request reaches the kernel, so its errno is NOT EPERM.
         assert!(
-            stdout.contains("ioctl_tioclinux ") && !stdout.contains("ioctl_tioclinux 1"),
+            stdout.contains("ioctl_tioclinux ") && !stdout.contains("ioctl_tioclinux 1\n"),
             "ioctl(TIOCLINUX) still blocked by seccomp — the selector did not lift it: {stdout}"
         );
         // ioctl:tiocsti NOT lifted → the OTHER request of the same syscall stays EPERM.
         assert!(
-            stdout.contains("ioctl_tiocsti 1"),
+            stdout.contains("ioctl_tiocsti 1\n"),
             "ioctl(TIOCSTI) not EPERM — the selector lifted more than the named request: {stdout}"
         );
     }

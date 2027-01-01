@@ -226,6 +226,28 @@ runs:
           cargo-zigbuild test --target "$TARGET" --bins -- "$t" | tee "$log"
         grep -q '^test result: ok\. 1 passed' "$log"
 
+    # The denylist every cage carries names its calls by number and reads their arguments, both of
+    # which are this architecture's own. What its kernel answers from inside a cage needs what the
+    # unpack's test needs, and is skipped for the same reason in the unit gate. Under glibc alone: a
+    # system call has one number whatever the C library, and the program that asks is the runner's.
+    # `RUSTFLAGS` is the unit gate's here too, so the test binary is reused rather than rebuilt.
+    - name: The syscall denylist in a cage, on ARM
+      if: runner.arch == 'ARM64'
+      shell: bash
+      env:
+        BWRAP_ENGINE: ${{ steps.bwrap.outputs.path }}
+        SBX_REQUIRE_CAPABLE: "1"
+      run: |
+        set -euo pipefail
+        knob=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
+        if [ -e "$knob" ]; then
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+        fi
+        log="$RUNNER_TEMP/denylist-in-a-cage.log"
+        PATH="$(dirname "$BWRAP_ENGINE"):$PATH" RUSTFLAGS="-D warnings" \
+          cargo test --bins -- sandbox::seccomp::tests:: | tee "$log"
+        grep -q 'the_real_cage_enforces_the_denylist \.\.\. ok' "$log"
+
     # Before the build it judges: a check that no longer refuses anything would let the SBOM below
     # through whatever it left out.
     - name: What the SBOM check refuses

@@ -142,7 +142,7 @@ Three filters are needed because one `seccompiler` program carries one match act
 Syscalls that return `EPERM`: the historically abused set plus the mount and
 namespace family:
 
-- **ptrace family**, `ptrace`, `process_vm_readv`, `process_vm_writev`, `pidfd_getfd`
+- **ptrace family**: `ptrace`, `process_vm_readv`, `process_vm_writev`, `pidfd_getfd`
   (no memory inspection or patching of sibling processes, and no taking a descriptor
   another process opened).
 - **mount / namespace family**: `unshare`, `setns`, `mount`, `umount2`,
@@ -156,7 +156,7 @@ namespace family:
 - **kernel keyring**: `keyctl`, `add_key`, `request_key`.
 - **`userfaultfd`**.
 - **misc privileged**: `swapon`, `swapoff`, `acct`, `syslog`, `sethostname`,
-  `setdomainname`, `ioperm`, `iopl`, `personality`.
+  `setdomainname`, `personality`, and on `x86_64`, which alone has them, `ioperm` and `iopl`.
 - **argument-filtered `clone`**: denied only when arg0 carries `CLONE_NEWUSER` or
   `CLONE_NEWNS` (the independent user-namespace escape path).
 - **argument-filtered `ioctl`**: `ioctl(TIOCSTI)` and `ioctl(TIOCLINUX)` (tty
