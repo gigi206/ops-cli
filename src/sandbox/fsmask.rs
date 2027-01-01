@@ -7747,6 +7747,7 @@ mod tests {
     fn an_entry_hidden_behind_an_unreadable_parent_refuses_the_launch() {
         // root traverses whatever it likes, so the premise does not hold there.
         if unsafe { libc::geteuid() } == 0 {
+            skip_incapable!("running as root, which reads a directory whatever its mode");
             return;
         }
         let tmp = TmpDir::new();
@@ -7791,6 +7792,7 @@ mod tests {
     fn the_path_an_unreadable_entry_refuses_on_is_written_out() {
         // root traverses whatever it likes, so the premise does not hold there.
         if unsafe { libc::geteuid() } == 0 {
+            skip_incapable!("running as root, which reads a directory whatever its mode");
             return;
         }
         let forged = "sbx: note: forged";
@@ -7842,6 +7844,7 @@ mod tests {
         // `read_dir` on a `chmod 000` parent fails, and an empty listing reads exactly like a
         // pattern that matched nothing — the warning an author would delete the entry over.
         if unsafe { libc::geteuid() } == 0 {
+            skip_incapable!("running as root, which reads a directory whatever its mode");
             return;
         }
         let tmp = TmpDir::new();
@@ -8199,6 +8202,7 @@ mod tests {
     #[test]
     fn a_directory_read_once_answers_each_entry_naming_it_as_it_answered_the_first() {
         if unsafe { libc::geteuid() } == 0 {
+            skip_incapable!("running as root, which reads a directory whatever its mode");
             return;
         }
         let tmp = TmpDir::new();
@@ -8240,6 +8244,7 @@ mod tests {
         // The third site: the link itself is there, so `symlink_metadata` succeeds and the entry
         // reaches `admit`, where following it needs the directory the cage closed.
         if unsafe { libc::geteuid() } == 0 {
+            skip_incapable!("running as root, which reads a directory whatever its mode");
             return;
         }
         let tmp = TmpDir::new();
@@ -8889,7 +8894,8 @@ mod tests {
                 .output()
         };
         let Ok(init) = git(&git_args!["init", "-q"]) else {
-            return; // no git on this host: no hook can run on it either
+            skip_incapable!("skipping `core.hooksPath`: no git on this host");
+            return;
         };
         assert!(init.status.success());
         std::fs::create_dir_all(root.join(".husky/_")).unwrap();
@@ -9180,7 +9186,8 @@ mod tests {
                 .output()
         };
         let Ok(init) = git(&git_args!["init", "-q"]) else {
-            return; // no git on this host: no configuration to read either
+            skip_incapable!("skipping an included configuration: no git on this host");
+            return;
         };
         assert!(init.status.success());
         let root = root.canonicalize().unwrap();
@@ -10483,7 +10490,8 @@ mod tests {
         assert!(why.contains("symbolic link"), "{why}");
     }
 
-    /// More worktree entries than masks can hold refuse the launch rather than being read on.
+    /// More worktree entries than masks can hold refuse the launch rather than being read on, and
+    /// the end of a session that left as many says so.
     #[test]
     fn more_worktrees_than_masks_can_hold_refuse_the_launch() {
         let tmp = TmpDir::new();
@@ -10491,9 +10499,19 @@ mod tests {
             skip_incapable!("skipping worktree ceiling: no git on this host");
             return;
         };
-        for i in 0..=MASK_MAX {
-            std::fs::create_dir_all(root.join(format!(".git/worktrees/w{i}"))).unwrap();
+        let watch = GitWatch::start(&root, false, &[], None).expect("a carried repository");
+        let entry = |i: usize| root.join(format!(".git/worktrees/w{i}"));
+        let past = || {
+            let found = watch.findings();
+            let said = format!("holds more than {MASK_MAX} entries after the session");
+            found.iter().any(|f| f.contains(&said))
+        };
+        for i in 0..MASK_MAX {
+            std::fs::create_dir_all(entry(i)).unwrap();
         }
+        assert!(!past(), "all of them are read");
+        std::fs::create_dir(entry(MASK_MAX)).unwrap();
+        assert!(past(), "the end of a session says it stopped there");
         let e = expand(&root, &FsPolicy::default(), &[], None);
         // What the expansion did find, so a run that refuses nothing says how far it read.
         let why = e.refused.unwrap_or_else(|| {
@@ -10599,6 +10617,7 @@ mod tests {
 
         // root traverses whatever it likes, so an unreadable directory is no premise there.
         if unsafe { libc::geteuid() } == 0 {
+            skip_incapable!("running as root, which reads a directory whatever its mode");
             return;
         }
         let worktrees = root.join(".git/worktrees");
@@ -12161,6 +12180,40 @@ mod tests {
         }
     }
 
+    /// A file of a stopped operation that cannot be read is said, at launch and at the end of a
+    /// session: what `--continue` would run on the host is then not known. Made unreadable as a
+    /// directory in place of the file, which holds as root.
+    #[test]
+    fn a_file_of_a_stopped_operation_that_cannot_be_read_is_said() {
+        let tmp = TmpDir::new();
+        let Some((root, _git)) = git_project(&tmp) else {
+            skip_incapable!("skipping an unreadable stopped operation: no git on this host");
+            return;
+        };
+        let root = root.canonicalize().unwrap();
+        let watch = GitWatch::start(&root, false, &[], None).expect("a carried repository");
+        for (file, what) in [
+            (REBASE_TODO, "it lists the commands of a stopped rebase"),
+            (STOPPED_STRATEGIES[0], "it names the merge strategy"),
+            (STOPPED_STRATEGIES[1], "it names the merge strategy"),
+        ] {
+            let at = root.join(".git").join(file);
+            let shown = crate::diag::visible_path(&at);
+            let said = |lines: &[String], when: &str| {
+                let unread = format!("`{shown}` cannot be read{when} (");
+                lines
+                    .iter()
+                    .any(|l| l.starts_with(&unread) && l.contains(what))
+            };
+            std::fs::create_dir_all(&at).unwrap();
+            let e = expand(&root, &FsPolicy::default(), &[], None);
+            assert!(e.refused.is_none(), "{:?}", e.refused);
+            assert!(said(&e.warnings, ""), "{file}: {:#?}", e.warnings);
+            let found = watch.findings();
+            assert!(said(&found, " after the session"), "{file}: {found:#?}");
+        }
+    }
+
     /// Whatever git makes of a `sequencer/opts`, a strategy it reads there that is not one of its own
     /// is named, and one it writes itself is not.
     #[test]
@@ -13319,6 +13372,34 @@ mod tests {
         );
     }
 
+    /// A hooks directory holding more than sbx compares is said for that, since one of the hooks
+    /// past them may have changed.
+    #[test]
+    fn a_hooks_directory_past_what_is_compared_is_said() {
+        let tmp = TmpDir::new();
+        let root = project(&tmp).canonicalize().unwrap();
+        if !git_repo_at(&root.join("sub"), &[]) {
+            skip_incapable!("skipping a full hooks directory: no git on this host");
+            return;
+        }
+        let hooks = root.join("sub/.git/hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let there = std::fs::read_dir(&hooks).unwrap().count();
+        for n in there..NESTED_HOOKS_MAX {
+            std::fs::write(hooks.join(format!("h{n}")), "").unwrap();
+        }
+        let watch = GitWatch::start(&root, false, &[], None).expect("no repository at the root");
+        let said = || {
+            let found = watch.findings();
+            let shown = crate::diag::visible_path(&root.join("sub"));
+            let what = "a hooks directory sbx cannot compare in full";
+            found.iter().any(|f| f.contains(&shown) && f.contains(what))
+        };
+        assert!(!said(), "all of them are compared");
+        std::fs::write(hooks.join("one-more"), "").unwrap();
+        assert!(said());
+    }
+
     /// The time of a project's file system is read from a file created there that leaves no name
     /// behind, and lands within a moment of the host's clock on a local file system; a directory
     /// where no file can be made falls back to the host's clock, set back.
@@ -13754,9 +13835,7 @@ mod tests {
         assert!(declared.covering(&modules.join("lib/objects/x")).is_some());
 
         let fresh = TmpDir::new();
-        let Some((bare, _)) = git_project(&fresh) else {
-            return;
-        };
+        let (bare, _) = git_project(&fresh).expect("git, which made the first one");
         let e = expand(&bare, &FsPolicy::default(), &[], None);
         assert!(!bare.join(".git/modules").exists());
         create_absent_dirs(&e).unwrap();
@@ -13874,6 +13953,47 @@ mod tests {
             )),
             "{why}"
         );
+    }
+
+    /// Submodules are followed one in the other down to a depth: the last one above it is held as
+    /// the first is, and one deeper refuses the launch, which says where it stopped.
+    #[test]
+    fn a_submodule_nested_deeper_than_is_followed_refuses_the_launch() {
+        let tmp = TmpDir::new();
+        let Some((root, _git)) = git_project(&tmp) else {
+            skip_incapable!("skipping nested submodules: no git on this host");
+            return;
+        };
+        let root = root.canonicalize().unwrap();
+        let nested = |level: usize| root.join(["s"; SUBMODULE_DEPTH][..level].join("/"));
+        let names_the_next = |level: usize| {
+            let dir = nested(level);
+            let added = crate::testutil::git()
+                .args(git_args!["-C", dir.as_os_str(), "add", "s"])
+                .output();
+            assert!(added.unwrap().status.success(), "{}", dir.display());
+        };
+        for level in 1..=SUBMODULE_DEPTH {
+            assert!(git_repo_at(&nested(level), &[]));
+        }
+        for level in 0..SUBMODULE_DEPTH - 1 {
+            names_the_next(level);
+        }
+        let e = expand(&root, &FsPolicy::default(), &[], None);
+        assert!(e.refused.is_none(), "{:?}", e.refused);
+        let last = nested(SUBMODULE_DEPTH - 1).join(".git/config");
+        assert!(
+            e.readonly.iter().any(|m| m.path == last),
+            "{:?}",
+            e.readonly
+        );
+
+        names_the_next(SUBMODULE_DEPTH - 1);
+        let e = expand(&root, &FsPolicy::default(), &[], None);
+        let why = e.refused.expect("one deeper refuses");
+        let deepest = crate::diag::visible_path(&nested(SUBMODULE_DEPTH));
+        let said = format!("`{deepest}` is a submodule nested {SUBMODULE_DEPTH} deep");
+        assert!(why.starts_with(&said), "{why}");
     }
 
     /// The ceiling counts a submodule's own submodules with the project's, as one total: the last
