@@ -281,6 +281,7 @@ mod tests {
             },
         );
 
+        assert!(!expr.contains('@'), "unreplaced placeholder in:\n{expr}");
         // The pin is what binds this build to one artefact — the URL alone never did.
         assert!(expr.contains("url = \"https://example.com/cli/demo-1.2.3-linux-x86_64\";"));
         assert!(expr.contains(&format!("hash = \"{HASH}\";")));

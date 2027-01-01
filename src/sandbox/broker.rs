@@ -3951,10 +3951,9 @@ printf '{"ok":false,"error":"this build brokers nothing"}\n'"#,
     #[test]
     fn an_unknown_verdict_names_the_four_that_exist() {
         let err = parse_answer(&answer("maybe", ""), 7, 64).expect_err("unknown verdict");
-        assert!(
-            err.contains("forward") && err.contains("reply") && err.contains("deny"),
-            "{err}"
-        );
+        for verdict in ["forward", "reply", "deny", "query"] {
+            assert!(err.contains(verdict), "{verdict}: {err}");
+        }
     }
 
     /// A key nothing reads is never a harmless extra in a declaration a machine acts on: a

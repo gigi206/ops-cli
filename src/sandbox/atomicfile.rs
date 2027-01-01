@@ -617,18 +617,30 @@ mod tests {
         }
     }
 
-    /// No caller in `binds` publishes a file and *then* makes it what it has to be.
+    /// Nothing in `binds` publishes a file and *then* makes it what it has to be.
     ///
     /// The cage's `xdg-open` router leads the cage's `PATH`, and without its executable bit it is a
-    /// name that resolves and does not run. The one function that stages it gives it its mode, and
-    /// this counts a mode set anywhere else.
+    /// name that resolves and does not run. The one function that stages it gives it its mode
+    /// through the file it holds, and this counts a mode set on a path.
     #[test]
     fn binds_publishes_no_file_it_has_to_chmod_afterwards() {
-        let source = include_str!("binds.rs");
-        assert_eq!(
-            source.matches("set_permissions").count(),
-            0,
-            "a file's mode is given by what stages it, not set on its path afterwards"
-        );
+        let binds = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/sandbox/binds");
+        let mut read = 0;
+        for path in crate::testutil::crate_sources() {
+            let tests = path.ends_with("tests.rs") || path.ends_with("smoke_tests.rs");
+            if tests || !(path.starts_with(&binds) || path == binds.with_extension("rs")) {
+                continue;
+            }
+            read += 1;
+            let source = std::fs::read_to_string(&path).expect("a source file");
+            let shipped = crate::testutil::production_half(&source);
+            assert_eq!(
+                shipped.matches("fs::set_permissions").count(),
+                0,
+                "{}: a file's mode is given by what stages it, not set on its path afterwards",
+                path.display()
+            );
+        }
+        assert!(read > 3, "{read} file(s) read");
     }
 }

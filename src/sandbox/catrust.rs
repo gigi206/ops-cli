@@ -142,6 +142,66 @@ mod tests {
         assert!(changed.is_empty(), "the import changes {changed:?}");
     }
 
+    /// The entries of the sessions before leave the database ahead of this one's, and no entry of
+    /// another's does. The programs are run by the path they are given: the cage writes its own
+    /// `PATH`, so this one is empty.
+    #[test]
+    fn the_import_leaves_the_database_one_entry_of_sbxs() {
+        let dir = crate::testutil::TmpDir::new();
+        let certutil = dir.join("certutil");
+        crate::testutil::write_script(
+            &certutil,
+            "[ $# -gt 0 ] || exit 0\n\
+             printf '%s\\n' \"$*\" >> \"$HOME/calls\"\n\
+             case \"$*\" in\n\
+             *' -L') printf '%s CT,,\\n' sbx-mitm sbx-mitm-old Mine ;;\n\
+             esac",
+        );
+        // One run of it says that no other process of the suite still holds it open to write.
+        crate::testutil::output_past_etxtbsy(&mut std::process::Command::new(&certutil));
+        let on_path = |name| crate::pathfind::find_on_path(name).expect("on PATH");
+        let bash = on_path("bash");
+        let argv = wrap(
+            &certutil,
+            &bash,
+            &on_path("mkdir").with_file_name("env"),
+            "/opt/sbx/egress-ca.pem",
+            vec![bash.clone().into(), "-c".into(), "echo ran".into()],
+        );
+        let home = dir.join("home");
+        std::fs::create_dir(&home).unwrap();
+        let calls = || {
+            let ran = std::process::Command::new(&argv[0])
+                .args(&argv[1..])
+                .env("PATH", "")
+                .env("HOME", &home)
+                .current_dir(&home)
+                .output()
+                .expect("run the preamble");
+            let said = String::from_utf8_lossy(&ran.stderr);
+            assert_eq!(ran.stdout, b"ran\n", "{said}");
+            let calls = std::fs::read_to_string(home.join("calls")).expect("certutil was run");
+            std::fs::remove_file(home.join("calls")).unwrap();
+            let on = format!("-d sql:{}/.pki/nssdb ", home.display());
+            let asked = calls
+                .lines()
+                .map(|call| call.strip_prefix(&on).expect("that one"));
+            asked.map(str::to_string).collect::<Vec<_>>()
+        };
+        let import = [
+            "-L",
+            "-D -n sbx-mitm",
+            "-D -n sbx-mitm-old",
+            "-A -n sbx-mitm -t C,, -i /opt/sbx/egress-ca.pem",
+        ];
+        let first = calls();
+        assert_eq!(first[0], "-N --empty-password");
+        assert_eq!(first[1..], import);
+        // A database that is there is not made again.
+        std::fs::write(home.join(".pki/nssdb/cert9.db"), "").unwrap();
+        assert_eq!(calls(), import);
+    }
+
     #[test]
     fn wrap_imports_the_ca_then_execs_the_command_positionally() {
         let cmd: Vec<OsString> = ["demo-app", "--no-sandbox"]
@@ -163,10 +223,6 @@ mod tests {
         assert!(script.contains("sql:$sbx_db"));
         assert!(script.contains("-A -n sbx-mitm -t 'C,,' -i '/opt/sbx/egress-ca.pem'"));
         assert!(script.contains("/nix/store/abc-nss-tools/bin/certutil"));
-        // purges every prior `sbx-mitm*` entry first, so the persistent db never accumulates
-        // several same-subject CAs (which collide on issuer lookup → ERR_CERT_AUTHORITY_INVALID)
-        assert!(script.contains("case \"$sbx_n\" in sbx-mitm*)"));
-        assert!(script.contains("-D -n \"$sbx_n\""));
         // Every program the preamble runs is an absolute store path: it is the cage's first
         // process, before the `[proc]` shim filters anything, and the cage writes its own PATH.
         assert!(script.contains("'/nix/store/ghi-coreutils/bin/mkdir' -p \"$sbx_db\""));
