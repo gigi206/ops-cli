@@ -123,6 +123,7 @@ fn every_command_and_verb_has_a_page() {
 /// from the binary's own alias table, so a wrong entry there fails this test instead of agreeing
 /// with it.
 const ALIASES: &[(&[&str], &[&str], &str)] = &[
+    (&["log"], &["logs"], "sbx logs —"),
     (&["project"], &["projects"], "sbx projects —"),
     (&["secrets"], &["secret"], "sbx secret —"),
     (&["sessions"], &["session"], "sbx session —"),
