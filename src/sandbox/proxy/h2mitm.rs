@@ -2561,33 +2561,32 @@ mod tests {
         }
     }
 
-    /// A secret the cage writes into `:method` must trip the outbound tripwire, exactly as one in a
-    /// header does.
+    /// A secret the cage writes into the method, the path or the query of a stream trips the
+    /// outbound tripwire, exactly as one in a header does.
     ///
-    /// The two planes disagreed here, and the asymmetry was structural rather than accidental: the
-    /// HTTP/1.1 tripwire is handed the raw head, whose first line already carries the method, while
-    /// the HTTP/2 one rebuilds a blob and rebuilt it from `headers()`, which in HTTP/2 holds no
-    /// pseudo-header at all. An RFC 9110 method token accepts the charset a hex digest or a
-    /// `ghp_`-style token is made of, so `:method` was a complete exfiltration channel on the one
-    /// plane whose only content control is this scan.
+    /// The HTTP/1.1 tripwire is handed the raw head, whose first line carries all three, while this
+    /// one builds the text it scans, and `headers()` holds no pseudo-header in HTTP/2. An RFC 9110
+    /// method token accepts the charset a hex digest or a `ghp_`-style token is made of, so each is
+    /// a channel out on the plane whose only content control is this scan.
     ///
-    /// Driven over an in-memory duplex like its SSRF sibling below, so the refusal is reached
-    /// through the real [`stream`] path rather than by calling the predicate directly.
+    /// The refusal is reached through the real [`stream`] path rather than by calling the predicate
+    /// directly.
     #[test]
     fn a_secret_carried_in_the_h2_method_is_refused_like_one_in_a_header() {
         use crate::allowlist::{EgressPolicy, classify};
+        use crate::sandbox::control::{LOG_RING_CAP, LogRing};
         use crate::sandbox::proxy::{Credentials, SecretNeedle};
-        use std::time::Duration;
 
-        // A value that is both a credential and a valid method token — the overlap the finding
-        // turns on.
+        // A value that is both a credential and a valid method token.
         const SECRET: &str = "ghp_0123456789abcdefghijklmnopqrstuvwx";
 
-        // `carry` puts the secret in the method; the control puts it in a header, which the
-        // pre-fix code already refused. Both must come back `outbound-secret`, and the control is
-        // what proves the harness can tell the two outcomes apart.
-        fn refusal_reason(in_method: bool) -> (StatusCode, Vec<String>) {
-            use crate::sandbox::control::{LOG_RING_CAP, LogRing};
+        let (svc, hidden) = ("/pkg.Svc/Method", "*".repeat(SECRET.len()));
+        for (place, method, target, header) in [
+            ("a header", "POST", svc.to_string(), Some(SECRET)),
+            ("the method", SECRET, svc.to_string(), None),
+            ("the path", "POST", format!("/v1/{SECRET}/list"), None),
+            ("the query", "POST", format!("{svc}?key={SECRET}"), None),
+        ] {
             let log = Arc::new(LogRing::new(LOG_RING_CAP));
             let ctx = ProxyCtx::new(
                 Arc::new(super::super::Ca::ephemeral().unwrap()),
@@ -2605,90 +2604,34 @@ mod tests {
                 crate::sandbox::redact::MIN_LEN_DEFAULT,
                 Vec::new(),
             )));
-
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            let status = rt.block_on(async {
-                let (client_io, server_io) = tokio::io::duplex(16 * 1024);
-                let client = async {
-                    let (mut send, conn) = h2::client::handshake(client_io).await.unwrap();
-                    let driver = tokio::spawn(async move {
-                        let _ = conn.await;
-                    });
-                    let method = if in_method {
-                        Method::from_bytes(SECRET.as_bytes()).unwrap()
-                    } else {
-                        Method::POST
-                    };
-                    let mut builder = Request::builder()
-                        .method(method)
-                        .uri("https://grpc.test/pkg.Svc/Method")
-                        .header("content-type", "application/grpc");
-                    if !in_method {
-                        builder = builder.header("x-leak", SECRET);
-                    }
-                    let req = builder.body(()).unwrap();
-                    let (resp, _body) = send.send_request(req, true).unwrap();
-                    let status = resp.await.unwrap().status();
-                    driver.abort();
-                    status
-                };
-                let proxy = async {
-                    let mut conn = h2::server::handshake(server_io).await.unwrap();
-                    let (req, respond) = conn.accept().await.unwrap().unwrap();
-                    stream(
-                        req,
-                        respond,
-                        "grpc.test",
-                        443,
-                        &ctx,
-                        &super::super::Who::nobody(),
-                        &UpstreamPool::default(),
-                    )
-                    .await;
-                    while let Some(Ok(_)) = conn.accept().await {}
-                };
-                tokio::time::timeout(Duration::from_secs(30), async {
-                    tokio::select! {
-                        status = client => status,
-                        () = proxy => panic!("the proxy leg ended before the client had its answer"),
-                    }
-                })
-                .await
-                .expect("the in-memory h2 exchange must not stall")
-            });
-            ctx.events.as_ref().unwrap().flush();
-            let events = log.snapshot(None, None, false).events;
-            let shown = if in_method {
-                "*".repeat(SECRET.len())
-            } else {
-                "POST".to_string()
-            };
-            assert!(
-                events.iter().all(|e| e.method.as_deref() == Some(&*shown)),
-                "the record of the refusal shows no secret: {events:?}"
+            let mut request = Request::builder()
+                .method(method)
+                .uri(format!("https://grpc.test{target}"))
+                .header("content-type", "application/grpc");
+            if let Some(value) = header {
+                request = request.header("x-leak", value);
+            }
+            let (status, reason) = one_stream(&ctx, request.body(()).unwrap());
+            assert_eq!(
+                (status, reason.as_str()),
+                (StatusCode::FORBIDDEN, "outbound-secret"),
+                "a secret in {place} is refused"
             );
-            let reasons = events.into_iter().map(|e| e.reason).collect();
-            (status, reasons)
+            let events = log.snapshot(None, None, false).events;
+            let told: Vec<_> = events
+                .iter()
+                .map(|e| (e.method.as_deref(), e.path.as_deref(), e.reason.as_str()))
+                .collect();
+            let (method, target) = (
+                method.replace(SECRET, &hidden),
+                target.replace(SECRET, &hidden),
+            );
+            assert_eq!(
+                told,
+                [(Some(&*method), Some(&*target), "outbound-secret")],
+                "the record of the refusal shows no secret"
+            );
         }
-
-        let (status, reasons) = refusal_reason(false);
-        assert_eq!(
-            status,
-            StatusCode::FORBIDDEN,
-            "the header control is refused"
-        );
-        assert_eq!(reasons, vec!["outbound-secret".to_string()]);
-
-        let (status, reasons) = refusal_reason(true);
-        assert_eq!(
-            status,
-            StatusCode::FORBIDDEN,
-            "a secret in `:method` is refused too"
-        );
-        assert_eq!(reasons, vec!["outbound-secret".to_string()]);
     }
 
     /// An SSRF refusal on the HTTP/2 path must be *accounted for* the way the HTTP/1.1 one is, not
@@ -2706,7 +2649,6 @@ mod tests {
         use crate::sandbox::control::{LOG_RING_CAP, LogRing};
         use crate::sandbox::egress_stats::{Counts, EgressStats};
         use crate::testutil::TmpDir;
-        use std::time::Duration;
 
         let dir = TmpDir::new();
         let stats = Arc::new(EgressStats::new(
@@ -2727,58 +2669,7 @@ mod tests {
         // the cloud-metadata address: refused whatever the rule, this exact-host one included
         .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([169, 254, 169, 254])])));
 
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let status = rt.block_on(async {
-            let (client_io, server_io) = tokio::io::duplex(16 * 1024);
-            // The client leg: handshake, one POST, read back whatever the proxy answers.
-            let client = async {
-                let (mut send, conn) = h2::client::handshake(client_io).await.unwrap();
-                let driver = tokio::spawn(async move {
-                    let _ = conn.await;
-                });
-                let req = Request::builder()
-                    .method(Method::POST)
-                    .uri("https://grpc.test/pkg.Svc/Method")
-                    .header("content-type", "application/grpc")
-                    .body(())
-                    .unwrap();
-                let (resp, _body) = send.send_request(req, true).unwrap();
-                let status = resp.await.unwrap().status();
-                driver.abort();
-                status
-            };
-            // The proxy leg: accept the one stream, run it through the real handler, then keep
-            // polling the connection so the queued refusal is actually written back. It never ends
-            // on its own — the client's answer is what ends the exchange, so it is simply dropped.
-            let proxy = async {
-                let mut conn = h2::server::handshake(server_io).await.unwrap();
-                let (req, respond) = conn.accept().await.unwrap().unwrap();
-                stream(
-                    req,
-                    respond,
-                    "grpc.test",
-                    443,
-                    &ctx,
-                    &super::super::Who::nobody(),
-                    &UpstreamPool::default(),
-                )
-                .await;
-                while let Some(Ok(_)) = conn.accept().await {}
-            };
-            // A bound so a regression that stalls the exchange fails the test instead of hanging
-            // the whole suite; the real exchange is in-memory and takes microseconds.
-            tokio::time::timeout(Duration::from_secs(30), async {
-                tokio::select! {
-                    status = client => status,
-                    () = proxy => panic!("the proxy leg ended before the client had its answer"),
-                }
-            })
-            .await
-            .expect("the in-memory h2 exchange must not stall")
-        });
+        let (status, _) = one_stream(&ctx, grpc_request(&[]));
 
         assert_eq!(status, StatusCode::FORBIDDEN, "the stream is refused");
         events.flush();
@@ -2827,7 +2718,6 @@ mod tests {
         use crate::sandbox::control::{LOG_RING_CAP, LogRing};
         use crate::sandbox::egress_stats::EgressStats;
         use crate::testutil::TmpDir;
-        use std::time::Duration;
 
         let dir = TmpDir::new();
         let stats = Arc::new(EgressStats::new(
@@ -2846,53 +2736,15 @@ mod tests {
                 panic!("a verdict refusal must be decided before any name is resolved")
             }));
 
-        let (status, reason) = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(async {
-                let (client_io, server_io) = tokio::io::duplex(16 * 1024);
-                let client = async {
-                    let (mut send, conn) = h2::client::handshake(client_io).await.unwrap();
-                    let driver = tokio::spawn(async move {
-                        let _ = conn.await;
-                    });
-                    let req = Request::builder()
-                        .method(method)
-                        .uri(uri)
-                        .header("content-type", "application/grpc")
-                        .body(())
-                        .unwrap();
-                    let (resp, _body) = send.send_request(req, true).unwrap();
-                    let resp = resp.await.unwrap();
-                    let reason = resp
-                        .headers()
-                        .get("x-sbx-egress-reason")
-                        .and_then(|v| v.to_str().ok())
-                        .unwrap_or_default()
-                        .to_string();
-                    let status = resp.status();
-                    driver.abort();
-                    (status, reason)
-                };
-                let proxy = async {
-                    let mut conn = h2::server::handshake(server_io).await.unwrap();
-                    let (req, respond) = conn.accept().await.unwrap().unwrap();
-                    stream(req, respond, "grpc.test", 443, &ctx, &super::super::Who::nobody(), &UpstreamPool::default()).await;
-                    while let Some(Ok(_)) = conn.accept().await {}
-                };
-                // The bound is also the assertion for the `ask` case: a verdict that parked would
-                // block this leg forever, so a regression that starts parking fails here instead of
-                // hanging the suite. The real exchange is in-memory and takes microseconds.
-                tokio::time::timeout(Duration::from_secs(30), async {
-                    tokio::select! {
-                        answer = client => answer,
-                        () = proxy => panic!("the proxy leg ended before the client had its answer"),
-                    }
-                })
-                .await
-                .expect("the in-memory h2 exchange must not stall")
-            });
+        let request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/grpc")
+            .body(())
+            .unwrap();
+        // That it is answered at all is the assertion for the `ask` case: a verdict that parked
+        // would leave the client with nothing.
+        let (status, reason) = one_stream(&ctx, request);
 
         events.flush();
         let counts = stats
@@ -3153,8 +3005,8 @@ mod tests {
     /// Where an exchange got to, recorded from both ends.
     ///
     /// An in-memory h2 exchange either completes in microseconds or does not complete at all, and
-    /// from the client leg alone "the handler was never entered", "it is stuck inside" and "the
-    /// upstream never answered" are the same silence. Each milestone is bumped where it happens, so
+    /// from the client leg alone "the upstream was never reached", "its handshake never ended" and
+    /// "it never answered" are the same silence. Each milestone is bumped where it happens, so
     /// one run localizes a stall instead of leaving it to be guessed at.
     #[derive(Default)]
     struct H2Trace {
@@ -3164,10 +3016,6 @@ mod tests {
         upstream_alpn: std::sync::Mutex<Vec<String>>,
         /// ...and every request head it received, with the body that followed
         seen: std::sync::Mutex<Vec<SeenRequest>>,
-        /// the proxy's per-stream handler started
-        entered: std::sync::atomic::AtomicUsize,
-        /// ...and returned
-        returned: std::sync::atomic::AtomicUsize,
         /// how many PUSH_PROMISEs the test upstream got to send...
         pushes_accepted: std::sync::atomic::AtomicUsize,
         /// ...and how many its own h2 stack refused because the proxy disabled server push
@@ -3185,16 +3033,14 @@ mod tests {
     }
 
     impl H2Trace {
-        /// The five-point trace, for the panic message of an exchange that did not finish.
+        /// The three-point trace, for the panic message of an exchange that did not finish.
         fn render(&self) -> String {
             use std::sync::atomic::Ordering;
             format!(
-                "upstream: tcp={} alpn={:?} heads={} | proxy handler: entered={} returned={}",
+                "upstream: tcp={} alpn={:?} heads={}",
                 self.upstream_tcp.load(Ordering::Relaxed),
                 self.upstream_alpn.lock().unwrap(),
                 self.seen.lock().unwrap().len(),
-                self.entered.load(Ordering::Relaxed),
-                self.returned.load(Ordering::Relaxed),
             )
         }
 
@@ -3655,6 +3501,56 @@ mod tests {
     /// No limit on what small frames may take, for a stand-in that is not what a test is about.
     const NO_LIMIT: usize = usize::MAX / 2;
 
+    /// The proxy's end of a tunnel to `host:port` over `io`, run as [`serve`] runs it past the TLS,
+    /// until it ends.
+    async fn tunnelled(
+        io: tokio::io::DuplexStream,
+        ctx: &ProxyCtx,
+        who: &super::super::Who,
+        host: &str,
+        port: u16,
+    ) {
+        let mut conn = cage_leg(ctx).handshake(io).await.unwrap();
+        // One pool per tunnel, exactly as `serve` holds it.
+        let pool = UpstreamPool::default();
+        accept_streams(&mut conn, host, port, ctx, who, &pool).await;
+    }
+
+    /// Run `client` on its end of a tunnel to `host:port` ([`tunnelled`]), and have its outcome.
+    /// `None` when it has none after twenty seconds, so a regression that stalls an exchange fails
+    /// its test instead of hanging the suite.
+    ///
+    /// A tunnel that ends first leaves the client to find out, as it would a cage.
+    fn beside_a_tunnel<T, F>(
+        ctx: &ProxyCtx,
+        who: &super::super::Who,
+        host: &str,
+        port: u16,
+        client: impl FnOnce(tokio::io::DuplexStream) -> F,
+    ) -> Option<T>
+    where
+        F: std::future::Future<Output = T>,
+    {
+        let _settle = super::super::events::Settle(ctx.events.clone());
+        runtime().unwrap().block_on(async {
+            // Wide enough that the duplex is never the bottleneck: what is being exercised is the
+            // proxy, not a buffer between two halves of the same test.
+            let (near, far) = tokio::io::duplex(1024 * 1024);
+            let client = client(near);
+            let proxy = tunnelled(far, ctx, who, host, port);
+            tokio::pin!(client);
+            let both = async {
+                tokio::select! {
+                    out = &mut client => out,
+                    () = proxy => client.await,
+                }
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(20), both)
+                .await
+                .ok()
+        })
+    }
+
     /// Drive one stream through the real handler as [`through_h2_proxy_sending`] does, with a
     /// `client` that holds both halves of it, and the task that drives its connection: aborted, the
     /// connection is gone.
@@ -3705,48 +3601,21 @@ mod tests {
     where
         F: std::future::Future<Output = T>,
     {
-        use std::time::Duration;
-        let _settle = super::super::events::Settle(ctx.events.clone());
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        rt.block_on(async {
-            let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
-            let client = async {
-                let (mut send, conn) = h2::client::Builder::new()
-                    .initial_window_size(window)
-                    .data_frame_budget(NO_LIMIT)
-                    .handshake::<_, Bytes>(client_io)
-                    .await
-                    .unwrap();
-                let driven = tokio::spawn(async move {
-                    let _ = conn.await;
-                });
-                let (answer, body) = send.send_request(request, false).unwrap();
-                client(answer, body, driven).await
-            };
-            let proxy = async {
-                let mut conn = cage_leg(ctx).handshake(server_io).await.unwrap();
-                let pool = UpstreamPool::default();
-                let who = super::super::Who::nobody();
-                let (req, respond) = conn.accept().await.unwrap().unwrap();
-                let relayed = stream(req, respond, "grpc.test", port, ctx, &who, &pool);
-                // The connection is driven beside the stream and past it, as the tunnel drives it.
-                tokio::join!(relayed, async {
-                    while let Some(Ok(_)) = conn.accept().await {}
-                });
-                std::future::pending::<()>().await
-            };
-            tokio::time::timeout(Duration::from_secs(20), async {
-                tokio::select! {
-                    out = client => out,
-                    () = proxy => unreachable!("the proxy leg never ends by itself"),
-                }
-            })
-            .await
-            .expect("an end of the stream was never told to the other side")
+        let who = super::super::Who::nobody();
+        beside_a_tunnel(ctx, &who, "grpc.test", port, |near| async move {
+            let (mut send, conn) = h2::client::Builder::new()
+                .initial_window_size(window)
+                .data_frame_budget(NO_LIMIT)
+                .handshake::<_, Bytes>(near)
+                .await
+                .unwrap();
+            let driven = tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            let (answer, body) = send.send_request(request, false).unwrap();
+            client(answer, body, driven).await
         })
+        .expect("an end of the stream was never told to the other side")
     }
 
     /// Sends `count` DATA frames of `size` bytes, as fast as the peer's window lets it, and says
@@ -3965,13 +3834,8 @@ mod tests {
                         near.write_all(&frame).await?;
                         near.read_to_end(&mut Vec::new()).await
                     };
-                    let proxy = async {
-                        let mut conn = cage_leg(&ctx).handshake(far).await.unwrap();
-                        let pool = UpstreamPool::default();
-                        let who = super::super::Who::nobody();
-                        accept_streams(&mut conn, "grpc.test", 443, &ctx, &who, &pool).await;
-                    };
-                    tokio::join!(client, proxy).0
+                    let who = super::super::Who::nobody();
+                    tokio::join!(client, tunnelled(far, &ctx, &who, "grpc.test", 443)).0
                 })?;
             }
             Ok(())
@@ -4283,15 +4147,20 @@ mod tests {
         answers.remove(0)
     }
 
+    /// The status and the reason token `request` is answered with, alone in a tunnel to
+    /// `grpc.test:443`.
+    fn one_stream(ctx: &ProxyCtx, request: Request<()>) -> (StatusCode, String) {
+        let trace = H2Trace::default();
+        let answer = through_h2_proxy(ctx, "grpc.test", 443, request, None, &trace);
+        let reason = answer.header("x-sbx-egress-reason").unwrap_or_default();
+        (answer.status, reason.to_string())
+    }
+
     /// Several streams over **one** tunnel, answered in order — the shape a multiplexing client
     /// actually has, and a way to see what the tunnel's upstream pool does one stream at a time.
     ///
-    /// Both legs run through the real handler and on to whatever upstream `ctx` points at: the
-    /// client leg over an in-memory duplex, the proxy leg driven exactly as [`serve`] drives it.
-    ///
-    /// Awaiting a stream without polling the connection is the deadlock this shape exists to avoid:
-    /// a queued response is only written while the connection is being polled, so the accept loop
-    /// and the in-flight streams have to advance together.
+    /// Both legs run through the real handler and on to whatever upstream `ctx` points at
+    /// ([`beside_a_tunnel`]).
     fn through_h2_proxy_streams(
         ctx: &ProxyCtx,
         connect_host: &str,
@@ -4339,96 +4208,51 @@ mod tests {
         requests: Vec<Outgoing>,
         trace: &H2Trace,
     ) -> Vec<H2Answer> {
-        use std::sync::atomic::Ordering;
-        use std::time::Duration;
-        let _settle = super::super::events::Settle(ctx.events.clone());
-
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        rt.block_on(async {
-            // Wide enough that the duplex is never the bottleneck: what is being exercised is the
-            // proxy, not a buffer between two halves of the same test.
-            let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
-            let client = async {
-                let (mut send, conn) = h2::client::handshake(client_io).await.unwrap();
-                let driver = tokio::spawn(async move {
-                    let _ = conn.await;
+        let answers = beside_a_tunnel(ctx, who, connect_host, port, |near| async move {
+            let (mut send, conn) = h2::client::handshake(near).await.unwrap();
+            let driver = tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            let mut answers = Vec::new();
+            for Outgoing {
+                request,
+                body,
+                trailers,
+            } in requests
+            {
+                let ends_with_the_head = body.is_none() && trailers.is_none();
+                let (resp_fut, mut send_body) =
+                    send.send_request(request, ends_with_the_head).unwrap();
+                if let Some(b) = body {
+                    let end = trailers.is_none();
+                    send_under_flow_control(&mut send_body, Bytes::from(b), end).await;
+                }
+                if let Some(t) = trailers {
+                    send_body.send_trailers(t).unwrap();
+                }
+                let (parts, mut recv) = resp_fut.await.unwrap().into_parts();
+                let head_only = recv.is_end_stream();
+                let mut data = Vec::new();
+                while let Some(chunk) = recv.data().await {
+                    let chunk = chunk.unwrap();
+                    data.extend_from_slice(&chunk);
+                    // Return the window as it is consumed, or a response larger than the
+                    // initial one stalls halfway through.
+                    let _ = recv.flow_control().release_capacity(chunk.len());
+                }
+                let trailers = recv.trailers().await.unwrap();
+                answers.push(H2Answer {
+                    status: parts.status,
+                    headers: header_pairs(&parts.headers),
+                    body: data,
+                    trailers: trailers.as_ref().map(header_pairs).unwrap_or_default(),
+                    head_only,
                 });
-                let mut answers = Vec::new();
-                for Outgoing {
-                    request,
-                    body,
-                    trailers,
-                } in requests
-                {
-                    let ends_with_the_head = body.is_none() && trailers.is_none();
-                    let (resp_fut, mut send_body) =
-                        send.send_request(request, ends_with_the_head).unwrap();
-                    if let Some(b) = body {
-                        let end = trailers.is_none();
-                        send_under_flow_control(&mut send_body, Bytes::from(b), end).await;
-                    }
-                    if let Some(t) = trailers {
-                        send_body.send_trailers(t).unwrap();
-                    }
-                    let (parts, mut recv) = resp_fut.await.unwrap().into_parts();
-                    let head_only = recv.is_end_stream();
-                    let mut data = Vec::new();
-                    while let Some(chunk) = recv.data().await {
-                        let chunk = chunk.unwrap();
-                        data.extend_from_slice(&chunk);
-                        // Return the window as it is consumed, or a response larger than the
-                        // initial one stalls halfway through.
-                        let _ = recv.flow_control().release_capacity(chunk.len());
-                    }
-                    let trailers = recv.trailers().await.unwrap();
-                    answers.push(H2Answer {
-                        status: parts.status,
-                        headers: header_pairs(&parts.headers),
-                        body: data,
-                        trailers: trailers.as_ref().map(header_pairs).unwrap_or_default(),
-                        head_only,
-                    });
-                }
-                driver.abort();
-                answers
-            };
-            let proxy = async {
-                let mut conn = h2::server::handshake(server_io).await.unwrap();
-                // One pool per tunnel, exactly as `serve` holds it.
-                let pool = UpstreamPool::default();
-                let mut inflight = FuturesUnordered::new();
-                loop {
-                    tokio::select! {
-                        accepted = conn.accept() => match accepted {
-                            Some(Ok((req, respond))) => inflight.push(async {
-                                trace.entered.fetch_add(1, Ordering::Relaxed);
-                                stream(req, respond, connect_host, port, ctx, who, &pool).await;
-                                trace.returned.fetch_add(1, Ordering::Relaxed);
-                            }),
-                            _ => break,
-                        },
-                        Some(()) = inflight.next(), if !inflight.is_empty() => {}
-                    }
-                }
-                while inflight.next().await.is_some() {}
-            };
-            // A bound so a regression that stalls the exchange fails here instead of hanging the
-            // suite; the trace says where it got to.
-            tokio::time::timeout(Duration::from_secs(20), async {
-                tokio::select! {
-                    answer = client => answer,
-                    () = proxy => panic!(
-                        "the proxy leg ended before the client had its answer — {}",
-                        trace.render()
-                    ),
-                }
-            })
-            .await
-            .unwrap_or_else(|_| panic!("the h2 exchange stalled — {}", trace.render()))
-        })
+            }
+            driver.abort();
+            answers
+        });
+        answers.unwrap_or_else(|| panic!("the h2 exchange stalled — {}", trace.render()))
     }
 
     /// The third plane's share of the observed-credential scan set. A gRPC client that authenticates
@@ -4659,7 +4483,6 @@ mod tests {
     #[test]
     fn an_allowed_h2_stream_is_relayed_to_a_real_upstream_and_the_whole_answer_returns() {
         use crate::sandbox::control::{HttpVer, LogVerdict, RpcKind};
-        use std::sync::atomic::Ordering;
 
         let trace = Arc::new(H2Trace::default());
         let (addr, upstream_ca) = spawn_h2_upstream(
@@ -4702,14 +4525,6 @@ mod tests {
             *trace.upstream_alpn.lock().unwrap(),
             vec!["h2".to_string()],
             "the upstream leg is HTTP/2 end to end, never downgraded"
-        );
-        assert_eq!(
-            (
-                trace.entered.load(Ordering::Relaxed),
-                trace.returned.load(Ordering::Relaxed)
-            ),
-            (1, 1),
-            "one stream, entered and returned"
         );
 
         // The allow is recorded only once the upstream is connected, and the response status is
@@ -6039,12 +5854,8 @@ mod tests {
             // The reason token alone would still read right if the failure happened somewhere else
             // entirely, so pin where each case actually got to.
             assert_eq!(
-                (
-                    trace.upstream_tcp.load(Ordering::Relaxed),
-                    trace.entered.load(Ordering::Relaxed),
-                    trace.returned.load(Ordering::Relaxed),
-                ),
-                (reached_tcp, 1, 1),
+                trace.upstream_tcp.load(Ordering::Relaxed),
+                reached_tcp,
                 "where the exchange reached when {case} — {}",
                 trace.render()
             );
@@ -6187,41 +5998,27 @@ mod tests {
         )
         .unwrap();
 
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(async {
-                let (client_io, server_io) = tokio::io::duplex(16 * 1024);
-                // The cage's leg: complete the preface, then send nothing ever again. The request
-                // handle is held for the whole exchange, so nothing closes this side — which is the
-                // whole point: the connection is alive, idle, and abandoned.
-                let client = async {
-                    let (keep_open, conn) = h2::client::handshake(client_io).await.unwrap();
-                    let _ = conn.await;
-                    drop(keep_open);
-                };
-                let proxy = async {
-                    let mut conn = h2::server::handshake(server_io).await.unwrap();
-                    accept_streams(
-                        &mut conn,
-                        "grpc.test",
-                        443,
-                        &ctx,
-                        &super::super::Who::nobody(),
-                        &UpstreamPool::default(),
-                    )
-                    .await;
-                };
-                tokio::time::timeout(Duration::from_secs(10), async {
-                    tokio::join!(proxy, client)
-                })
-                .await
-                .expect(
-                    "an h2 tunnel carrying no stream must be let go on the idle bound; held, it \
-                     pins its host thread and its connection slot for the life of the launch",
-                );
-            });
+        runtime().unwrap().block_on(async {
+            let (near, far) = tokio::io::duplex(16 * 1024);
+            // The cage's leg: complete the preface, then send nothing ever again. The request
+            // handle is held for the whole exchange, so nothing closes this side — which is the
+            // whole point: the connection is alive, idle, and abandoned.
+            let client = async {
+                let (keep_open, conn) = h2::client::handshake(near).await.unwrap();
+                let _ = conn.await;
+                drop(keep_open);
+            };
+            let who = super::super::Who::nobody();
+            let proxy = tunnelled(far, &ctx, &who, "grpc.test", 443);
+            tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(proxy, client)
+            })
+            .await
+            .expect(
+                "an h2 tunnel carrying no stream must be let go on the idle bound; held, it \
+                 pins its host thread and its connection slot for the life of the launch",
+            );
+        });
     }
 
     /// The status and the reason one stream for `uri` is answered with, inside a tunnel opened to
@@ -6242,7 +6039,6 @@ mod tests {
     ) -> (StatusCode, String, Vec<crate::sandbox::control::LogEvent>) {
         use crate::allowlist::classify;
         use crate::sandbox::control::{LOG_RING_CAP, LogRing};
-        use std::time::Duration;
 
         let log = Arc::new(LogRing::new(LOG_RING_CAP));
 
@@ -6256,54 +6052,13 @@ mod tests {
         // the cloud-metadata address: refused by the address guard whatever the rule says
         .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([169, 254, 169, 254])])));
 
-        let (status, reason) = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(async {
-                let (client_io, server_io) = tokio::io::duplex(16 * 1024);
-                let client = async {
-                    let (mut send, conn) = h2::client::handshake(client_io).await.unwrap();
-                    let driver = tokio::spawn(async move {
-                        let _ = conn.await;
-                    });
-                    let req = Request::builder()
-                        .method(method)
-                        .uri(uri)
-                        .header("content-type", "application/grpc")
-                        .body(())
-                        .unwrap();
-                    let (resp, _body) = send.send_request(req, true).unwrap();
-                    let resp = resp.await.unwrap();
-                    let reason = resp
-                        .headers()
-                        .get("x-sbx-egress-reason")
-                        .and_then(|v| v.to_str().ok())
-                        .unwrap_or_default()
-                        .to_string();
-                    let status = resp.status();
-                    driver.abort();
-                    (status, reason)
-                };
-                let proxy = async {
-                    let mut conn = h2::server::handshake(server_io).await.unwrap();
-                    let (req, respond) = conn.accept().await.unwrap().unwrap();
-                    stream(req, respond, "grpc.test", 443, &ctx, &super::super::Who::nobody(), &UpstreamPool::default())
-                        .await;
-                    while let Some(Ok(_)) = conn.accept().await {}
-                };
-                tokio::time::timeout(Duration::from_secs(30), async {
-                    tokio::select! {
-                        answer = client => answer,
-                        () = proxy => panic!("the proxy leg ended before the client had its answer"),
-                    }
-                })
-                .await
-                .expect("the in-memory h2 exchange must not stall")
-            });
-        if let Some(events) = &ctx.events {
-            events.flush();
-        }
+        let request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/grpc")
+            .body(())
+            .unwrap();
+        let (status, reason) = one_stream(&ctx, request);
         (status, reason, log.snapshot(None, None, false).events)
     }
 
@@ -6608,72 +6363,39 @@ mod tests {
         port: u16,
         requests: Vec<(std::time::Duration, Request<()>)>,
     ) -> Vec<(StatusCode, std::time::Duration)> {
-        use std::time::Duration;
-        let _settle = super::super::events::Settle(ctx.events.clone());
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        rt.block_on(async {
-            let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
-            let client = async {
-                let (send, conn) = h2::client::handshake(client_io).await.unwrap();
-                let driver = tokio::spawn(async move {
-                    let _ = conn.await;
-                });
-                let started = tokio::time::Instant::now();
-                let streams: Vec<_> = requests
-                    .into_iter()
-                    .map(|(at, request)| {
-                        let send = send.clone();
-                        tokio::spawn(async move {
-                            tokio::time::sleep_until(started + at).await;
-                            let sent = tokio::time::Instant::now();
-                            let mut send = send.ready().await.unwrap();
-                            let (answer, _) = send.send_request(request, true).unwrap();
-                            let (parts, mut recv) = answer.await.unwrap().into_parts();
-                            while let Some(chunk) = recv.data().await {
-                                let _ = recv.flow_control().release_capacity(chunk.unwrap().len());
-                            }
-                            let _ = recv.trailers().await;
-                            (parts.status, sent.elapsed())
-                        })
+        let who = super::super::Who::nobody();
+        beside_a_tunnel(ctx, &who, connect_host, port, |near| async move {
+            let (send, conn) = h2::client::handshake(near).await.unwrap();
+            let driver = tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            let started = tokio::time::Instant::now();
+            let streams: Vec<_> = requests
+                .into_iter()
+                .map(|(at, request)| {
+                    let send = send.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep_until(started + at).await;
+                        let sent = tokio::time::Instant::now();
+                        let mut send = send.ready().await.unwrap();
+                        let (answer, _) = send.send_request(request, true).unwrap();
+                        let (parts, mut recv) = answer.await.unwrap().into_parts();
+                        while let Some(chunk) = recv.data().await {
+                            let _ = recv.flow_control().release_capacity(chunk.unwrap().len());
+                        }
+                        let _ = recv.trailers().await;
+                        (parts.status, sent.elapsed())
                     })
-                    .collect();
-                let mut answers = Vec::new();
-                for stream in streams {
-                    answers.push(stream.await.unwrap());
-                }
-                driver.abort();
-                answers
-            };
-            let proxy = async {
-                let mut conn = h2::server::handshake(server_io).await.unwrap();
-                let pool = UpstreamPool::default();
-                let who = super::super::Who::nobody();
-                let mut inflight = FuturesUnordered::new();
-                loop {
-                    tokio::select! {
-                        accepted = conn.accept() => match accepted {
-                            Some(Ok((req, respond))) => inflight.push(
-                                stream(req, respond, connect_host, port, ctx, &who, &pool),
-                            ),
-                            _ => break,
-                        },
-                        Some(()) = inflight.next(), if !inflight.is_empty() => {}
-                    }
-                }
-                while inflight.next().await.is_some() {}
-            };
-            tokio::time::timeout(Duration::from_secs(20), async {
-                tokio::select! {
-                    answer = client => answer,
-                    () = proxy => panic!("the proxy leg ended before the client had its answers"),
-                }
-            })
-            .await
-            .unwrap_or_else(|_| panic!("the h2 exchange stalled"))
+                })
+                .collect();
+            let mut answers = Vec::new();
+            for stream in streams {
+                answers.push(stream.await.unwrap());
+            }
+            driver.abort();
+            answers
         })
+        .expect("the h2 exchange stalled")
     }
 
     /// [`through_h2_proxy_at`] with every stream sent at once, read back as their statuses.
