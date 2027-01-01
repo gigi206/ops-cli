@@ -357,6 +357,22 @@ mod tests {
         }
     }
 
+    /// What the resolve command `probe` gives when `bwrap`, a stand-in, answers in the place of its
+    /// cage.
+    fn resolved_under(bwrap: &Path, limits: &crate::sandbox::cgroup::Limits) -> io::Result<String> {
+        let cage = ResolveCage {
+            bwrap,
+            store_src: PathBuf::from("/data/store/nix"),
+            shell_bin: Path::new("/nix/store/abc-bash/bin/bash"),
+            ca_bundle: Path::new("/data/store/ca-bundle.crt"),
+            bins: Vec::new(),
+            limits,
+            slug: "demo-app",
+        };
+        let command = vec!["sh".to_string(), "-c".to_string(), "true".to_string()];
+        resolve_url(&cage, "probe", &command, |_, _| true, false, "`.tar.gz`")
+    }
+
     /// The default ceilings, which is what a configuration declaring no `[limits]` resolves to.
     static INERT_LIMITS: crate::sandbox::cgroup::Limits = crate::sandbox::cgroup::Limits {
         memory_high: None,
@@ -448,6 +464,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ok, "https://e/App.tar.gz");
+        // Bytes that are not UTF-8 are refused, whatever reading them as best one can would give.
+        let unread = b"https://e/\xff.tar.gz".to_vec();
+        let why = validate_download_url("app", unread, is_targz, false, "x").unwrap_err();
+        assert_eq!(
+            why.to_string(),
+            "the `app` resolve command printed non-UTF-8 output"
+        );
         // empty output, a validator-rejected URL, and a plaintext/non-URL are each fail-closed
         assert!(validate_download_url("app", b"  \n".to_vec(), is_targz, false, "x").is_err());
         assert!(
@@ -512,38 +535,35 @@ mod tests {
         // which makes the filters no less mandatory here than on a session. The argument list
         // bubblewrap is handed is what decides it, so it is read back from a stand-in that records
         // it and answers with a URL the caller accepts.
-        use std::os::unix::fs::PermissionsExt;
         let tmp = crate::testutil::TmpDir::new();
         let dump = tmp.join("argv.txt");
         let fake = tmp.join("fake-bwrap");
-        std::fs::write(
-            &fake,
-            format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$@\" > {}\necho https://example.com/x.tar.gz\n",
-                crate::testutil::sh_word(&dump)
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let cage = ResolveCage {
-            bwrap: fake.as_path(),
-            store_src: PathBuf::from("/data/store/nix"),
-            shell_bin: Path::new("/nix/store/abc-bash/bin/bash"),
-            ca_bundle: Path::new("/data/store/ca-bundle.crt"),
-            bins: Vec::new(),
-            limits: &INERT_LIMITS,
-            slug: "demo-app",
-        };
-        let command = vec!["sh".to_string(), "-c".to_string(), "true".to_string()];
-        let url = resolve_url(&cage, "probe", &command, |_, _| true, false, "`.tar.gz`")
-            .expect("the recorded cage answers");
+        let body = format!(
+            "printf '%s\\n' \"$@\" > {}\necho https://example.com/x.tar.gz\n",
+            crate::testutil::sh_word(&dump)
+        );
+        crate::testutil::write_script(&fake, &body);
+        let url = resolved_under(&fake, &INERT_LIMITS).expect("the recorded cage answers");
         assert_eq!(url, "https://example.com/x.tar.gz");
 
         let argv = std::fs::read_to_string(&dump).unwrap();
         assert!(
             argv.lines().any(|l| l == "--add-seccomp-fd"),
             "a resolve cage is handed no seccomp filter: {argv}"
+        );
+    }
+
+    /// A command that fails has given no address, one it printed before it failed included.
+    #[test]
+    fn an_address_printed_by_a_command_that_fails_is_not_taken() {
+        let tmp = crate::testutil::TmpDir::new();
+        let fake = tmp.join("fake-bwrap");
+        let body = "echo https://example.com/x.tar.gz\necho 'no release' >&2\nexit 1\n";
+        crate::testutil::write_script(&fake, body);
+        let why = resolved_under(&fake, &INERT_LIMITS).expect_err("the command failed");
+        assert_eq!(
+            why.to_string(),
+            "the `probe` resolve command failed: no release"
         );
     }
 
@@ -555,21 +575,16 @@ mod tests {
     /// group the process actually landed in.
     #[test]
     fn a_resolve_cage_runs_inside_the_resource_limit_scope() {
-        use std::os::unix::fs::PermissionsExt;
         let tmp = crate::testutil::TmpDir::new();
         let seen = tmp.join("cgroup.txt");
         let fake = tmp.join("fake-bwrap");
         // The stand-in also answers with a URL, or the caller fails before there is anything to
         // read back.
-        std::fs::write(
-            &fake,
-            format!(
-                "#!/bin/sh\ncat /proc/self/cgroup > {}\necho https://example.com/x.tar.gz\n",
-                crate::testutil::sh_word(&seen)
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let body = format!(
+            "cat /proc/self/cgroup > {}\necho https://example.com/x.tar.gz\n",
+            crate::testutil::sh_word(&seen)
+        );
+        crate::testutil::write_script(&fake, &body);
 
         // Whether this host can carry a scope at all is the launch path's own decision, taken
         // against the same ceilings the cage will run under: where it applies none there is nothing
@@ -583,18 +598,7 @@ mod tests {
             return;
         }
 
-        let cage = ResolveCage {
-            bwrap: fake.as_path(),
-            store_src: PathBuf::from("/data/store/nix"),
-            shell_bin: Path::new("/nix/store/abc-bash/bin/bash"),
-            ca_bundle: Path::new("/data/store/ca-bundle.crt"),
-            bins: Vec::new(),
-            limits: &limits,
-            slug: "demo-app",
-        };
-        let command = vec!["sh".to_string(), "-c".to_string(), "true".to_string()];
-        resolve_url(&cage, "probe", &command, |_, _| true, false, "`.tar.gz`")
-            .expect("the recorded cage answers");
+        resolved_under(&fake, &limits).expect("the recorded cage answers");
 
         let cgroup = std::fs::read_to_string(&seen).unwrap();
         let unit = format!("-{}.scope", std::process::id());
