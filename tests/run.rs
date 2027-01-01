@@ -92,15 +92,6 @@ fn sbx_session_in(project: &Path, data: &Path, state: &Path) -> Command {
     cmd
 }
 
-/// [`sbx_session_in`] with no desktop to notify, whatever host this runs on: what the session
-/// announces is on its stderr, where a test reads it, and nothing is raised on a real desktop.
-fn sbx_session_without_desktop(project: &Path, data: &Path, state: &Path) -> Command {
-    let mut cmd = sbx_session_in(project, data, state);
-    let nobody = format!("unix:path={}", state.join("no-bus").display());
-    cmd.env("DBUS_SESSION_BUS_ADDRESS", nobody);
-    cmd
-}
-
 /// `sbx <args>` from `project` with both the data dir and the trust-store dir
 /// redirected, so a test can trust a project and launch it without touching the
 /// real `$HOME` or the user's trust store.
@@ -4263,10 +4254,10 @@ fn a_trusted_in_cage_notifications_relay_attaches_and_forwards() {
         return;
     }
     // The relay bridges to the host session bus; without one it cannot attach.
-    if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none() {
+    let Some(host_bus) = std::env::var_os("DBUS_SESSION_BUS_ADDRESS") else {
         skip_incapable!("skipping in-cage relay e2e: no host D-Bus session bus");
         return;
-    }
+    };
     // And a bus is not a daemon. What this asserts is that a call made inside the cage reaches the
     // daemon on the host, so a session bus that nobody serves notifications on makes the forward
     // fail on the host's furniture rather than on the relay under test.
@@ -4328,12 +4319,12 @@ fn a_trusted_in_cage_notifications_relay_attaches_and_forwards() {
          gdbus call --session --dest org.freedesktop.Notifications \
            --object-path /org/freedesktop/Notifications \
            --method org.freedesktop.Notifications.GetServerInformation 2>&1 | sed 's/^/SERVERINFO: /'";
-    let out = sbx_in(
-        project.path(),
-        data.path(),
-        state.path(),
-        &["run", "--", "bash", "-c", script],
-    );
+    // The launchers of these tests reach no desktop, and this one is about the host's.
+    let out = sbx_session_in(project.path(), data.path(), state.path())
+        .env("DBUS_SESSION_BUS_ADDRESS", host_bus)
+        .args(["run", "--", "bash", "-c", script])
+        .output()
+        .expect("spawn sbx");
     let log = format!(
         "{}{}",
         String::from_utf8_lossy(&out.stderr),
@@ -6270,7 +6261,7 @@ fn a_parked_request_waits_for_the_answer_given_to_its_own_method() {
     let said = std::fs::File::create(answer("stderr")).unwrap();
     // The agent's side: each code is written once its request was answered.
     let mut session = KillOnDrop(
-        sbx_session_without_desktop(project.path(), data.path(), state.path())
+        sbx_session_in(project.path(), data.path(), state.path())
             .args(["run", "--", "sh", "-c"])
             .arg(
                 "ask() { curl -s --http1.1 -o /dev/null -w '%{http_code}' -X \"$1\" \
@@ -6442,7 +6433,7 @@ fn a_parked_program_is_announced_and_runs_only_once_it_is_allowed() {
 
     let file = |name: &str| project.path().join(name);
     let mut session = KillOnDrop(
-        sbx_session_without_desktop(project.path(), data.path(), state.path())
+        sbx_session_in(project.path(), data.path(), state.path())
             // `env` looks the name up by running each candidate in turn, which a shell does not.
             .args(["run", "--", "sh", "-c"])
             .arg("env basename /a/it-ran; env dirname /it-ran/a; echo \"refused: $?\"")

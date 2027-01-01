@@ -374,6 +374,27 @@ fn an_override_left_in_the_environment_reaches_no_test() {
     assert_eq!(removed, wanted);
 }
 
+/// No shared launcher reaches the desktop of whoever runs the suite: a refusal a test provokes
+/// would be raised there.
+#[test]
+fn no_shared_launcher_reaches_the_desktop() {
+    let fx = Project::new("path");
+    for (name, cmd) in [
+        ("common::sbx", common::sbx_command(&[])),
+        ("common::isolated_sbx", common::isolated_sbx("")),
+        ("Project::cmd", fx.cmd(&[])),
+    ] {
+        let bus = cmd
+            .get_envs()
+            .find_map(|(key, value)| (key == "DBUS_SESSION_BUS_ADDRESS").then_some(value));
+        assert_eq!(
+            bus.flatten(),
+            Some(common::NO_SESSION_BUS.as_ref()),
+            "{name}"
+        );
+    }
+}
+
 /// The host's git that sbx asks what a project's repository reads finds a global configuration
 /// through the inherited `HOME`, and a `core.hooksPath` there turns a path of the project
 /// read-only: a test of the mask would pass or fail on the configuration of whoever runs the suite.

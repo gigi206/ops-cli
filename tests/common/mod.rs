@@ -504,7 +504,13 @@ const SBX_VARIABLES_KEPT: [&str; 5] = [
     "SBX_TEST_TMPDIR",
 ];
 
-/// [`pin_inherited_environment`] for a command that would inherit the variables of these names.
+/// A session bus nobody serves. What a launch refuses is announced on the desktop by default, and a
+/// test provokes refusals: each would be raised on the desktop of whoever runs the suite, and what
+/// sbx writes on its stderr in place of a notification would depend on there being a desktop.
+pub const NO_SESSION_BUS: &str = "unix:path=/nonexistent/bus";
+
+/// [`pin_inherited_environment`] for a command that would inherit the variables of these names. It
+/// reaches no desktop either ([`NO_SESSION_BUS`]); a test that wants the real one names it.
 pub fn pin_environment(
     cmd: &mut Command,
     inherited: impl Iterator<Item = std::ffi::OsString>,
@@ -518,6 +524,7 @@ pub fn pin_environment(
     // Removed whether it is inherited or not, which is what shows a launcher going through here.
     pin_host_git(cmd)
         .env("LC_ALL", "C.UTF-8")
+        .env("DBUS_SESSION_BUS_ADDRESS", NO_SESSION_BUS)
         .env_remove("LANG")
         .env_remove("SBX_DATA_DIR")
 }
