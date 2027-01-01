@@ -1285,8 +1285,9 @@ fn a_forced_group_import_names_what_it_dropped_and_keeps_the_group_it_replaced()
         err.contains("local.example.org"),
         "the dropped entry must be named:\n{err}"
     );
+    let replaced = "replaced egress group `ci`";
     assert!(
-        err.contains("ci.toml.replaced"),
+        err.contains(replaced) && err.contains("ci.toml.replaced"),
         "the kept fragment must be named:\n{err}"
     );
 
@@ -1330,7 +1331,7 @@ fn a_forced_group_import_names_what_it_dropped_and_keeps_the_group_it_replaced()
         "an identical re-import must not keep a copy"
     );
     assert!(
-        !String::from_utf8_lossy(&again.stderr).contains("replaced egress group"),
+        !String::from_utf8_lossy(&again.stderr).contains(replaced),
         "an identical re-import must report no loss"
     );
 }

@@ -827,36 +827,21 @@ fn a_failed_launch_with_a_working_namespace_blames_bubblewrap() {
             .expect("spawn sbx run")
     );
 
-    // A stub bwrap, first on PATH, that always fails with a recognizable message. Its second line
-    // carries an escape sequence, which the note quoting it writes out: the engine's stderr is
-    // relayed line by line, so a line break cannot reach the report this way, and an escape can.
+    // A stub bwrap that always fails with a recognizable message. Its second line carries an escape
+    // sequence, which the note quoting it writes out: the engine's stderr is relayed line by line,
+    // so a line break cannot reach the report this way, and an escape can.
+    //
+    // Named by the variable, which is read before `PATH` and before an engine the binary carries.
     let stub_dir = TmpDir::new("dr");
     let stub = stub_dir.path().join("bwrap");
-    std::fs::write(
+    common::write_executable(
         &stub,
         "#!/bin/sh\necho boom >&2\nprintf 'tilt\\033[31m\\n' >&2\nexit 1\n",
-    )
-    .expect("write stub bwrap");
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perm = std::fs::metadata(&stub).unwrap().permissions();
-        perm.set_mode(0o755);
-        std::fs::set_permissions(&stub, perm).unwrap();
-    }
-    // Joined as the OS strings the entries are: `display()` would replace a byte of the fixture
-    // root that is not UTF-8, and `PATH` would then name a directory that does not exist, so the
-    // host's `bwrap` would run in the stub's place. An absent or empty `PATH` adds no entry after
-    // the stub's.
-    let inherited = std::env::var_os("PATH").filter(|p| !p.is_empty());
-    let path = std::env::join_paths(
-        std::iter::once(stub_dir.path().to_path_buf())
-            .chain(inherited.iter().flat_map(std::env::split_paths)),
-    )
-    .expect("a PATH entry holds a `:`");
+    );
 
     let out = sbx()
         .arg("doctor")
-        .env("PATH", path)
+        .env("SBX_BWRAP_BIN", &stub)
         .env("XDG_DATA_HOME", data.path())
         .output()
         .expect("spawn sbx doctor");
@@ -931,6 +916,8 @@ fn doctor_reports_the_locked_channel_revision() {
         .env("XDG_DATA_HOME", data.path())
         .output()
         .expect("spawn sbx doctor");
+    // Whatever the host lacks: the code says what the report does, and the report is whole.
+    verdict(&out);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
         stdout.contains("nixos-unstable @ 9ae611a"),

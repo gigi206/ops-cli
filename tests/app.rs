@@ -379,7 +379,8 @@ fn show_fails_when_the_nix_roots_cannot_be_read() {
 
     assert_eq!(out.status.code(), Some(1), "{}", text(&out));
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("cannot read"),
+        String::from_utf8_lossy(&out.stderr)
+            .contains(&format!("cannot read {}: ", roots.display())),
         "the directory that was not read must be named: {}",
         text(&out)
     );
@@ -411,7 +412,10 @@ fn show_fails_when_a_trees_nix_roots_cannot_be_read() {
 
     assert_eq!(out.status.code(), Some(1), "{}", text(&out));
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("cannot read"),
+        String::from_utf8_lossy(&out.stderr).contains(&format!(
+            "cannot read {}: ",
+            tree.join("apps/demo-app").display()
+        )),
         "the directory that was not read must be named: {}",
         text(&out)
     );
@@ -2477,7 +2481,7 @@ fn prune_stale_leaves_a_pool_alone_when_the_projects_apps_cannot_be_listed() {
     assert!(!out.status.success(), "a sweep left undone is a failure");
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(
-        err.contains("cannot read") && err.contains("left alone"),
+        err.contains(&format!("cannot read {}: ", apps.display())) && err.contains("left alone"),
         "the note must name the listing and what was not done: {err}"
     );
 }
@@ -2692,6 +2696,7 @@ fn import_reports_an_egress_group_the_profile_references_and_nothing_defines() {
     );
     let again = fx.run_with_path(&["app", "import", "--force"], &profile, &[]);
     let t = text(&again);
+    assert!(again.status.success(), "{t}");
     // Discriminate on the remedy, not on the group's name: the granted posture legitimately prints
     // `allow @demo-lane` on every import, so asserting the name is absent would assert nothing.
     assert!(
@@ -2822,10 +2827,13 @@ fn no_verb_files_or_removes_an_entry_under_a_project_configs_name() {
         std::fs::write(sbx.join(dir).join(".sbx.toml"), "gpu = true\n").unwrap();
     }
     let listed = fx.run(&["app", "list"]);
+    assert!(listed.status.success(), "{}", text(&listed));
     assert!(!text(&listed).contains(".sbx"), "{}", text(&listed));
     let shown = fx.run(&["app", "show", ".sbx"]);
+    assert_eq!(shown.status.code(), Some(2), "{}", text(&shown));
     assert!(
-        !text(&shown).contains(".sbx.toml"),
+        String::from_utf8_lossy(&shown.stderr).contains("no app named \".sbx\"")
+            && !text(&shown).contains(".sbx.toml"),
         "no profile is shown for it: {}",
         text(&shown)
     );
@@ -3857,6 +3865,7 @@ fn with_deps_imports_the_bundle_and_the_group_it_reaches_through_it() {
     // means, which they cannot if each side keeps its own filter.
     let again = fx.run_with_path(&["app", "import", "--force", "--with-deps"], &profile, &[]);
     let t = text(&again);
+    assert!(again.status.success(), "{t}");
     assert!(
         !t.contains("sbx bundle import") && !t.contains("sbx net groups import"),
         "a second import has nothing left to report:\n{t}"
@@ -4369,6 +4378,13 @@ fn sbx_app_rm_purge_names_a_file_in_the_place_of_a_projects_homes() {
     assert!(!sbx_dir.join("apps/claude").exists(), "{err}");
 }
 
+/// How a listing names what it could not read once `dir` is at the mode `refused`: `dir` itself
+/// when it cannot be listed, and what is under it when it is listed but not entered.
+fn unread(dir: &Path, refused: u32) -> String {
+    let end = if refused == 0 { ": " } else { "/" };
+    format!("cannot read {}{end}", dir.display())
+}
+
 /// Every per-project home of an app is in a project tree under `projects/`: a purge that cannot
 /// read that directory, or the tree a home is in, has not removed the homes there, and says so
 /// rather than announcing the app purged. With no home left where it can look, it does not say
@@ -4404,7 +4420,7 @@ fn sbx_app_rm_purge_over_an_unreadable_projects_directory_is_not_clean() {
 
         assert!(
             !shared.status.success()
-                && String::from_utf8_lossy(&shared.stderr).contains("cannot read"),
+                && String::from_utf8_lossy(&shared.stderr).contains(&unread(&dir, refused)),
             "{shape}: --shared measured the apps without their per-project trees: {}",
             text(&shared)
         );
@@ -4478,7 +4494,7 @@ fn sbx_app_list_and_prune_fail_over_an_unreadable_projects_directory() {
         for (args, out) in shapes.iter().zip(&outs) {
             assert!(
                 out.status.code() == Some(1)
-                    && String::from_utf8_lossy(&out.stderr).contains("cannot read"),
+                    && String::from_utf8_lossy(&out.stderr).contains(&unread(&dir, refused)),
                 "{args:?} read {hidden} at {refused:o} as holding no home: {}",
                 text(out)
             );
@@ -4620,7 +4636,8 @@ fn sbx_app_named_verbs_fail_over_an_unreadable_home_directory() {
         for (args, out) in shapes.iter().zip(&outs) {
             assert!(
                 out.status.code() == Some(1)
-                    && String::from_utf8_lossy(&out.stderr).contains("cannot read"),
+                    && String::from_utf8_lossy(&out.stderr)
+                        .contains(&format!("cannot read {}", dir.display())),
                 "{args:?} read {hidden} at {refused:o} as holding no home: {}",
                 text(out)
             );

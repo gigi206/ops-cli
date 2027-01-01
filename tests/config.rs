@@ -1022,7 +1022,7 @@ fn network_http2_is_trusted_gated_and_surfaced_in_config_show() {
     let out = fx.run_ok(&["config", "show"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
-        stdout.contains("http2") && stdout.contains("grpc.example.com:9001"),
+        stdout.contains("http2 grpc.example.com:9001"),
         "a trusted http2 host must be visible in `config show`:\n{stdout}"
     );
 
@@ -1038,7 +1038,7 @@ fn network_http2_is_trusted_gated_and_surfaced_in_config_show() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stdout.contains("grpc.example.com:9001"),
+        stdout.contains("http2 grpc.example.com:9001"),
         "the valid http2 host must be kept:\n{stdout}"
     );
     assert!(
@@ -1666,16 +1666,27 @@ fn an_approved_project_whose_covered_file_turns_unsafe_stops_a_launch() {
 #[test]
 fn editing_a_trusted_project_re_arms_the_gate() {
     let fx = Project::new("cfg");
-    fx.write_project("binds = [\"/etc/ssh\"]\n");
+    // A directory of the fixture: one the host lacks is listed neither trusted nor untrusted.
+    let bound = fx.scratch().join("bound");
+    std::fs::create_dir_all(&bound).unwrap();
+    let bound = bound.canonicalize().unwrap();
+    let (named, bound) = (common::toml_str(&bound), bound.display().to_string());
+    fx.write_project(&format!("binds = [{named}]\n"));
     assert!(fx.run(&["trust", "--yes", ".sbx.toml"]).status.success());
+    let out = fx.run_ok(&["config", "show"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains(&bound),
+        "a trusted config's binds apply:\n{stdout}"
+    );
 
     // an edit changes the content hash; the binds must drop again until re-trusted
-    fx.write_project("binds = [\"/etc/ssh\", \"/opt/extra\"]\n");
+    fx.write_project(&format!("binds = [{named}, \"/opt/extra\"]\n"));
     let out = fx.run_ok(&["config", "show"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        !stdout.contains("/etc/ssh"),
+        !stdout.contains(&bound),
         "changed config binds must drop:\n{stdout}"
     );
     assert!(
@@ -1880,7 +1891,7 @@ fn a_trusted_package_that_cannot_be_realised_fails_the_launch_naming_it() {
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("bogus"),
+        stderr.contains("cannot provision package `bogus`"),
         "the failure must name the package; stderr:\n{stderr}"
     );
 }
@@ -1953,20 +1964,15 @@ fn upgrade_in_a_trusted_pinned_project_rolls_the_per_project_lock() {
     // Context-awareness in one property: `sbx upgrade` rolls the lock the
     // current directory resolves against — a trusted pin's own per-project lock, not
     // the global one. A 40-hex revision pin resolves to itself, so this needs no nix
-    // call (only nix on PATH, which `upgrade` gates on); skipped if nix is absent.
+    // call (only nix on PATH, which `upgrade` gates on).
     let fx = Project::new("cfg");
     let rev = "205fd4226592cc83fd4c0885a3e4c9c400efabb5";
     fx.write_project(&format!("nixpkgs = \"{rev}\"\n"));
     assert!(fx.run(&["trust", "--yes", ".sbx.toml"]).status.success());
 
-    let out = fx.run(&["upgrade", "nix"]);
-    if !out.status.success() {
-        skip_incapable!(
-            "skipping pinned upgrade: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+    let Some(out) = upgrade_of_a_revision(&fx) else {
         return;
-    }
+    };
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
         stdout.contains("(project pin)"),
@@ -1987,21 +1993,16 @@ fn upgrade_in_a_trusted_pinned_project_rolls_the_per_project_lock() {
 fn upgrade_with_an_untrusted_pin_falls_back_to_the_global_lock() {
     // An untrusted project pin is a dropped security field, so `sbx upgrade` rolls the
     // global channel instead — and says why. A global revision override keeps this
-    // network-free (it resolves to itself). Skipped if nix is absent.
+    // network-free (it resolves to itself).
     let fx = Project::new("cfg");
     let global_rev = "9ae611a455b90cf061d8f332b977e387bda8e1ca";
     let project_rev = "205fd4226592cc83fd4c0885a3e4c9c400efabb5";
     fx.write_global(&format!("nixpkgs = \"{global_rev}\"\n"));
     fx.write_project(&format!("nixpkgs = \"{project_rev}\"\n")); // untrusted → dropped
 
-    let out = fx.run(&["upgrade", "nix"]);
-    if !out.status.success() {
-        skip_incapable!(
-            "skipping untrusted-pin upgrade: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+    let Some(out) = upgrade_of_a_revision(&fx) else {
         return;
-    }
+    };
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     // the dropped pin is explained, and the upgrade rolled the global override
@@ -2022,6 +2023,23 @@ fn upgrade_with_an_untrusted_pin_falls_back_to_the_global_lock() {
         !has_per_project_nixpkgs_lock(fx.data_home.path()),
         "an untrusted pin must not create a per-project lock"
     );
+}
+
+/// `sbx upgrade nix` where the channel is a revision, or nothing once the skip is announced on a
+/// host that has no nix.
+///
+/// A revision resolves to itself, with no network, so a missing nix is all a host can withhold: any
+/// other failure of the verb is one of the verb, and fails the test.
+#[track_caller]
+fn upgrade_of_a_revision(fx: &Project) -> Option<std::process::Output> {
+    let out = fx.run(&["upgrade", "nix"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if stderr.contains("nix not found") {
+        skip_incapable!("skipping the upgrade of a revision: {stderr}");
+        return None;
+    }
+    assert!(out.status.success(), "{stderr}");
+    Some(out)
 }
 
 /// Whether a per-project nixpkgs lock was recorded anywhere under the data dir's
@@ -2213,9 +2231,17 @@ fn plugins_list_shows_installed_plugins_builtins_and_drop_warnings() {
         stderr.contains("invalid plugin.toml"),
         "a malformed manifest must be explained on stderr:\n{stderr}"
     );
+    let conflict = "scheme `vault` is claimed by more than one plugin";
     assert!(
-        !stderr.contains("claimed by more than one"),
+        !stderr.contains(conflict),
         "the conflict is rendered on stdout — saying it twice is noise:\n{stderr}"
+    );
+    // A verb that renders no conflict of its own relays it there.
+    let shown = fx.run_ok(&["config", "show"]);
+    assert!(
+        String::from_utf8_lossy(&shown.stderr).contains(conflict),
+        "the verb that reads the configuration names the conflict:\n{}",
+        String::from_utf8_lossy(&shown.stderr)
     );
 }
 
@@ -3355,6 +3381,20 @@ fn config_set_get_unset_on_a_global_app_route_to_its_profile_file() {
     let got = fx.run(&["config", "get", "network", "--app", "demo", "-g"]);
     assert!(got.status.success());
     assert_eq!(String::from_utf8_lossy(&got.stdout).trim(), "deny");
+
+    // `unset` removes that key from the profile and nothing else, so the app is under the global
+    // posture again.
+    fx.run_ok(&["config", "unset", "network", "--app", "demo", "-g"]);
+    assert_eq!(
+        std::fs::read_to_string(&profile).unwrap(),
+        "cmd = \"agent\"\n"
+    );
+    let show = fx.run_ok(&["config", "show", "--app", "demo"]);
+    assert!(
+        String::from_utf8_lossy(&show.stdout).contains("network: ask"),
+        "the app inherits the global posture:\n{}",
+        String::from_utf8_lossy(&show.stdout)
+    );
 }
 
 #[test]
@@ -3958,8 +3998,9 @@ fn a_forced_import_names_what_it_dropped_and_keeps_the_profile_it_replaced() {
         err.contains("local.example.org"),
         "the dropped rule must be named:\n{err}"
     );
+    let replaced = "replaced profile `demo-app`";
     assert!(
-        err.contains("demo-app.toml.replaced"),
+        err.contains(replaced) && err.contains("demo-app.toml.replaced"),
         "the kept copy must be named:\n{err}"
     );
 
@@ -3980,7 +4021,7 @@ fn a_forced_import_names_what_it_dropped_and_keeps_the_profile_it_replaced() {
         "an identical re-import must not keep a copy"
     );
     assert!(
-        !String::from_utf8_lossy(&same.stderr).contains("replaced profile"),
+        !String::from_utf8_lossy(&same.stderr).contains(replaced),
         "an identical re-import must report no loss"
     );
 
@@ -4572,8 +4613,9 @@ fn a_forced_bundle_import_names_what_it_dropped_and_keeps_the_bundle_it_replaced
         err.contains("local.example.org"),
         "the dropped rule must be named:\n{err}"
     );
+    let replaced = "replaced bundle `demo-agent`";
     assert!(
-        err.contains("demo-agent.toml.replaced"),
+        err.contains(replaced) && err.contains("demo-agent.toml.replaced"),
         "the kept fragment must be named:\n{err}"
     );
 
@@ -4623,7 +4665,7 @@ fn a_forced_bundle_import_names_what_it_dropped_and_keeps_the_bundle_it_replaced
         "an identical re-import must not keep a copy"
     );
     assert!(
-        !String::from_utf8_lossy(&again.stderr).contains("replaced bundle"),
+        !String::from_utf8_lossy(&again.stderr).contains(replaced),
         "an identical re-import must report no loss"
     );
 }
@@ -4655,16 +4697,28 @@ fn a_forced_bundle_import_names_what_the_incoming_fragment_adds() {
          shared_credential = [[\"api.example.com\", \"app.example.com\"]]\n",
     )
     .unwrap();
-    let forced = fx.run_with_path(
-        &["bundle", "import", "--force", "--as", "demo-agent"],
-        &after,
-        &[],
-    );
-    assert!(forced.status.success());
-    let err = String::from_utf8_lossy(&forced.stderr).to_string();
+    let forced = || {
+        let forced = fx.run_with_path(
+            &["bundle", "import", "--force", "--as", "demo-agent"],
+            &after,
+            &[],
+        );
+        assert!(forced.status.success());
+        String::from_utf8_lossy(&forced.stderr).into_owned()
+    };
+    let reflow = "differs only in comments or layout";
+    let err = forced();
     assert!(
-        err.contains("shared_credential") && !err.contains("only in layout"),
+        err.contains("shared_credential") && !err.contains(reflow),
         "the added group must be named rather than read as a reflow:\n{err}"
+    );
+    // The same settings under a comment are what that phrase is for.
+    let commented = format!("# a comment\n{}", std::fs::read_to_string(&after).unwrap());
+    std::fs::write(&after, commented).unwrap();
+    let err = forced();
+    assert!(
+        err.contains(reflow) && !err.contains("shared_credential"),
+        "a comment is no setting:\n{err}"
     );
     // An entry that goes from a list to the one beside it widens as much, though its line is the same.
     let lists = |mute: &str, allow: &str| {
@@ -5954,6 +6008,12 @@ fn a_file_an_entry_links_to_is_written_as_that_entry() {
         .output()
         .expect("spawn sbx");
     let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(&bundle).unwrap(),
+        "allow = [\"a.test\"]\ncmd = [\"x\"]\n",
+        "the write reaches the file named, its other settings kept"
+    );
     assert!(
         stderr.contains("bundle `kept`: ignoring unknown key `cmd`"),
         "the file is judged and named as the bundle the loader reads it as:\n{stderr}"
@@ -6498,22 +6558,19 @@ fn a_global_apps_gpu_posture_survives_an_untrusted_projects_override() {
     // The flagship property, for gpu: a globally-declared app (a profile, trusted by location) keeps
     // its GPU posture, and an untrusted project cannot flip it — so an agent can run *on* untrusted
     // code without that code opening or closing the app's GPU access.
-    let fx = Project::new("cfg");
-    fx.write_profile("viz", "cmd = \"viz\"\ngpu = true\n");
-    // The untrusted project tries to turn the SAME app's GPU off.
-    fx.write_project("[app.viz]\ngpu = false\n");
+    for (declared, shown) in [(true, "gpu:     enabled"), (false, "gpu:     disabled")] {
+        let fx = Project::new("cfg");
+        fx.write_profile("viz", &format!("cmd = \"viz\"\ngpu = {declared}\n"));
+        // The untrusted project asks for the opposite on the SAME app.
+        fx.write_project(&format!("[app.viz]\ngpu = {}\n", !declared));
 
-    let out = fx.run(&["config", "show", "--app", "viz"]);
-    assert!(
-        out.status.success(),
-        "config show --app failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        stdout.contains("gpu:     enabled"),
-        "the trusted app GPU posture must stand:\n{stdout}"
-    );
+        let out = fx.run_ok(&["config", "show", "--app", "viz"]);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains(shown),
+            "the trusted app GPU posture must stand:\n{stdout}"
+        );
+    }
 }
 
 #[test]
@@ -6561,22 +6618,19 @@ fn a_global_apps_audio_posture_survives_an_untrusted_projects_override() {
     // The flagship property, for audio: a globally-declared app (a profile, trusted by location)
     // keeps its audio posture, and an untrusted project cannot flip it — so an agent can run *on*
     // untrusted code without that code opening or closing the app's microphone access.
-    let fx = Project::new("cfg");
-    fx.write_profile("rec", "cmd = \"rec\"\naudio = true\n");
-    // The untrusted project tries to turn the SAME app's audio off.
-    fx.write_project("[app.rec]\naudio = false\n");
+    for (declared, shown) in [(true, "audio:   enabled"), (false, "audio:   disabled")] {
+        let fx = Project::new("cfg");
+        fx.write_profile("rec", &format!("cmd = \"rec\"\naudio = {declared}\n"));
+        // The untrusted project asks for the opposite on the SAME app.
+        fx.write_project(&format!("[app.rec]\naudio = {}\n", !declared));
 
-    let out = fx.run(&["config", "show", "--app", "rec"]);
-    assert!(
-        out.status.success(),
-        "config show --app failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        stdout.contains("audio:   enabled"),
-        "the trusted app audio posture must stand:\n{stdout}"
-    );
+        let out = fx.run_ok(&["config", "show", "--app", "rec"]);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains(shown),
+            "the trusted app audio posture must stand:\n{stdout}"
+        );
+    }
 }
 
 #[test]
@@ -6623,22 +6677,22 @@ fn an_untrusted_dbus_posture_is_dropped_but_trusting_applies_it() {
 fn a_global_apps_dbus_posture_survives_an_untrusted_projects_override() {
     // The flagship property, for dbus: a globally-declared app (a profile, trusted by location) keeps
     // its in-cage portal posture, and an untrusted project cannot flip it.
-    let fx = Project::new("cfg");
-    fx.write_profile("viz", "cmd = \"viz\"\ndbus = true\n");
-    // The untrusted project tries to turn the SAME app's D-Bus off.
-    fx.write_project("[app.viz]\ndbus = false\n");
+    for (declared, shown) in [
+        (true, "dbus:    in-cage portal"),
+        (false, "dbus:    disabled"),
+    ] {
+        let fx = Project::new("cfg");
+        fx.write_profile("viz", &format!("cmd = \"viz\"\ndbus = {declared}\n"));
+        // The untrusted project asks for the opposite on the SAME app.
+        fx.write_project(&format!("[app.viz]\ndbus = {}\n", !declared));
 
-    let out = fx.run(&["config", "show", "--app", "viz"]);
-    assert!(
-        out.status.success(),
-        "config show --app failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        stdout.contains("dbus:    in-cage portal"),
-        "the trusted app D-Bus posture must stand:\n{stdout}"
-    );
+        let out = fx.run_ok(&["config", "show", "--app", "viz"]);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains(shown),
+            "the trusted app D-Bus posture must stand:\n{stdout}"
+        );
+    }
 }
 
 #[test]
@@ -6648,7 +6702,7 @@ fn a_stale_string_dbus_value_is_rejected_never_silently_opening_a_portal() {
     // NEVER silently apply, leaving the cage with no portal. A profile that holds one is rejected
     // the same way.
     let fx = Project::new("cfg");
-    fx.write_project("dbus = \"incage\"\n");
+    fx.write_project("dbus = \"incage\"\n[env]\nFOO = \"bar\"\n");
     let trusted = fx.run(&["trust", "--yes", ".sbx.toml"]);
     assert!(trusted.status.success(), "trust failed");
 
@@ -6661,6 +6715,19 @@ fn a_stale_string_dbus_value_is_rejected_never_silently_opening_a_portal() {
     assert!(
         !stdout.contains("dbus:"),
         "a stale string `dbus` value must leave no portal, never silently apply:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("env:   (none)"),
+        "the layer is dropped whole, its other settings with it:\n{stdout}"
+    );
+    // The same file with a boolean in that place applies, so what it lacks above is its refusal.
+    fx.write_project("dbus = true\n[env]\nFOO = \"bar\"\n");
+    fx.run_ok(&["trust", "--yes", ".sbx.toml"]);
+    let out = fx.run_ok(&["config", "show"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("dbus: in-cage portal") && stdout.contains("FOO=bar"),
+        "a boolean is what the field takes:\n{stdout}"
     );
 }
 
@@ -8198,8 +8265,9 @@ fn an_unreadable_global_config_refuses_a_launch_but_not_the_verb_that_shows_it()
         !launched.status.success(),
         "a launch must not proceed under defaults nobody chose: {stderr}"
     );
+    let refusal = "a launch is refused";
     assert!(
-        stderr.contains("cannot be read"),
+        stderr.contains("cannot be read") && stderr.contains(refusal),
         "the refusal must say what stopped it: {stderr}"
     );
     assert!(
@@ -8215,7 +8283,7 @@ fn an_unreadable_global_config_refuses_a_launch_but_not_the_verb_that_shows_it()
         "it answers, and names the file it leaves out: {stderr}"
     );
     assert!(
-        !stderr.contains("a launch is refused"),
+        !stderr.contains(refusal),
         "a read-only verb must not inherit the launch's refusal: {stderr}"
     );
 
@@ -8708,7 +8776,7 @@ fn config_check_exits_on_what_a_launch_would_refuse() {
 
 /// Each error `config check` reports is one a launch stops on, in the same words, and each file it
 /// passes is one a launch does not refuse. The launch stops before it looks for a sandbox engine,
-/// so the comparison needs none.
+/// so the comparison needs none. An app's own refusals are compared with the launch of that app.
 #[test]
 fn config_check_says_what_the_launch_says() {
     for refused in [
@@ -8728,6 +8796,31 @@ fn config_check_says_what_the_launch_says() {
             .filter_map(|line| line.trim_start().strip_prefix("[FAIL] "))
             .collect();
         assert_eq!(errors.len(), 1, "{refused:?}: {stdout}");
+        assert!(launch.contains(errors[0]), "{refused:?}: {stdout}{launch}");
+    }
+    for refused in [
+        "use = [\"absent\"]\n",
+        "fs.deny = [\"../x\"]\n",
+        "network = \"denny\"\n",
+        "gui = \"weird\"\n",
+        "proc.mode = \"enforcee\"\n",
+    ] {
+        let fx = Project::new("check");
+        fx.write_project(&format!("[app.own]\ncmd = \"true\"\n{refused}"));
+        fx.run_ok(&["trust", "--yes"]);
+        let (exit, stdout, _) = answered(fx.run(&["config", "check"]));
+        assert_eq!(exit, Some(1), "{refused:?}: {stdout}");
+        let (exit, _, launch) = answered(fx.run(&["app", "run", "own"]));
+        assert_eq!(exit, Some(2), "{refused:?}: {launch}");
+        let errors: Vec<&str> = stdout
+            .lines()
+            .filter_map(|line| line.trim_start().strip_prefix("[FAIL] "))
+            .collect();
+        assert_eq!(errors.len(), 1, "{refused:?}: {stdout}");
+        assert!(
+            errors[0].starts_with("app `own`: "),
+            "{refused:?}: {stdout}"
+        );
         assert!(launch.contains(errors[0]), "{refused:?}: {stdout}{launch}");
     }
     // The launch of an app nobody declared stops right after the configuration is read, on the
