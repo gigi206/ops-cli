@@ -189,6 +189,15 @@ impl Judge {
     /// A judge over the policy `bytes` encode, with the resolver, the dial bound and the cap that
     /// policy sets: twice its connection bound.
     pub(crate) fn new(bytes: &[u8]) -> io::Result<Self> {
+        Self::resolving_by(bytes, caching_resolver)
+    }
+
+    /// [`Self::new`], with what makes the resolver of a time to live and a bound on the names in
+    /// flight passed in, so a test can read what the policy sets.
+    fn resolving_by(
+        bytes: &[u8],
+        resolver: impl FnOnce(Duration, usize) -> crate::sandbox::proxy::dns::Resolver,
+    ) -> io::Result<Self> {
         let policy = crate::sandbox::proxy::union_with_builtin(EgressPolicy::decode(bytes)?);
         // Every request is resolved again, and a long build fetching one host thousands of times
         // would hit the resolver each time (and any hiccup fails a fetch). A short-TTL cache
@@ -203,7 +212,7 @@ impl Judge {
             .saturating_mul(2);
         // The same bound on names in flight: one question asks for at most one name, so an honest
         // proxy never has more lookups running than questions being answered.
-        let resolve = caching_resolver(
+        let resolve = resolver(
             policy
                 .dns_cache_ttl()
                 .unwrap_or(crate::allowlist::DEFAULT_DNS_CACHE_TTL),
@@ -470,6 +479,33 @@ mod tests {
         let judge = Judge::new(&policy.encode().unwrap()).unwrap();
         judge.set_resolver(Arc::new(move |_| Ok(ips.clone())));
         judge
+    }
+
+    /// The time an address is kept and the names in flight are the policy's to set: the one it
+    /// names, `0` included, which keeps none, and the default where it names none.
+    #[test]
+    fn a_judges_resolver_is_made_to_what_the_policy_sets() {
+        let made_to = |policy: EgressPolicy| {
+            let mut asked = None;
+            Judge::resolving_by(&policy.encode().unwrap(), |ttl, cap| {
+                asked = Some((ttl, cap));
+                caching_resolver(ttl, cap)
+            })
+            .unwrap();
+            asked.expect("a resolver is made")
+        };
+        let policy = EgressPolicy::default;
+        let (kept, most) = (
+            crate::allowlist::DEFAULT_DNS_CACHE_TTL,
+            crate::allowlist::DEFAULT_MAX_CONNECTIONS,
+        );
+        assert_eq!(made_to(policy()), (kept, most * 2));
+        for ttl in [Duration::ZERO, Duration::from_secs(300)] {
+            let set = policy()
+                .with_dns_cache_ttl(Some(ttl))
+                .with_max_connections(Some(8));
+            assert_eq!(made_to(set), (ttl, 16));
+        }
     }
 
     /// A listener on a loopback address, and the port it took.

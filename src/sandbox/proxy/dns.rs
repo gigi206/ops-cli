@@ -370,6 +370,22 @@ mod tests {
         );
     }
 
+    /// A name kept past its ttl is asked again, and the answer of that time is the one given: a
+    /// host that moved is not held to the address it had when the session began.
+    #[test]
+    fn a_name_past_its_ttl_is_asked_again() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        let ttl = Duration::from_millis(20);
+        let answers = AtomicU8::new(0);
+        let r = cached_resolver(ttl, move |_| {
+            let nth = answers.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![IpAddr::from([192, 0, 2, nth])])
+        });
+        let first = r("moved.example.com").unwrap();
+        std::thread::sleep(ttl * 2);
+        assert_ne!(r("moved.example.com").unwrap(), first);
+    }
+
     #[test]
     fn the_dns_cache_resolves_a_host_once_and_reuses_it() {
         use std::sync::atomic::{AtomicUsize, Ordering};
