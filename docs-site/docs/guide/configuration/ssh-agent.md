@@ -59,6 +59,12 @@ agent**: it never falls back to a wider grant. After that, each request is match
 the agent holds at that moment: a key you remove stops working at once, and one you add under a
 granted comment works from then on.
 
+`$SSH_AUTH_SOCK` is read as `sbx` was given it, and followed again at each connection. A symlink on
+the way to the socket, in a place a cage writes, is not followed, [as for a
+broker](broker#what-happens-when-something-is-missing): a session that wrote it could have `sbx`
+speak to any other socket of yours. The launch warns and the cage gets no agent. Give `sbx` the path
+of the socket itself.
+
 ## What the broker allows
 
 The cage talks to a socket sbx serves, not to your agent. Every message is checked against

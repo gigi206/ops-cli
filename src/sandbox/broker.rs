@@ -2889,7 +2889,7 @@ mod tests {
             std::path::Path::new("/nonexistent/bwrap"),
             None,
             std::sync::Arc::new(super::super::broker_control::BrokerRing::new(1)),
-            &no_trees(),
+            &WrittenTrees::none(),
         );
         let error = started
             .map(|_| ())
@@ -2991,7 +2991,7 @@ done"#,
             &[],
             &HostResource {
                 target: crate::config::BrokerTarget::Unix(path),
-                trees: no_trees(),
+                trees: WrittenTrees::none(),
             },
             &ring,
             Some(("hunter2", 4)),
@@ -4711,11 +4711,7 @@ printf '{"ok":false,"error":"this build brokers nothing"}\n'"#,
         }
     }
 
-    /// No tree a cage writes, but a data directory that is not there.
-    fn no_trees() -> crate::sandbox::written::WrittenTrees {
-        let own = std::path::Path::new("/nonexistent/sbx");
-        crate::sandbox::written::WrittenTrees::new(&[], own, Default::default())
-    }
+    use crate::sandbox::written::WrittenTrees;
 
     /// A broker's connection to its host resource goes through no link a cage could have put on the
     /// way, and the refusal says which.
@@ -4741,7 +4737,7 @@ printf '{"ok":false,"error":"this build brokers nothing"}\n'"#,
         let link = format!("`{}` is a symlink where a cage writes", named.display());
         assert!(why.ends_with(&link), "{why}");
         assert_eq!(
-            reached(no_trees()),
+            reached(WrittenTrees::none()),
             Ok(()),
             "the same link, where no cage writes"
         );
@@ -4776,7 +4772,7 @@ printf '{"ok":false,"error":"this build brokers nothing"}\n'"#,
         let started = std::time::Instant::now();
         let full = HostResource {
             target: crate::config::BrokerTarget::Unix(path.clone()),
-            trees: no_trees(),
+            trees: WrittenTrees::none(),
         };
         let Err(why) = connect_host(&full, &quick) else {
             panic!("the backlog is still full");

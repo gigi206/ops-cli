@@ -40,6 +40,7 @@
 
 use super::binds::ExtraBind;
 use super::sshagent_control::{AgentKind, AgentRing};
+use super::written::HostSocket;
 use crate::store::Layout;
 use std::io::{self, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -706,18 +707,17 @@ fn session_bind_host_key(payload: &[u8]) -> Option<String> {
 ///
 /// The budget is the connection's alone. What follows on the stream waits as long as it takes, both
 /// ways, since an agent may put a request to its user (`ssh-add -c`) before it answers.
-fn reach_host(host_sock: &Path, budget: std::time::Duration) -> io::Result<UnixStream> {
-    let host =
-        super::broker::connect_unix_within(host_sock, budget).map_err(|e| match e.kind() {
-            io::ErrorKind::WouldBlock => io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!(
-                    "it did not take the connection within {} s",
-                    budget.as_secs()
-                ),
+fn reach_host(agent: &HostSocket, budget: std::time::Duration) -> io::Result<UnixStream> {
+    let host = agent.connect(budget).map_err(|e| match e.kind() {
+        io::ErrorKind::WouldBlock => io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!(
+                "it did not take the connection within {} s",
+                budget.as_secs()
             ),
-            _ => e,
-        })?;
+        ),
+        _ => e,
+    })?;
     host.set_write_timeout(None)?;
     Ok(host)
 }
@@ -731,7 +731,7 @@ fn reach_host(host_sock: &Path, budget: std::time::Duration) -> io::Result<UnixS
 /// a silent connection is given up on without waiting out the real budget.
 fn serve_conn(
     mut cage: UnixStream,
-    host_sock: &Path,
+    agent: &HostSocket,
     filter: &Filter,
     ring: &AgentRing,
     confirm: Option<&Confirmer>,
@@ -796,7 +796,7 @@ fn serve_conn(
         );
         let _ = write_message(cage, &[FAILURE]);
     };
-    let mut host = match reach_host(host_sock, first_message) {
+    let mut host = match reach_host(agent, first_message) {
         Ok(host) => host,
         Err(e) => {
             host_failed(&mut cage, e);
@@ -825,7 +825,7 @@ fn serve_conn(
 /// [`MAX_CONCURRENT_CONNS`] a connection is dropped rather than allowed to pin another thread.
 pub(crate) fn serve(
     listener: UnixListener,
-    host_sock: PathBuf,
+    agent: HostSocket,
     filter: Filter,
     ring: Arc<AgentRing>,
     confirm: Option<Arc<Confirmer>>,
@@ -862,7 +862,7 @@ pub(crate) fn serve(
                 &super::conncap::Refusals::line(n, CEILING),
             );
         }
-        let host_sock = host_sock.clone();
+        let agent = agent.clone();
         let filter = filter.clone();
         let ring = ring.clone();
         let confirm = confirm.clone();
@@ -872,7 +872,7 @@ pub(crate) fn serve(
             let _slot = slot;
             let _ = serve_conn(
                 conn,
-                &host_sock,
+                &agent,
                 &filter,
                 &ring,
                 confirm.as_deref(),
@@ -883,11 +883,11 @@ pub(crate) fn serve(
 }
 
 /// The host socket the user's own agent listens on, from sbx's environment — never from the cage's
-/// resolved `[env]`, which a project can write. An unset or empty variable means no agent.
+/// resolved `[env]`, which a project can write. An unset or empty variable means no agent. A
+/// relative one is read from the directory sbx runs in.
 pub(crate) fn host_socket() -> Option<PathBuf> {
-    std::env::var_os("SSH_AUTH_SOCK")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
+    // An empty path is an error here, where it would be the directory itself to a `join`.
+    std::path::absolute(std::env::var_os("SSH_AUTH_SOCK")?).ok()
 }
 
 /// A running broker's host-side resources. The accept loop is detached and dies with sbx (right
@@ -928,18 +928,18 @@ pub(crate) struct Admission {
 const LISTING_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Resolve the allowlist against the host agent's current identities.
-pub(crate) fn admission(host_sock: &Path, filter: &Filter) -> io::Result<Admission> {
-    admission_within(host_sock, filter, LISTING_DEADLINE)
+pub(crate) fn admission(agent: &HostSocket, filter: &Filter) -> io::Result<Admission> {
+    admission_within(agent, filter, LISTING_DEADLINE)
 }
 
 /// [`admission`], with the time the agent is given.
 fn admission_within(
-    host_sock: &Path,
+    agent: &HostSocket,
     filter: &Filter,
     budget: std::time::Duration,
 ) -> io::Result<Admission> {
     let deadline = std::time::Instant::now() + budget;
-    let mut host = super::broker::connect_unix_within(host_sock, budget)?;
+    let mut host = agent.connect(budget)?;
     host.set_read_timeout(Some(budget))?;
     host.set_write_timeout(Some(budget))?;
     admit(
@@ -994,7 +994,7 @@ fn unreadable_log_warning(control_uds: &Path, e: &io::Error) -> String {
 pub(crate) fn start(
     layout: &Layout,
     allow: &[String],
-    host_sock: &Path,
+    agent: &HostSocket,
     confirm_with: Option<PathBuf>,
     notifier: Arc<super::notify_sink::Notifier>,
     record: Option<&super::lens::RecordWiring>,
@@ -1036,11 +1036,11 @@ pub(crate) fn start(
     }
 
     let filter = Filter::new(allow);
-    let host_sock = host_sock.to_path_buf();
+    let agent = agent.clone();
     let serving = ring;
     let confirm = confirm_with.map(|askpass| Arc::new(Confirmer::new(askpass)));
     super::conncap::spawn_server("the ssh-agent broker", move || {
-        serve(listener, host_sock, filter, serving, confirm)
+        serve(listener, agent, filter, serving, confirm)
     })?;
 
     Ok((
@@ -1068,6 +1068,7 @@ mod tests {
     use super::*;
     use crate::pathfind::CageWritten;
     use crate::sandbox::sshagent_control::AgentEvent;
+    use crate::sandbox::written::WrittenTrees;
 
     /// The broker left without a thread fails its start with an error naming it, and both its own
     /// socket and the control socket beside it, already serving, are gone.
@@ -1079,7 +1080,7 @@ mod tests {
         let started = start(
             &Layout::under(data.path()),
             &[],
-            Path::new("/nonexistent/agent.sock"),
+            &at(Path::new("/nonexistent/agent.sock")),
             None,
             Arc::new(crate::sandbox::notify_sink::Notifier::disabled()),
             None,
@@ -1428,6 +1429,14 @@ mod tests {
         }
     }
 
+    /// The agent at `path`, where no cage writes.
+    fn at(path: &Path) -> HostSocket {
+        HostSocket {
+            path: path.to_path_buf(),
+            trees: WrittenTrees::none(),
+        }
+    }
+
     /// `ssh-add`/`ssh-keygen`, run against a given agent socket. Never through the process
     /// environment: two tests sharing it would clear each other's agent mid-run.
     fn ssh(bin: &str, sock: &Path, args: &[&str], cwd: &Path) -> std::process::Output {
@@ -1498,7 +1507,7 @@ mod tests {
         let started = std::time::Instant::now();
         serve_conn(
             cage,
-            Path::new("/nonexistent/sbx-test-agent.sock"),
+            &at(Path::new("/nonexistent/sbx-test-agent.sock")),
             &Filter::default(),
             &ring,
             None,
@@ -1547,7 +1556,7 @@ mod tests {
             cage,
             // Reaching the host agent would be the bug: the first message never completed, so
             // nothing may be stood up for this connection.
-            Path::new("/nonexistent/sbx-test-agent.sock"),
+            &at(Path::new("/nonexistent/sbx-test-agent.sock")),
             &Filter::default(),
             &ring,
             None,
@@ -1582,7 +1591,7 @@ mod tests {
         let ring = AgentRing::new(64);
         serve_conn(
             cage,
-            Path::new("/nonexistent/sbx-test-agent.sock"),
+            &at(Path::new("/nonexistent/sbx-test-agent.sock")),
             &Filter::default(),
             &ring,
             None,
@@ -1607,7 +1616,7 @@ mod tests {
         // The broker in front of it, granting `alpha-key` by comment and nothing else.
         let broker_sock = tmp.join("broker.sock");
         let listener = UnixListener::bind(&broker_sock).expect("the broker socket binds");
-        let host_sock = agent.sock.clone();
+        let host_sock = at(&agent.sock);
         let ring = Arc::new(AgentRing::new(64));
         let served = ring.clone();
         std::thread::spawn(move || {
@@ -2207,7 +2216,7 @@ mod tests {
         let (answered, answer) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let budget = std::time::Duration::from_secs(1);
-            let got = admission_within(&silent, &Filter::default(), budget);
+            let got = admission_within(&at(&silent), &Filter::default(), budget);
             let _ = answered.send(got.map(|a| a.withheld).map_err(|e| e.to_string()));
         });
         let got = answer
@@ -2223,9 +2232,67 @@ mod tests {
         let dir = crate::testutil::TmpDir::new();
         let sock = dir.join("agent.sock");
         let _listener = UnixListener::bind(&sock).expect("bind the agent");
-        let host = reach_host(&sock, std::time::Duration::from_secs(5)).expect("it is taken");
+        let budget = std::time::Duration::from_secs(5);
+        let host = reach_host(&at(&sock), budget).expect("it is taken");
         assert_eq!(host.write_timeout().expect("read the timeout"), None);
         assert_eq!(host.read_timeout().expect("read the timeout"), None);
+    }
+
+    /// `SSH_AUTH_SOCK` names the agent from the directory sbx runs in, and an empty one names none.
+    #[test]
+    fn a_relative_agent_socket_is_read_from_where_sbx_runs() {
+        let _env = crate::testutil::env_lock();
+        let here = std::env::current_dir().unwrap();
+        for (set, want) in [
+            ("run/agent.sock", Some(here.join("run/agent.sock"))),
+            ("/run/agent.sock", Some(PathBuf::from("/run/agent.sock"))),
+            ("", None),
+        ] {
+            let _set = crate::testutil::EnvVar::set("SSH_AUTH_SOCK", set);
+            assert_eq!(host_socket(), want, "{set:?}");
+        }
+    }
+
+    /// The host's agent is reached through no link a cage could have put on the way, when the
+    /// launch lists its keys and at each connection, and what is said names the link.
+    #[test]
+    fn the_host_agent_is_reached_through_no_link_a_cage_put_there() {
+        let dir = crate::testutil::TmpDir::new();
+        let (project, sock) = (dir.join("project"), dir.join("agent.sock"));
+        std::fs::create_dir(&project).unwrap();
+        let listener = UnixListener::bind(&sock).expect("bind the agent");
+        let named = project.join("agent.sock");
+        std::os::unix::fs::symlink(&sock, &named).unwrap();
+        let written = CageWritten::project(&project);
+        let linked = HostSocket {
+            path: named.clone(),
+            trees: WrittenTrees::new(&[], &dir.join("own"), written),
+        };
+        let budget = std::time::Duration::from_secs(5);
+        let why = "project/agent.sock` is a symlink where a cage writes";
+        let listed = admission_within(&linked, &Filter::default(), budget);
+        let listed = listed.map(drop).expect_err("the link is in the project");
+        assert!(listed.to_string().ends_with(why), "{listed}");
+
+        let (cage, mut held) = UnixStream::pair().expect("a socket pair");
+        write_message(&mut held, &[REQUEST_IDENTITIES]).expect("ask for the identities");
+        let ring = Arc::new(AgentRing::new(16));
+        let recorded = Arc::clone(&ring);
+        let limit = std::time::Duration::from_secs(30);
+        crate::testutil::returns_within(limit, "the refused connection", move || {
+            serve_conn(cage, &linked, &Filter::default(), &recorded, None, budget)
+        })
+        .expect("it ends");
+        assert_eq!(read_message(&mut held).expect("an answer"), vec![FAILURE]);
+        let events = ring.snapshot(None).events;
+        assert!(
+            events.len() == 1 && events[0].detail.contains(why),
+            "{events:?}"
+        );
+        listener.set_nonblocking(true).unwrap();
+        assert!(listener.accept().is_err(), "the agent was not asked");
+        // The same link, where no cage writes.
+        reach_host(&at(&named), budget).expect("a link of the user's is followed");
     }
 
     /// A host agent that cannot be reached, stopped accepting, or stops answering is recorded and
@@ -2255,6 +2322,7 @@ mod tests {
             let recorded = Arc::clone(&ring);
             crate::testutil::returns_within(std::time::Duration::from_secs(60), case, move || {
                 let budget = std::time::Duration::from_secs(5);
+                let host = at(&host);
                 serve_conn(cage, &host, &Filter::default(), &recorded, None, budget)
             })
             .expect("a failed host ends the connection cleanly");
@@ -2302,7 +2370,7 @@ mod tests {
             let (_guard, wiring) = start(
                 &Layout::under(&dir.join("data")),
                 &["work-key".to_string()],
-                &host_sock,
+                &at(&host_sock),
                 Some(fake_askpass(dir.path(), "askpass", exit)),
                 Arc::new(crate::sandbox::notify_sink::Notifier::disabled()),
                 None,

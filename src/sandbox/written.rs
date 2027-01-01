@@ -95,6 +95,29 @@ impl WrittenTrees {
     }
 }
 
+/// A socket of the host at an absolute path, reached by it again at each connection.
+#[derive(Clone)]
+pub(crate) struct HostSocket {
+    pub(crate) path: PathBuf,
+    /// Where a cage could have put a link on the way to it.
+    pub(crate) trees: WrittenTrees,
+}
+
+impl HostSocket {
+    /// Connect to it, waiting at most `budget` ([`WrittenTrees::connect`]).
+    pub(crate) fn connect(&self, budget: Duration) -> io::Result<UnixStream> {
+        self.trees.connect(&self.path, budget)
+    }
+}
+
+#[cfg(test)]
+impl WrittenTrees {
+    /// No tree a cage writes, but a data directory that is not there.
+    pub(crate) fn none() -> Self {
+        WrittenTrees::new(&[], Path::new("/nonexistent/sbx"), CageWritten::default())
+    }
+}
+
 /// Connect to the socket at `end`, an absolute path with no link in it when it was looked at.
 ///
 /// The socket is held first, by a walk that refuses a link at every name

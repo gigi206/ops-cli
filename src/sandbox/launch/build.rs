@@ -116,6 +116,23 @@ fn pin_sources(
     sources
 }
 
+/// The trees a cage writes, for a launch in `cwd` with `binds`: where a socket of the host is not
+/// reached through a link.
+///
+/// The project is taken as written, whatever mode it is mounted in: that mode is this launch's, and
+/// another session may write what this one does not.
+fn written_trees(
+    binds: &[crate::config::Bind],
+    cwd: &Path,
+    layout: &Layout,
+) -> crate::sandbox::written::WrittenTrees {
+    crate::sandbox::written::WrittenTrees::new(
+        &pin_sources(binds, cwd, true),
+        layout.data_dir(),
+        crate::pathfind::CageWritten::now(),
+    )
+}
+
 /// The control-plane pins that can be laid around the `[fs]` binds without undoing one.
 ///
 /// Both land on host paths. [`binds::lay_pins`] lays each pin right after the mount that covers
@@ -1871,13 +1888,7 @@ pub(super) fn broker_plugins(
         // down first.
         let (ring, feed) = broker::stand_up_feed(given.layout, record);
         broker_feed = Some(feed);
-        // The project is taken as written, whatever mode it is mounted in: that mode is this
-        // launch's, and another session may write what this one does not.
-        let trees = crate::sandbox::written::WrittenTrees::new(
-            &pin_sources(&given.cfg.binds, given.cwd, true),
-            given.layout.data_dir(),
-            crate::pathfind::CageWritten::now(),
-        );
+        let trees = written_trees(&given.cfg.binds, given.cwd, given.layout);
         for binding in &given.cfg.brokers {
             let name = &binding.name;
             let table = crate::config::table_header("broker", name);
@@ -2214,10 +2225,14 @@ fn ssh_agent_broker(
                 "`[ssh_agent] allow` names {grant} but no agent is running on the host \
                  (`$SSH_AUTH_SOCK` is unset) — the cage gets no agent"
             )),
-            Some(host_sock) => {
+            Some(path) => {
                 let filter = sshagent::Filter::new(&prep.cfg.ssh_agent);
-                match sshagent::admission(&host_sock, &filter) {
-                    Err(e) => crate::diag::warn(&unreachable_agent_warning(&host_sock, &e)),
+                let agent = crate::sandbox::written::HostSocket {
+                    path,
+                    trees: written_trees(&prep.cfg.binds, &prep.cwd, &prep.layout),
+                };
+                match sshagent::admission(&agent, &filter) {
+                    Err(e) => crate::diag::warn(&unreachable_agent_warning(&agent.path, &e)),
                     Ok(a) if a.admitted.is_empty() => crate::diag::warn_config(&format!(
                         "no key the host agent holds matches `[ssh_agent] allow` ({grant}) — the \
                          cage gets no agent. `ssh-add -l` prints the fingerprint and comment an \
@@ -2245,7 +2260,7 @@ fn ssh_agent_broker(
                             let (guard, wiring) = sshagent::start(
                                 &prep.layout,
                                 &prep.cfg.ssh_agent,
-                                &host_sock,
+                                &agent,
                                 confirmation.helper(),
                                 Arc::clone(&notify_wiring.notifier),
                                 record,
@@ -2303,7 +2318,8 @@ struct GuiWiring {
 /// The warning a launch prints when the host's ssh-agent cannot be reached. The socket is
 /// `$SSH_AUTH_SOCK` as the environment gives it, and `diag::warn` keeps line breaks, so the path is
 /// written the way [`crate::diag::visible_path`] writes it. The error comes from the connection to
-/// that socket and from the agent's framing, and names no path.
+/// that socket and from the agent's framing: the one path it can name, a link on the way
+/// ([`crate::sandbox::written::WrittenTrees::unlinked`]), is written so already.
 fn unreachable_agent_warning(host_sock: &Path, e: &io::Error) -> String {
     format!(
         "cannot reach the host ssh-agent at {} ({e}) — the cage gets no agent",

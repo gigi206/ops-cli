@@ -6622,20 +6622,27 @@ fn an_ssh_agent_grant_reaches_the_cage_and_holds_there() {
         signature,
     );
 
+    let shared = host.path().join("shared");
+    std::fs::create_dir(&shared).unwrap();
     std::fs::write(
         proj.path().join(".sbx.toml"),
-        "network = \"none\"\n[ssh_agent]\nallow = [\"granted-key\"]\n\
-         [packages]\nsocat = \"nix:socat\"\n",
+        format!(
+            "network = \"none\"\nbinds = [{{ path = {:?}, mode = \"rw\" }}]\n\
+             [ssh_agent]\nallow = [\"granted-key\"]\n\
+             [packages]\nsocat = \"nix:socat\"\n",
+            shared.to_str().unwrap()
+        ),
     )
     .unwrap();
-    let launch = |args: &[&str]| {
+    let launch_with = |agent: &Path, args: &[&str]| {
         sbx_session_in(proj.path(), data.path(), state.path())
             .args(["run", "--"])
             .args(args)
-            .env("SSH_AUTH_SOCK", &socket)
+            .env("SSH_AUTH_SOCK", agent)
             .output()
             .expect("spawn sbx run")
     };
+    let launch = |args: &[&str]| launch_with(&socket, args);
 
     let untrusted = probe_or_skip!(
         "ssh-agent e2e",
@@ -6717,6 +6724,22 @@ fn an_ssh_agent_grant_reaches_the_cage_and_holds_there() {
         [sign(granted)],
         "the host's agent is asked for the granted signature and nothing else"
     );
+
+    // The same agent by a link where a cage writes, which a session could have put there: in the
+    // project, and in a directory of the host's the project binds read-write.
+    for dir in [proj.path(), shared.as_path()] {
+        let link = dir.join("agent.sock");
+        std::os::unix::fs::symlink(&socket, &link).unwrap();
+        let linked = launch_with(&link, &["sh", "-c", "printf %s \"${SSH_AUTH_SOCK-unset}\""]);
+        let stderr = String::from_utf8_lossy(&linked.stderr);
+        let told = String::from_utf8_lossy(&linked.stdout);
+        assert_eq!(told, "unset", "{}: {stderr}", dir.display());
+        assert!(
+            stderr.contains("agent.sock` is a symlink where a cage writes"),
+            "{}: {stderr}",
+            dir.display()
+        );
+    }
 }
 
 #[test]
