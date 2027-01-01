@@ -699,11 +699,9 @@ async fn run_portal(
             sig = changes.next().fuse() => match sig {
                 Some(sig) => {
                     if let Ok(args) = sig.args()
-                        && args.namespace == "org.freedesktop.appearance"
-                        && args.key == "color-scheme"
-                        && let Some(n) = extract_u32(&args.value)
+                        && let Some(scheme) = scheme_told(&args.namespace, &args.key, &args.value)
                     {
-                        mirror.follow(super::portal::color_scheme_name(n));
+                        mirror.follow(scheme);
                     }
                 }
                 None => break,
@@ -711,6 +709,14 @@ async fn run_portal(
         }
     }
     Ok(())
+}
+
+/// The scheme a changed setting says, or `None` for one that says another thing: the contrast is a
+/// number of the same namespace.
+fn scheme_told(namespace: &str, key: &str, value: &Variant) -> Option<&'static str> {
+    (namespace == "org.freedesktop.appearance" && key == "color-scheme")
+        .then(|| extract_u32(value).map(super::portal::color_scheme_name))
+        .flatten()
 }
 
 /// Unwrap the `color-scheme` value to its `uint32`, tolerating a nested variant (`v(v(u))`). Pure.
@@ -1044,17 +1050,73 @@ mod tests {
         });
     }
 
-    /// The desktop portal a host answers from, saying `scheme` whenever it is asked and never
-    /// signalling a change.
+    /// The desktop portal a host answers from, saying `scheme` whenever it is asked, and telling
+    /// `asked` that it was.
     struct FakePortal {
         scheme: u32,
+        asked: std::sync::mpsc::Sender<()>,
     }
 
     #[zbus::interface(name = "org.freedesktop.portal.Settings")]
     impl FakePortal {
         async fn read(&self, _namespace: String, _key: String) -> zbus::OwnedVariant {
+            let _ = self.asked.send(());
             zbus::OwnedVariant::from(self.scheme)
         }
+
+        #[zbus(signal)]
+        async fn setting_changed(
+            emitter: &zbus::object_server::SignalEmitter<'_>,
+            namespace: &str,
+            key: &str,
+            value: Variant<'_>,
+        ) -> zbus::Result<()>;
+    }
+
+    /// Run [`a_relay_of_a_launch_that_read_a_light_host`] beside a portal that says `scheme`, and
+    /// that signals `then` once the relay has asked it, which it does after it subscribes. `None`
+    /// on a host with no bus to run.
+    fn beside_a_portal(scheme: u32, then: Option<u32>) -> Option<crate::testutil::Ran> {
+        let dir = crate::testutil::TmpDir::new();
+        let sock = dir.join("bus");
+        let _bus = crate::testutil::test_bus(&sock)?;
+        let address = crate::testutil::bus_address(&sock);
+        let path = "/org/freedesktop/portal/desktop";
+        let (asked, asked_rx) = std::sync::mpsc::channel();
+        let portal = zbus::block_on(
+            zbus::connection::Builder::address(address.as_str())
+                .name("org.freedesktop.portal.Desktop")
+                .serve_at(path, FakePortal { scheme, asked })
+                .build(),
+        )
+        .expect("the portal owns its name");
+        let signalling = std::thread::spawn(move || {
+            let asked = asked_rx.recv_timeout(std::time::Duration::from_secs(20));
+            if let Some(changed) = then.filter(|_| asked.is_ok()) {
+                zbus::block_on(async {
+                    let emitter = zbus::object_server::SignalEmitter::new(&portal, path)?;
+                    let (namespace, key) = ("org.freedesktop.appearance", "color-scheme");
+                    FakePortal::setting_changed(&emitter, namespace, key, changed.into()).await
+                })
+                .expect("the change is signalled");
+            }
+            // The portal stays on the bus until the relay is done with it.
+            portal
+        });
+        let ran = crate::testutil::run_within(
+            crate::testutil::alone(
+                concat!(
+                    module_path!(),
+                    "::a_relay_of_a_launch_that_read_a_light_host"
+                ),
+                dir.path(),
+            )
+            .env("DBUS_SESSION_BUS_ADDRESS", address)
+            .stdin(std::process::Stdio::null()),
+            "the relay of a launch whose host went dark",
+        );
+        drop(signalling.join().expect("the portal signals"));
+        Some(ran)
     }
 
     /// The scheme the keyfile under `home` holds, once it holds `expected` or five seconds have
@@ -1078,29 +1140,10 @@ mod tests {
     /// ones. The desktop here is dark by the time the relay subscribes, and never says so.
     #[test]
     fn a_switch_made_while_the_launch_was_prepared_is_not_lost() {
-        let dir = crate::testutil::TmpDir::new();
-        let sock = dir.join("bus");
-        let Some(_bus) = crate::testutil::test_bus(&sock) else {
+        let Some(ran) = beside_a_portal(1, None) else {
             skip_incapable!("skipping: no dbus-daemon on PATH");
             return;
         };
-        let address = crate::testutil::bus_address(&sock);
-        let _portal = zbus::block_on(
-            zbus::connection::Builder::address(address.as_str())
-                .name("org.freedesktop.portal.Desktop")
-                .serve_at("/org/freedesktop/portal/desktop", FakePortal { scheme: 1 })
-                .build(),
-        )
-        .expect("the portal owns its name");
-        let ran = crate::testutil::run_within(
-            crate::testutil::alone(
-                concat!(module_path!(), "::a_relay_started_after_the_host_went_dark"),
-                dir.path(),
-            )
-            .env("DBUS_SESSION_BUS_ADDRESS", address)
-            .stdin(std::process::Stdio::null()),
-            "the relay of a launch whose host went dark",
-        );
         assert!(
             ran.ended_well(),
             "the process ended with {}: {}{}",
@@ -1110,11 +1153,28 @@ mod tests {
         );
     }
 
-    /// The relay run by [`a_switch_made_while_the_launch_was_prepared_is_not_lost`]; anywhere else it
-    /// does nothing. The seed is on disk when `start` returns, which is before the cage starts.
+    /// A switch the desktop signals while the cage runs reaches it. The desktop here is light when
+    /// the relay reads it, as at the launch, and dark after: the signal alone says so.
+    #[test]
+    fn a_switch_signalled_while_the_cage_runs_reaches_it() {
+        let Some(ran) = beside_a_portal(2, Some(1)) else {
+            skip_incapable!("skipping: no dbus-daemon on PATH");
+            return;
+        };
+        assert!(
+            ran.ended_well(),
+            "the process ended with {}: {}{}",
+            ran.status,
+            ran.stdout,
+            ran.stderr
+        );
+    }
+
+    /// The relay run by [`beside_a_portal`], which has to show a dark host; anywhere else it does
+    /// nothing. The seed is on disk when `start` returns, which is before the cage starts.
     #[test]
     #[ignore = "run alone, on a session bus of the test that runs it"]
-    fn a_relay_started_after_the_host_went_dark() {
+    fn a_relay_of_a_launch_that_read_a_light_host() {
         crate::testutil::when_run_alone(|dir| {
             let home = Path::new(dir).join("home");
             std::fs::create_dir_all(&home)?;
@@ -1252,6 +1312,24 @@ mod tests {
             ));
             Ok(())
         });
+    }
+
+    /// Of all a desktop signals, the one setting that is the theme is read as one.
+    #[test]
+    fn a_setting_beside_the_scheme_is_not_read_as_one() {
+        let dark = Variant::U32(1);
+        let appearance = "org.freedesktop.appearance";
+        assert_eq!(
+            scheme_told(appearance, "color-scheme", &dark),
+            Some("prefer-dark")
+        );
+        assert_eq!(scheme_told(appearance, "contrast", &dark), None);
+        assert_eq!(
+            scheme_told("org.gnome.desktop.interface", "color-scheme", &dark),
+            None
+        );
+        let word = Variant::from("prefer-dark");
+        assert_eq!(scheme_told(appearance, "color-scheme", &word), None);
     }
 
     #[test]
@@ -1587,6 +1665,42 @@ mod tests {
             guard.child.is_none(),
             "and `Drop` had nothing to kill, which is exactly why the flag has to carry the stop"
         );
+    }
+
+    /// A relay reading its watcher ends with its launch, which ends the watcher: nothing else
+    /// closes what the relay reads. The stop is there for the relay to find, so the watch that ends
+    /// with it says nothing. The watcher is a program that says nothing and would end long after.
+    #[test]
+    fn a_relay_reading_its_watcher_ends_with_its_launch() {
+        let dir = crate::testutil::TmpDir::new();
+        let mut child = std::process::Command::new("sleep")
+            .arg("20.371")
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("a watcher");
+        let said = child.stdout.take().expect("its output");
+        let mut mirror = Mirror {
+            home: dir.path().to_path_buf(),
+            shown: None,
+        };
+        let (child, stopping) = (Some(child), false);
+        let watcher = std::sync::Arc::new(std::sync::Mutex::new(WatchSlot { stopping, child }));
+        let relay = ThemeRelay {
+            shutdown: async_channel::bounded::<()>(1).0,
+            handle: Some(std::thread::spawn(move || {
+                run_windows_watch(&mut mirror, said);
+            })),
+            watcher: std::sync::Arc::clone(&watcher),
+        };
+        crate::testutil::returns_within(
+            std::time::Duration::from_secs(5),
+            "the end of a relay that reads its watcher",
+            move || drop(relay),
+        );
+        let mut slot = watcher.lock().unwrap();
+        assert!(slot.stopping, "the relay's thread is told of the stop");
+        let ended = slot.child.as_mut().unwrap().try_wait().unwrap();
+        assert!(ended.is_some_and(|status| !status.success()), "{ended:?}");
     }
 
     /// A Windows watch that ends while the relay was not told to stop is the watcher dying on its
