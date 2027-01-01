@@ -975,7 +975,8 @@ fn dep_writes(plan: &DepPlan) -> Result<Vec<DepWrite<'_>>, ExitCode> {
 
 /// Install the files [`dep_writes`] found free, and say what naming the bundles grants. Each file
 /// installed joins `written` with its bytes, for the caller to judge
-/// ([`crate::cli::Installed::warn_of_faults`]), the ones a failure left installed included.
+/// ([`crate::cli::Installed::warn_of_faults`]), and what a failure left installed is answered for
+/// as the rest is.
 fn write_deps<'a>(
     plan: &DepPlan,
     planned: &[DepWrite<'a>],
@@ -984,23 +985,34 @@ fn write_deps<'a>(
     if planned.is_empty() {
         return Ok(());
     }
+    let mut done = Ok(());
+    let mut in_place = Vec::new();
     for (dir, noun, name, bytes) in planned {
         // Never `--force`: the plan holds only names nothing declares, and `dep_writes` proved each
         // destination free.
-        let installed = crate::cli::install_named_file(dir, name, bytes, false, noun)?;
+        let installed = match crate::cli::install_named_file(dir, name, bytes, false, noun) {
+            Ok(installed) => installed,
+            Err(code) => {
+                done = Err(code);
+                break;
+            }
+        };
         outln!(
             "imported {noun} `{name}` into {}",
             diag::visible_path(&installed.dest)
         );
         written.push((installed, bytes));
+        in_place.push((*noun, *name));
     }
     // The grant belongs to the bytes, not to the verb that wrote them: this is the one import where
     // a reader did not name the bundle themselves, so it is the one where an unannounced credential
-    // or egress rule would be least expected.
-    if let Some(note) = super::bundle::granting_note(&bundle_values(&plan.bundles)) {
+    // or egress rule would be least expected. One that was not written gives nothing yet.
+    let mut given = bundle_values(&plan.bundles);
+    given.retain(|name, _| in_place.contains(&("bundle", name.as_str())));
+    if let Some(note) = super::bundle::granting_note(&given) {
         diag::warn(&note);
     }
-    Ok(())
+    done
 }
 
 /// Name what the profile still references and nothing declares — the plain import's half of the
@@ -1411,6 +1423,21 @@ struct AppPurgeOutcome {
     acted: bool,
 }
 
+/// What a purge took off the disk, for the line that reports it: the profile, when there was one,
+/// and the app's own trees in `removed`. Each is named only for having been there. A tree without a
+/// home holds the app's channel pin and neither tool nor login state, and an app that was imported
+/// and never launched has no tree.
+fn what_a_purge_removed(profile: bool, removed: &[sandbox::gc::PurgedHome]) -> &'static str {
+    let home = removed.iter().any(|h| h.carried_home);
+    match (profile, home) {
+        (true, true) => "profile + mise tools + login state",
+        (true, false) if removed.is_empty() => "profile",
+        (true, false) => "profile + channel pin",
+        (false, true) => "mise tools + login state",
+        (false, false) => "channel pin",
+    }
+}
+
 /// The refusal for a purge that took nothing off disk, told apart by whether the profile was
 /// *absent* or merely *undeletable*.
 ///
@@ -1590,16 +1617,7 @@ fn app_rm_purge_one(
         };
     }
 
-    // Name only what was actually removed: a purge with no profile present must not claim one, and
-    // one that found no home must not claim tools and login state that were never there — an app
-    // may have nothing on disk but its channel lock.
-    let any_home = report.removed.iter().any(|h| h.carried_home);
-    let removed_what = match (profile_removed, any_home) {
-        (true, true) => "profile + mise tools + login state",
-        (true, false) => "profile + channel pin",
-        (false, true) => "mise tools + login state",
-        (false, false) => "channel pin",
-    };
+    let removed_what = what_a_purge_removed(profile_removed, &report.removed);
     // A partial failure (a home that would not delete) is not a clean purge — say so, so the green
     // summary never contradicts the non-zero exit the batch will carry.
     let clean = report.failed.is_empty() && report.unlisted.is_empty() && !profile_failed;

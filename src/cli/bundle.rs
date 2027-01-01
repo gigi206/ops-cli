@@ -504,7 +504,7 @@ fn render_bundles(
         for key in undescribed_sections(b) {
             push_line(
                 &mut out,
-                &format!("  section  [{key}] — read it in the fragment before importing"),
+                &format!("  section  [{key}] — read it in the fragment"),
             );
         }
     }
@@ -1253,6 +1253,15 @@ mod tests {
         let odd: config::RawBundle =
             toml::from_str("[not_a_known_section]\nk = 1\n").expect("the fragment parses");
         assert_eq!(undescribed_sections(&odd), vec!["not_a_known_section"]);
+        let shown = render_bundles(
+            &[(&"odd".to_string(), &odd)],
+            false,
+            &style::Palette::plain(),
+        );
+        assert!(
+            shown.contains("  section  [not_a_known_section] — read it in the fragment\n"),
+            "{shown}"
+        );
         let set: std::collections::BTreeMap<String, config::RawBundle> =
             [("odd".to_string(), odd.clone())].into_iter().collect();
         let note = granting_note(&set).expect("an unrecognised section is not nothing");

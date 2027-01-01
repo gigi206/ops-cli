@@ -3745,6 +3745,67 @@ fn a_missing_group_is_said_to_stop_the_launch_a_deny_relies_on() {
     }
 }
 
+/// A dependency that cannot be written leaves in place those written before it, and what they give
+/// is said all the same: the bundle is there, for any app that names it.
+#[test]
+fn what_a_bundle_gives_is_said_when_the_group_after_it_cannot_be_written() {
+    let fx = Project::new("app");
+    fx.catalogue("net-groups", "demo-lane", "entries = [\"a.example.com\"]\n");
+    fx.catalogue("bundle", "demo-tool", "allow = [\"@demo-lane\"]\n");
+    let profile = fx.catalogue("app", "demo-app", "cmd = \"demo\"\nuse = [\"demo-tool\"]\n");
+    // A file where the directory of the groups goes: nothing can be written under it.
+    let groups = fx.group_path("demo-lane").parent().unwrap().to_path_buf();
+    std::fs::create_dir_all(groups.parent().unwrap()).unwrap();
+    std::fs::write(&groups, "").unwrap();
+
+    let out = fx.run_with_path(&["app", "import"], &profile, &["--with-deps"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(fx.bundle_path("demo-tool").is_file(), "{}", text(&out));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("an app that names these gains everything they declare: demo-tool ("),
+        "{}",
+        text(&out)
+    );
+}
+
+/// A bundle whose own file could not be written is left out of what the ones before it give.
+#[test]
+fn a_bundle_that_could_not_be_written_is_said_to_give_nothing() {
+    use std::os::unix::process::CommandExt as _;
+    let fx = Project::new("app");
+    fx.catalogue("bundle", "demo-a", "allow = [\"a.example.com\"]\n");
+    let long = format!("# {}\nallow = [\"b.example.com\"]\n", "x".repeat(8192));
+    fx.catalogue("bundle", "demo-b", &long);
+    let uses = "cmd = \"demo\"\nuse = [\"demo-a\", \"demo-b\"]\n";
+    let profile = fx.catalogue("app", "demo-app", uses);
+    let mut import = fx.cmd(&["app", "import", "--with-deps"]);
+    import.arg(&profile);
+    // No file larger than 4 KiB can be written, and the write that tries says so: the signal that
+    // would end the process there is ignored.
+    // SAFETY: the closure runs between fork and exec and calls `signal` and `setrlimit` alone.
+    unsafe {
+        import.pre_exec(|| {
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+            let small = libc::rlimit {
+                rlim_cur: 4096,
+                rlim_max: 4096,
+            };
+            match libc::setrlimit(libc::RLIMIT_FSIZE, &small) {
+                0 => Ok(()),
+                _ => Err(std::io::Error::last_os_error()),
+            }
+        });
+    }
+    let out = import.output().expect("spawn sbx");
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(fx.bundle_path("demo-a").is_file(), "{}", text(&out));
+    assert!(!fx.bundle_path("demo-b").exists(), "{}", text(&out));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("declare: demo-a ("), "{}", text(&out));
+    assert!(!err.contains("demo-b ("), "{}", text(&out));
+}
+
 /// `--with-deps` is the opt-in half of the same finding: instead of naming what is missing, the
 /// import follows the reference and merges it. It writes into the file the user maintains by hand,
 /// which is why it is a flag and not the default.
@@ -4731,6 +4792,22 @@ fn sbx_app_rm_purge_refuses_while_a_session_is_live() {
         sbx_dir.join("apps/agent/home/state").exists(),
         "purge removed the home despite the live session"
     );
+}
+
+/// A purge names what it took off the disk and nothing else: an app imported and never launched
+/// has its profile alone, and one pinned to a channel and never launched has the pin besides.
+#[test]
+fn a_purge_names_what_it_removed() {
+    for (pinned, removed) in [(false, "(profile)"), (true, "(profile + channel pin)")] {
+        let fx = Project::new("app");
+        fx.write_profile("demo-app", &demo_profile());
+        if pinned {
+            touch_under(&fx.data_home.path().join("sbx/apps/demo-app/nixpkgs.lock"));
+        }
+        let out = common::output_ok(&mut fx.cmd(&["app", "rm", "demo-app", "--purge"]));
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(said.contains(removed), "{removed}: {}", text(&out));
+    }
 }
 
 /// `sbx app export --out` wrote with a straight `fs::write`, while the two other exporters that

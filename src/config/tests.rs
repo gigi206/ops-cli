@@ -4887,7 +4887,7 @@ fn validating_a_profile_requires_a_command_and_summarizes_its_posture() {
     assert!(
         wide.contains(
             "also declares: network.capture, network.default_methods, network.mute, \
-             network.shared_credential — "
+             network.shared_credential — read them in the profile"
         ),
         "{wide}"
     );
@@ -4935,10 +4935,10 @@ fn the_import_report_names_the_secret_defaults_of_a_profile() {
 /// declaring all of them appends nothing.
 ///
 /// The list is filtered against the keys `Value::try_from` yields, which are TOML names, not Rust
-/// field names. `uses` is written `use` (`#[serde(rename)]`), so listing the field name matched
-/// nothing: every profile carrying a `use` was told "also declares: use — read them in the profile
-/// before importing", about a section the summary had rendered in full one line above. Setting all
-/// of them at once is what makes the next rename fail here instead of passing quietly.
+/// field names. `uses` is written `use` (`#[serde(rename)]`): listed under its field name it would
+/// match nothing, and every profile carrying a `use` would be told that it "also declares" a
+/// section the summary renders in full one line above. Setting all of them at once is what makes a
+/// rename fail here instead of passing quietly.
 #[test]
 fn a_profile_declaring_every_explained_section_has_a_line_for_each() {
     let everything = validate_profile(

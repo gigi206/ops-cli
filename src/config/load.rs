@@ -2432,7 +2432,7 @@ fn undescribed_sections(app: &RawApp) -> Vec<String> {
         return Vec::new();
     }
     vec![format!(
-        "also declares: {} — read them in the profile before importing",
+        "also declares: {} — read them in the profile",
         rest.join(", ")
     )]
 }
