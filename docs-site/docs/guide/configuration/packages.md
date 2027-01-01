@@ -508,10 +508,10 @@ has a `resolve` replaces the bundle's table whole. The same holds for `[tarball.
 
 From one layer to the next, a table beside no `[packages]` line of its own dresses the package the
 layer below declares: `libs` and `main` each replace what the layer below set, and one the table
-does not write stays. A layer that writes the line again declares the package anew, and takes its
-decoration from its own table alone. An app's table dresses only a package the app itself, or a
-bundle it uses, declares: one aimed at a package of the project's or the global `[packages]` is
-ignored with a warning.
+does not write stays, as does one it writes with nothing usable in it. A layer that writes the line
+again declares the package anew, and takes its decoration from its own table alone. An app's table
+dresses only a package the app itself, or a bundle it uses, declares: one aimed at a package of the
+project's or the global `[packages]` is ignored with a warning.
 
 For `deb:`, `appimage:` and `tarball:`, the wrapper also points `GST_PLUGIN_SYSTEM_PATH_1_0`,
 `GIO_EXTRA_MODULES` and `XDG_DATA_DIRS` at every input, so a WebKit app that declares the packages

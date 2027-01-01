@@ -595,8 +595,15 @@ fn apply_prebuilt_decor(
                 valid.push(attr);
             }
         }
-        if !raw.libs.is_empty() {
+        // A list none of whose entries can be used says nothing of what the package needs, so it
+        // takes nothing from the one it would replace, as a `main` that cannot be used does not.
+        if !valid.is_empty() {
             slot.libs = valid;
+        } else if !raw.libs.is_empty() && !slot.libs.is_empty() {
+            warnings.push(format!(
+                "{of_libs}: no entry of `libs` in {table} can be used, so the package keeps the \
+                 list already declared for it"
+            ));
         }
 
         if raw.main.is_empty() {

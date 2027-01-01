@@ -8233,6 +8233,31 @@ fn a_layer_replaces_only_the_decoration_it_writes() {
     }
 }
 
+/// A `libs` list none of whose entries can be used leaves the package the list it had, and says so;
+/// one entry that can be used is enough to replace it, and a package that had none keeps none.
+#[test]
+fn a_list_of_unusable_libraries_replaces_nothing() {
+    let keeps = "no entry of `libs` in [deb.app] can be used, so the package keeps the list already \
+                 declared for it";
+    for (below, written, kept, says) in [
+        (&["gtk3"][..], &["a b", "c+"][..], "gtk3", true),
+        (&["gtk3"], &["a b", "nss"], "nss", false),
+        (&[], &["a b"], "", false),
+        // A table that writes no list has nothing to say of one.
+        (&["gtk3"], &[], "gtk3", false),
+    ] {
+        let global = raw_deb_libs("app", "deb:https://example.com/app.deb", below);
+        let mut project = raw_deb_libs("app", "", written);
+        project.deb.get_mut("app").unwrap().main = "opt/app/app".to_string();
+        project.packages.clear();
+        let r = resolve_no_plugins(global, Some((project, TrustState::Trusted)));
+        let libs = &pkg(&r.packages, "app").unwrap().libs;
+        assert_eq!(libs.join(" "), kept, "{written:?} over {below:?}");
+        let said = r.warnings.iter().any(|w| w.contains(keeps));
+        assert_eq!(said, says, "{written:?} over {below:?}: {:?}", r.warnings);
+    }
+}
+
 /// A decoration whose package its own layer declares and the load leaves out is not said to have
 /// none: the note that names what is wrong with the declaration is the one to act on. One that no
 /// line declares is named.
