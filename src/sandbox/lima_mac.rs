@@ -910,6 +910,75 @@ mod tests {
             .replace("{{.Param.sha256}}", sha256)
     }
 
+    /// The wrapper takes a directory under the one the guest mounts, and no other, when its name
+    /// holds a space and an accent as well: what the template records of the mount is the path of
+    /// the directory, and not what the listing of the mounts writes for it.
+    #[test]
+    fn a_shared_directory_is_told_from_another_whatever_its_name_holds() {
+        use std::process::Command;
+        let listing = Command::new("findmnt").arg("--version").output();
+        if !listing.is_ok_and(|o| o.status.success()) {
+            skip_incapable!("skipping a shared directory's name: no findmnt on PATH");
+            return;
+        }
+        let tmp = crate::testutil::TmpDir::new();
+        let root = tmp.path().canonicalize().unwrap();
+        let template = include_str!("../../dist/macos/sbx.yaml");
+        let from = template.find("mounts=\"$(findmnt").unwrap();
+        let end = "\n      fi\n";
+        let recording = &template[from..from + template[from..].find(end).unwrap() + end.len()];
+        // The guest's mounts are those of a table, and what it is made of is this process's own.
+        let bin = root.join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        for (name, body) in [
+            (
+                "findmnt",
+                "PATH=$HOST exec findmnt --tab-file \"$TABLE\" \"$@\"",
+            ),
+            ("limactl", "shift 3; exec \"$@\""),
+            ("sbx", "echo ran"),
+        ] {
+            crate::testutil::write_script(&bin.join(name), body);
+        }
+        let host = std::env::var_os("PATH").unwrap_or_default();
+        let mut path = bin.into_os_string();
+        path.push(":");
+        path.push(&host);
+        let (table, record) = (root.join("table"), root.join("projects-mount"));
+        let run = |shell: &str, script: &str, at: &Path| {
+            let mut command = Command::new(shell);
+            command.args(["-c", script]).current_dir(at);
+            command.env("PATH", &path).env("HOST", &host);
+            command.env("TABLE", &table).env("RECORD", &record);
+            command.output().unwrap()
+        };
+        let wrapper = include_str!("../../dist/macos/sbx")
+            .replace("/etc/sbx/projects-mount", record.to_str().unwrap());
+
+        for name in ["Projects", "My Projects", "Développement"] {
+            let (shared, beside) = (root.join(name), root.join(format!("{name} beside")));
+            for dir in [&shared, &beside] {
+                std::fs::create_dir_all(dir.join("project")).unwrap();
+            }
+            let written = shared.to_str().unwrap().replace(' ', "\\040");
+            let mounts =
+                format!("a {written} virtiofs rw 0 0\nb /mnt/sbx-mac/theme virtiofs rw 0 0\n");
+            std::fs::write(&table, mounts).unwrap();
+            let recorded = run(
+                "bash",
+                &format!("set -euo pipefail\nput() {{ cat > \"$RECORD\"; }}\n{recording}"),
+                &root,
+            );
+            assert!(recorded.status.success(), "{name}: {recorded:?}");
+            let told = std::fs::read_to_string(&record).unwrap();
+            assert_eq!(told, format!("{}\n", shared.display()), "{name}");
+            let inside = run("sh", &wrapper, &shared.join("project"));
+            assert_eq!(inside.stdout, b"ran\n", "{name}: {inside:?}");
+            let outside = run("sh", &wrapper, &beside.join("project"));
+            assert!(!outside.status.success(), "{name}: {outside:?}");
+        }
+    }
+
     /// The body [`a_mac_is_told_when_its_guest_has_not_looked_for_a_newer_build`] runs alone, with
     /// a `/usr/local` of its own; anywhere else it does nothing.
     #[test]
