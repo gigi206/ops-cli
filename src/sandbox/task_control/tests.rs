@@ -1157,7 +1157,7 @@ fn plane_with_output(body: &str) -> Option<(TmpDir, TmpDir, TaskPlane)> {
 /// invocation that died on a refusal nobody ever saw. What carries it is the **error in the answer
 /// itself**, with nothing running behind it: refused at admission, not after.
 #[test]
-fn a_second_detached_writer_is_refused_before_it_is_given_an_id() {
+fn a_second_detached_writer_is_refused_in_the_answer_itself() {
     let Some((_data, _project, plane)) = plane_with_output("sleep 3\nprintf 'wrote\\n'\n") else {
         skip_incapable!("skipping: bash, socat or head is not on PATH");
         return;
@@ -1169,6 +1169,7 @@ fn a_second_detached_writer_is_refused_before_it_is_given_an_id() {
     assert_eq!(first.error, None, "the first writer must be admitted");
 
     let second = client::run_detached(&host, "probe", &params, &BTreeMap::new()).expect("start");
+    assert!(second.id > first.id, "the refusal names its own invocation");
     let reason = second
         .error
         .expect("a second concurrent writer must be refused");
@@ -1771,13 +1772,14 @@ fn a_collected_result_stays_collectable() {
     );
 }
 
-/// A refusal a caller could act on happens **before** it is told the invocation was admitted.
+/// A refusal a caller could act on is the answer itself, given **before** the invocation is said to
+/// be admitted.
 ///
 /// This is the reason the engine's admission is split from its run. A detached caller stops
-/// listening the moment it has an id, so an id handed back for an invocation that then dies on a
-/// bad parameter would be a caller told "it is running" about something that never ran.
+/// listening the moment it has its answer, so an invocation that died on a bad parameter after it
+/// would be one the caller was told is running.
 #[test]
-fn a_detached_invocation_is_refused_before_it_is_given_an_id() {
+fn a_detached_invocation_is_refused_in_the_answer_itself() {
     let Some((_data, plane, _script)) = plane_and_client(vec![probe_task()]) else {
         skip_incapable!("skipping: bash, socat or head is not on PATH");
         return;
@@ -1800,11 +1802,11 @@ fn a_detached_invocation_is_refused_before_it_is_given_an_id() {
     );
 }
 
-/// So is one whose `spawn` names a program the task's cage does not have, or names one twice: the
-/// declaration is the author's to correct, and the id of an invocation that never started one
-/// tells its caller to wait for a result.
+/// So is one whose `spawn` names a program the task's cage does not have: the declaration is the
+/// author's to correct, and an answer without the refusal would tell its caller to wait for a
+/// result.
 #[test]
-fn a_detached_invocation_whose_spawn_does_not_resolve_is_refused_before_it_is_given_an_id() {
+fn a_detached_invocation_whose_spawn_does_not_resolve_is_refused_in_the_answer_itself() {
     let mut task = probe_task();
     task.spawn = Some(vec!["no-such-program".to_string()]);
     let Some((_data, plane, _script)) = plane_and_client(vec![task]) else {

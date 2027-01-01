@@ -1556,15 +1556,20 @@ fn a_restricted_openat2_is_left_to_the_kernel_to_walk() {
         serve(0),
         "an `openat2` asking for no restriction is served the way every other open is"
     );
-    assert!(
-        !serve(libc::RESOLVE_NO_SYMLINKS),
-        "a caller that asked the kernel not to follow symlinks must not be handed the \
-         result of a walk that did"
-    );
-    assert!(
-        !serve(libc::RESOLVE_BENEATH),
-        "the same holds for every other restriction this supervisor cannot reproduce"
-    );
+    for resolve in [
+        libc::RESOLVE_NO_XDEV,
+        libc::RESOLVE_NO_MAGICLINKS,
+        libc::RESOLVE_NO_SYMLINKS,
+        libc::RESOLVE_BENEATH,
+        libc::RESOLVE_IN_ROOT,
+        libc::RESOLVE_CACHED,
+    ] {
+        assert!(
+            !serve(resolve),
+            "a caller that restricted its walk by {resolve:#x} must not be handed the result of \
+             one that was not"
+        );
+    }
 }
 
 /// And an `openat2` whose `size` is below the struct's first version is left to the kernel too.
@@ -3719,6 +3724,7 @@ fn measure_lens_end_to_end() {
         &tree,
     );
     let lens_ms = t1.elapsed();
+    assert_eq!(code, bare.status.code(), "both walks read the same files");
 
     println!(
         "200 files x 30 KiB — bare={bare_ms:>8.2?}  lens={lens_ms:>8.2?}  ratio={:.1}x  code={code:?}",

@@ -4017,7 +4017,7 @@ fn a_proc_table_whose_rules_nothing_enforces_says_so() {
 }
 
 #[test]
-fn proc_is_trusted_gated_and_the_app_overlay_replaces_the_baseline() {
+fn a_proc_table_is_gated_by_trust_and_an_app_keeps_its_own() {
     use crate::config::schema::{ProcField, ProcTable};
     use crate::proc_policy::ProcMode;
     let proc = |mode: &str, deny: &[&str]| {
@@ -4751,7 +4751,7 @@ fn merge_app_overlays_the_baseline_with_app_precedence() {
 /// field. A posture replaces the baseline's in either direction; a collection adds to it, the app's
 /// entry winning where the two name one thing.
 #[test]
-fn launching_an_app_takes_every_field_it_declares() {
+fn launching_an_app_takes_its_postures_and_adds_its_collections() {
     let launched = |text: &str| {
         let global: RawConfig = toml::from_str(text).expect("the config parses");
         let mut merged = resolve_no_plugins(global, None);
@@ -10111,7 +10111,8 @@ fn the_notes_of_a_refused_override_are_written_out() {
 }
 
 /// An app's `[fs]` masks are its own, whatever the baseline closes; the launch adds the two
-/// ([`launching_an_app_takes_every_field_it_declares`]). Ungated like the baseline table.
+/// ([`launching_an_app_takes_its_postures_and_adds_its_collections`]). Ungated like the baseline
+/// table.
 #[test]
 fn an_apps_fs_masks_are_read_as_its_own() {
     let global = raw_with_app(

@@ -3146,7 +3146,7 @@ mod tests {
     // a one-liner plausibly carries, expanded through `[secret.defaults]`, and it is refused when
     // there are none.
     #[test]
-    fn the_terse_credential_form_takes_a_ref_or_a_defaults_key() {
+    fn the_terse_credential_form_takes_a_ref_and_a_key_needs_defaults() {
         let task = validate(raw_task()).unwrap();
         assert_eq!(
             task.secrets[0].sources,
@@ -3162,7 +3162,11 @@ mod tests {
         .collect();
         // With no `[secret.defaults] order`, a bare key has no resolver to expand through, and it
         // is refused rather than silently treated as a literal value.
-        assert!(validate(terse).is_err());
+        let why = validate(terse).unwrap_err();
+        assert!(
+            why.contains("db_password") && why.contains("[secret.defaults]"),
+            "{why}"
+        );
     }
 
     /// The name is joined onto the project's output tree to make the directory an invocation empties

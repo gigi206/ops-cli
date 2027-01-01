@@ -2418,10 +2418,7 @@ fn the_traycer_desktop_bundle_points_the_spawned_cli_at_the_cage_store() {
 /// Writing `/bin/bash` instead would assume a filesystem layout the hosts sbx targets do not all
 /// have.
 fn program_on_path(name: &str) -> std::path::PathBuf {
-    let path = std::env::var_os("PATH").expect("the test runner has a PATH");
-    std::env::split_paths(&path)
-        .map(|dir| dir.join(name))
-        .find(|candidate| candidate.is_file())
+    crate::pathfind::find_on_path(name)
         .unwrap_or_else(|| panic!("`{name}` is not on this host's PATH"))
 }
 

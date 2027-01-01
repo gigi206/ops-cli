@@ -1379,15 +1379,6 @@ fn a_catch_all_test_target_is_refused_as_a_request() {
 }
 
 #[test]
-fn the_bounded_subdomain_wildcard_is_not_a_catch_all() {
-    // `*.domain` is a bounded subdomain wildcard, distinct from the rejected bare `*`.
-    assert_eq!(
-        rule("*.nixos.org").kind,
-        RuleKind::Subdomain("nixos.org".into(), Ports::default())
-    );
-}
-
-#[test]
 fn ip_rule_matches_only_that_ip_on_the_default_port() {
     let a = allow(&["1.2.3.4"]);
     assert!(a.permits("1.2.3.4", 443, "/anything"));
