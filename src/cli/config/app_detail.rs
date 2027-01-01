@@ -1054,15 +1054,16 @@ fn all_defaults_app_detail_view() -> config::view::AppDetailView {
 ///
 /// Against the two fixtures beside it, this one is what renders the `install:` rows, a deny rule
 /// beside an allow, the counted `mute`/`http2` tail the compact view prints instead of listing
-/// them, a wayland display, every posture in its enabled spelling, a forward that remaps its port,
-/// the three mask sets, a confirmed ssh-agent grant, a withheld package, the handler and service
-/// tables, injected credentials, and the dropped-field notes. Its fold is empty, so the summary
-/// line the other two print is absent here — the other half of that branch.
+/// them, a destination reserved for named programs, the contract's argument, a wayland display,
+/// every posture in its enabled spelling, a forward that remaps its port, the three mask sets, a
+/// confirmed ssh-agent grant, a withheld package, the handler and service tables, injected
+/// credentials, and the dropped-field notes. Its fold is empty, so the summary line the other two
+/// print is absent here — the other half of that branch.
 #[cfg(test)]
 fn filled_app_detail_view() -> config::view::AppDetailView {
     use config::view::*;
     AppDetailView {
-        contract: None,
+        contract: Some("--append-system-prompt-file /opt/sbx/contract-summary.md".into()),
         baseline: BaselineView {
             distro: Some("docker://registry.example.com/base@sha256:0a1b".into()),
             distro_origin: ProvenanceView::Inherited,
@@ -1136,7 +1137,10 @@ fn filled_app_detail_view() -> config::view::AppDetailView {
             deny: vec!["telemetry.example.net".into()],
             mute: vec!["logs.example.com".into(), "beacon.example.com".into()],
             shared_credential: vec![vec!["example.com".into(), "api.example.com".into()]],
-            reserve: vec![],
+            reserve: vec![ReserveView {
+                rule: "tcp://git.example.com:22".into(),
+                by: vec!["ssh".into(), "git".into()],
+            }],
             http2: vec!["grpc.example.com".into()],
             capture: "bodies".to_string(),
             capture_max_kb: Some(64),

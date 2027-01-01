@@ -2286,8 +2286,8 @@ mod tests {
         ];
         let out = records_listing("proc logs", &records);
         assert!(out.contains("2 finished session(s)"), "{out}");
-        assert!(out.contains("148820"), "{out}");
-        assert!(out.contains("147311"), "{out}");
+        assert!(out.contains("  148820  2025-09-09\n"), "{out}");
+        assert!(out.contains("  147311  2025-09-08\n"), "{out}");
         assert!(out.contains("`sbx proc logs <id>`"), "{out}");
         // The suggestion is what the user types, so it is built from the verb and never from the
         // session-resolver's word for the command: `logs` and `ssh-agent logs` both carry `logs`

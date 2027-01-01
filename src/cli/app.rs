@@ -3882,6 +3882,43 @@ mod tests {
         );
     }
 
+    /// Run `verb` while `launch` holds the store lock of the project `id`, the way a launch still
+    /// setting up does, and answer what it gave once `meanwhile` is done and the launch let go. It
+    /// has to wait for that lock.
+    fn behind_a_launch(
+        layout: &store::Layout,
+        id: &str,
+        meanwhile: impl FnOnce(),
+        verb: impl FnOnce() -> ExitCode + Send,
+    ) -> ExitCode {
+        let launch = sandbox::hold_project_store(layout, id, &|_| {}).unwrap();
+        let lock = layout
+            .data_dir()
+            .join("projects")
+            .join(id)
+            .join("store.lock");
+        let mut code = None;
+        let waited = crate::testutil::waits_for_the_lock_at(&lock, launch, meanwhile, || {
+            code = Some(verb());
+        });
+        assert!(waited, "the launch's lock was not waited for");
+        code.expect("the verb ended")
+    }
+
+    /// Record a live session of `demo-app`, as its launch does before it lets its lock go. This
+    /// test process is the session's process, so the registry reads it live.
+    fn record_a_session(layout: &store::Layout) {
+        let session = session::Session::current(
+            layout.data_dir().to_path_buf(),
+            session::Kind::Run,
+            session::SessionRuntime::GlobalApp("demo-app".into()),
+        )
+        .expect("the test process itself is a live session");
+        session::Registry::at(layout.data_dir())
+            .register(&session)
+            .expect("a registered session");
+    }
+
     /// A launch of the app still setting up holds its project's store lock and is in no session
     /// record yet. The purge waits for it, so neither the app's tree in that project nor its
     /// global home is removed under it, and goes ahead once the launch lets go.
@@ -3903,15 +3940,15 @@ mod tests {
         let global = layout.data_dir().join("apps/demo-app");
         std::fs::create_dir_all(tree.join("mise")).unwrap();
         std::fs::create_dir_all(global.join("home")).unwrap();
-        let launch = sandbox::hold_project_store(&layout, id, &|_| {}).unwrap();
-        let purge = std::thread::spawn(|| app_rm_purge(&["demo-app"], false));
-        std::thread::sleep(std::time::Duration::from_millis(500));
-        assert!(
-            tree.is_dir() && global.join("home").is_dir(),
-            "the purge removed the app's trees under a launch still holding its project's lock"
-        );
-        drop(launch);
-        let _ = purge.join().unwrap();
+        let still_there = || {
+            assert!(
+                tree.is_dir() && global.join("home").is_dir(),
+                "the purge removed the app's trees under a launch still holding its project's lock"
+            );
+        };
+        let purge = || app_rm_purge(&["demo-app"], false);
+        let code = behind_a_launch(&layout, id, still_there, purge);
+        assert_eq!(code, ExitCode::SUCCESS);
         assert!(
             !tree.exists() && !global.exists(),
             "the purge went ahead once the launch let go"
@@ -3938,22 +3975,8 @@ mod tests {
         let global = layout.data_dir().join("apps/demo-app");
         std::fs::create_dir_all(tree.join("mise")).unwrap();
         std::fs::create_dir_all(global.join("home")).unwrap();
-        let launch = sandbox::hold_project_store(&layout, id, &|_| {}).unwrap();
-        let purge = std::thread::spawn(|| app_rm_purge(&["demo-app"], false));
-        std::thread::sleep(std::time::Duration::from_millis(500));
-        // The launch records its session, then lets its lock go. This test process is the
-        // session's process, so the registry reads it live.
-        let session = session::Session::current(
-            data.path().to_path_buf(),
-            session::Kind::Run,
-            session::SessionRuntime::GlobalApp("demo-app".into()),
-        )
-        .expect("the test process itself is a live session");
-        session::Registry::at(layout.data_dir())
-            .register(&session)
-            .expect("a registered session");
-        drop(launch);
-        let code = purge.join().unwrap();
+        let purge = || app_rm_purge(&["demo-app"], false);
+        let code = behind_a_launch(&layout, id, || record_a_session(&layout), purge);
         assert_eq!(code, ExitCode::FAILURE);
         assert!(
             tree.is_dir() && global.join("home").is_dir(),
@@ -3991,15 +4014,14 @@ mod tests {
         let _data = EnvVar::set("SBX_DATA_DIR", data.path());
         let _cfg = EnvVar::set("XDG_CONFIG_HOME", cfg.path());
         let (layout, id, npm) = prune_fixture();
-        let launch = sandbox::hold_project_store(&layout, id, &|_| {}).unwrap();
-        let prune = std::thread::spawn(prune_drop_npm);
-        std::thread::sleep(std::time::Duration::from_millis(500));
-        assert!(
-            npm.join("f").exists(),
-            "the prune emptied the home under a launch still holding its project's lock"
-        );
-        drop(launch);
-        let _ = prune.join().unwrap();
+        let still_there = || {
+            assert!(
+                npm.join("f").exists(),
+                "the prune emptied the home under a launch still holding its project's lock"
+            );
+        };
+        let code = behind_a_launch(&layout, id, still_there, prune_drop_npm);
+        assert_eq!(code, ExitCode::SUCCESS);
         assert!(!npm.exists(), "the prune went ahead once the launch let go");
     }
 
@@ -4014,22 +4036,12 @@ mod tests {
         let _data = EnvVar::set("SBX_DATA_DIR", data.path());
         let _cfg = EnvVar::set("XDG_CONFIG_HOME", cfg.path());
         let (layout, id, npm) = prune_fixture();
-        let launch = sandbox::hold_project_store(&layout, id, &|_| {}).unwrap();
-        let prune = std::thread::spawn(prune_drop_npm);
-        std::thread::sleep(std::time::Duration::from_millis(500));
-        // The launch records its session, then lets its lock go. This test process is the
-        // session's process, so the registry reads it live.
-        let session = session::Session::current(
-            data.path().to_path_buf(),
-            session::Kind::Run,
-            session::SessionRuntime::GlobalApp("demo-app".into()),
-        )
-        .expect("the test process itself is a live session");
-        session::Registry::at(layout.data_dir())
-            .register(&session)
-            .expect("a registered session");
-        drop(launch);
-        let _ = prune.join().unwrap();
+        let code = behind_a_launch(&layout, id, || record_a_session(&layout), prune_drop_npm);
+        assert_eq!(
+            code,
+            ExitCode::FAILURE,
+            "an app it skipped is not a clean sweep"
+        );
         assert!(
             npm.join("f").exists(),
             "the prune emptied the home of an app whose session it found once it held the locks"

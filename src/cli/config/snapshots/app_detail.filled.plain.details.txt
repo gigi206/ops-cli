@@ -3,6 +3,7 @@ sbx config — app loaded resolved for /proj
     run: apt-get install -y ripgrep
     run: useradd demo
   cmd:     loaded-agent --serve  (app:project)
+  contract: --append-system-prompt-file /opt/sbx/contract-summary.md  (appended to cmd: the cage's summary)  (app:project)
   install: npm ci  (from bundle demo-bundle, runs once before cmd)
   install: demo-tool setup  (from bundle demo-tools, runs once before cmd)
   home:    project (one home per directory)  (app:global)
@@ -20,6 +21,7 @@ sbx config — app loaded resolved for /proj
     allow api.example.com
     allow registry.example.org
     deny  telemetry.example.net
+    reserve tcp://git.example.com:22 for ssh, git
     shared_credential example.com, api.example.com
     mute  logs.example.com
     mute  beacon.example.com

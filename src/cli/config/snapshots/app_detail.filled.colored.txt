@@ -3,6 +3,7 @@
     [2mrun:[0m apt-get install -y ripgrep
     [2mrun:[0m useradd demo
   [1mcmd:[0m     loaded-agent --serve  [32m(app:project)[0m
+  [1mcontract:[0m --append-system-prompt-file /opt/sbx/contract-summary.md  [2m(appended to cmd: the cage's summary)[0m  [32m(app:project)[0m
   [1minstall:[0m npm ci  [2m(from bundle demo-bundle, runs once before cmd)[0m
   [1minstall:[0m demo-tool setup  [2m(from bundle demo-tools, runs once before cmd)[0m
   [1mhome:[0m    project (one home per directory)  [1;36m(app:global)[0m
@@ -19,6 +20,7 @@
     allow [1;36mapi.example.com[0m
     allow [1;36mregistry.example.org[0m
     [33mdeny[0m  [1;36mtelemetry.example.net[0m
+    [2mreserve[0m [1;36mtcp://git.example.com:22[0m [2mfor[0m [1;36mssh, git[0m
     [2mshared_credential[0m [1;36mexample.com, api.example.com[0m
     [2m(2 mute, 1 http2 — see --details)[0m
   [1mproc:[0m    enforce [2m(2 allow, 1 deny)[0m  [32m(app:project)[0m

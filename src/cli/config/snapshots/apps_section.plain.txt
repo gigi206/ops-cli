@@ -2,6 +2,7 @@
     alpha: alpha
       home: global (shared across projects)
     beta: (no command)
+      contract: --append-system-prompt-file /opt/sbx/contract-summary.md
       install: 2 step(s) run before cmd
       home: project (one home per directory)
       env: 2 set

@@ -1046,8 +1046,7 @@ mod tests {
         session.join().expect("the stand-in session thread")
     }
 
-    /// Each removal verb has the sessions in scope let go of its own kind of rule, and a config file
-    /// is left alone.
+    /// Each removal verb has the sessions in scope let go of its own kind of rule.
     #[test]
     fn a_removal_verb_takes_a_rule_back_from_the_sessions() {
         use crate::testutil::{EnvVar, TmpDir, env_lock};

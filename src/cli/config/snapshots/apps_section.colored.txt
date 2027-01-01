@@ -2,6 +2,7 @@
     [1;36malpha[0m: alpha
       [2mhome:[0m global (shared across projects)
     [1;36mbeta[0m: [33m(no command)[0m
+      [2mcontract:[0m --append-system-prompt-file /opt/sbx/contract-summary.md
       [2minstall:[0m 2 step(s) run before cmd
       [2mhome:[0m project (one home per directory)
       [2menv:[0m 2 set

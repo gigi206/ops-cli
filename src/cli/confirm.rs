@@ -696,6 +696,12 @@ mod tests {
                 }),
             ),
             (
+                "configured: url",
+                Box::new(|v| {
+                    render_store_configured("hub", v, 3, &[("vault", "vault://", "1.0")], &p)
+                }),
+            ),
+            (
                 "configured: plugin",
                 Box::new(|v| {
                     render_store_configured(

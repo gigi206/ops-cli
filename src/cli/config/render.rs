@@ -1834,6 +1834,7 @@ mod tests {
         let minimal = blank_app_view("alpha");
         let loaded = AppView {
             cmd: None,
+            contract: Some("--append-system-prompt-file /opt/sbx/contract-summary.md".into()),
             provisions: vec![
                 AppProvisionView {
                     bundle: "demo-bundle".into(),

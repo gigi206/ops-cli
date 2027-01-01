@@ -680,8 +680,32 @@ pub(crate) fn waits_for_the_lock_while(
     meanwhile: impl FnOnce(),
     verb: impl FnOnce() + Send,
 ) -> bool {
+    let lock = held.metadata().expect("the lock file");
+    waits_while_held(&lock, held, meanwhile, verb)
+}
+
+/// [`waits_for_the_lock_while`] on the lock file at `lock`, which `held`, whatever guard its taker
+/// answers with, keeps until it is dropped.
+pub(crate) fn waits_for_the_lock_at(
+    lock: &Path,
+    held: impl Sized,
+    meanwhile: impl FnOnce(),
+    verb: impl FnOnce() + Send,
+) -> bool {
+    let lock = std::fs::metadata(lock).expect("the lock file");
+    waits_while_held(&lock, held, meanwhile, verb)
+}
+
+/// Whether `verb` waits at the lock of `lock`, which `held` holds, and ends once `meanwhile` has
+/// run and it is let go: what the two above ask.
+fn waits_while_held(
+    lock: &std::fs::Metadata,
+    held: impl Sized,
+    meanwhile: impl FnOnce(),
+    verb: impl FnOnce() + Send,
+) -> bool {
     use std::os::unix::fs::MetadataExt as _;
-    let inode = format!(":{} ", held.metadata().expect("the lock file").ino());
+    let inode = format!(":{} ", lock.ino());
     let blocked_on_it = || {
         std::fs::read_to_string("/proc/locks")
             .expect("the kernel's locks")

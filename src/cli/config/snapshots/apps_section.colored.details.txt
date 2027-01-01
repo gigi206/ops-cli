@@ -2,6 +2,7 @@
     [1;36malpha[0m: alpha
       [2mhome:[0m global (shared across projects)
     [1;36mbeta[0m: [33m(no command)[0m
+      [2mcontract:[0m --append-system-prompt-file /opt/sbx/contract-summary.md
       [2minstall:[0m
         [1;36mnpm ci[0m  [2m(from bundle demo-bundle)[0m
         [1;36mdemo-tool setup[0m  [2m(from bundle demo-tools)[0m
