@@ -768,16 +768,23 @@ mod search_tests {
         let layout = Layout::under(data.path());
 
         let system = super::super::nixhub::current_system();
-        let out = match run(&nix, &layout, "jq", &system) {
-            Ok(found) => found.report(&Palette::plain()),
-            Err(e) => {
-                skip_unreachable!("skipping nixhub search: {e}");
-                return;
-            }
+        // An answer that came and does not read as JSON is not an unreachable nixhub.
+        let unreached = |why: String| {
+            assert!(!why.contains("parsing JSON from "), "{why}");
+            skip_unreachable!("skipping nixhub search: {why}");
         };
+        let found = match run(&nix, &layout, "jq", &system) {
+            Ok(found) => found,
+            Err(e) => return unreached(e.to_string()),
+        };
+        if let Some(Exact::Unavailable { why, .. }) = &found.exact {
+            return unreached(why.clone());
+        }
         // jq is both a fuzzy hit and an exact name, so the report carries the match
         // table and the version/declaration block.
-        assert!(out.contains("jq"), "no jq match in:\n{out}");
+        let names: Vec<&str> = found.matches.iter().map(|m| m.name.as_str()).collect();
+        assert!(names.contains(&"jq"), "no jq among {names:?}");
+        let out = found.report(&Palette::plain());
         assert!(
             out.contains("declare it:") && out.contains("\"nix:jq\""),
             "no declaration hint in:\n{out}"

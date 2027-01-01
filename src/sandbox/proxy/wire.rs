@@ -1672,6 +1672,11 @@ mod tests {
                 "so does Negotiate, wherever it sits in the challenge list",
             ),
             (
+                &b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"x\", Negotiate\r\n\r\n"[..],
+                false,
+                "and a scheme beside it does not hide it",
+            ),
+            (
                 &b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"x\"\r\n\r\n"[..],
                 true,
                 "a request-scoped scheme leaves the connection alone",
@@ -2047,31 +2052,34 @@ mod tests {
     /// Every reader of the request line goes through a helper that splits it the way an origin
     /// server does.
     ///
-    /// Each reader is written in a file of its own, so the rule is pinned by a count rather than by
-    /// a comment on each: a new one either calls a helper or fails here. The population is every
-    /// plane that reads the line, the cleartext and the WebSocket ones included, and whitespace is
-    /// squeezed out of the source before the match, since rustfmt may break
-    /// `request_line.split_whitespace` across several lines and a literal match would then count
-    /// zero in a file carrying one.
+    /// Each reader is written in a file of its own, so the rule is pinned by what the sources hold
+    /// rather than by a comment on each. The population is every source of the proxy, and what is
+    /// looked for is the split itself, whatever the line is called where it is read: the two places
+    /// that may use it read something else, and a third is named here only once it is known not to
+    /// read a request line. Whitespace is squeezed out of the source before the match, since
+    /// rustfmt may break a chain across several lines.
     #[test]
     fn no_plane_reads_the_request_line_with_a_unicode_aware_split() {
-        for (name, src) in [
-            ("proxy/mod.rs", include_str!("mod.rs")),
-            ("proxy/tunnel.rs", include_str!("tunnel.rs")),
-            ("proxy/forward.rs", include_str!("forward.rs")),
-            ("proxy/cleartext.rs", include_str!("cleartext.rs")),
-            ("proxy/websocket.rs", include_str!("websocket.rs")),
-        ] {
-            // The source with its own whitespace squeezed out, so a chain the formatter wrapped
-            // reads as one token here: that wrapping is what hid a reader inside a named file.
-            let squeezed: String = src.split_whitespace().collect::<Vec<_>>().join("");
-            assert_eq!(
-                squeezed.matches("request_line.split_whitespace").count(),
-                0,
-                "{name} reads the request line with a split the origin does not use — call \
-                 `request_line_is_http11` or `request_line_version` instead"
-            );
+        let mut splits = Vec::new();
+        for (name, text) in crate::testutil::shipped_sources("src/sandbox/proxy") {
+            let squeezed: String = text.split_whitespace().collect();
+            for needle in [".split_whitespace()", ".split_ascii_whitespace()"] {
+                for (at, _) in squeezed.match_indices(needle) {
+                    let before = squeezed[..at].rsplit([';', '=', '{', '}']).next();
+                    splits.push(format!("{name}: {}", before.unwrap_or_default()));
+                }
+            }
         }
+        assert_eq!(
+            splits,
+            [
+                "src/sandbox/proxy/mod.rs: std::fs::read_to_string(\"/proc/meminfo\").ok()?.lines()\
+                 .find_map(|line|line.strip_prefix(\"MemTotal:\"))?",
+                "src/sandbox/proxy/wire.rs: challenge",
+            ],
+            "a request line is split by `request_line_parts`, `request_line_version` or \
+             `request_line_method`, as the origin splits it"
+        );
     }
 
     #[test]

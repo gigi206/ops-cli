@@ -1476,6 +1476,21 @@ mod tests {
         );
     }
 
+    /// A 64-bit length whose first bit is set is no length RFC 6455 writes, so the capture stops
+    /// there as it does on a reserved opcode: read as one, it would make every byte behind it the
+    /// payload of that frame.
+    #[test]
+    fn a_length_with_its_first_bit_set_stops_the_capture() {
+        let (mut t, sink) = tee(1024);
+        let mut wire = frame(0x1, b"real", None);
+        wire.extend([0x81, 127]);
+        wire.extend(((1u64 << 63) | 4).to_be_bytes());
+        wire.extend(b"nope");
+        t.push(&wire);
+        assert!(t.done, "the direction is followed past the length");
+        assert_eq!(captured(&sink).bytes, b"real");
+    }
+
     /// The point of the whole decompression path: with `permessage-deflate` negotiated, a payload is
     /// DEFLATE on the wire, so capturing it raw stores binary noise for exactly the JSON-per-message
     /// protocols this feature exists for. Teeth: the test asserts the plaintext is ABSENT from the
@@ -1858,9 +1873,11 @@ mod tests {
         // and inflating past the unknown one decodes whatever that other extension left behind and
         // files it as the message's text. Neither order may report a followable stream.
         for head in [
-            b"HTTP/1.1 101 Switching Protocols\r\n              Sec-WebSocket-Extensions: x-custom, permessage-deflate\r\n\r\n"
+            b"HTTP/1.1 101 Switching Protocols\r\n\
+              Sec-WebSocket-Extensions: x-custom, permessage-deflate\r\n\r\n"
                 .as_slice(),
-            b"HTTP/1.1 101 Switching Protocols\r\n              Sec-WebSocket-Extensions: permessage-deflate, x-custom\r\n\r\n"
+            b"HTTP/1.1 101 Switching Protocols\r\n\
+              Sec-WebSocket-Extensions: permessage-deflate, x-custom\r\n\r\n"
                 .as_slice(),
         ] {
             let got = negotiated_deflate(head);
@@ -1891,11 +1908,30 @@ mod tests {
                 String::from_utf8_lossy(head)
             );
         }
+        // The deflate entry named twice asks for two sets of parameters over one window, on one
+        // line or over two.
+        for head in [
+            b"HTTP/1.1 101 Switching Protocols\r\n\
+              Sec-WebSocket-Extensions: permessage-deflate, \
+              permessage-deflate; server_no_context_takeover\r\n\r\n"
+                .as_slice(),
+            b"HTTP/1.1 101 Switching Protocols\r\n\
+              Sec-WebSocket-Extensions: permessage-deflate\r\n\
+              Sec-WebSocket-Extensions: permessage-deflate\r\n\r\n"
+                .as_slice(),
+        ] {
+            assert!(
+                !negotiated_deflate(head).negotiated,
+                "the same extension negotiated twice cannot be followed: {}",
+                String::from_utf8_lossy(head)
+            );
+        }
         // And the guard still admits the plain case, so it cannot be satisfied by refusing every
         // response that carries an extension header at all.
         assert!(
             negotiated_deflate(
-                b"HTTP/1.1 101 Switching Protocols\r\n                  Sec-WebSocket-Extensions: permessage-deflate\r\n\r\n",
+                b"HTTP/1.1 101 Switching Protocols\r\n\
+                  Sec-WebSocket-Extensions: permessage-deflate\r\n\r\n",
             )
             .negotiated,
             "a response naming only permessage-deflate is exactly what this follows"

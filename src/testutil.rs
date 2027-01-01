@@ -1877,6 +1877,26 @@ pub(crate) fn crate_sources() -> Vec<PathBuf> {
     files_under(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &["rs"])
 }
 
+/// Every source under `dir`, a path from the root of the crate, that the shipped binary is built
+/// from, as its path from that root and its production half ([`production_half`]): what a guard
+/// that holds production code to a rule reads, so a file added there is held to it unnamed.
+pub(crate) fn shipped_sources(dir: &str) -> Vec<(String, String)> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let test_only = test_only_sources();
+    files_under(&root.join(dir), &["rs"])
+        .into_iter()
+        .filter(|path| !is_test_only_source(path) && !test_only.contains(path))
+        .filter_map(|path| {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .display()
+                .to_string();
+            Some((rel, production_half(&read_listed(&path)?).into_owned()))
+        })
+        .collect()
+}
+
 /// Every `.rs` file under `src/` and `tests/`, as its repo-relative path and its contents.
 pub(crate) fn crate_and_test_sources() -> Vec<(String, String)> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));

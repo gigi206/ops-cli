@@ -1724,15 +1724,11 @@ mod tests {
 
         let seen = dir.path().join("cgroup.txt");
         let fake = dir.path().join("fake-bwrap");
-        std::fs::write(
-            &fake,
-            format!(
-                "#!/bin/sh\ncat /proc/self/cgroup > {}\n",
-                crate::testutil::sh_word(&seen)
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let record = format!(
+            "cat /proc/self/cgroup > {}",
+            crate::testutil::sh_word(&seen)
+        );
+        crate::testutil::write_script(&fake, &record);
 
         // Whether this host can carry a scope at all is the launch path's own decision, taken
         // against the same ceilings the cage will run under: where it applies none there is nothing
@@ -2514,6 +2510,7 @@ mod tests {
         };
         // Needs a real nix-installed program to be meaningful; skip where there is none.
         let Some(pass) = locate_program("pass") else {
+            skip_incapable!("skipping nix closure run: no `pass` on this host");
             return;
         };
         if !pass.starts_with(NIX_STORE) {
@@ -2553,18 +2550,16 @@ mod tests {
         // The override probes `nix` and takes `nix-store` from beside it, so both have to exist and
         // be owner-only-writable for the tier to resolve at all.
         for (name, body) in [
-            ("nix", "#!/bin/sh\nexit 0\n".to_string()),
+            ("nix", "exit 0".to_string()),
             (
                 "nix-store",
                 format!(
-                    "#!/bin/sh\necho . >> {}\necho /nix/store/dep\n",
+                    "echo . >> {}\necho /nix/store/dep",
                     crate::testutil::sh_word(&calls)
                 ),
             ),
         ] {
-            let path = dir.path().join(name);
-            std::fs::write(&path, body).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::testutil::write_script(&dir.path().join(name), &body);
         }
         let _over = EnvVar::set("SBX_NIX_BIN", dir.path().join("nix"));
 
@@ -2651,9 +2646,7 @@ mod tests {
     /// The same, under a chosen grant.
     fn fake_resolver_with(body: &str, grant: SandboxGrant) -> (TmpDir, ResolverPlugin) {
         let dir = TmpDir::new();
-        let exec = dir.join("resolve");
-        std::fs::write(&exec, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testutil::write_script(&dir.join("resolve"), body);
         let p = plugin_in(dir.path(), grant);
         (dir, p)
     }
@@ -2694,8 +2687,7 @@ mod tests {
         let dir = root.join("plugins").join("stateful");
         std::fs::create_dir_all(&dir).unwrap();
         let exec = dir.join("resolve");
-        std::fs::write(&exec, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testutil::write_script(&exec, body);
         let mut p = plugin_in(&dir, grant);
         p.exec = exec;
         (root, p)
@@ -3178,6 +3170,19 @@ printf 'run-%s' "$n""#,
         std::fs::write(&file, b"").unwrap();
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert!(check_state_dir(&file).is_err(), "a file was accepted");
+
+        use std::os::unix::fs::MetadataExt;
+        let root = Path::new("/");
+        let owner = std::fs::metadata(root).unwrap().uid();
+        if owner == std::fs::metadata(&good).unwrap().uid() {
+            skip_incapable!("skipping the owner of a state directory: `/` is this user's here");
+            return;
+        }
+        assert_eq!(
+            check_state_dir(root),
+            Err(format!("it is owned by uid {owner}")),
+            "another user's directory"
+        );
     }
 
     /// The check is wired into the launch: a state directory left open is refused before any cage.
@@ -3327,11 +3332,13 @@ printf 'run-%s' "$n""#,
 
     /// A deadline the kernel refuses to arm stops the process instead of running it unbounded.
     ///
-    /// The elapsed bound is the assertion that matters: the message could be produced while
-    /// leaving the process running, which is the outcome this branch exists to prevent. Thirty
-    /// seconds of `sleep` is what a leaked process would cost.
+    /// The process is the assertion that matters: the message could be produced while leaving it
+    /// running, which is the outcome this branch exists to prevent. It is gone once the call
+    /// returns, killed and reaped, and the elapsed time says it was not waited out instead: thirty
+    /// seconds of `sleep` is what that would cost.
     #[test]
     fn a_deadline_that_cannot_be_armed_stops_the_process_instead_of_running_it_unbounded() {
+        static STARTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let started = std::time::Instant::now();
         let mut cmd = Command::new("/bin/sh");
         cmd.arg("-c").arg("sleep 30");
@@ -3339,7 +3346,10 @@ printf 'run-%s' "$n""#,
             &mut cmd,
             std::time::Duration::from_secs(30),
             "the probe",
-            |_| Err(libc::EMFILE),
+            |pid| {
+                STARTED.store(pid, std::sync::atomic::Ordering::SeqCst);
+                Err(libc::EMFILE)
+            },
         )
         .expect_err("an unbounded run must not happen");
         assert!(
@@ -3348,8 +3358,14 @@ printf 'run-%s' "$n""#,
         );
         assert!(
             started.elapsed() < std::time::Duration::from_secs(10),
-            "the process was left running: {:?}",
+            "the process was waited out: {:?}",
             started.elapsed()
+        );
+        let pid = STARTED.load(std::sync::atomic::Ordering::SeqCst);
+        assert_ne!(pid, 0, "the process was started");
+        assert!(
+            !Path::new(&format!("/proc/{pid}")).exists(),
+            "the process was left behind"
         );
     }
 

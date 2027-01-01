@@ -475,63 +475,55 @@ mod tests {
     }
 
     /// A destination that never answers gives the dial back on the deadline instead of holding the
-    /// thread for the kernel's retry schedule.
-    ///
-    /// `192.0.2.0/24` is TEST-NET-1, reserved by RFC 5737 and routed nowhere, so the SYN goes
-    /// unanswered rather than refused. Without a bound this call returns after the kernel has
-    /// finished retrying, which is on the order of two minutes; the assertion is on the clock
-    /// because that duration is the entire finding. A host that answers instantly with
-    /// `EHOSTUNREACH` also satisfies it, which is correct: what must never happen is the wait.
+    /// thread for the kernel's retry schedule, which is on the order of two minutes: a listener of
+    /// this process with no room in its queue, which no packet leaves the machine for.
     #[test]
-    fn a_dial_to_a_blackholed_address_ends_on_its_deadline() {
+    fn a_dial_to_an_address_that_never_answers_ends_on_its_deadline() {
+        let limit = std::time::Duration::from_millis(200);
+        let (listener, _queued) = crate::testutil::unanswering_at([127, 0, 0, 1], 0);
+        let at = listener.local_addr().unwrap();
         let start = std::time::Instant::now();
-        let got = dial_bounded(
-            IpAddr::from([192, 0, 2, 1]),
-            443,
-            std::time::Duration::from_millis(200),
-        );
+        let got = dial_bounded(at.ip(), at.port(), limit);
         let waited = start.elapsed();
-        // The premise is the address, and it is the host's to keep: TEST-NET-1 is reserved, so
-        // nothing routable answers on it — unless something local answers for everything. A cage
-        // whose egress is captured, or a network with a transparent proxy, completes the handshake
-        // and the dial succeeds. That is not this deadline failing; it is a host on which the
-        // deadline has nothing to bound, so the run is counted rather than turned red.
-        if got.is_ok() {
-            skip_unreachable!(
-                "skipping: something on this network accepts TCP to a reserved address, so a \
-                 blackhole cannot be staged here"
-            );
-            return;
-        }
+        assert_eq!(
+            got.map(drop).map_err(|e| e.kind()),
+            Err(std::io::ErrorKind::TimedOut)
+        );
         assert!(
-            waited < std::time::Duration::from_secs(5),
-            "the dial waited {waited:?} for a deadline of 200ms, so it is not the deadline that \
-             ended it"
+            (limit..std::time::Duration::from_secs(30)).contains(&waited),
+            "the dial waited {waited:?} for a deadline of {limit:?}"
         );
     }
 
-    /// No synchronous plane opens an upstream connection without a deadline.
+    /// No plane opens an upstream connection without a deadline.
     ///
-    /// A bare `TcpStream::connect(..)` is bounded by the kernel alone, while the asynchronous h2
-    /// plane wraps its own in `tokio::time::timeout`. Counted rather than trusted, because the two
-    /// forms look alike and the difference only shows against a destination that is deliberately
-    /// silent.
+    /// A bare `TcpStream::connect(..)` is bounded by the kernel alone, and it looks like the
+    /// bounded dial: the difference only shows against a destination that is deliberately silent.
+    /// Every source of the proxy is read, the one that dials for all the planes among them, so a
+    /// connection opened in a file nobody named here is held to the rule too.
     #[test]
-    fn no_synchronous_plane_dials_without_a_deadline() {
-        for (name, source) in [
-            ("proxy/mod.rs", include_str!("mod.rs")),
-            ("proxy/cleartext.rs", include_str!("cleartext.rs")),
-            ("proxy/splice.rs", include_str!("splice.rs")),
-        ] {
-            let production = crate::testutil::production_half(source);
-            assert_eq!(
-                production.matches("TcpStream::connect(").count(),
-                0,
-                "{name} opens an upstream with no deadline — use `ssrf::dial_bounded`, which is \
-                 the one definition of that dial"
-            );
-        }
+    fn no_plane_dials_without_a_deadline() {
+        let sources = crate::testutil::shipped_sources("src/sandbox/proxy");
+        let holding = |what: &dyn Fn(&str) -> bool| -> Vec<&str> {
+            let held = sources.iter().filter(|(_, text)| what(text));
+            held.map(|(name, _)| name.as_str()).collect()
+        };
+        assert_eq!(
+            holding(&|text| text.contains("TcpStream::connect(")),
+            [""; 0],
+            "opens a connection with no deadline: `ssrf::dial_bounded` is the one definition of \
+             that dial"
+        );
+        assert_eq!(
+            holding(&|text| text.contains("dial_bounded(")),
+            [
+                "src/sandbox/proxy/link/judge.rs",
+                "src/sandbox/proxy/ssrf.rs"
+            ],
+            "the file that dials, and the one that says how"
+        );
     }
+
     use super::*;
 
     #[test]
