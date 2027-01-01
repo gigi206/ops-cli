@@ -824,8 +824,12 @@ impl TaskEngine {
         let caller_env = caller_env(task, env).map_err(TaskError::Refused)?;
 
         // The command's environment short of its credentials and its proxy, which are stood up when
-        // it runs: neither names a program or a place to look for one.
+        // it runs: neither names a program or a place to look for one. A credential takes the place
+        // of the inherited variable of its name, as a fixed `env` does: the two reach the cage
+        // apart, and the one set here is set last.
+        let is_credential = |var: &str| task.secrets.iter().any(|secret| secret.var == var);
         let mut cage_env = self.base_env.clone();
+        cage_env.retain(|(var, _)| !is_credential(var));
         for (k, v) in &task.env {
             cage_env.push((k.clone(), v.clone()));
         }
@@ -2331,9 +2335,9 @@ fn push_sbx_owned_env(
 }
 
 /// The names [`push_sbx_owned_env`] sets for a task that declares `packages` (`pool`) or `output`,
-/// which a declaration is refused for giving to `env` or `env_allow`: the value would be dropped.
-/// The names mise is given for a project whose path it cannot be told are left out, since they are
-/// set for such a project alone.
+/// which a declaration is refused for giving to `env`, `env_allow` or `secret`: the value would be
+/// dropped. The names mise is given for a project whose path it cannot be told are left out, since
+/// they are set for such a project alone.
 pub(crate) fn sbx_owned_env_names(pool: bool, output: bool) -> BTreeSet<String> {
     let mut env = Vec::new();
     let dirs: &[PathBuf] = &[];

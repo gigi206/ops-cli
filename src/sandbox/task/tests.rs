@@ -2081,6 +2081,45 @@ fn an_invocation_failing_before_its_command_keeps_the_previous_artifact() {
     );
 }
 
+/// A credential named as a variable the task's cage inherits takes its place, as a fixed `env`
+/// value does. The two reach the cage apart and the inherited one is set last, so one left beside
+/// the credential would be what the command reads.
+#[test]
+fn a_credential_takes_the_place_of_the_inherited_variable_of_its_name() {
+    let root = crate::testutil::TmpDir::new();
+    let mut task = task();
+    task.secrets = vec![TaskSecret {
+        var: "TERM".into(),
+        sources: vec![],
+        encode: Encoding::Raw,
+        description: None,
+    }];
+    task.env = BTreeMap::from([("LANG".to_string(), "fixed".to_string())]);
+    let mut engine = engine_with_project(root.path(), vec![task]);
+    let inherited = |(var, value): (&str, &str)| (var.to_string(), value.to_string());
+    engine.base_env = [("TERM", "xterm"), ("LANG", "C"), ("TZ", "UTC")]
+        .map(inherited)
+        .to_vec();
+
+    let params = values(&[("sql", "SELECT one")]);
+    let admitted = engine
+        .admit(
+            "db-query",
+            &params,
+            &BTreeMap::new(),
+            next_invocation(),
+            false,
+        )
+        .expect("the admission");
+    let given = |name: &str| {
+        let of_that_name = admitted.cage_env.iter().filter(|(var, _)| var == name);
+        of_that_name.map(|(_, value)| value.as_str()).next_back()
+    };
+    assert_eq!(given("TERM"), None, "the credential is the only one");
+    assert_eq!(given("LANG"), Some("fixed"));
+    assert_eq!(given("TZ"), Some("UTC"), "the others are inherited");
+}
+
 /// An invocation stopped before its command started wrote nothing, and names no output: what the
 /// directory holds is an earlier invocation's, which its caller would take for this one's.
 #[test]

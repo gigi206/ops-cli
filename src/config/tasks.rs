@@ -361,7 +361,15 @@ pub(super) fn own_faults<'a>(name: &str, raw: &'a RawTask) -> Vec<(Vec<&'a str>,
     // and dropped. `PATH` and `HOME` are among them and already refused above.
     let owned = crate::sandbox::task::sbx_owned_env_names(!raw.packages.is_empty(), raw.output);
     let is_owned = |var: &str| owned.contains(var) && validate_env_name(var).is_ok();
-    for (key, var) in plain.clone().filter(|(_, var)| is_owned(var)) {
+    let secrets = raw
+        .secret
+        .keys()
+        .map(|var| (vec!["secret", var.as_str()], var));
+    for (key, var) in plain
+        .clone()
+        .chain(secrets)
+        .filter(|(_, var)| is_owned(var))
+    {
         let why = format!(
             "`{var}` is a name sbx sets in this task's cage itself, so a value given to it here \
              would never reach the command"
@@ -1978,9 +1986,9 @@ mod tests {
         assert!(e.contains("invalid `match` regex"), "{e}");
     }
 
-    /// A name sbx sets in the task's cage is refused in `env` and in `env_allow`, since the value
-    /// would be dropped: those every task has, and those `output` and `packages` bring, which a
-    /// task without them may give as any other.
+    /// A name sbx sets in the task's cage is refused in `env`, in `env_allow` and as a `secret`,
+    /// since the value would be dropped: those every task has, and those `output` and `packages`
+    /// bring, which a task without them may give as any other.
     #[test]
     fn a_name_sbx_sets_in_the_cage_is_refused_rather_than_dropped() {
         let refused = |var: &str, output: bool, pool: bool| {
@@ -1989,20 +1997,22 @@ mod tests {
             if pool {
                 fixed.packages = vec!["mise:jq".to_string()];
             }
-            let mut allowed = fixed.clone();
+            let (mut allowed, mut secret) = (fixed.clone(), fixed.clone());
             fixed.env.insert(var.to_string(), "value".to_string());
             allowed.env_allow = vec![var.to_string()];
-            [fixed, allowed].map(|raw| {
+            let reff = RawTaskSecret::Ref("env://A_TOKEN".to_string());
+            secret.secret = BTreeMap::from([(var.to_string(), reff)]);
+            [fixed, allowed, secret].map(|raw| {
                 validate(raw).is_err_and(|e| e.contains("a name sbx sets in this task's cage"))
             })
         };
         for var in ["XDG_CACHE_HOME", "SBX_TASK", "MISE_IGNORED_CONFIG_PATHS"] {
-            assert_eq!(refused(var, false, false), [true, true], "{var}");
+            assert_eq!(refused(var, false, false), [true; 3], "{var}");
         }
-        assert_eq!(refused("SBX_TASK_OUT", true, false), [true, true]);
-        assert_eq!(refused("SBX_TASK_OUT", false, false), [false, false]);
-        assert_eq!(refused("MISE_YES", false, true), [true, true]);
-        assert_eq!(refused("MISE_YES", false, false), [false, false]);
+        assert_eq!(refused("SBX_TASK_OUT", true, false), [true; 3]);
+        assert_eq!(refused("SBX_TASK_OUT", false, false), [false; 3]);
+        assert_eq!(refused("MISE_YES", false, true), [true; 3]);
+        assert_eq!(refused("MISE_YES", false, false), [false; 3]);
     }
 
     // A default is a value the task ships, so it must satisfy the same bound a caller's value would
