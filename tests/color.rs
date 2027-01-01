@@ -305,6 +305,51 @@ fn a_line_takes_its_palette_from_the_stream_it_is_written_to() {
     );
 }
 
+/// What `cmd` writes to the one of its two streams that is on a terminal, `stderr` or its output.
+fn on_a_terminal(mut cmd: Command, stderr: bool) -> String {
+    let mut terminal = Pty::open(None);
+    let (on, off) = (terminal.stdio(), std::process::Stdio::null());
+    let status = match stderr {
+        true => cmd.stdout(off).stderr(on).status(),
+        false => cmd.stdout(on).stderr(off).status(),
+    };
+    // The command holds the terminal open until it is dropped.
+    drop(cmd);
+    terminal.release_slave();
+    assert!(status.expect("spawn sbx").success());
+    let mut said = Vec::new();
+    let by = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    terminal.read_until(&mut said, by, |_| false);
+    String::from_utf8_lossy(&said).into_owned()
+}
+
+/// A terminal is painted, on either stream, unless the environment says it is not to be: without
+/// it, nothing above would tell a line that is plain because it is captured from one no stream is
+/// ever painted for.
+#[test]
+fn a_terminal_is_painted_unless_it_is_asked_not_to_be() {
+    let home = TmpDir::new("color");
+    for (stderr, args, word) in [
+        (false, &["config", "set", "env.FOO", "bar"][..], "env.FOO"),
+        // The warning about a mise file that no `.sbx.toml` is beside.
+        (true, &["config", "show"], "mise.toml"),
+    ] {
+        for (env, painted) in [
+            (None, true),
+            (Some(("NO_COLOR", "1")), false),
+            (Some(("TERM", "dumb")), false),
+        ] {
+            let cwd = TmpDir::new("color");
+            std::fs::write(cwd.path().join("mise.toml"), "[tools]\n").unwrap();
+            let mut cmd = command(args, home.path(), cwd.path());
+            cmd.envs(env);
+            let said = on_a_terminal(cmd, stderr);
+            assert!(said.contains(word), "{args:?} {env:?}: {said}");
+            assert_eq!(said.contains('\x1b'), painted, "{args:?} {env:?}: {said}");
+        }
+    }
+}
+
 #[test]
 fn app_targeted_net_test_is_plain_when_captured() {
     // `sbx test net --app <name>` renders spans the flat read-only loop never reaches: the app
