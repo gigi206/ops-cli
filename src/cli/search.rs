@@ -118,7 +118,7 @@ mod tests {
 
         let plain = Ok(("ripgrep", false));
         assert_eq!(parse_search_args(&v(&["ripgrep"])), plain);
-        // Further words are still ignored — nixhub matches one token, and that is documented.
+        // Further words are ignored — nixhub matches one token, and that is documented.
         assert_eq!(parse_search_args(&v(&["ripgrep", "fast"])), plain);
         for asked in [v(&["--json", "ripgrep"]), v(&["ripgrep", "--json"])] {
             assert_eq!(parse_search_args(&asked), Ok(("ripgrep", true)));
@@ -132,11 +132,11 @@ mod tests {
                 "the refusal shows the verb's own grammar: {err:?}"
             );
         }
-        // `--limit 5 ripgrep` used to search for `5`: the flag is what is wrong, and it is named.
+        // `--limit 5 ripgrep` is not a search for `5`: the flag is what is wrong, and it is named.
         let err = parse_search_args(&v(&["--limit", "5", "ripgrep"])).expect_err("refused");
         assert!(err[0].contains("--limit"), "{err:?}");
 
-        // No query at all is still the usage error it was.
+        // No query at all is a usage error.
         assert!(parse_search_args(&v(&[])).is_err());
         assert!(parse_search_args(&v(&["--json"])).is_err());
     }

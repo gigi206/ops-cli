@@ -2339,11 +2339,11 @@ mod tests {
         }
     }
 
-    /// A roll that repoints store paths can leave an app home holding a reference to a path that
-    /// is gone — measured once for real: rolling the channel moved the store, a virtualenv's
-    /// interpreter symlink died, and the run said nothing. The close must name the apps that build
-    /// against those paths — and it stands even now that `all` runs the steps itself, because no
-    /// guard inside a step can see that the store moved under the home it built.
+    /// A roll that repoints store paths can leave an app home holding a reference to a path that is
+    /// gone: rolling the channel moves the store, and the interpreter symlink of a virtualenv built
+    /// against it dies without a word. The close must name the apps that build against those paths,
+    /// even though `all` runs the steps itself, because no guard inside a step can see that the
+    /// store moved under the home it built.
     #[test]
     fn a_roll_that_moved_store_paths_names_the_homes_built_against_them() {
         // A project pin was replaced: every app launched here inherits it, so this is the move
@@ -2457,10 +2457,10 @@ mod tests {
     /// The note's **second** axis: not which app the selector picked, but what the roll replaced.
     ///
     /// The three channels that build through nix do not repoint the same paths, and reading them
-    /// through one flag is what made an unscoped run name every app carrying an install step. An
+    /// through one flag would make an unscoped run name every app carrying an install step. An
     /// unscoped run rolls the global base lock, which no app resolves — an app holding a lock of
-    /// its own never reads it, and one holding none is *seeded* from it, which creates paths
-    /// rather than moving them. So a base move alone names nobody, however many apps carry a step.
+    /// its own never reads it, and one holding none is *seeded* from it, which creates paths rather
+    /// than moving them. So a base move alone names nobody, however many apps carry a step.
     #[test]
     fn the_note_names_only_the_apps_the_replacement_reached() {
         let with_step = |bundle: &str, packages: Vec<config::Package>| {
@@ -2610,8 +2610,6 @@ mod tests {
             );
         }
         // `all` runs the three channels that move store paths, so it owes the same note they do.
-        // It used to be excluded because it printed a note of its own about the steps it skipped;
-        // it no longer skips them, so the exclusion went with the reason for it.
         assert_eq!(
             closing_note("all", moved),
             ClosingNote::StoreMoved,
@@ -2733,7 +2731,7 @@ mod tests {
         }
 
         // The defaulted target carries the selector too: `sbx upgrade --app x` is `all` narrowed to
-        // one app, which is the whole point of the flag and used to be the one case that refused.
+        // one app, which is the whole point of the flag.
         assert_eq!(
             parse_upgrade_args(&os(&["--app", "demo-app"])),
             ParsedArgs::Run {
@@ -2744,9 +2742,9 @@ mod tests {
             }
         );
 
-        // The five package backends are no longer targets, and the refusal a user meets when they
-        // type one — or, far likelier, an app name — names the selector. Spelled out rather than
-        // derived from `TARGETS`, so re-adding one of them fails here instead of quietly passing.
+        // The five package backends are not targets, and the refusal a user meets when they type
+        // one — or, far likelier, an app name — names the selector. Spelled out rather than derived
+        // from `TARGETS`, so adding one of them fails here instead of quietly passing.
         for gone in ["flake", "deb", "appimage", "tarball", "binary"] {
             let ParsedArgs::Error(message) = parse_upgrade_args(&os(&[gone])) else {
                 panic!("`{gone}` must no longer be a target");
@@ -2955,8 +2953,9 @@ mod tests {
 
         // The layers meet by *name*, so an app that re-declares a baseline `mise:` tool under
         // another backend replaces it — its cage equips no mise package at all. Asking each layer
-        // on its own still found the baseline's, so the selector accepted the app, the roll
-        // equipped nothing, and the run ended in the bare "nothing rolled" these messages replace.
+        // on its own would still find the baseline's: the selector would accept the app, the roll
+        // would equip nothing, and the run would end in a bare "nothing rolled" in place of these
+        // messages.
         let mut baseline = crate::testutil::resolved(vec![], vec![]);
         baseline.packages = vec![pkg("tool", config::Backend::Mise("aqua:demo/tool".into()))];
         let mut overrides = crate::testutil::app_with(vec![]);
@@ -3079,11 +3078,11 @@ mod tests {
         }
     }
 
-    /// Every `Backend` gets one of the three answers, and the answers are pinned by hand.
+    /// The notice printed before an app's install step names what the step costs: it runs again in
+    /// the app's own cage, downloads again, and does so regardless of its guard.
     ///
-    /// The compiler already refuses a new variant (the match in [`advance_of`] has no `_` arm), so
-    /// what this adds is the *content* of the answer: a variant swept into the wrong arm of an
-    /// existing group compiles fine and would send the reader to a command that does not roll it.
+    /// The narrower roll, `sbx upgrade mise --app <name>`, is offered only to an app that declares
+    /// a `mise:` package, since it refuses any other.
     #[test]
     fn the_install_step_says_what_it_costs_before_it_runs() {
         let plain = style::Palette::plain();
@@ -3118,9 +3117,8 @@ mod tests {
     /// The two commands that resolve an app name give the same two sentences, differing only in the
     /// verb that names itself.
     ///
-    /// One definition, asserted rather than assumed: these sentences were written for `sbx upgrade
-    /// --app` and are now also what `sbx app upgrade` refuses with, so a change to one must reach
-    /// the other.
+    /// One definition, asserted rather than assumed: `sbx upgrade --app` and `sbx app upgrade`
+    /// refuse with the same sentences, so a change to one must reach the other.
     #[test]
     fn both_commands_refuse_an_unusable_name_with_one_definition() {
         let mut cfg = crate::testutil::resolved(vec![], vec![]);

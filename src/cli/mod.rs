@@ -221,9 +221,9 @@ impl<K: Eq + std::hash::Hash> Unanswering<K> {
 
 /// Answer the first token of `sbx <path>` when it names none of the command's subcommands: the
 /// command's page when there is no token, which is the bare command, and otherwise a refusal that
-/// names the token, with a pointer to that page. A token that is not UTF-8 is named by its debug form, which escapes
-/// what it holds: read through `to_str`, it would be answered as the bare command, with no word of
-/// what was wrong.
+/// names the token, with a pointer to that page. A token that is not UTF-8 is named by its debug
+/// form, which escapes what it holds: read through `to_str`, it would be answered as the bare
+/// command, with no word of what was wrong.
 pub(crate) fn unknown_subcommand(path: &[&str], args: &[OsString]) -> ExitCode {
     let verb = path.join(" ");
     match args.first() {
@@ -302,14 +302,11 @@ pub(crate) fn unexpected_argument(token: &OsStr, path: &[&str]) -> String {
 
 /// The value an option takes, or the message refusing what stood in its place.
 ///
-/// One rule for the whole surface, because the surface disagreed with itself: `sbx config show
-/// --app --json` bound the app name to `--json` and then failed downstream as "no app named
-/// `--json`" at exit **1**, `sbx net pending --app --json` reported "none for app `--json`" and
-/// exited **0**, `sbx logs -n --json` refused the same shape outright, since a count cannot be a
-/// flag, and `sbx test net --app --json` took the flag for a name and failed only downstream, as
-/// "no app named `--json`" at exit **2**. An option consumed as a value is never what the caller
-/// meant: the flag it swallowed does not take effect either, so the command quietly answers a
-/// different question than the one asked.
+/// One rule for the whole surface, so that no two verbs answer the same mistake differently. Bound
+/// as a value, the flag in `sbx config show --app --json` would become an app named `--json`, and
+/// be refused downstream for a name nobody gave, or not at all. An option consumed as a value is
+/// never what the caller meant: the flag it swallows does not take effect either, so the command
+/// would quietly answer a different question than the one asked.
 ///
 /// The value's own validity stays with the caller — this says only that what followed the flag is
 /// not another flag, and that it is text. Non-UTF-8 is refused here rather than carried through
@@ -1322,12 +1319,12 @@ mod tests {
 
     /// Two snapshots taken at once are two files, and each holds its own bytes.
     ///
-    /// The staging this delegates to names its temp after the destination. The copy it replaced
-    /// named it `.replaced-<pid>.tmp`, which every destination in a directory shared, so two
-    /// snapshots in flight wrote into one inode and one of them renamed it away from under the
-    /// other. The overwrite that these snapshots precede is the reason the case matters: the
-    /// original is about to go, and a snapshot that lost the race is the copy that no longer
-    /// exists.
+    /// The staging this delegates to names its temp after the destination. A temp named for the
+    /// process alone (`.replaced-<pid>.tmp`) would be shared by every destination in a directory,
+    /// so two snapshots in flight would write into one inode and one of them would rename it away
+    /// from under the other. The overwrite that these snapshots precede is the reason the case
+    /// matters: the original is about to go, and a snapshot that lost the race would be a copy that
+    /// does not exist.
     #[test]
     fn two_snapshots_in_one_directory_keep_their_own_bytes() {
         let base = crate::testutil::TmpDir::new();
@@ -1365,9 +1362,10 @@ mod tests {
 
     /// `--detach` and `--observe` decide how the workload runs, so a `=value` suffix has to be
     /// refused rather than stripped. `flag_name` exists so that `--config` and `--config=x` reach
-    /// one arm; a pure boolean run through it loses its value, and `sbx run --detach=false npm test`
-    /// launched detached — the terminal returning at once, the output going to a log file, and the
-    /// command's exit status never reaching the caller: the opposite of what was asked for.
+    /// one arm; a pure boolean run through it would lose its value, and
+    /// `sbx run --detach=false npm test` would launch detached — the terminal returning at once,
+    /// the output going to a log file, and the command's exit status never reaching the caller: the
+    /// opposite of what is asked for.
     #[test]
     fn a_valueless_run_flag_refuses_a_value_rather_than_switching_itself_on() {
         let v = |xs: &[&str]| -> Vec<OsString> { xs.iter().map(OsString::from).collect() };
@@ -1423,15 +1421,14 @@ mod tests {
         }
     }
 
-    /// The launch parser reads each leading token to decide what it is, and it read the whole
-    /// token as text. A flag whose *value* is bytes — `--bind` takes a path, and on Linux a path is
-    /// bytes — then ended the loop instead of being refused: the flag was handed on as the command
-    /// and the override vanished. Measured before the fix, `sbx run --net=<bytes> true` ran as far
-    /// as starting the egress proxy without a word about `--net`, which is a different confinement
-    /// than the one asked for.
+    /// The launch parser reads each leading token to decide what it is. A flag whose *value* is
+    /// bytes — `--bind` takes a path, and on Linux a path is bytes — has to be refused there. Read
+    /// as text, the whole token would end the loop, be handed on as the command, and the override
+    /// would vanish: `sbx run --net=<bytes> true` would launch without a word about `--net`, which
+    /// is a different confinement than the one asked for.
     ///
-    /// The unit test on `take_override_flag` cannot see this: the gate it pins was never reached
-    /// from here. This one asks the question through the parser the binary actually calls, which
+    /// The unit test on `take_override_flag` cannot see this: it pins the gate, not that the parser
+    /// reaches it. This one asks the question through the parser the binary actually calls, which
     /// is the only place the two halves — recognizing the flag, and refusing its value — meet.
     #[test]
     fn a_run_override_whose_value_is_not_text_ends_the_launch_rather_than_the_loop() {
@@ -1475,9 +1472,8 @@ mod tests {
     ///
     /// It must **succeed regardless of the path**, or the two things the gate distinguishes — the
     /// file is not that kind of fragment, versus it is but declares something else — collapse into
-    /// one, and the `contains_key` half of the gate becomes untestable here. (An earlier version of
-    /// this fake keyed off the path's stem and did exactly that: deleting the `contains_key` check
-    /// left this test green.)
+    /// one, and the `contains_key` half of the gate becomes untestable here: a fake keyed off the
+    /// path's stem would stay green with that check deleted.
     fn declaring(
         names: &'static [&'static str],
     ) -> impl Fn(&std::path::Path) -> Result<std::collections::BTreeMap<String, ()>, String> {
@@ -2136,11 +2132,9 @@ mod tests {
     /// The root dispatcher, read the same way and answered by the same property.
     ///
     /// [`super::dispatch`] takes its verb as an already-extracted `&str` from `main`, so it does
-    /// not spell the idiom the scan above looks for and was never in the population. Nor did the
-    /// completeness check reach it: a page of length one has `[]` for a parent, and the filter that
-    /// builds the parent list dropped it. Between the two, a verb wired into the root `match` with
-    /// no page ran, appeared in neither `--help` nor completion, and its refusal printed a usage
-    /// line naming something else, with every guard green. The same defect one level down is red.
+    /// not spell the idiom the scan above looks for. Left out of the population, a verb wired into
+    /// the root `match` with no page would run, appear in neither `--help` nor completion, and have
+    /// its refusal print a usage line naming something else, with every guard green.
     fn root_head() -> Head {
         let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/cli/mod.rs");
         let text = std::fs::read_to_string(&file).expect("the root dispatcher must be readable");
@@ -2207,12 +2201,11 @@ mod tests {
     ///
     /// This is the direction `tests/help.rs` cannot see. That sweep walks the help table, so a verb
     /// wired into a `match` and absent from the table is absent from the sweep too: it runs, it is
-    /// missing from `--help`, and shell completion never offers it. Measured by mutation before it
-    /// was written — an arm added to `app_cmd` with no page left 32 tests green.
+    /// missing from `--help`, and shell completion never offers it.
     ///
     /// The dispatchers are **found**, not listed, and each one's path is read from what it already
-    /// writes down. A list here would be the same mirror kept by hand that this repository has
-    /// already been bitten by, one file away.
+    /// writes down. A list here would be a mirror kept by hand, free to fall behind the dispatchers
+    /// without a word.
     ///
     /// What it does not check: that the prose is right, or that a verb the table declares is
     /// actually routed. The first is not machine-checkable; the second is what `tests/help.rs`
@@ -2230,9 +2223,9 @@ mod tests {
         // And the sharper half of the precondition: the scan's completeness is answerable to the
         // table rather than to a floor. Every command the table gives children to is dispatched by
         // something, so a family the scan walked past — a dispatcher written to a new idiom — is a
-        // family with subcommand pages and no head, and says so here instead of being skipped.
-        // A page of length one has the root for a parent, and the root dispatches it: dropping
-        // those was how the root stayed outside its own population.
+        // family with subcommand pages and no head, and says so here instead of being skipped. A
+        // page of length one has the root for a parent, and the root dispatches it: dropping those
+        // would leave the root outside its own population.
         let mut parents: Vec<Vec<String>> = crate::help::all_paths()
             .iter()
             .filter(|p| !p.is_empty())

@@ -2075,11 +2075,11 @@ mod tests {
         use std::io::{BufRead, BufReader, Write};
         use std::os::unix::net::UnixListener;
 
-        // The defect is at the `--save` call site, not in the mapping above: the answer reply names
-        // the host and nothing else, so the port has to be read off the parked row (`LIST`) *before*
-        // the answer clears it from the queue. This drives the whole verb — `net pending allow <id>
-        // --save --global` — against a stand-in session parking one request on 8443, and asserts on
-        // the rule the global config ends up carrying.
+        // What is at stake is the `--save` call site, not the mapping above: the answer reply names
+        // the host and nothing else, so the port has to be read off the parked row (`LIST`)
+        // *before* the answer clears it from the queue. This drives the whole verb —
+        // `net pending allow <id> --save --global` — against a stand-in session parking one request
+        // on 8443, and asserts on the rule the global config ends up carrying.
         let _lock = env_lock();
         let data = TmpDir::new();
         let config_home = TmpDir::new();
@@ -2329,8 +2329,8 @@ mod tests {
         assert!(out.contains("denied 3 parked request(s)"), "{out}");
         assert!(!out.contains("remembered for each session"), "{out}");
 
-        // Duplication collapse (the regression): a session that retried one destination many times
-        // must list that host ONCE with a ×count, not once per request.
+        // Duplication collapse: a session that retried one destination many times must list that
+        // host ONCE with a ×count, not once per request.
         let mut hosts = vec![named("ziglang.org"); 20];
         hosts.push(named("downloads.example.com"));
         let bursty = Drain {
@@ -2338,7 +2338,7 @@ mod tests {
             ..Drain::default()
         };
         let out = render_drain("allowed", false, None, &bursty, &[], &p);
-        // Teeth: on the un-folded code this count is 20, so the assert fails without the fix.
+        // Without the folding, the host would be listed once per request.
         assert_eq!(
             out.matches("ziglang.org").count(),
             1,

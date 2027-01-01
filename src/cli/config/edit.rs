@@ -2020,9 +2020,9 @@ mod tests {
     /// Whatever the editor's command line expands to, the file `config edit` opens is never run as
     /// the command. The file here is an executable script that leaves a marker when it runs.
     ///
-    /// Each line below put the file in command position when it was spliced as `<editor> "$@"`: it
-    /// contributes no word (empty, blank, a variable that expands to nothing), ends in a separator,
-    /// or names the positional parameters the file arrived in.
+    /// Each line below would put the file in command position if it were spliced as
+    /// `<editor> "$@"`: it contributes no word (empty, blank, a variable that expands to nothing),
+    /// ends in a separator, or names the positional parameters the file arrives in.
     #[test]
     fn an_editor_line_never_runs_the_file_it_opens() {
         let tmp = crate::testutil::TmpDir::new();
@@ -2237,9 +2237,9 @@ mod tests {
     #[test]
     fn is_security_key_reads_a_quoted_app_name_as_one_segment() {
         // An app name may carry a `.` — the loader accepts one and `sbx net allow -a my.app` writes
-        // one — and it is then addressed as a quoted segment. Splitting the key on every dot walked
-        // straight through the quotes, so `app."my.app".fs.deny` had `app"` where the `fs` table
-        // should be and the write was answered with a note calling a mask a security
+        // one — and it is then addressed as a quoted segment. Splitting the key on every dot would
+        // walk straight through the quotes: `app."my.app".fs.deny` would have `app"` where the `fs`
+        // table should be, and the write would be answered with a note calling a mask a security
         // field, sending the user to bless the whole file to fix something already in effect.
         assert!(!is_security_key("app.\"my.app\".fs.deny"));
         assert!(!is_security_key("app.'my.app'.fs"));
@@ -2483,10 +2483,10 @@ mod tests {
     #[test]
     fn a_read_only_verb_refuses_trust_instead_of_dropping_it() {
         // `--trust` rides the shared scope parser, so `get` and `path` are handed a flag they have
-        // no behaviour for, and they used to discard it without a word: `sbx config get -c <file>
-        // --trust` printed the value and exited 0. It is the one flag whose entire meaning is a
-        // security decision, and the neighbouring typo `--truts` is already refused — so silently
-        // accepting it told whoever typed `get` where they meant `set` that a gate had been armed.
+        // no behaviour for, and they refuse it. It is the one flag whose entire meaning is a
+        // security decision, and the neighbouring typo `--truts` is refused as well: silently
+        // accepting it would tell whoever typed `get` where they meant `set` that a gate had been
+        // armed.
         assert!(
             !same_exit_code(ExitCode::SUCCESS, ExitCode::from(2)),
             "two different exit codes must compare unequal, or the assertions below prove nothing"
@@ -2532,12 +2532,12 @@ mod tests {
 
     #[test]
     fn config_edit_trust_fails_when_the_trust_could_not_be_recorded() {
-        // `edit --trust` treated a trust it could not record as advisory: it warned and returned
-        // success, so `sbx config edit --trust && sbx run agent` proceeded to launch against a
-        // project config whose `[network]`, `[binds]`, `[fs]` and `[secret]` the gate then dropped
-        // — the cage running with open egress on the strength of an exit code that said the
-        // security setting had been applied. The key-writing verbs have always exited 1 here.
-        // The file is a project's config named with `-c`, the one kind a marker is read for.
+        // A trust that `edit --trust` cannot record is a failure, not an advisory. Were it a
+        // warning and a success, `sbx config edit --trust && sbx run agent` would proceed to launch
+        // against a project config whose `[network]`, `[binds]`, `[fs]` and `[secret]` the gate
+        // then drops — the cage running with open egress on the strength of an exit code that says
+        // the security setting applies. The key-writing verbs exit 1 here too. The file is a
+        // project's config named with `-c`, the one kind a marker is read for.
         let _lock = crate::testutil::env_lock();
         let tmp = crate::testutil::TmpDir::new();
         let cfg = tmp.join(config::PROJECT_CONFIG);

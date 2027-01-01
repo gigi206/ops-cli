@@ -766,7 +766,7 @@ mod tests {
         // The probe has a third answer, and it is not "does not share". `reflink_verdict` returns
         // `None` when the probe file could not be written — an unwritable data directory, or a
         // filesystem with no room left — which is exactly when someone runs `sbx store`. Collapsed
-        // to `false`, that printed "on this filesystem they are exact" for a copy-on-write,
+        // to `false`, that would print "on this filesystem they are exact" for a copy-on-write,
         // compressing filesystem where every size shown is an over-estimate.
         let unprobed = StoreView {
             shares_storage: None,
@@ -1129,9 +1129,10 @@ mod tests {
         assert!(!row.contains("nix store"), "{out}");
     }
 
-    /// A shared store whose listing fails is said to be unread, never read as empty: an unreadable
-    /// store claimed no realised path by vanishing from the report, and an unreadable pool claimed
-    /// no file deduplicated. A store with no pool yet has deduplicated nothing.
+    /// A shared store whose listing fails is said to be unread, never read as empty. Read as empty,
+    /// an unreadable store would claim no realised path by vanishing from the report, and an
+    /// unreadable pool would claim no file deduplicated. A store with no pool yet has deduplicated
+    /// nothing.
     #[test]
     fn a_shared_store_that_cannot_be_listed_is_not_counted_as_empty() {
         use std::os::unix::fs::PermissionsExt;

@@ -455,7 +455,7 @@ mod tests {
 
     /// A session reached that did not answer in full is named in the frame, under its own header,
     /// beside the sessions that did answer, and while one is, the frame does not say no tunnel is
-    /// open. Left out, it read exactly like a session with nothing open.
+    /// open. Left out, it would read exactly like a session with nothing open.
     #[test]
     fn a_session_that_did_not_answer_is_named_in_the_frame() {
         let pal = style::Palette::plain();

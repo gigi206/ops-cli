@@ -2147,9 +2147,9 @@ mod tests {
         assert!(out.contains("record is kept on disk  (project)\n"), "{out}");
     }
 
-    /// A section renders on its own, which is the point of splitting the renderer up: before, the
-    /// only way to ask "what does `limits` print when nothing overrode it?" was to build a whole
-    /// view, render all fifty sections, and search the result.
+    /// A section renders on its own, which is the point of splitting the renderer up: without that,
+    /// asking "what does `limits` print when nothing overrode it?" would mean building a whole
+    /// view, rendering every section, and searching the result.
     ///
     /// `limits` is the case worth pinning because **both** of its answers are meaningful: silence
     /// when every field is a built-in default (a config that tuned nothing must not grow a line
@@ -2447,10 +2447,10 @@ mod tests {
     #[test]
     fn declared_operations_render_with_their_origin_and_no_command() {
         // The static view of `[task]`, and the reason it exists: `sbx task ls` reads a *running*
-        // session, so a declared operation had no surface at all until a cage was launched. What it
-        // must NOT print is the command — an operation is a fixed program plus a credential the
-        // caller never holds, and putting that argv in the layered config view invites reading it as
-        // something the user may edit here.
+        // session, so without this view a declared operation would have no surface at all until a
+        // cage is launched. What it must NOT print is the command — an operation is a fixed program
+        // plus a credential the caller never holds, and putting that argv in the layered config
+        // view invites reading it as something the user may edit here.
         use config::view::TaskView;
         let plain = style::Palette::plain();
         let mut view = sample_config_view();
@@ -2783,8 +2783,8 @@ mod tests {
 
     /// An install step is a command that runs inside the app's cage before its `cmd`, which is what
     /// `AppView::provisions` says it is carried for: "someone reading an app's resolved shape is
-    /// entitled to see it here". The aggregate listing never read the field, so it showed an app's
-    /// shape with the commands left out — visible only under `sbx config show --app <name>`.
+    /// entitled to see it here". An aggregate listing that did not read the field would show an
+    /// app's shape with the commands left out, visible only under `sbx config show --app <name>`.
     #[test]
     fn the_apps_section_names_the_install_steps_that_run_before_cmd() {
         use config::view::*;
@@ -3305,10 +3305,11 @@ mod tests {
         );
     }
 
-    /// `[env]` is the one table a project supplies that applies **without** trust, and its key and
-    /// value reached this render verbatim. A `.sbx.toml` from a repository nobody approved could
-    /// therefore paint the terminal of anyone who ran `sbx config show` in it, and `\x1b[2K` erases
-    /// the lines above, which on this surface are the warnings saying the project is untrusted.
+    /// `[env]` is the one table a project supplies that applies **without** trust, so neither its
+    /// key nor its value may reach this render verbatim. A `.sbx.toml` from a repository nobody
+    /// approved could otherwise paint the terminal of anyone who runs `sbx config show` in it, and
+    /// `\x1b[2K` erases the lines above, which on this surface are the warnings saying the project
+    /// is untrusted.
     #[test]
     fn an_env_value_cannot_paint_the_terminal_of_whoever_reads_the_config() {
         let pal = style::Palette::plain();
@@ -3512,11 +3513,11 @@ mod tests {
 
     #[test]
     fn the_per_app_notify_row_names_the_repeat_window_like_the_baseline_row() {
-        // A notify policy carries a quiet period between repeats of one problem. The baseline view
-        // has always named it; the per-app view reproduced the mode logic without it, so an app
-        // announcing one refusal per window read exactly like an app announcing every occurrence,
-        // and a reader asking "why was I told about this only once" found nothing to explain it.
-        // Both rows now render through one writer, so they cannot state the field differently.
+        // A notify policy carries a quiet period between repeats of one problem, and both views
+        // name it. Without it, an app announcing one refusal per window would read exactly like an
+        // app announcing every occurrence, and a reader asking "why was I told about this only
+        // once" would find nothing to explain it. Both rows render through one writer, so they
+        // cannot state the field differently.
         let p = style::Palette::plain();
         let notify = || config::view::NotifyView {
             events: vec![

@@ -2015,10 +2015,9 @@ mod tests {
     }
 
     /// `--feed` narrows the read before it happens, so the refusal that follows it may only speak
-    /// for what it consulted. A session with a filtering `[network] mode` and no `--observe` is
-    /// recording its egress and not its file writes: `sbx logs <pid> --feed fs` told the operator
-    /// the session was recording nothing, one command before `sbx logs <pid>` printed its egress
-    /// rows.
+    /// for what it consulted. A session with a filtering `[network] mode` and no `--observe`
+    /// records its egress and not its file writes: if `sbx logs <pid> --feed fs` said that the
+    /// session records nothing, the next `sbx logs <pid>` would print its egress rows.
     #[test]
     fn a_filtered_read_that_found_nothing_does_not_speak_for_the_whole_session() {
         // Unfiltered, the sentence is about the session, and it is true: every feed was consulted.
@@ -2039,9 +2038,9 @@ mod tests {
     }
 
     /// A feed read that succeeds and hands back no cursor is a plane that cannot say what is new,
-    /// not a feed that ended — and its rows are as good as any other's. The follow loop tested the
-    /// cursors and returned before writing the batch, so the last such read had its rows discarded
-    /// and closed the view with "(session ended)" for a session that was still running.
+    /// not a feed that ended — and its rows are as good as any other's. A follow loop that tested
+    /// the cursors and returned before writing the batch would discard the rows of the last such
+    /// read, and close the view with "(session ended)" for a session that is still running.
     #[test]
     fn a_round_that_ends_the_follow_still_carries_the_rows_it_just_read() {
         fn answers_without_a_cursor(
@@ -2324,8 +2323,8 @@ mod tests {
 
     /// A project whose path is not UTF-8 text is matched on the path itself for its live sessions,
     /// and has no key for its records ([`crate::sandbox::egress_stats::project_key`]). Matched on
-    /// the path's rendering, it found no live session of its own, and answered with the record of a
-    /// neighbour whose path renders alike.
+    /// the path's rendering, it would find no live session of its own, and answer with the record
+    /// of a neighbour whose path renders alike.
     #[test]
     fn a_project_whose_path_is_not_text_finds_its_own_session_and_no_neighbours_record() {
         use std::os::unix::ffi::OsStrExt as _;

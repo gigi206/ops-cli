@@ -1295,9 +1295,9 @@ mod tests {
 
     /// With no bubblewrap to launch, what is said about the boundary goes under a check of its own
     /// and not under the missing engine's line. Where the stand-in finds a capability-bearing
-    /// namespace, nothing used to record a check at all, so its word and the sysctls after it
-    /// were filed under `bubblewrap`. A host whose stand-in answers otherwise records the failed
-    /// namespace check either way, so only the first kind of host can show the old shape.
+    /// namespace, no other check is recorded, so its word and the sysctls after it would be filed
+    /// under `bubblewrap`. A host whose stand-in answers otherwise records the failed namespace
+    /// check either way, so only the first kind of host can show the difference.
     #[test]
     fn with_no_engine_the_boundary_is_reported_under_a_check_of_its_own() {
         let pal = style::Palette::plain();

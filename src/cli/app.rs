@@ -4698,9 +4698,9 @@ mod tests {
 
     /// A profile that refused to be deleted is not an absent one. `--purge` prints
     /// `cannot remove <path>: Permission denied` and then, when the app has no home either, the
-    /// no-op refusal — which claimed "no profile and no home" about the file the previous line had
-    /// just named. The reader takes the second sentence for the verdict, so it must not deny what
-    /// the first one reported.
+    /// no-op refusal. The reader takes that second sentence for the verdict, so it must not deny
+    /// what the first one reported, by claiming "no profile and no home" about the file the line
+    /// above it names.
     #[test]
     fn a_profile_that_would_not_delete_is_not_reported_as_an_absent_one() {
         let absent = nothing_purged_message("demo-app", false);
@@ -4719,10 +4719,9 @@ mod tests {
     }
 
     /// The pure booleans decide the launch posture, so a `=value` suffix is refused rather than
-    /// stripped. Dispatching them through `flag_name` — which exists so that `--config` and
-    /// `--config=x` reach one arm — discarded the value and switched the flag on regardless, so
-    /// `--observe=false` turned the exec feed on and `--net-learn --dry-run=false` wrote the
-    /// learned rules into the profile when a preview was what was asked for.
+    /// stripped. Dispatched through `flag_name` — which exists so that `--config` and `--config=x`
+    /// reach one arm — the value would be discarded and the flag switched on regardless, so
+    /// `--observe=false` would turn the exec feed on.
     #[test]
     fn a_valueless_app_launch_flag_refuses_a_value_rather_than_switching_itself_on() {
         use std::ffi::OsString;

@@ -4705,8 +4705,9 @@ mod tests {
     ///
     /// A broker and a signer claim their manifest `name`, and an install refuses a name another
     /// installed plugin declares. For a hand-placed tree that name need not be the directory name,
-    /// which is what `by_name` is keyed by — so a directory-only index reported the entry as free
-    /// and `plugins store install` then refused it, naming a plugin the listing never mentioned.
+    /// which is what `by_name` is keyed by — so a directory-only index would report the entry as
+    /// free and `plugins store install` would then refuse it, naming a plugin the listing never
+    /// mentions.
     #[test]
     fn a_scheme_less_entry_whose_manifest_name_is_taken_is_not_offered_as_installable() {
         let idx = hand_placed_broker("vault-dev", "vault-broker");
@@ -4774,9 +4775,10 @@ mod tests {
     }
 
     /// A resolver claims its manifest name besides its scheme, and an install refuses it on either,
-    /// the scheme first. A listing that answered the name for the scheme-less kinds alone offered a
-    /// resolver entry whose name a hand-placed resolver declares, and the install then refused it.
-    /// Read from a scanned tree, so the index a listing is built from is what answers.
+    /// the scheme first. A listing that answered the name for the scheme-less kinds alone would
+    /// offer a resolver entry whose name a hand-placed resolver declares, and the install would
+    /// then refuse it. Read from a scanned tree, so the index a listing is built from is what
+    /// answers.
     #[test]
     fn a_resolver_entry_whose_manifest_name_is_taken_is_not_offered() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -4920,10 +4922,11 @@ mod tests {
 
     /// The two placement verbs refuse a token they would otherwise drop.
     ///
-    /// `store install mine kp vault` used to place `kp`, print one success line and exit 0, leaving
-    /// the user to discover at the next launch that `vault` was never installed; `store update
-    /// --all` read the flag as a store name and failed with "cannot update store '--all'", a
-    /// missing store for something that is not one. Both are usage errors, and both say so.
+    /// `store install mine kp vault` must not place `kp`, print one success line and exit 0,
+    /// leaving the user to discover at the next launch that `vault` is not installed. Nor may
+    /// `store update --all` read the flag as a store name and fail with "cannot update store
+    /// '--all'", a missing store for something that is not one. Both are usage errors, and both say
+    /// so.
     #[test]
     fn the_store_placement_verbs_refuse_a_token_they_do_not_read() {
         use std::ffi::OsString;

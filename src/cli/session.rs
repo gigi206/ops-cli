@@ -263,10 +263,9 @@ fn parse_stop_args(args: Vec<OsString>) -> Result<StopArgs, ExitCode> {
                 match value.to_str().and_then(|v| v.parse::<u64>().ok()) {
                     // The grace becomes `Instant::now() + d` in [`crate::session::wait_for_exit`],
                     // and that addition panics on a duration the clock cannot represent. A config
-                    // duration is already held to this ceiling for exactly that reason
-                    // (`config::parse_duration`); this door was the one that let a value straight
-                    // through, so `--delay 18446744073709551615` aborted the stop with a panic
-                    // instead of refusing an unusable number.
+                    // duration is held to this ceiling for the same reason
+                    // (`config::parse_duration`). A value let through, such as
+                    // `--delay 18446744073709551615`, would abort the stop with a panic.
                     Some(secs) if secs > crate::config::DURATION_MAX_SECS => {
                         diag::error(&format!(
                             "sbx: --delay may name at most {} seconds, not '{}'.",
@@ -287,12 +286,12 @@ fn parse_stop_args(args: Vec<OsString>) -> Result<StopArgs, ExitCode> {
             }
             Some("--all") if !only_ids => all = true,
             // The options end here, as they do for `sbx run` and the rule fronts. Taken for an id
-            // instead, `--` named a session that cannot exist — ids are PIDs — so
-            // `sbx session stop -- 1234` stopped 1234 cleanly and then reported a phantom target,
-            // exiting 2 on a stop that had worked.
+            // instead, `--` would name a session that cannot exist — ids are PIDs — so
+            // `sbx session stop -- 1234` would stop 1234 cleanly and then report a phantom target,
+            // exiting 2 on a stop that worked.
             Some("--") if !only_ids => only_ids = true,
-            // An unrecognised flag is refused, not taken for an id. It was pushed onto `ids`, so a
-            // mistyped `--dry-run` became a session to stop rather than an error — and a verb whose
+            // An unrecognised flag is refused, not taken for an id. Pushed onto `ids`, a mistyped
+            // `--dry-run` would become a session to stop rather than an error — and a verb whose
             // job is to kill things must not read a flag it does not know as a target.
             Some(flag) if !only_ids && flag.starts_with('-') => {
                 diag::error(&format!(
@@ -1115,8 +1114,8 @@ mod tests {
     ///
     /// Both halves matter, and neither implies the other. Reading the tail is only worth doing if
     /// the answer is the same one, and a window that quietly grew to the whole file would give the
-    /// same answer while changing nothing. The reference is the previous implementation: the same
-    /// two pure functions, over every byte.
+    /// same answer while changing nothing. The reference is the same two pure functions, run over
+    /// every byte.
     #[test]
     fn a_window_gives_the_whole_files_answer_without_reading_the_whole_file() {
         let dir = crate::testutil::TmpDir::new();
@@ -1501,10 +1500,10 @@ mod tests {
     }
 
     /// `sbx session logs <id> -f | head` leaves the pipe with no reader. Rust ignores `SIGPIPE`, so
-    /// the EPIPE from this write is the only notice the follow ever gets; discarded, the loop kept
-    /// opening the log, reading it and failing to write it every 250 ms until the detached session
-    /// exited, and the shell waiting on the pipeline was held for as long as the agent ran. Pins
-    /// that the error reaches the caller, and that the cursor does not move over bytes nobody
+    /// the EPIPE from this write is the only notice the follow ever gets; discarded, it would leave
+    /// the loop opening the log, reading it and failing to write it every 250 ms until the detached
+    /// session exits, and the shell waiting on the pipeline held for as long as the agent runs.
+    /// Pins that the error reaches the caller, and that the cursor does not move over bytes nobody
     /// received.
     #[test]
     fn a_drain_into_a_closed_pipe_reports_the_write_failure_rather_than_swallowing_it() {
@@ -1651,9 +1650,9 @@ mod tests {
     }
 
     /// A bare `--` ends the options rather than becoming a target. Ids are PIDs, so `--` can only
-    /// ever name a session that does not exist: `sbx session stop -- 1234` stopped 1234 cleanly and
-    /// then reported "no live session '--'", exiting 2 on a stop that had worked — and a script
-    /// reading the status concluded the stop had failed.
+    /// ever name a session that does not exist: `sbx session stop -- 1234` would stop 1234 cleanly
+    /// and then report "no live session '--'", exiting 2 on a stop that worked — and a script
+    /// reading the status would conclude the stop had failed.
     #[test]
     fn a_bare_double_dash_ends_the_options_instead_of_becoming_a_session_id() {
         let v = |a: &[&str]| -> Vec<OsString> { a.iter().map(OsString::from).collect() };
@@ -1680,11 +1679,10 @@ mod tests {
     }
 
     /// The grace becomes `Instant::now() + d` in [`crate::session::wait_for_exit`], and that
-    /// addition panics on a duration the clock cannot represent. `sbx session stop --all --delay
-    /// 18446744073709551615` aborted with `overflow when adding duration to instant` instead of
-    /// refusing the number, and a panicking teardown leaves the cage it was called to collect. A
-    /// config duration has been held to this ceiling all along, for this reason and in these words;
-    /// this door read the value straight into a `Duration`.
+    /// addition panics on a duration the clock cannot represent. So
+    /// `sbx session stop --all --delay 18446744073709551615` is refused as a number: a teardown
+    /// that panics with `overflow when adding duration to instant` leaves the cage it is called to
+    /// collect. A config duration is held to this ceiling too, for this reason and in these words.
     #[test]
     fn a_grace_no_clock_can_represent_is_a_usage_error_not_a_panic() {
         let v = |a: &[&str]| -> Vec<OsString> { a.iter().map(OsString::from).collect() };

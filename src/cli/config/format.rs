@@ -308,8 +308,8 @@ pub(super) fn websocket_secret_line(websocket_secret: &str) -> Option<&'static s
 ///
 /// Written once because both views state the same posture and only their *rule listing* differs —
 /// `sbx config show` groups rules by default action, the per-app view lists them flat. Keeping the
-/// preamble in one place is what stops the two from drifting: they already had, on `ask timeout:
-/// none`, where this view explained the value and the app view printed it bare.
+/// preamble in one place is what stops the two from drifting: one could otherwise explain a value,
+/// `ask timeout: none` for instance, that the other prints bare.
 ///
 /// `net_tag` is the caller's, because the provenance tag is rendered differently in the two views
 /// (`provenance_tag` vs `app_provenance_tag`).

@@ -105,11 +105,9 @@ fn maybe_help_stops_at_a_double_dash() {
 /// The `--verdict` help must name every value the flag accepts.
 ///
 /// The flag parses with [`crate::sandbox::control::LogVerdict::parse`], which takes the whole
-/// verdict set, but the set was spelled out by hand in the synopsis, the option row, the completion
-/// values and two error messages. When `resolved` was added, the filter worked and every one of
-/// those surfaces still said `allow|deny|blocked|error`: a working filter nobody could find. The
-/// other surfaces now derive from [`crate::sandbox::control::LogVerdict::TOKENS`]; this page is
-/// prose, so it gets a guard instead.
+/// verdict set, and the completion values and the error messages derive from
+/// [`crate::sandbox::control::LogVerdict::TOKENS`]. This page is prose, so it gets a guard instead:
+/// a verdict it left out would be a working filter nobody could find.
 #[test]
 fn the_verdict_option_names_every_verdict_it_accepts() {
     let page = find(&["net", "logs"]).expect("net logs page");
@@ -440,20 +438,16 @@ fn a_command_quoted_after_a_lone_backtick_is_still_read() {
 /// [`no_page_names_a_command_the_binary_does_not_have`] guards the help table, which is where a
 /// remedy is *documented*. The same remedy is also *printed* — by the refusal itself, and by the
 /// hint under it — and explained in the comments beside the code that prints it, and none of those
-/// are pages. That is how `sbx app prune` came to refuse a live session and send the user to a
-/// top-level `stop` verb long after its own page had been corrected to `sbx session stop`: the page
-/// sweep read the fixed half and had nothing to say about the other one.
+/// are pages. A refusal could send the user to a top-level `stop` verb while its own page says
+/// `sbx session stop`: the page sweep reads the page and has nothing to say about the message.
 ///
 /// The unit is the same inline-code span, taken here from every `.rs` file in the crate, so a
 /// diagnostic, a doc comment and an ordinary comment are all held to it — a comment naming a verb
 /// is what the next reader of that code repeats into a message.
 ///
 /// Only the *top-level* verb is checked. The page sweep's second half — a namespace named without
-/// the subcommand it requires — is deliberately not applied to the sources yet: the comments write
-/// `sbx app <name>` throughout as shorthand for a launch, where the verb is `sbx app run <name>`.
-/// That shorthand is wrong in the same way and correcting it is worth doing, but it is a change to
-/// those comments; asserting it here first would leave a permanently red test, which guards
-/// nothing.
+/// the subcommand it requires — is not applied to the sources: the comments write `sbx app <name>`
+/// throughout as shorthand for a launch, where the verb is `sbx app run <name>`.
 #[test]
 fn no_source_names_a_command_the_binary_does_not_have() {
     let mut broken: Vec<String> = Vec::new();
@@ -489,11 +483,11 @@ fn no_source_names_a_command_the_binary_does_not_have() {
     assert!(checked > 150, "only {checked} quoted commands swept");
 }
 
-/// The `config add` page redirects a rule *write* to the verb that owns it, and the same
-/// paragraph tells the reader how a rule comes back out. The second half is a claim about the
-/// table's own removal verbs, and it went stale the day they were added: the page said
-/// `sbx config rm` was the only way out, while `sbx net unallow|undeny|unmute` and `sbx proc
-/// unallow|undeny` each had a page, each was dispatched, and the `config rm` page said so.
+/// The `config add` page redirects a rule *write* to the verb that owns it, and the same paragraph
+/// tells the reader how a rule comes back out. The second half is a claim about the table's own
+/// removal verbs, and it goes stale when one is added: the page would say `sbx config rm` is the
+/// only way out, while `sbx net unallow|undeny|unmute` and `sbx proc unallow|undeny` each have a
+/// page and are dispatched.
 ///
 /// Asserted against what the code declares rather than against lists kept here. The namespaces
 /// are those whose rule lists `config add` hands to their own verbs
@@ -574,10 +568,9 @@ fn the_alias_table_is_well_formed() {
 
 #[test]
 fn every_alias_is_advertised_on_the_page_that_owns_it() {
-    // An accepted spelling nobody documents is left to be discovered by trial, and — worse —
-    // reads as if the surface it belongs to were the one exception. This caught exactly that:
-    // `plugins` accepted only `list`, while `secret` and `task` accepted `ls` without ever
-    // mentioning it. The page that owns the canonical name carries the mention.
+    // An accepted spelling nobody documents is left to be discovered by trial, and — worse — reads
+    // as if the surface it belongs to were the one exception. The page that owns the canonical name
+    // carries the mention.
     for &(parent, alias, name) in ALIASES {
         let mut canonical_path = parent.to_vec();
         canonical_path.push(name);
@@ -655,11 +648,11 @@ fn arm_names(line: &str) -> Vec<&str> {
 ///
 /// rustfmt breaks a pattern that outgrows the line into one alternative per line, the `=>` on the
 /// last only: `Some("list")` over `| Some("ls") =>`, or `Some(` over `"rm"` over `| "remove",` over
-/// `) =>`. Read line by line, such an arm offered one spelling and no alias, so a spelling added to
-/// a long arm passed unchecked. A line belongs to the pattern below it unless it is where something
-/// else ends or opens: a block (`{`, `}`), an arm, an argument list or a struct (a line ending in
-/// `,` that is not a `|` alternative), a comment, or a blank line. rustfmt ends every arm that is
-/// not a block with a `,`, so an arm above is told by that.
+/// `) =>`. Read line by line, such an arm would offer one spelling and no alias, and a spelling
+/// added to a long arm would pass unchecked. A line belongs to the pattern below it unless it is
+/// where something else ends or opens: a block (`{`, `}`), an arm, an argument list or a struct (a
+/// line ending in `,` that is not a `|` alternative), a comment, or a blank line. rustfmt ends
+/// every arm that is not a block with a `,`, so an arm above is told by that.
 fn logical_arms(text: &str) -> Vec<(usize, String)> {
     let lines: Vec<&str> = text.lines().collect();
     let continues = |line: &str| {
@@ -988,10 +981,9 @@ fn only_its_own_sentence_saying_no_denies_a_run() {
 
 /// A run of flags the prose offers together must be flags that page actually takes.
 ///
-/// `net allow` and `net deny` described "the config-scope flags (`-l`/`-g`/`-c`)". Two of the three
-/// were real; `-c` belonged to `sbx config` and those verbs never parsed it, so a reader who tried
-/// the one the page had just grouped with two working ones got an unknown-option error. A wrong
-/// flag is worse than a missing one, because it is spent before it is doubted.
+/// A page that groups three flags of which its verb takes two sends the reader who tries the third
+/// to an unknown-option error. A wrong flag is worse than a missing one, because it is spent before
+/// it is doubted.
 ///
 /// The unit is the **run**, not the lone mention, and that is what makes this checkable: prose
 /// legitimately names another command's flag in passing ("`sbx proc rules` lists the live

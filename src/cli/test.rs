@@ -1935,10 +1935,11 @@ mod tests {
     }
 
     /// The proxy refuses an IP-literal CONNECT with `ip-literal` **before** it consults the
-    /// allowlist, because the inspected path has no name to mint a leaf certificate for. This
-    /// command read the policy alone and printed ALLOWED for exactly that request: an author who
-    /// wrote `allow = ["10.0.0.5"]` and checked it here was told the address was reachable, and
-    /// every inspected request to it was refused at run time with a token this output never named.
+    /// allowlist, because the inspected path has no name to mint a leaf certificate for, and this
+    /// command says so too. Reading the policy alone, it would print ALLOWED for exactly that
+    /// request: an author who writes `allow = ["10.0.0.5"]` and checks it here would be told the
+    /// address is reachable, and every inspected request to it would be refused at run time with a
+    /// token this output never names.
     #[test]
     fn an_inspected_ip_literal_is_denied_however_the_policy_reads_it() {
         // A policy that plainly allows the address on the inspected plane…
@@ -2151,9 +2152,9 @@ mod tests {
         }
     }
 
-    /// The refusal above is only worth having if the command consults it. The reported defect was
-    /// `sbx test net https://10.0.0.5/v1` printing ALLOWED, because the policy verdict was rendered
-    /// first and a rule naming the address answered it; the proxy refuses that request with
+    /// The refusal above is only worth having if the command consults it. Were the policy verdict
+    /// rendered first, a rule naming the address would answer it, and
+    /// `sbx test net https://10.0.0.5/v1` would print ALLOWED; the proxy refuses that request with
     /// `ip-literal` before it ever reads the allowlist. This asserts the whole rendered answer, so
     /// dropping the pre-check from the verdict path is caught, not only a weakened predicate.
     #[test]
@@ -2286,8 +2287,9 @@ mod tests {
     /// The refusal that fires ahead of the policy has to say which plane it is true of. The
     /// `403 ip-literal` is the CONNECT handler's answer; a client that proxies the same request in
     /// absolute form reaches `handle_https_forward`, which has no such check and decides by the
-    /// policy. Told the address was refused "whatever the policy says", an operator whose rule
-    /// already allowed it was steered toward declaring a `tcp://` splice — a strictly wider rule.
+    /// policy. Told the address is refused "whatever the policy says", an operator whose rule
+    /// already allows it would be steered toward declaring a `tcp://` splice — a strictly wider
+    /// rule.
     #[test]
     fn the_ip_literal_refusal_names_the_plane_whose_answer_it_is() {
         let out = render_ip_literal_refusal(
@@ -2333,11 +2335,11 @@ mod tests {
         );
     }
 
-    /// `sbx test net` takes no flag it does not know, and says so about its own verb. A
-    /// `-`-prefixed token used to become the target, so `--app=claude https://api.anthropic.com`
-    /// blamed the URL — the one argument that was right — and a forgotten URL printed the parent's
-    /// grammar, `sbx test <subcommand> <target>`, which names a subcommand the user had already
-    /// given and shows none of the flags they had just used.
+    /// `sbx test net` takes no flag it does not know, and says so about its own verb. Taken for the
+    /// target, a `-`-prefixed token would make `--app=claude https://api.anthropic.com` blame the
+    /// URL — the one argument that is right. And a forgotten URL must not print the parent's
+    /// grammar, `sbx test <subcommand> <target>`, which names a subcommand the user has given and
+    /// shows none of the flags they have just typed.
     #[test]
     fn net_test_refuses_an_unknown_flag_and_points_at_its_own_grammar() {
         let v = |xs: &[&str]| -> Vec<OsString> { xs.iter().map(OsString::from).collect() };

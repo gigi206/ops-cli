@@ -1205,12 +1205,12 @@ mod tests {
         assert_eq!(parsed, set, "export → import is lossless");
     }
 
-    /// A bundle carrying only a `[task]` used to import in complete silence and then show as
-    /// `empty` in the very listing the warning tells the reader to consult. A `[task.<name>]` is a
-    /// fixed host-side command run in an ephemeral sibling cage with a credential the caller never
-    /// holds, folded into every app that names the bundle in `use` — the largest grant a fragment
-    /// can carry, announced by nothing. The disclosure counted egress rules, credentials and the
-    /// install step and stopped there.
+    /// A bundle carrying only a `[task]` is announced by the import, and is not `empty` in the very
+    /// listing the warning tells the reader to consult. A `[task.<name>]` is a fixed host-side
+    /// command run in an ephemeral sibling cage with a credential the caller never holds, folded
+    /// into every app that names the bundle in `use`. It is the largest grant a fragment can carry,
+    /// and a disclosure that stopped at egress rules, credentials and the install step would
+    /// announce nothing of it.
     #[test]
     fn a_bundle_that_grants_only_a_task_is_announced_and_listed() {
         let b: config::RawBundle = toml::from_str(concat!(
@@ -1245,8 +1245,8 @@ mod tests {
 
     /// The disclosure is built from what the bundle serializes to, not from a list of sections
     /// somebody remembered to extend — so a section this code has never heard of still reaches the
-    /// reader instead of arriving unannounced. That is the property the previous shape lacked: it
-    /// fell behind `RawBundle` silently, each time a field was added.
+    /// reader instead of arriving unannounced. A list would fall behind `RawBundle` silently, each
+    /// time a field is added.
     #[test]
     fn a_section_no_reader_here_knows_is_still_named_rather_than_passed_over() {
         // A key `RawBundle` has no field for: kept by its `rest` map, and named here by its key.
@@ -1298,10 +1298,10 @@ mod tests {
     ///
     /// Two halves, because the two ways to fall behind are different. The destructure is exhaustive
     /// on purpose: a field added to `RawBundle` fails to compile here rather than joining the
-    /// catch-all quietly, which is how `shared_credential` came to be announced twice — `grants_of`
-    /// counted the group and the catch-all named the key again, as a section to read before an
-    /// import that had already taken it. The fragment below then asks the question through the TOML
-    /// the schema actually parses, so a renamed key is compared the way an import compares it.
+    /// catch-all quietly. There, a field `grants_of` counts would be announced twice, the second
+    /// time as a section to read before an import that has already taken it. The fragment below
+    /// then asks the question through the TOML the schema actually parses, so a renamed key is
+    /// compared the way an import compares it.
     #[test]
     fn every_field_a_bundle_serializes_has_a_line_of_its_own() {
         let empty = config::RawBundle::default();

@@ -313,9 +313,9 @@ fn fail(msg: impl std::fmt::Display) -> ExitCode {
     ExitCode::FAILURE
 }
 
-/// A malformed invocation, which is exit 2 everywhere else in this CLI. These refusals went out as
-/// [`fail`], so `sbx storage init --image` (no value) answered 1, the code that means the command
-/// ran and did not work.
+/// A malformed invocation, which is exit 2 everywhere else in this CLI. Through [`fail`],
+/// `sbx storage init --image` (no value) would answer 1, the code that means the command ran and
+/// did not work.
 fn fail_usage(msg: impl std::fmt::Display) -> ExitCode {
     diag::error(&format!("sbx storage: {msg}"));
     ExitCode::from(2)
@@ -1205,12 +1205,11 @@ fn volume_already_holds(mount_point: &Path, occupied: &[&str]) -> String {
 /// [`migrate`] must answer before it deletes everything in there.
 ///
 /// Asked of the directory rather than of `occupied_subtrees`, which is a different question wearing
-/// a similar name. That one tests the entries of [`LAUNCH_SUBTREES`] and [`KEPT_SUBTREES`] alone because its
-/// job is "would adopting this strand a data directory". A volume holding anything else — `engine/`,
-/// `sessions/`, a `gcroots/` from an older layout, or files with nothing to do with sbx because the
-/// user mounted a filesystem of their own at that path — answered *empty* to it, and the sweep then
-/// cleared the whole volume on a copy failure, on a comment that said "The volume was verified empty
-/// just above".
+/// a similar name. That one tests the entries of [`LAUNCH_SUBTREES`] and [`KEPT_SUBTREES`] alone
+/// because its job is "would adopting this strand a data directory". A volume holding anything else
+/// — `engine/`, `sessions/`, a `gcroots/` from an older layout, or files with nothing to do with
+/// sbx because the user mounted a filesystem of their own at that path — answers *empty* to it, and
+/// the sweep would then clear the whole volume on a copy failure.
 ///
 /// `storage::POINTER` is the one entry that does not count: it is sbx's own marker rather than data,
 /// which is what lets a previously-adopted volume be re-migrated — the same exemption the refusal
@@ -2025,9 +2024,10 @@ fn first_launch_due(
 fn is_launch_invocation(name: &str, rest: &[OsString]) -> bool {
     // Only sbx's own `--help` counts, so the scan stops at the terminator: everything after `--` is
     // the payload's command line, where `--help` is an ordinary argument to an ordinary program.
-    // Read over the whole slice, `sbx run -- mytool --help` was classified as a help request and
-    // the first-launch step this gates was skipped on a launch that is one. It is the same shape
-    // [`crate::split_session_flags`] documents having already met, on a different flag.
+    // Read over the whole slice, `sbx run -- mytool --help` would be classified as a help request
+    // and the first-launch step this gates skipped on a launch that is one.
+    // [`crate::split_session_flags`] stops at the terminator for the same reason, on a different
+    // flag.
     let upto = rest
         .iter()
         .position(|a| a.to_str() == Some("--"))
@@ -2582,9 +2582,9 @@ mod tests {
     }
 
     /// The failure sweep clears the **whole** volume, so what it needs is real emptiness — not the
-    /// check of a few names `occupied_subtrees` performs for a different question. A volume holding
-    /// anything outside that list answered "empty" and was wiped on a copy failure, including files
-    /// the user put there themselves.
+    /// check of a few names `occupied_subtrees` performs for a different question. To that check, a
+    /// volume holding anything outside the list is "empty", and it would be wiped on a copy
+    /// failure, including files the user put there themselves.
     #[test]
     fn only_a_volume_holding_nothing_but_the_pointer_counts_as_empty() {
         let tmp = crate::testutil::TmpDir::new();
@@ -2935,8 +2935,8 @@ mod tests {
 
     #[test]
     fn status_next_step_always_points_at_use_never_up() {
-        // The state right after `init`: created, not mounted, not adopted. The user must be sent
-        // to `use` (mount and adopt), not `up` (mount only) — the confusion this fix removes.
+        // The state right after `init`: created, not mounted, not adopted. The user must be sent to
+        // `use` (mount and adopt), not `up` (mount only), which would leave the volume unadopted.
         assert!(matches!(
             status_next_step(false, false, false, false),
             StatusHint::StartUse
@@ -3296,10 +3296,10 @@ mod tests {
         );
     }
 
-    /// The options are shared by one parser, so every verb accepted every one of them: `sbx
-    /// storage use --size 50G` exited 0 having ignored the size, and `sbx storage status --force`
-    /// was taken for a command. An option a verb never reads is a question about a different verb,
-    /// and silence reads as agreement.
+    /// The options are shared by one parser, so each verb refuses the ones it does not
+    /// read. Accepted, `sbx storage use --size 50G` would exit 0 having ignored the size, and
+    /// `sbx storage status --force` would be taken for a command. An option a verb never reads is a
+    /// question about a different verb, and silence reads as agreement.
     #[test]
     fn a_verb_refuses_an_option_it_does_not_read() {
         let v = |a: &[&str]| -> Vec<OsString> { a.iter().map(OsString::from).collect() };
@@ -3465,8 +3465,8 @@ mod tests {
         // A help request is never a launch, even on a launch verb.
         assert!(!is_launch_invocation("run", &[os("--help")]));
         // The payload's own `--help` is not sbx's: `sbx run -- mytool --help` IS a launch, and the
-        // first-launch step it gates belongs there. Read over the whole argv, the flag was taken from after
-        // the terminator too -- the shape `split_session_flags` documents having already met once.
+        // first-launch step it gates belongs there. Read over the whole argv, the flag would be
+        // taken from after the terminator too.
         assert!(is_launch_invocation(
             "run",
             &[os("--"), os("mytool"), os("--help")]
@@ -3480,9 +3480,9 @@ mod tests {
 
     /// A migration that does not complete has already written into the mounted volume, and the
     /// failure has to account for it. Where the volume was empty beforehand sbx sweeps it and says
-    /// so; where it was not, the leftovers survive and must be named — silence sent the user into
-    /// a re-run that failed with the unrelated-looking "already holds store, projects, apps"
-    /// refusal, having been told the volume was untouched.
+    /// so; where it was not, the leftovers survive and must be named — silence would send the user
+    /// into a re-run that fails with the unrelated-looking "already holds store, projects, apps"
+    /// refusal, with nothing said of what the volume holds.
     #[test]
     fn a_failed_migration_accounts_for_what_it_left_in_the_volume() {
         let swept = volume_after_failed_copy(true);

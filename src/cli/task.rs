@@ -2258,23 +2258,23 @@ mod tests {
     }
 
     /// A cage reaches one plane, the crossing one, and it offers the inventory and the invocations
-    /// and nothing else. The acting verbs said so; the listing verbs went through a path that does
-    /// not look at `side` at all, so they were handed the crossing socket and the caller got
-    /// `err unknown command` for a verb that is not missing but withheld. Same rule, one function.
+    /// and nothing else. The acting verbs and the listing verbs both say so, under one rule in one
+    /// function. A listing path that did not look at `side` would be handed the crossing socket,
+    /// and the caller would get `err unknown command` for a verb that is not missing but withheld.
     #[test]
     fn a_host_side_verb_inside_a_cage_says_which_side_it_belongs_to() {
         use crate::testutil::{EnvVar, env_lock};
         let _lock = env_lock();
         let _sock = EnvVar::set(TASK_SOCKET_ENV, "/run/sbx-task/control.sock");
 
-        // The listing verbs, which took the crossing socket and asked it for a host verb.
+        // The listing verbs, which must not ask the crossing socket for a host verb.
         for verb in ["logs", "status", "show"] {
             assert!(
                 planes_for(None, verb, Side::Host).is_err(),
                 "`sbx task {verb}` must be refused in a cage, not sent to the wrong socket"
             );
         }
-        // The acting verbs, which were already refused.
+        // The acting verbs, under the same rule.
         for verb in ["stop", "result"] {
             assert!(plane_for(None, verb, Side::Host).is_err());
         }
@@ -2305,8 +2305,8 @@ mod tests {
 
     /// A name the task plane does not know is a usage error (2), the exit every verb gives a name
     /// that names nothing: an operation no session declares, on each verb that takes one, and a
-    /// `--session` no live session answers to. Each of them exited 1, the code a failed run gives.
-    /// An operation that is declared and simply not running is what is there, and stays a failure.
+    /// `--session` no live session answers to. An operation that is declared and simply not running
+    /// is what is there, and stays a failure (1), the code a failed run gives.
     ///
     /// Against the production plane, stood up in this process, so what is declared comes from the
     /// plane's own inventory rather than from the test.
@@ -2360,11 +2360,11 @@ mod tests {
         assert_eq!(task_list(&args(&["probe"])), ExitCode::SUCCESS);
     }
 
-    /// A session that could not be asked is not one that holds nothing by that name. `task show`
-    /// read every failure to ask a session as "nothing here is called", a usage error: a session
-    /// with no socket, and one that closed without answering, exited 2 like a typo, and one that read
-    /// the question and closed exited 0 with an empty record. Against stand-in planes, a live
-    /// process standing for the session, since a plane is judged live by its pid.
+    /// A session that could not be asked is not one that holds nothing by that name. If `task show`
+    /// read every failure to ask a session as "nothing here is called", a usage error, a session
+    /// with no socket, or one that closed without answering, would exit 2 like a typo, and one that
+    /// read the question and closed would exit 0 with an empty record. Against stand-in planes, a
+    /// live process standing for the session, since a plane is judged live by its pid.
     #[test]
     fn a_session_that_could_not_be_read_is_a_failure_not_a_name_that_names_nothing() {
         use crate::testutil::{EnvVar, TmpDir, env_lock};
@@ -2748,9 +2748,9 @@ mod tests {
 
     /// A detached start is its own document, carrying what exists at that point and nothing more.
     ///
-    /// The absent fields are the assertion. Reusing the result document would have printed `"exit":
-    /// 0` and `"elapsed_ms": 0` for a command that has not run — answers to questions nobody asked,
-    /// and the first one reads as success.
+    /// The absent fields are the assertion. Reusing the result document would print `"exit": 0` and
+    /// `"elapsed_ms": 0` for a command that has not run — answers to questions nobody asked, and
+    /// the first one reads as success.
     #[test]
     fn a_detached_start_reports_its_id_and_claims_no_result() {
         let doc: serde_json::Value = serde_json::from_str(
@@ -2840,10 +2840,10 @@ mod tests {
     ///
     /// Ids are drawn from a per-process counter and every session starts at 1, so the same number
     /// names a different run in each. Taking the first answer — the lowest pid, since the planes
-    /// come sorted — showed the reader another project's operation, exit code and elapsed time
-    /// under the id they had asked about. An operation *name* carries no such collision: it means
-    /// the same thing wherever it is declared, and reading across sessions is what this verb is
-    /// for, so only the id is refused.
+    /// come sorted — would show the reader another project's operation, exit code and elapsed time
+    /// under the id they asked about. An operation *name* carries no such collision: it means the
+    /// same thing wherever it is declared, and reading across sessions is what this verb is for, so
+    /// only the id is refused.
     #[test]
     fn an_invocation_id_that_several_sessions_answer_is_refused_rather_than_guessed() {
         assert!(ambiguous_across_sessions("7", 2));

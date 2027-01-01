@@ -424,9 +424,9 @@ fn split_scope_without_trust(args: &[OsString]) -> Result<ScopeArgs, String> {
 /// does not know. The config-scope flags (`--local`/`--global`/`-c`) and `-a` ride that call.
 ///
 /// A bare `--` ends the options here as it does in [`split_scope`], which this runs before. Read
-/// with `any()` over the whole argv, the two flags were taken from *after* the terminator too, so
-/// `sbx net allow -- --all` lost its rule to a flag and answered with a usage line, on the one
-/// spelling that exists to say "what follows is a positional, whatever it looks like". The `--`
+/// with `any()` over the whole argv, the two flags would be taken from *after* the terminator too,
+/// so `sbx net allow -- --all` would lose its rule to a flag and answer with a usage line, on the
+/// one spelling that exists to say "what follows is a positional, whatever it looks like". The `--`
 /// itself is left in `rest` for `split_scope` to read, so the terminator keeps working for the
 /// flags that ride that call.
 fn split_session_flags(args: &[OsString]) -> (bool, bool, Vec<OsString>) {
@@ -2599,13 +2599,13 @@ mod tests {
     /// The completion and the parser must answer one question the same way: does this flag
     /// consume the word after it?
     ///
-    /// They answer it from different places and always have. The parser decides in
-    /// [`take_override_flag`], which gives the optional-value flags a dedicated path so a bare
-    /// `--gpu` never swallows the argument behind it; the completion decides in
-    /// `cli::completion::flag_takes_value`, by reading the grammar out of the option row on the
-    /// help page. Nothing but agreement links the two, and when it lapsed the cost was silent:
-    /// the completion offered `true`/`false` as the next word, which the parser then read as the
-    /// command, and it swallowed a real operand typed there, shifting every slot after it.
+    /// They answer it from different places. The parser decides in [`take_override_flag`], which
+    /// gives the optional-value flags a dedicated path so a bare `--gpu` never swallows the
+    /// argument behind it; the completion decides in `cli::completion::flag_takes_value`, by
+    /// reading the grammar out of the option row on the help page. Nothing but agreement links the
+    /// two, and a lapse would cost in silence: the completion would offer `true`/`false` as the
+    /// next word, which the parser then reads as the command, and would swallow a real operand
+    /// typed there, shifting every slot after it.
     ///
     /// The parser's half is obtained by **running it**, not by repeating its list here. A test
     /// that wrote out which flags take a value would agree with itself, and the disagreement it
@@ -2616,11 +2616,10 @@ mod tests {
     fn the_completion_and_the_parser_agree_on_which_override_flag_eats_the_next_word() {
         const SENTINEL: &str = "an-operand-no-flag-may-eat";
         let mut checked = 0usize;
-        // Every page the table has, not a list written here. The list named `shell`, a page that
-        // had been merged into `run` seven weeks before this test was written, so it contributed
-        // nothing and the comment counting "the three pages" counted two. A page is in the
-        // population when the parser claims one of its flags, which the skip below decides, so a
-        // launch page added later is covered without this test being touched.
+        // Every page the table has, not a list written here: a list would go on naming a page
+        // merged into another, which contributes nothing. A page is in the population when the
+        // parser claims one of its flags, which the skip below decides, so a launch page added
+        // later is covered without this test being touched.
         for path in help::all_paths() {
             let path: Vec<&str> = path.to_vec();
             let path = path.as_slice();
@@ -2689,12 +2688,11 @@ mod tests {
     /// directory whose name is not UTF-8 is a legitimate invocation, and both spellings of it have
     /// to be refused by their real reason.
     ///
-    /// The inline arm is the one this pins: `--bind=<bytes>` used to fail `to_str()` as a whole
-    /// token and fall through to the next-argument path, consuming an unrelated argument as the
-    /// value — an observable wrong outcome, and what the middle block asserts. The
-    /// separate-argument arm refused before and refuses now; what changed there is only the
-    /// message, which goes to stderr and is not reachable from here. It is kept because the two
-    /// spellings must not drift apart again.
+    /// The inline arm is the one this pins. Read with `to_str()` as a whole token, `--bind=<bytes>`
+    /// would fail and fall through to the next-argument path, consuming an unrelated argument as
+    /// the value — an observable wrong outcome, and what the middle block asserts. The
+    /// separate-argument arm is refused too, with a message that goes to stderr and is not
+    /// reachable from here. It is kept because the two spellings must not drift apart.
     #[test]
     fn a_flag_value_that_is_not_text_is_refused_as_such_in_both_spellings() {
         use std::os::unix::ffi::OsStringExt;
@@ -2728,17 +2726,17 @@ mod tests {
         assert_eq!(sink, vec!["/tmp/x".to_string()]);
     }
 
-    /// The entry point decides whether a token is an override flag at all, and it decided it on a
-    /// UTF-8 view of the *whole* token. A flag whose value is bytes -- `--bind=<path>` on a
-    /// directory that is not text, `--net=<bytes>` out of a mistyped shell -- then answered `None`,
-    /// which tells the caller "this is not an override flag": the override was dropped without a
-    /// word and the launch continued under the base posture. That is the one outcome
-    /// [`build_override`] promises never to produce.
+    /// The entry point decides whether a token is an override flag at all, and it decides on the
+    /// token's bytes. On a UTF-8 view of the *whole* token, a flag whose value is bytes --
+    /// `--bind=<path>` on a directory that is not text, `--net=<bytes>` out of a mistyped shell --
+    /// would answer `None`, which tells the caller "this is not an override flag": the override
+    /// would be dropped without a word and the launch would continue under the base posture. That
+    /// is the one outcome [`build_override`] promises never to produce.
     ///
-    /// [`take_flag_value`] already cuts the inline value out of the bytes for this same reason; the
-    /// gate above it did not, so the refusal it holds was unreachable through the inline spelling.
-    /// Cutting the name out of the bytes here is what makes it reachable, and this pins both halves
-    /// of that: the token is claimed (`Some`, not `None`), and claimed as a refusal.
+    /// [`take_flag_value`] cuts the inline value out of the bytes for this same reason. Cutting the
+    /// name out of the bytes here is what makes the refusal it holds reachable through the inline
+    /// spelling, and this pins both halves of that: the token is claimed (`Some`, not `None`), and
+    /// claimed as a refusal.
     #[test]
     fn an_override_flag_whose_value_is_not_text_is_refused_rather_than_dropped() {
         use std::os::unix::ffi::OsStringExt;
@@ -3343,9 +3341,9 @@ mod tests {
         assert_eq!(p.into_os_string(), raw());
     }
 
-    /// A bare `--` says "what follows is a positional, whatever it looks like", and this split ran
-    /// before the one that honours it, reading `any()` over the whole argv. So `sbx net allow --
-    /// --all` had its rule taken as a flag and answered with a usage line, on the one spelling that
+    /// A bare `--` says "what follows is a positional, whatever it looks like", and this split runs
+    /// before the one that honours it. Reading `any()` over the whole argv, it would take the rule
+    /// of `sbx net allow -- --all` as a flag and answer with a usage line, on the one spelling that
     /// exists to prevent exactly that.
     #[test]
     fn the_session_flags_end_at_the_terminator_like_every_other_option() {
