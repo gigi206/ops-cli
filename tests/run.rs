@@ -1,5 +1,5 @@
 //! Integration tests for `sbx run`, exercising the built binary end to end —
-//! including the exec-replace exit-status propagation that the in-crate smokes
+//! including the exit status of a launch that becomes the cage, which the in-crate smokes
 //! (which spawn rather than exec) cannot cover. The sandbox cases skip, rather
 //! than fail, where the host cannot create a sandbox.
 
@@ -240,7 +240,7 @@ fn run_executes_commands_in_a_hermetic_sandbox() {
         run_in(project.path(), data.path(), &["true"])
     );
 
-    // exec-replace propagates the command's exit status (the headline contract)
+    // the launch ends with the command's exit status (the headline contract)
     let seven = run_in(project.path(), data.path(), &["sh", "-c", "exit 7"]);
     assert_eq!(seven.status.code(), Some(7), "exit status not propagated");
 
@@ -288,6 +288,71 @@ fn run_executes_commands_in_a_hermetic_sandbox() {
     assert!(
         !usr_lib.status.success(),
         "host /usr/lib unexpectedly present (not hermetic)"
+    );
+
+    // Of the host's own tree, the cage shows the way down to the project and nothing beside it: not
+    // the data directory of this test, for one.
+    assert_eq!(project.path().parent(), data.path().parent());
+    let root = project.path().canonicalize().unwrap();
+    let down: Vec<&Path> = root.ancestors().skip(1).collect();
+    let script = "ls -A /; for dir; do echo \"$dir\"; ls -A \"$dir\"; done; echo processes; \
+                  cat /proc/[0-9]*/comm; echo variables; env";
+    // Without the root, listed apart, and the directory below it, which the cage uses itself.
+    let (top, below) = (down.len() - 2, &down[..down.len() - 2]);
+    let args: Vec<&str> = (["sh", "-c", script, "sh"].into_iter())
+        .chain(
+            below
+                .iter()
+                .map(|dir| dir.to_str().expect("a fixture's path is text")),
+        )
+        .collect();
+    let seen = sbx()
+        .args(["run", "--"])
+        .args(&args)
+        .current_dir(project.path())
+        .env("XDG_DATA_HOME", data.path())
+        .env("A_VARIABLE_OF_THE_HOST", "its value")
+        .output()
+        .expect("spawn sbx run");
+    let seen = String::from_utf8_lossy(&seen.stdout);
+    let (tree, rest) = seen
+        .split_once("processes\n")
+        .expect("the script ran whole");
+    let (processes, variables) = rest
+        .split_once("variables\n")
+        .expect("the script ran whole");
+
+    let name = |dir: &Path| dir.file_name().unwrap().to_string_lossy().into_owned();
+    let loader = match cfg!(target_arch = "aarch64") {
+        true => "lib",
+        false => "lib64",
+    };
+    let own = [
+        "bin", "dev", "etc", "home", loader, "nix", "opt", "proc", "tmp", "usr", "var",
+    ];
+    let mut wanted: Vec<String> = own.map(String::from).to_vec();
+    wanted.push(name(down[top]));
+    wanted.sort();
+    wanted.dedup();
+    for (dir, held) in below
+        .iter()
+        .zip([&*root].into_iter().chain(down.iter().copied()))
+    {
+        wanted.extend([dir.display().to_string(), name(held)]);
+    }
+    assert_eq!(tree.lines().collect::<Vec<_>>(), wanted);
+
+    // Nor any process of the host's: the one that runs this test, for one.
+    let this = comm_of(std::process::id());
+    assert!(
+        processes.contains("sh\n") && !processes.lines().any(|comm| comm == this || comm == "sbx"),
+        "a process of the host is seen in the cage: {processes}"
+    );
+
+    // Nor a variable of the host's that no configuration names.
+    assert!(
+        variables.contains("HOME=") && !variables.contains("A_VARIABLE_OF_THE_HOST"),
+        "{variables}"
     );
 
     // synthetic passwd content, not the host's
@@ -387,9 +452,9 @@ fn the_cage_resolves_localhost_via_a_synthetic_hosts_file() {
     )
     .unwrap();
 
-    // capability probe (untrusted → the `none` posture is dropped → shared net): seeds the base
-    // store over the network so the later isolated run is warm. Skip (not fail) if the host cannot
-    // sandbox, or if the cache is unreachable for the seed.
+    // capability probe (untrusted → the `none` posture is dropped for the default one): seeds the
+    // base store over the network so the later isolated run is warm. Skip (not fail) if the host
+    // cannot sandbox, or if the cache is unreachable for the seed.
     probe_or_skip!(
         "localhost-resolve e2e",
         run_in(project.path(), data.path(), &["true"])
@@ -491,9 +556,9 @@ fn a_malformed_one_shot_override_is_a_hard_error_and_does_not_launch() {
 
     // The security-critical half: a *set-but-invalid* value in well-formed TOML (a typo'd security
     // posture) is also a hard error (exit 2) that refuses to launch — never a silent fall-back to
-    // the baseline posture, which for a `network` typo would be the wide default `shared` while the
-    // user believed they isolated the cage. It aborts *before* provisioning, so it needs no capable
-    // host, and it must not have launched (`false` would exit 1 if it ran; the abort is 2).
+    // the baseline posture, which for a `network` typo would be the default one, filtered, while
+    // the user believed they isolated the cage. It aborts *before* provisioning, so it needs no
+    // capable host, and it must not have launched (`false` would exit 1 if it ran; the abort is 2).
     let bad_value = sbx()
         .args(["run", "--config", "network=\"nonee\"", "--", "false"])
         .current_dir(project.path())
@@ -1241,7 +1306,7 @@ fn a_session_that_runs_out_of_memory_says_so() {
     let mut cage = sh_command(
         project.path(),
         [data.path(), state.path(), config.path()],
-        "echo > up; until [ -e go ]; do sleep 0.1; done; (tail /dev/zero); echo went on; sleep 5",
+        "echo > up; until [ -e go ]; do sleep 0.1; done; (tail /dev/zero); sleep 30; echo went on",
         &[],
     );
     let cage = cage
@@ -1265,6 +1330,14 @@ fn a_session_that_runs_out_of_memory_says_so() {
         stderr.matches(told).count(),
         1,
         "{:?}: {stderr}",
+        out.status
+    );
+    // The whole of it, and not the one command that took too much: the script, which may take a
+    // step past that command before the manager has stopped the scope, does not reach its end.
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        matches!(out.status.code(), Some(137 | 143)) && !stdout.contains("went on"),
+        "{:?}: {stdout}{stderr}",
         out.status
     );
 }
@@ -3429,11 +3502,10 @@ fn a_signer_that_asked_for_a_body_digest_is_told_it_and_the_body_still_arrives()
 /// the host replaces the file it is on: a project with a config has that file held read-only, so
 /// the settings here are the global config's, and a fourth launch, with one, is supervised.
 ///
-/// The middle case is the one that has no other witness, and the reason this test exists: a config
-/// that *declares* a broker whose plugin is missing stands nothing up, so it must exec like any
-/// other. Standing the brokers' record up before the loop that starts them made this a supervised
-/// launch for a while, and nothing failed — the cage ran, the exit status was right, and only the
-/// process tree said otherwise.
+/// The second case is the one that has no other witness: a config that *declares* a broker whose
+/// plugin is missing stands nothing up, so it must exec like any other. Were the brokers' record
+/// stood up before the loop that starts them, this would be a supervised launch whose cage runs and
+/// whose exit status is right, and only the process tree would say otherwise.
 ///
 /// Skips (never fails) where the host cannot sandbox.
 #[test]
@@ -3490,6 +3562,22 @@ fn a_launch_execs_into_the_cage_unless_something_host_side_must_outlive_it() {
         execs,
         "a broker that could not start leaves nothing behind, so the launch still execs"
     );
+
+    // Whether the process became the cage or waited for it, the launch ends as its command did: at
+    // the code it gave, or at 128 and the number of the signal that ended it.
+    for (global, became) in [(lifted, true), ("network = \"none\"\n", false)] {
+        std::fs::write(sbx_cfg.join("sbx.toml"), global).unwrap();
+        for (script, code) in [("exit 7", 7), ("kill -TERM $$", 128 + libc::SIGTERM)] {
+            let roots = [data.path(), state.path(), config.path()];
+            let out = sh_with_roots(project.path(), roots, script, &[]);
+            assert_eq!(
+                out.status.code(),
+                Some(code),
+                "`{script}`, became the cage: {became}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
 
     // 3. The git watch back on: the launch has to be there when the cage exits, so it supervises.
     // 4. A project config, which is held read-only: the launch puts that back when it comes off.
@@ -3711,9 +3799,10 @@ fn a_gui_dummy_interface_opens_no_egress_the_allowlist_still_filters() {
     // The security invariant the dummy MUST preserve: it adds NO egress path. A `gui = "wayland"`
     // cage under an allowlist gets `dummy0` (the holder path) AND still reaches only allowlisted
     // hosts through the proxy — a non-allowlisted host is refused with a 403 while `dummy0` is
-    // present. Guards against a future "give dummy0 a default route to be safe" change silently
-    // opening egress (the `network = "none"` gating e2e cannot see that). Skips (never fails) when
-    // the host cannot sandbox, the dummy mechanism is unavailable, or the cache is unreachable.
+    // present. The request goes through the proxy variables, so what it holds is the filter: that
+    // `dummy0` brings no route is held on the holder itself, in `tests/netns.rs`. Skips (never
+    // fails) when the host cannot sandbox, the dummy mechanism is unavailable, or the cache is
+    // unreachable.
     let project = TmpDir::prefixed("r", "dummy-egress-proj");
     let data = TmpDir::prefixed("r", "dummy-egress-data");
     let state = TmpDir::prefixed("r", "dummy-egress-state");
@@ -4648,7 +4737,7 @@ fn a_network_allowlist_filters_egress_through_the_proxy() {
     )
     .unwrap();
 
-    // capability probe (untrusted → shared net, no allowlist): a capable host runs `true` to
+    // capability probe (untrusted → the default posture): a capable host runs `true` to
     // success; otherwise skip. This also seeds the project store, so a later egress failure is
     // a real fault rather than a cold cage.
     probe_or_skip!("egress e2e", run_in(project.path(), data.path(), &["true"]));
@@ -5143,7 +5232,8 @@ fn a_designated_http2_host_is_man_in_the_middled_as_http2() {
     )
     .unwrap();
 
-    // capability probe (untrusted → shared net): seeds the project store and skips a cage-less host.
+    // capability probe (untrusted → the default posture): seeds the project store and skips a
+    // cage-less host.
     probe_or_skip!("http2 e2e", run_in(project.path(), data.path(), &["true"]));
     need_reachable!(
         cache_reachable(),
@@ -5165,8 +5255,8 @@ fn a_designated_http2_host_is_man_in_the_middled_as_http2() {
     // ALLOWED + h2: a real GET through the h2 MITM to the designated host. The base `curl` carries
     // nghttp2, `--http2` offers ALPN `h2`, and the proxy speaks it → `http_version = 2`, `200`.
     // Runs via `sbx_in` (with the test state dir) so the trust marker is honored — otherwise the
-    // untrusted policy is dropped and the cage runs `shared`, which would negotiate h2 *directly*
-    // with the upstream (no proxy) and pass this assertion for the wrong reason.
+    // untrusted policy is dropped for the default one, whose built-in rules answer for this host,
+    // and the assertion passes for the wrong reason.
     let allowed = sbx_in(
         project.path(),
         data.path(),
@@ -6753,8 +6843,9 @@ fn a_cleartext_http_rule_forwards_plaintext_egress_through_the_proxy() {
     )
     .unwrap();
 
-    // capability probe (untrusted → shared net): a capable host runs `true`; otherwise skip. Also
-    // seeds the project store so a later egress failure is a real fault, not a cold cage.
+    // capability probe (untrusted → the default posture): a capable host runs `true`; otherwise
+    // skip. Also seeds the project store so a later egress failure is a real fault, not a cold
+    // cage.
     probe_or_skip!(
         "cleartext egress e2e",
         run_in(project.path(), data.path(), &["true"])
@@ -6880,8 +6971,8 @@ fn sbx_net_logs_reads_a_running_sessions_live_egress() {
         "sbx trust failed: {}",
         String::from_utf8_lossy(&trusted.stderr)
     );
-    // The trusted path, launched once before anything is timed: the probe above ran untrusted, on
-    // the shared network, and took none of what the allowlist path stands up.
+    // The trusted path, launched once before anything is timed: the probe above ran untrusted,
+    // under the default posture and not the project's own.
     if trusted_launch("net logs e2e", || {
         sbx_in(
             project.path(),
@@ -7039,8 +7130,8 @@ fn sbx_net_logs_follow_streams_a_running_sessions_egress() {
         "sbx trust failed: {}",
         String::from_utf8_lossy(&trusted.stderr)
     );
-    // The trusted path, launched once before anything is timed: the probe above ran untrusted, on
-    // the shared network, and took none of what the allowlist path stands up.
+    // The trusted path, launched once before anything is timed: the probe above ran untrusted,
+    // under the default posture and not the project's own.
     if trusted_launch("net logs --follow e2e", || {
         sbx_in(
             project.path(),
@@ -7206,7 +7297,7 @@ fn a_tcp_rule_splices_a_raw_stream_through_the_cage() {
     )
     .unwrap();
 
-    // capability probe (untrusted → shared net, no allowlist): seeds the project store too, so a
+    // capability probe (untrusted → the default posture): seeds the project store too, so a
     // later splice failure is a real fault rather than a cold cage.
     probe_or_skip!(
         "tcp splice e2e",
@@ -7267,8 +7358,8 @@ fn a_network_allow_mode_serves_filtered_egress_through_the_proxy() {
     )
     .unwrap();
 
-    // capability probe (untrusted → shared net, allow-mode dropped): seeds the store too, so a
-    // later egress failure is a real fault rather than a cold cage.
+    // capability probe (untrusted → the default posture, allow-mode dropped): seeds the store too,
+    // so a later egress failure is a real fault rather than a cold cage.
     probe_or_skip!(
         "allow-mode egress e2e",
         run_in(project.path(), data.path(), &["true"])
@@ -7465,15 +7556,27 @@ fn a_gui_wayland_launch_composes_with_a_network_allowlist() {
 
 #[test]
 fn a_shared_network_launch_trusts_sbx_own_cacert() {
-    // Under the default shared-network posture the cage no longer binds the host's `/etc/ssl`;
-    // sbx provisions its own cacert and names it through the CA-bundle variables, so HTTPS is
-    // hermetic — it works on a host that carries no certificates of its own. Teeth, both in one
-    // test so success proves causation: an HTTPS fetch returns the known nix-cache-info hash
-    // (TLS verified against sbx's bundle), and the *same* fetch with the CA file forced empty
-    // FAILS — so the fetch succeeds *because of* the configured trust anchor, not some ambient
-    // cert path. Skips (never fails) when the host cannot sandbox or the cache is unreachable.
+    // On the host's network, which the global config asks for here, no proxy stands between the
+    // cage and the host it reaches. The cage does not bind the host's `/etc/ssl`: sbx provisions
+    // its own cacert and names it through the CA-bundle variables, so HTTPS is hermetic — it works
+    // on a host that carries no certificates of its own. Teeth, both in one test so success proves
+    // causation: an HTTPS fetch returns the known nix-cache-info hash (the name resolved, TLS
+    // verified against sbx's bundle), and the *same* fetch with the CA file forced empty FAILS — so
+    // the fetch succeeds *because of* the configured trust anchor, not some ambient cert path.
+    // Skips (never fails) when the host cannot sandbox or the cache is unreachable.
     let project = TmpDir::prefixed("r", "cacert-proj");
     let data = TmpDir::prefixed("r", "cacert-data");
+    let (state, config) = (TmpDir::new("r"), TmpDir::new("r"));
+    std::fs::create_dir_all(config.path().join("sbx")).unwrap();
+    std::fs::write(
+        config.path().join("sbx/sbx.toml"),
+        "[network]\nmode = \"shared\"\n",
+    )
+    .unwrap();
+    let in_cage = |script: &str| {
+        let roots = [data.path(), state.path(), config.path()];
+        sh_with_roots(project.path(), roots, script, &[])
+    };
 
     // capability probe; also seeds the project store so a later TLS failure is a real fault.
     probe_or_skip!("cacert e2e", run_in(project.path(), data.path(), &["true"]));
@@ -7482,17 +7585,22 @@ fn a_shared_network_launch_trusts_sbx_own_cacert() {
         "skipping cacert e2e: the binary cache is unreachable"
     );
 
-    // HTTPS works, trusting sbx's hermetic bundle (the host's /etc/ssl is not bound).
-    let fetched = run_in(
-        project.path(),
-        data.path(),
-        &[
-            "nix-prefetch-url",
-            "--type",
-            "sha256",
-            "https://cache.nixos.org/nix-cache-info",
-        ],
+    // No proxy is named, and what is trusted is the one bundle sbx puts where the variables say.
+    let given = in_cage(
+        "echo \"proxy:$https_proxy$HTTPS_PROXY\"; echo \"$NIX_SSL_CERT_FILE $SSL_CERT_FILE\"; \
+         ls -A /etc/ssl/certs",
     );
+    assert_eq!(
+        String::from_utf8_lossy(&given.stdout),
+        "proxy:\n\
+         /etc/ssl/certs/ca-bundle.crt /etc/ssl/certs/ca-bundle.crt\n\
+         ca-bundle.crt\nca-certificates.crt\n",
+        "{}",
+        String::from_utf8_lossy(&given.stderr)
+    );
+
+    // HTTPS works, trusting sbx's hermetic bundle (the host's /etc/ssl is not bound).
+    let fetched = in_cage("nix-prefetch-url --type sha256 https://cache.nixos.org/nix-cache-info");
     assert!(
         fetched.status.success(),
         "hermetic HTTPS fetch failed: {}",
@@ -7507,15 +7615,9 @@ fn a_shared_network_launch_trusts_sbx_own_cacert() {
 
     // teeth: the configured CA is load-bearing — with the cert vars pointed at an empty file
     // the same fetch fails, so the success above is sbx's bundle at work, not an ambient path.
-    let no_ca = run_in(
-        project.path(),
-        data.path(),
-        &[
-            "sh",
-            "-c",
-            "NIX_SSL_CERT_FILE=/dev/null SSL_CERT_FILE=/dev/null \
-             nix-prefetch-url --type sha256 https://cache.nixos.org/nix-cache-info",
-        ],
+    let no_ca = in_cage(
+        "NIX_SSL_CERT_FILE=/dev/null SSL_CERT_FILE=/dev/null \
+         nix-prefetch-url --type sha256 https://cache.nixos.org/nix-cache-info",
     );
     assert!(
         !no_ca.status.success(),
@@ -8161,7 +8263,7 @@ fn the_cage_self_equips_via_mise_under_a_network_allowlist() {
     )
     .unwrap();
 
-    // capability probe (untrusted → shared net); also seeds the project store.
+    // capability probe (untrusted → the default posture); also seeds the project store.
     probe_or_skip!(
         "mise-allowlist e2e",
         run_in(project.path(), data.path(), &["true"])
@@ -8171,8 +8273,8 @@ fn the_cage_self_equips_via_mise_under_a_network_allowlist() {
         "skipping mise-allowlist e2e: the binary cache is unreachable"
     );
 
-    // trust the project so its allowlist posture is honored (otherwise it degrades to shared
-    // network and the proxy path — the thing under test — is never exercised).
+    // trust the project so its allowlist posture is honored (otherwise it is dropped for the
+    // default one, and the policy under test is never exercised).
     let trusted = sbx_in(
         project.path(),
         data.path(),
@@ -8376,14 +8478,14 @@ fn the_cage_auto_equips_a_non_nix_mise_tool_once_the_project_is_trusted() {
 #[test]
 fn the_cage_auto_equips_a_non_nix_tool_under_a_network_allowlist() {
     // The headline posture the shipped profiles use: a non-`nix:` tool auto-equipped under a
-    // trusted `network = "deny"`. This is the discriminating case the shared-net test above
-    // cannot reach — it forces BOTH (1) the wrap composition (the auto-equip wrap nests *inside*
-    // the egress wrap, so the forwarder is up before the install fetches) and (2) mise's *own*
-    // reqwest through the MITM proxy on a direct download (aqua fetches from github, already in
-    // the built-in allow-set), a TLS path nix:'s libcurl never exercises. Teeth: rg
-    // runs, so mise's reqwest trusted the proxy's per-session CA and the forwarder bridged the
-    // empty netns. Short tags keep the egress socket path under `SUN_LEN`. Skips (never fails)
-    // when the host cannot sandbox, the cache is unreachable, or github's api quota is spent.
+    // trusted `network = "deny"` of the project's own. It forces BOTH (1) the wrap composition (the
+    // auto-equip wrap nests *inside* the egress wrap, so the forwarder is up before the install
+    // fetches) and (2) mise's *own* reqwest through the MITM proxy on a direct download (aqua
+    // fetches from github, already in the built-in allow-set), a TLS path nix:'s libcurl never
+    // exercises. Teeth: rg runs, so mise's reqwest trusted the proxy's per-session CA and the
+    // forwarder bridged the empty netns. Short tags keep the egress socket path under `SUN_LEN`.
+    // Skips (never fails) when the host cannot sandbox, the cache is unreachable, or github's api
+    // quota is spent.
     let project = TmpDir::prefixed("r", "aql-proj");
     let data = TmpDir::prefixed("r", "aql-data");
     let state = TmpDir::prefixed("r", "aql-state");
@@ -8398,7 +8500,7 @@ fn the_cage_auto_equips_a_non_nix_tool_under_a_network_allowlist() {
     )
     .unwrap();
 
-    // capability probe (untrusted → shared net); also seeds the project store.
+    // capability probe (untrusted → the default posture); also seeds the project store.
     probe_or_skip!(
         "auto-equip allowlist e2e",
         run_in(project.path(), data.path(), &["true"])
@@ -8413,8 +8515,8 @@ fn the_cage_auto_equips_a_non_nix_tool_under_a_network_allowlist() {
          resolves its release through it"
     );
 
-    // trust so the allowlist posture is honored (otherwise it degrades to shared and the MITM
-    // path under test is never exercised).
+    // trust so the allowlist posture is honored (otherwise it is dropped for the default one, and
+    // the policy under test is never exercised).
     let trusted = sbx_in(
         project.path(),
         data.path(),
@@ -8482,7 +8584,7 @@ fn a_fresh_mise_package_app_runs_under_its_own_allowlist() {
     )
     .unwrap();
 
-    // capability probe (untrusted → shared net); also seeds the project store once.
+    // capability probe (untrusted → the default posture); also seeds the project store once.
     probe_or_skip!(
         "fresh `mise:` package app e2e",
         run_in(project.path(), data.path(), &["true"])
@@ -8597,8 +8699,9 @@ fn a_global_app_splits_mise_pools_across_two_projects() {
     //     a pointer into the per-project `/nix` store and so must land in a per-project pool.
     // Launched in project A then project B (same app, same data dir → same app-global home), the
     // split must route each to the right pool. The discrimination rests on install *location counts*
-    // (a refetch overwrites in place, so inter-launch equality proves nothing; and under shared net a
-    // missing store path is substitutable, so "jq runs in B" is only corroboration):
+    // (a refetch overwrites in place, so inter-launch equality proves nothing; and a missing store
+    // path is substitutable, from a cache the built-in rules allow, so "jq runs in B" is only
+    // corroboration):
     //   * app-global `installs/` holds exactly 1 tool (rg) — jq is ABSENT from the app-global pool,
     //     which is the fix itself: were jq shared app-global, B would resolve it from there → A's
     //     store path → absent in B's `/nix` → the "active but absent" failure this split removes.
@@ -8949,8 +9052,8 @@ fn sbx_upgrade_mise_rolls_a_mise_package_in_cage() {
     // upgrade` inside the same cage that equips it. Teeth: the capability probe runs against an
     // *empty* project (no package), so the only thing that can equip ripgrep into the project's
     // home is the upgrade cage itself — proven by the `rg` shim appearing in that home's mise data
-    // dir after `sbx upgrade mise` and *before* any `sbx run`. The aqua release fetch rides the
-    // host network (the default `shared` posture). Skips (never fails) without sandbox or network.
+    // dir after `sbx upgrade mise` and *before* any `sbx run`. The aqua release fetch is one the
+    // built-in rules allow. Skips (never fails) without sandbox or network.
     let project = TmpDir::prefixed("r", "umr-proj");
     let data = TmpDir::prefixed("r", "umr-data");
     let state = TmpDir::prefixed("r", "umr-state");
@@ -9839,7 +9942,7 @@ fn an_inline_flake_builds_in_cage_and_an_edit_rebuilds() {
     let phase2 = toml("pkgs.writeShellScriptBin \"hello\" \"echo INLINE-REBUILD-OK\"");
     std::fs::write(project.path().join(".sbx.toml"), &phase1).unwrap();
 
-    // capability probe (untrusted → shared net); also seeds the project store once.
+    // capability probe (untrusted → the default posture); also seeds the project store once.
     probe_or_skip!(
         "inline-flake e2e",
         run_in(project.path(), data.path(), &["true"])
@@ -9923,6 +10026,40 @@ fn project_package_out_link_target(data: &Path, name: &str) -> Option<PathBuf> {
         .ok()?
         .flatten()
         .find_map(|e| std::fs::read_link(e.path().join(name)).ok())
+}
+
+/// `sbx gc` leaves the store of a project alone while a session runs in it, since its cage reads
+/// that store, and says so. The session over, the same command collects.
+#[test]
+fn gc_refuses_the_project_a_session_runs_in() {
+    let (project, data) = (TmpDir::new("r"), TmpDir::new("r"));
+    probe_or_skip!(
+        "gc beside a session",
+        run_in(project.path(), data.path(), &["true"])
+    );
+    let gc = || {
+        let out = sbx()
+            .args(["gc", "--prune"])
+            .current_dir(project.path())
+            .env("XDG_DATA_HOME", data.path())
+            .output()
+            .expect("spawn sbx gc");
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        (out.status.code(), text(&out.stdout), text(&out.stderr))
+    };
+    let root = project.path().canonicalize().unwrap();
+    common::write_session_record(data.path(), std::process::id(), "project", &root);
+    let (code, told, said) = gc();
+    assert_eq!(code, Some(1), "{told}{said}");
+    assert!(
+        said.contains("a sandbox is running in this project") && told.is_empty(),
+        "{told}{said}"
+    );
+
+    std::fs::remove_dir_all(data.path().join("sbx/sessions")).unwrap();
+    let (code, told, said) = gc();
+    assert_eq!(code, Some(0), "{told}{said}");
+    assert!(told.starts_with("sbx gc"), "{told}{said}");
 }
 
 /// Two apps of one project that give one name to two programs each root their own build, in a
@@ -10043,7 +10180,7 @@ fn a_locked_flake_package_builds_the_pinned_ref_host_side() {
     )
     .unwrap();
 
-    // capability probe (untrusted → the flake package is withheld, shared net); seeds the store.
+    // capability probe (untrusted → the flake package is withheld); seeds the store.
     probe_or_skip!(
         "locked `flake:` e2e",
         run_in(project.path(), data.path(), &["true"])
@@ -10593,7 +10730,7 @@ fn a_secret_is_resolved_host_side_and_never_enters_the_cage() {
     )
     .unwrap();
 
-    // capability probe (untrusted → shared net, secret dropped): seeds the base store and
+    // capability probe (untrusted → the secret is dropped): seeds the base store and
     // confirms the host can sandbox; otherwise skip.
     probe_or_skip!(
         "secret no-leak e2e",
@@ -10738,7 +10875,7 @@ fn a_resolver_plugin_resolves_a_secret_host_side_and_never_enters_the_cage() {
     )
     .unwrap();
 
-    // capability probe (untrusted → shared net, secret dropped): seeds the store, confirms sandbox.
+    // capability probe (untrusted → the secret is dropped): seeds the store, confirms sandbox.
     probe_or_skip!(
         "resolver-plugin e2e",
         run_in(project.path(), data.path(), &["true"])

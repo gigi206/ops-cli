@@ -4529,18 +4529,22 @@ fn mise_env(prep: &Prepared) -> Result<Vec<(String, String)>, ExitCode> {
     })
 }
 
-/// Host variables worth carrying through the cleared environment for a usable
-/// session. Secrets are never passed this way. `LANG`/`LC_ALL` carry the host's locale so the
-/// cage renders text in the user's language; the base userland builds a matching locale archive,
-/// whose locales are `carried`, and both upsert over the structural `LANG=C.UTF-8` floor.
+/// The variables of the host a cage is given, and no other: what a usable session needs of a
+/// terminal and a language. Secrets are never passed this way. `LANG`/`LC_ALL` carry the host's
+/// locale so the cage renders text in the user's language; the base userland builds a matching
+/// locale archive, whose locales are `carried`, and both upsert over the structural `LANG=C.UTF-8`
+/// floor.
 fn passthrough_env(carried: &[String]) -> Vec<(String, String)> {
     keep_passthrough(
-        ["TERM", "LANG", "LC_ALL"]
+        PASSED_THROUGH
             .iter()
             .filter_map(|k| std::env::var(k).ok().map(|v| ((*k).to_string(), v))),
         carried,
     )
 }
+
+/// The names [`passthrough_env`] reads.
+const PASSED_THROUGH: [&str; 3] = ["TERM", "LANG", "LC_ALL"];
 
 /// Drop a `LANG`/`LC_ALL` the cage's glibc cannot load ([`fhs::loads_locale`](super::super::fhs::loads_locale)):
 /// the non-UTF-8 `C`/`POSIX` builtin a developer forces on the host for deterministic tooling, and a

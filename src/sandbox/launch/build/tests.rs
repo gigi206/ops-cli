@@ -1537,6 +1537,20 @@ fn the_directories_above_the_project_are_laid_under_it() {
     assert_eq!(laid(covered.clone(), &holds), covered);
 }
 
+/// Three variables of the host reach a cage, and the guide names them as the only ones.
+#[test]
+fn the_variables_of_the_host_a_cage_is_given_are_those_the_guide_names() {
+    assert_eq!(PASSED_THROUGH, ["TERM", "LANG", "LC_ALL"]);
+    let guide = include_str!("../../../../docs-site/docs/guide/configuration/secret.md");
+    let words: Vec<&str> = guide.split_whitespace().collect();
+    assert!(
+        words
+            .join(" ")
+            .contains("(`TERM`, `LANG`, `LC_ALL`) and nothing else"),
+        "the guide names them"
+    );
+}
+
 /// A host locale the cage's glibc cannot load would take the place of the structural `C.UTF-8` and
 /// leave the cage in the C locale.
 #[test]
