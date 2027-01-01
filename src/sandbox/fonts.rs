@@ -197,12 +197,11 @@ mod tests {
         // leaves no temp behind
         let second = stage(data.path(), &conf).expect("re-stage the config");
         assert_eq!(first, second);
-        let leaked: Vec<_> = std::fs::read_dir(data.path().join("fontconfig"))
+        let kept: Vec<_> = std::fs::read_dir(data.path().join("fontconfig"))
             .unwrap()
-            .flatten()
-            .filter(|e| e.file_name().to_string_lossy().starts_with(".tmp-"))
+            .map(|entry| entry.unwrap().path())
             .collect();
-        assert!(leaked.is_empty(), "a staging temp leaked: {leaked:?}");
+        assert_eq!(kept, std::slice::from_ref(&first));
 
         // a file of that name holding anything else is not the configuration it is named after
         std::fs::write(&first, "").unwrap();

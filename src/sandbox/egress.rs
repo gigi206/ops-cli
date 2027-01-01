@@ -2193,49 +2193,52 @@ mod tests {
     use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
     use std::os::unix::fs::PermissionsExt;
 
+    /// Run rather than read: that bash's `$(<file)` really reads, and that the bound outlasts a
+    /// slow start, show in no comparison of the text. The command says whether its forwarder
+    /// listened, on a port the system found free and which is bound once the fragment runs.
     #[test]
     fn the_preamble_holds_the_command_until_the_forwarder_listens() {
-        // Run the emitted fragment rather than read it: this one is a shell program, and the two
-        // things that decide whether it works — that bash's `$(<file)` really reads, and that the
-        // bound outlasts a slow start — are invisible to a string comparison.
-        //
-        // A port nothing else is expected to hold, bound only after the script is already waiting,
-        // so a fragment that did not wait would finish before it exists.
-        const PORT: u16 = 19555;
-        let pattern = format!("0100007F:{PORT:04X}");
-        let script = format!(
-            "{}printf ran",
-            super::await_listeners(std::slice::from_ref(&pattern))
-        );
-
-        let listener = std::thread::spawn(|| {
-            std::thread::sleep(std::time::Duration::from_millis(400));
-            std::net::TcpListener::bind(("127.0.0.1", PORT)).expect("bind the stand-in forwarder")
-        });
-
-        let started = std::time::Instant::now();
-        let out = std::process::Command::new("bash")
-            .args(["-c", &script])
-            .output()
-            .expect("run the emitted fragment");
-        let waited = started.elapsed();
-        let held = listener.join().expect("the stand-in forwarder thread");
-        drop(held);
-
-        assert_eq!(
-            String::from_utf8_lossy(&out.stdout),
-            "ran",
-            "the command must still run once the wait is over"
-        );
-        assert!(
-            waited >= std::time::Duration::from_millis(350),
-            "the command ran before its forwarder was listening ({waited:?}): the preamble did not \
-             wait, which is the race this exists to close"
-        );
-        assert!(
-            waited < std::time::Duration::from_secs(4),
-            "the wait outlived the listener appearing ({waited:?}): it is not watching for it"
-        );
+        use std::io::{BufRead as _, Read as _};
+        use std::time::{Duration, Instant};
+        for left in (0..5).rev() {
+            let free = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("a free port");
+            let port = free.local_addr().expect("its address").port();
+            drop(free);
+            let pattern = format!("0100007F:{port:04X}");
+            let script = format!(
+                "echo runs; {}case $(</proc/net/tcp) in *{pattern}*) printf listening;; \
+                 *) printf absent;; esac",
+                super::await_listeners(std::slice::from_ref(&pattern))
+            );
+            let mut shell = std::process::Command::new("bash")
+                .args(["-c", &script])
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .expect("run the emitted fragment");
+            let mut out = std::io::BufReader::new(shell.stdout.take().expect("its output"));
+            out.read_line(&mut String::new()).expect("it runs");
+            std::thread::sleep(Duration::from_millis(400));
+            let forwarder = std::net::TcpListener::bind(("127.0.0.1", port));
+            let bound = Instant::now();
+            let mut found = String::new();
+            out.read_to_string(&mut found)
+                .expect("what the command found");
+            let waited = bound.elapsed();
+            shell.wait().expect("the fragment ends");
+            if forwarder.is_err() {
+                assert!(left > 0, "no port stayed free");
+                continue;
+            }
+            assert_eq!(
+                found, "listening",
+                "the command ran before its forwarder listened"
+            );
+            assert!(
+                waited < Duration::from_secs(4),
+                "the wait outlived the listener appearing ({waited:?}): it is not watching for it"
+            );
+            return;
+        }
     }
 
     /// The wait leaves the command's environment as it was, `SECONDS` included, which bash takes from

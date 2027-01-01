@@ -158,6 +158,12 @@ mod tests {
         let (dir2, hash2) = stage(data.path(), content).unwrap();
         assert_eq!(dir2, dir);
         assert_eq!(hash2, hash);
+        let held = |dir: &Path| -> Vec<_> {
+            let entries = std::fs::read_dir(dir).unwrap();
+            entries.map(|entry| entry.unwrap().path()).collect()
+        };
+        assert_eq!(held(&staging_root(data.path())), std::slice::from_ref(&dir));
+        assert_eq!(held(&dir), [dir.join("flake.nix")]);
 
         // Editing the flake stages a DISTINCT directory (a new hash) — the property that makes the
         // hash-keyed out-link rebuild an edited flake rather than reuse the stale build.

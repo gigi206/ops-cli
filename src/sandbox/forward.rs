@@ -880,18 +880,16 @@ mod tests {
             TcpListener::bind(("127.0.0.1", port)).is_err(),
             "the port is held while the guard lives"
         );
+        // Each accept loop holds the flag for as long as it runs, so none is left once the drop has
+        // returned: one that was told to stop and not waited for would still hold it.
+        let told = Arc::downgrade(&guard.shutdown);
         drop(guard);
-        // After drop the accept loops have been joined and their listeners closed, so the port is
-        // free. Retry briefly to absorb the kernel's TIME_WAIT-free close of a never-connected
-        // listener (which is immediate, but be robust to scheduling).
+        assert!(told.upgrade().is_none(), "an accept loop outlived the drop");
         let mut freed = false;
-        for _ in 0..50 {
-            if TcpListener::bind(("127.0.0.1", port)).is_ok() {
-                freed = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        crate::testutil::once_forks_let_go(|| {
+            freed = TcpListener::bind(("127.0.0.1", port)).is_ok();
+            freed
+        });
         assert!(freed, "dropping the guard must free the host port");
     }
 
@@ -1141,11 +1139,23 @@ mod tests {
             }],
             vec![OsString::from("sleep"), OsString::from("60")],
         );
-        let mut forwarder = std::process::Command::new(&argv[0])
-            .args(&argv[1..])
-            .process_group(0)
-            .spawn()
-            .expect("start the forwarder");
+        /// A process started to lead a group, which ends with this whichever way the test does.
+        struct Leader(std::process::Child);
+        impl Drop for Leader {
+            fn drop(&mut self) {
+                // SAFETY: a negative pid names a process group, the one this child was started to
+                // lead and which is not reaped yet.
+                unsafe { libc::kill(-(self.0.id() as libc::pid_t), libc::SIGKILL) };
+                let _ = self.0.wait();
+            }
+        }
+        let mut forwarder = Leader(
+            std::process::Command::new(&argv[0])
+                .args(&argv[1..])
+                .process_group(0)
+                .spawn()
+                .expect("start the forwarder"),
+        );
         let answered = std::thread::spawn(move || {
             let (mut conn, _) = service.accept().expect("the forwarded connection");
             let mut asked = String::new();
@@ -1154,10 +1164,18 @@ mod tests {
             let _ = conn.write_all(b"answer");
             asked
         });
+        let started = std::time::Instant::now();
         let mut client = loop {
             match UnixStream::connect(&cage_uds) {
                 Ok(client) => break client,
-                Err(_) => std::thread::sleep(Duration::from_millis(10)),
+                Err(e) => {
+                    let runs = matches!(forwarder.0.try_wait(), Ok(None));
+                    assert!(
+                        runs && started.elapsed() < Duration::from_secs(30),
+                        "the forwarder does not listen: {e}"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
             }
         };
         client.write_all(b"request").expect("ask");
@@ -1166,14 +1184,10 @@ mod tests {
             .set_read_timeout(Some(Duration::from_secs(30)))
             .expect("bound the read");
         let mut answer = String::new();
-        let read = client.read_to_string(&mut answer);
-        // SAFETY: a negative pid names a process group, the one this test's child was started to
-        // lead and which is not reaped yet.
-        unsafe { libc::kill(-(forwarder.id() as libc::pid_t), libc::SIGKILL) };
-        let _ = forwarder.wait();
-        assert_eq!(answered.join().expect("the service"), "request");
-        read.expect("read the answer");
+        client.read_to_string(&mut answer).expect("read the answer");
         assert_eq!(answer, "answer");
+        // An answer came, so the service was reached: it is not waited for otherwise.
+        assert_eq!(answered.join().expect("the service"), "request");
     }
 
     /// Every TCP address the in-cage forwarder owns carries `nodelay`, the rule
@@ -1351,16 +1365,13 @@ mod tests {
         };
 
         // The first listener was live when the second failed. The guard owning it is dropped on the
-        // way out, which stops its accept loop and closes it — so the port is free. Retried briefly
-        // only to absorb scheduling; a leaked listener never frees it.
+        // way out, which stops its accept loop and closes it — so the port is free, and a leaked
+        // listener never frees it.
         let mut freed = false;
-        for _ in 0..50 {
-            if TcpListener::bind(("127.0.0.1", good)).is_ok() {
-                freed = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        crate::testutil::once_forks_let_go(|| {
+            freed = TcpListener::bind(("127.0.0.1", good)).is_ok();
+            freed
+        });
         assert!(
             freed,
             "a failed `start` must not hold the ports it already bound for the life of the process"

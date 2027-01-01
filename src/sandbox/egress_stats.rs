@@ -2278,20 +2278,11 @@ mod tests {
         session_file(&egress, 1, 11, "/p", "api.example.com", 3);
 
         let held = lock_compact(&egress).expect("the fold lock");
-        let (tx, rx) = std::sync::mpsc::channel();
-        let theirs = egress.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send(reset(&theirs, "/p", None).0);
+        let mut removed = 0;
+        let waited = crate::testutil::waits_for_the_lock(held, || {
+            removed = reset(&egress, "/p", None).0;
         });
-        assert!(
-            rx.recv_timeout(std::time::Duration::from_millis(300))
-                .is_err(),
-            "the reset ran while a fold held the directory"
-        );
-        drop(held);
-        let removed = rx
-            .recv_timeout(std::time::Duration::from_secs(10))
-            .expect("the reset ends once the fold has");
+        assert!(waited, "the reset ran while a fold held the directory");
         assert_eq!(removed, 1);
     }
 

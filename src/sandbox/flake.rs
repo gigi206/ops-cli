@@ -574,7 +574,7 @@ pub(crate) fn upgrade(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::{TmpDir, app_with, resolved};
+    use crate::testutil::{EnvVar, TmpDir, app_with, env_lock, resolved};
 
     const REV: &str = "11707dc2f618dd54ca8739b309ec4fc024de578b";
     /// A project id as `binds::project_id` spells one, for a test that needs no real project.
@@ -1150,7 +1150,7 @@ mod tests {
         // A corrupt line (a non-rev second field) is dropped, the valid one kept.
         let path = lock_path(&layout, PROJ).unwrap();
         let mut text = std::fs::read_to_string(&path).unwrap();
-        text.push_str("github:o/bad\tnot-a-rev\tref\n");
+        text.push_str(&format!("github:o/bad\tnot-a-rev\tgithub:o/bad/{REV}\n"));
         std::fs::write(&path, text).unwrap();
         let read = pins(&layout, PROJ).unwrap();
         assert_eq!(read.len(), 1, "only the valid pin survives");
@@ -1415,8 +1415,7 @@ mod tests {
     }
 
     /// The roll's write waits for the lock's writer guard: while another sbx holds it, the lock is
-    /// neither read again nor written, and the roll lands once the guard is let go. The guard is
-    /// released before the join, so a roll that did not wait fails the test rather than hangs it.
+    /// neither read again nor written, and the roll lands once the guard is let go.
     #[test]
     fn a_roll_waits_for_the_lock_writer_guard() {
         let data = TmpDir::new();
@@ -1432,31 +1431,26 @@ mod tests {
         );
         let lock = lock_path(&layout, &id).unwrap();
         let guard = store::hold_lock_for_write(&layout, &lock, &|_| {}).expect("the guard");
+        let taken = lock.with_file_name(format!("{FLAKE_LOCK}.write-lock"));
 
-        let roll = {
-            let (layout, project, nix) =
-                (layout.clone(), project.path().to_path_buf(), nix.clone());
-            std::thread::spawn(move || {
-                crate::testutil::result_past_etxtbsy("nix", || {
-                    upgrade(
-                        &nix,
-                        &layout,
-                        &project,
-                        &cfg,
-                        None,
-                        crate::sandbox::RollMode::Apply,
-                    )
-                })
-            })
-        };
-        std::thread::sleep(std::time::Duration::from_secs(1));
-        let waited = !roll.is_finished();
-        let untouched = !lock.exists();
-        drop(guard);
-        let rolled = roll.join().unwrap();
-
+        let mut rolled = Ok(Vec::new());
+        let waited = crate::testutil::waits_for_the_lock_at(
+            &taken,
+            guard,
+            || {
+                assert!(
+                    !lock.exists(),
+                    "the lock was written while the guard was held"
+                )
+            },
+            || {
+                rolled = crate::testutil::result_past_etxtbsy("nix", || {
+                    let roll = crate::sandbox::RollMode::Apply;
+                    upgrade(&nix, &layout, project.path(), &cfg, None, roll)
+                });
+            },
+        );
         assert!(waited, "the roll did not wait for the guard");
-        assert!(untouched, "the lock was written while the guard was held");
         rolled.expect("the roll lands once the guard is let go");
         assert!(pins(&layout, &id).unwrap().contains_key(app));
     }
@@ -1528,12 +1522,24 @@ mod tests {
         let before = std::fs::read(&lock).unwrap();
 
         let mut written = Vec::new();
-        for declared in ["github:o/r#a\tb", "github:o/r#a\nb"] {
+        let sound = (REV, pin.locked_ref.as_str());
+        for (declared, (rev, locked_ref)) in [
+            ("github:o/r#a\tb", sound),
+            ("github:o/r#a\nb", sound),
+            ("github:o/s", ("not-a-rev", sound.1)),
+            ("github:o/s", (REV, "github:o/s\tx")),
+        ] {
             let mut entries = seeded.clone();
-            entries.insert(declared.to_string(), pin.clone());
+            entries.insert(
+                declared.to_string(),
+                FlakePin {
+                    rev: rev.to_string(),
+                    locked_ref: locked_ref.to_string(),
+                },
+            );
             let wrote = write_pins(&layout, PROJ, &entries);
             if wrote.is_ok() || std::fs::read(&lock).unwrap() != before {
-                written.push(format!("{declared:?}: {wrote:?}"));
+                written.push(format!("{declared:?} {rev} {locked_ref:?}: {wrote:?}"));
                 write_pins(&layout, PROJ, &seeded).unwrap();
             }
         }
@@ -1809,38 +1815,30 @@ mod tests {
         assert!(followed.is_empty(), "{followed:#?}");
     }
 
+    /// The pin an upgrade writes for a project is the one its views read back ([`pinned_revs`]),
+    /// and no other project's: each finds the lock by the identity of the directory it is given.
     #[test]
-    fn a_pin_is_keyed_by_the_real_project_runtime_id() {
-        // `sbx upgrade` (the writer) and `sbx config`/launch (the readers, via `pinned_revs`)
-        // both key the per-project lock by `binds::project_runtime_id(cwd)` — the same function on
-        // the same project path — so a pin written for a project is read back for it, and never for
-        // a different one. Exercise that shared keying through the real id derivation (no nix, no
-        // network): the silent-miss the display would otherwise hide is a divergence here.
+    fn a_pin_an_upgrade_wrote_is_shown_for_its_project_and_no_other() {
+        let _lock = env_lock();
         let data = TmpDir::new();
-        let layout = Layout::under(data.path());
-        let proj = TmpDir::new();
-        let other = TmpDir::new();
-        let id = super::super::binds::project_runtime_id(proj.path()).expect("project id");
-        let other_id =
-            super::super::binds::project_runtime_id(other.path()).expect("other project id");
-        assert_ne!(id, other_id, "distinct projects must key to distinct ids");
-
-        let reference = "github:o/r#default".to_string();
-        let mut entries = BTreeMap::new();
-        entries.insert(
-            reference.clone(),
-            FlakePin {
-                rev: REV.to_string(),
-                locked_ref: format!("github:o/r/{REV}?narHash=sha256-x#default"),
-            },
+        let _data = EnvVar::set("SBX_DATA_DIR", data.path());
+        let (project, other) = (TmpDir::new(), TmpDir::new());
+        let app = "github:o/app#default";
+        let cfg = resolved(vec![flake_pkg("a", app, true)], vec![]);
+        let nix = data.path().join("nix");
+        crate::testutil::write_script(
+            &nix,
+            &format!("printf '{{\"revision\":\"{REV}\",\"url\":\"github:o/app/{REV}\"}}'"),
         );
-        write_pins(&layout, &id, &entries).unwrap();
+        let layout = Layout::under(data.path());
+        crate::testutil::result_past_etxtbsy("nix", || {
+            let roll = crate::sandbox::RollMode::Apply;
+            upgrade(&nix, &layout, project.path(), &cfg, None, roll)
+        })
+        .expect("the roll");
 
-        // The owning project reads its pin back, the `rev` flattened exactly as `pinned_revs` does.
-        let read = pins(&layout, &id).unwrap();
-        assert_eq!(read.get(&reference).map(|p| p.rev.as_str()), Some(REV));
-
-        // A different project sees nothing — the lock is project-scoped by the runtime id.
-        assert!(pins(&layout, &other_id).unwrap().is_empty());
+        let shown = BTreeMap::from([(app.to_string(), REV.to_string())]);
+        assert_eq!(pinned_revs(project.path()), shown);
+        assert_eq!(pinned_revs(other.path()), BTreeMap::new());
     }
 }
