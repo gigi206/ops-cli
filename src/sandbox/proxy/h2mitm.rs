@@ -2086,17 +2086,16 @@ mod tests {
             "proxy-authorization",
             "transfer-encoding",
             "upgrade",
-            "te",
-            "trailer",
-            "content-length",
             "expect",
         ] {
-            if forbidden_request_header(name) {
-                assert!(
-                    crate::plugins::signer::is_never_set(name),
-                    "`{name}` is dropped from a client here but a declaration may set it"
-                );
-            }
+            assert!(forbidden_request_header(name), "`{name}` is dropped");
+            assert!(
+                crate::plugins::signer::is_never_set(name),
+                "`{name}` is dropped from a client here but a declaration may set it"
+            );
+        }
+        for name in ["te", "trailer", "content-length"] {
+            assert!(!forbidden_request_header(name), "`{name}` is forwarded");
         }
     }
 
@@ -5194,7 +5193,7 @@ mod tests {
     /// forwarding of the ones that carry none.
     #[test]
     fn a_secret_in_a_requests_trailers_never_reaches_the_upstream() {
-        use crate::sandbox::proxy::Credentials;
+        use crate::sandbox::proxy::{Credentials, HeaderInjection};
 
         const SECRET: &str = "sk-live-carried-in-a-trailer";
         let run = |name: &'static str, value: &'static str| {
@@ -5206,14 +5205,21 @@ mod tests {
                 Arc::clone(&trace),
             );
             let (ctx, stats, log, _dir) = relaying_ctx(upstream_ca);
+            let injected = HeaderInjection::fixed(
+                crate::allowlist::classify("grpc.test:*").unwrap(),
+                "x-api-key".to_string(),
+                "sbx-issued".to_string(),
+            );
             let ctx = ctx.with_shared_credentials(Arc::new(Credentials::new(
-                Vec::new(),
+                vec![injected],
                 vec![SecretNeedle::named("declared", SECRET.as_bytes().to_vec())],
                 crate::sandbox::redact::MIN_LEN_DEFAULT,
                 Vec::new(),
             )));
             let mut trailers = http::HeaderMap::new();
             trailers.insert(name, value.parse().unwrap());
+            // The cage's own copy of the header sbx injects.
+            trailers.insert("x-api-key", "the-cages".parse().unwrap());
             let answer = through_h2_proxy_sending(
                 &ctx,
                 "grpc.test",
@@ -5275,7 +5281,7 @@ mod tests {
         assert_eq!(
             seen.iter().map(|s| s.trailers.clone()).collect::<Vec<_>>(),
             vec![vec![("x-checksum".to_string(), "abc123".to_string())]],
-            "and reaches the upstream"
+            "and reaches the upstream, without the cage's copy of an injected header"
         );
     }
 
@@ -5300,6 +5306,23 @@ mod tests {
             )],
             needles: vec![SecretNeedle::named("declared", value.as_bytes().to_vec())],
         }
+    }
+
+    /// The authority decides where a request goes, and a `host` beside it that says otherwise goes
+    /// nowhere: a server that reads `host` first would serve the site it names, under the verdict
+    /// given for another.
+    #[test]
+    fn a_host_beside_the_authority_is_not_forwarded() {
+        let trace = Arc::new(H2Trace::default());
+        let alpn = vec![b"h2".to_vec()];
+        let reply = UpstreamReply::grpc("pong");
+        let (addr, upstream_ca) = spawn_h2_upstream(1, alpn, reply, Arc::clone(&trace));
+        let (ctx, _stats, _log, _dir) = relaying_ctx(upstream_ca);
+        let call = grpc_request(&[("host", "other.test")]);
+        let answer = through_h2_proxy(&ctx, "grpc.test", addr.port(), call, None, &trace);
+        assert_eq!(answer.status, StatusCode::OK);
+        let seen = trace.seen_one();
+        assert_eq!((&*seen.authority, seen.header("host")), ("grpc.test", None));
     }
 
     /// A client that holds its body back until it is told to go on is told once its request is
@@ -6021,6 +6044,252 @@ mod tests {
         });
     }
 
+    /// The idle bound is for a tunnel that carries nothing. While a call is open the tunnel stays,
+    /// however long the upstream takes to answer it, and the answer is delivered.
+    #[test]
+    fn a_call_longer_than_the_idle_bound_keeps_its_tunnel() {
+        // Long enough for the call to be taken before it: it runs from the start of the tunnel.
+        let idle = std::time::Duration::from_millis(500);
+        let (addr, upstream_ca) =
+            spawn_h2_upstream_answering(65_535, move |_body, mut respond| async move {
+                tokio::time::sleep(idle * 5).await;
+                let _ = respond.send_response(Response::new(()), true);
+            });
+        let allowed = crate::allowlist::classify("grpc.test:*").unwrap();
+        let policy = EgressPolicy::new(vec![allowed], vec![]).with_idle_timeout(Some(idle));
+        let (ctx, _stats, _log, _dir) = relaying_ctx_under(upstream_ca, policy);
+        let trace = H2Trace::default();
+        let call = grpc_request(&[]);
+        let answer = through_h2_proxy(&ctx, "grpc.test", addr.port(), call, None, &trace);
+        assert_eq!(answer.status, StatusCode::OK);
+    }
+
+    /// A context whose supervisor takes a question and answers none: the sender lets every one go
+    /// once dropped, and the other value is notified of each.
+    fn unanswered() -> (
+        ProxyCtx,
+        Arc<crate::sandbox::control::LogRing>,
+        std::sync::mpsc::Sender<()>,
+        Arc<tokio::sync::Notify>,
+    ) {
+        use crate::sandbox::control::{LOG_RING_CAP, LogRing};
+        let (held, holds) = std::sync::mpsc::channel::<()>();
+        let holds = std::sync::Mutex::new(holds);
+        let asked = Arc::new(tokio::sync::Notify::new());
+        let log = Arc::new(LogRing::new(LOG_RING_CAP));
+        let allowed = crate::allowlist::classify("grpc.test:*").unwrap();
+        let ctx = ProxyCtx::new(
+            Arc::new(super::super::Ca::ephemeral().unwrap()),
+            EgressPolicy::new(vec![allowed], vec![]),
+        )
+        .unwrap()
+        .with_events(crate::sandbox::proxy::events::for_log(log.clone(), None))
+        .unwrap()
+        .with_resolver(Box::new({
+            let asked = Arc::clone(&asked);
+            move |_| {
+                asked.notify_one();
+                let _ = holds.lock().unwrap().recv();
+                Err(io::Error::other("nothing resolves here"))
+            }
+        }));
+        (ctx, log, held, asked)
+    }
+
+    /// The calls a tunnel works on are bounded whatever its program does with them. HTTP/2 stops
+    /// counting a call its client reset, so a program may open and reset them without end while the
+    /// proxy is still at work on each: the one past the bound is refused, and recorded.
+    #[test]
+    fn calls_their_program_reset_count_against_the_bound_of_a_tunnel() {
+        let (ctx, log, held, _) = unanswered();
+        let nobody = super::super::Who::nobody();
+        let refused = beside_a_tunnel(&ctx, &nobody, "grpc.test", 443, |near| async move {
+            let (mut send, mut conn) = h2::client::handshake(near).await.unwrap();
+            let mut pings = conn.ping_pong().unwrap();
+            let driver = tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            let mut call = |nth: u32| {
+                let request = Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("https://grpc.test/{nth}"))
+                    .body(())
+                    .unwrap();
+                send.send_request(request, false).unwrap()
+            };
+            // In small lots the proxy has taken before they are reset: HTTP/2 closes a connection
+            // that resets many calls nobody has taken yet.
+            const LOT: u32 = 8;
+            for lot in 0..MAX_STREAMS / LOT {
+                let opened: Vec<_> = (0..LOT).map(|nth| call(lot * LOT + nth)).collect();
+                pings.ping(h2::Ping::opaque()).await.unwrap();
+                drop(opened);
+                pings.ping(h2::Ping::opaque()).await.unwrap();
+            }
+            let (answer, _body) = call(MAX_STREAMS);
+            let answer = answer.await.unwrap();
+            let reason = answer.headers().get("x-sbx-egress-reason").cloned();
+            driver.abort();
+            drop(held);
+            (answer.status(), reason)
+        });
+        let (status, reason) = refused.expect("the call past the bound is answered");
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(reason.unwrap(), "http2-stream-cap");
+        let events = log.snapshot(None, None, false).events;
+        let told: Vec<_> = events
+            .iter()
+            .filter(|event| event.verdict == LogVerdict::Blocked)
+            .map(|event| (event.path.as_deref(), event.reason.as_str()))
+            .collect();
+        assert_eq!(told, [(Some("/256"), "http2-stream-cap")]);
+    }
+
+    /// A tunnel whose program has gone ends within the time a socket waits, whatever the calls left
+    /// on it wait for: here an answer of the supervisor's that does not come.
+    #[test]
+    fn a_tunnel_its_program_left_ends_within_its_bound() {
+        use std::time::Duration;
+        let (ctx, _log, held, asked) = unanswered();
+        let ctx = ctx.with_timeout(Duration::from_millis(200));
+        let nobody = super::super::Who::nobody();
+        let ended = runtime().unwrap().block_on(async {
+            let (near, far) = tokio::io::duplex(16 * 1024);
+            let client = async {
+                let (mut send, conn) = h2::client::handshake(near).await.unwrap();
+                let driver = tokio::spawn(async move {
+                    let _ = conn.await;
+                });
+                let _call = send.send_request(grpc_request(&[]), false).unwrap();
+                asked.notified().await;
+                driver.abort();
+            };
+            let proxy = tunnelled(far, &ctx, &nobody, "grpc.test", 443);
+            let both = async { tokio::join!(client, proxy) };
+            let ended = tokio::time::timeout(Duration::from_secs(10), both).await;
+            // Before the runtime ends, which waits for the question.
+            drop(held);
+            ended.is_ok()
+        });
+        assert!(ended, "the tunnel outlives its program");
+    }
+
+    /// The tunnel keeps a connection for each credential set its calls carry, up to its bound. Past
+    /// it a call still has its connection, and the next one under the same set opens another.
+    #[test]
+    fn a_tunnel_keeps_the_connections_of_so_many_credential_sets() {
+        use crate::sandbox::proxy::HeaderInjection;
+        use std::sync::atomic::Ordering;
+        let trace = Arc::new(H2Trace::default());
+        let (addr, upstream_ca) = spawn_h2_upstream(
+            2 * MAX_POOLED,
+            vec![b"h2".to_vec()],
+            UpstreamReply::grpc("PONG"),
+            Arc::clone(&trace),
+        );
+        let (ctx, _stats, _log, _dir) = relaying_ctx(upstream_ca);
+        let scoped = (0..=MAX_POOLED).map(|nth| {
+            let rule = crate::allowlist::classify(&format!("grpc.test:*/{nth}")).unwrap();
+            HeaderInjection::fixed(rule, "authorization".to_string(), format!("Bearer {nth}"))
+        });
+        let ctx = ctx.with_injections(scoped.collect());
+        // Each set once, then again the last one, the last one kept, and the first.
+        let paths = (0..=MAX_POOLED).chain([MAX_POOLED, MAX_POOLED - 1, 0]);
+        let calls = paths.map(|nth| {
+            let call = Request::builder()
+                .method(Method::POST)
+                .uri(format!("https://grpc.test/{nth}"))
+                .body(())
+                .unwrap();
+            (call, None)
+        });
+        let port = addr.port();
+        let answers = through_h2_proxy_streams(&ctx, "grpc.test", port, calls.collect(), &trace);
+        assert!(answers.iter().all(|answer| answer.status == StatusCode::OK));
+        assert_eq!(
+            trace.upstream_tcp.load(Ordering::Relaxed),
+            MAX_POOLED + 2,
+            "one for each set, and another for the set past the bound"
+        );
+    }
+
+    /// The settings a peer announces first, by number.
+    async fn announced(mut from: impl tokio::io::AsyncRead + Unpin) -> Vec<(u16, u32)> {
+        use tokio::io::AsyncReadExt;
+        let mut head = [0; 9];
+        from.read_exact(&mut head).await.unwrap();
+        assert_eq!(head[3], 4, "a SETTINGS frame");
+        let mut settings = vec![0; usize::from(u16::from_be_bytes([head[1], head[2]]))];
+        from.read_exact(&mut settings).await.unwrap();
+        let of = |s: &[u8]| {
+            (
+                u16::from_be_bytes([s[0], s[1]]),
+                u32::from_be_bytes([s[2], s[3], s[4], s[5]]),
+            )
+        };
+        settings.chunks(6).map(of).collect()
+    }
+
+    /// Both legs announce the calls they take at once (3) and the decoded head they accept (6),
+    /// since the cage and the server are each as free as the other to send more; and the server is
+    /// told to push nothing (2).
+    #[test]
+    fn both_legs_announce_what_they_take() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+        let ca = Arc::new(super::super::Ca::ephemeral().unwrap());
+        let (ctx, _stats, _log, _dir) = relaying_ctx(ca.ca_cert_der());
+        let mut server = super::super::ca::server_tls(ca);
+        server.alpn_protocols = vec![b"h2".to_vec()];
+        let (to_cage, to_server) = runtime().unwrap().block_on(async {
+            let (mut near, far) = tokio::io::duplex(16 * 1024);
+            let cage = async {
+                near.write_all(PREFACE).await.unwrap();
+                announced(&mut near).await
+            };
+            let (_leg, to_cage) = tokio::join!(cage_leg(&ctx).handshake::<_, Bytes>(far), cage);
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let dialled = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let server = async {
+                let (sock, _) = listener.accept().await.unwrap();
+                let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+                let mut tls = acceptor.accept(sock).await.unwrap();
+                let mut preface = [0; PREFACE.len()];
+                tls.read_exact(&mut preface).await.unwrap();
+                assert_eq!(preface, PREFACE);
+                announced(&mut tls).await
+            };
+            let asked = Asked::inspected("grpc.test", port, "POST", "/");
+            let (sent, to_server) = tokio::join!(handshaken(dialled, &asked, &ctx), server);
+            assert!(sent.is_ok(), "{:?}", sent.err());
+            (to_cage, to_server)
+        });
+        assert_eq!(to_cage, [(3, 256), (6, 65_536)]);
+        assert_eq!(to_server, [(2, 0), (3, 256), (6, 65_536)]);
+    }
+
+    /// A `CONNECT` inside a stream would open a tunnel nothing reads, so it is refused, to the very
+    /// host the policy allows, and recorded.
+    #[test]
+    fn a_tunnel_asked_for_inside_a_stream_is_refused() {
+        let (status, reason, events) =
+            answered_under("grpc.test:*", Method::CONNECT, "grpc.test:443");
+        assert_eq!(
+            (status, reason.as_str()),
+            (StatusCode::METHOD_NOT_ALLOWED, "method-not-allowed")
+        );
+        let told: Vec<_> = events
+            .iter()
+            .map(|e| (e.verdict, e.method.as_deref(), e.reason.as_str()))
+            .collect();
+        assert_eq!(
+            told,
+            [(LogVerdict::Blocked, Some("CONNECT"), "method-not-allowed")]
+        );
+    }
+
     /// The status and the reason one stream for `uri` is answered with, inside a tunnel opened to
     /// `grpc.test`, which the policy allows. The resolver answers the cloud-metadata address, which the
     /// address guard always refuses, so a stream that passes every check before it comes back
@@ -6158,6 +6427,20 @@ mod tests {
     where
         F: std::future::Future<Output = T>,
     {
+        in_a_tunnel_offering(vec![b"h2".to_vec()], ctx, port, sni, client)
+    }
+
+    /// [`in_a_tunnel`], with a client whose handshake offers the protocols `alpn`.
+    fn in_a_tunnel_offering<T, F>(
+        alpn: Vec<Vec<u8>>,
+        ctx: &Arc<ProxyCtx>,
+        port: u16,
+        sni: &str,
+        client: impl FnOnce(h2::client::SendRequest<Bytes>) -> F,
+    ) -> Option<T>
+    where
+        F: std::future::Future<Output = T>,
+    {
         use tokio::io::AsyncReadExt;
         let (near, proxied) = std::os::unix::net::UnixStream::pair().unwrap();
         let tunnel = {
@@ -6175,7 +6458,7 @@ mod tests {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(ctx.ca.ca_cert_der()).unwrap();
         let mut tls = super::super::ca::client_tls(roots);
-        tls.alpn_protocols = vec![b"h2".to_vec()];
+        tls.alpn_protocols = alpn;
         let name = rustls::pki_types::ServerName::try_from(sni.to_string()).unwrap();
         let out = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -6285,6 +6568,39 @@ mod tests {
                 "`{sni}` names the host this tunnel was opened to"
             );
         }
+    }
+
+    /// A client that offers no protocol completes its handshake with none agreed on, and is let go
+    /// there and recorded: nothing on this plane reads HTTP/1.1, and bytes it sends are not read as
+    /// HTTP/2 on its word alone. The stream it opens all the same has no answer.
+    #[test]
+    fn a_client_that_agrees_on_no_protocol_is_let_go() {
+        use crate::sandbox::control::{LOG_RING_CAP, LogRing};
+        let log = Arc::new(LogRing::new(LOG_RING_CAP));
+        let allowed = crate::allowlist::classify("grpc.test:*").unwrap();
+        let ctx = ProxyCtx::new(
+            Arc::new(super::super::Ca::ephemeral().unwrap()),
+            EgressPolicy::new(vec![allowed], vec![]),
+        )
+        .unwrap()
+        .with_events(crate::sandbox::proxy::events::for_log(log.clone(), None))
+        .unwrap()
+        // the cloud-metadata address: refused by the address guard whatever the rule says
+        .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([169, 254, 169, 254])])));
+        let ctx = Arc::new(ctx);
+        let call = |mut send: h2::client::SendRequest<Bytes>| async move {
+            let (answer, _body) = send.send_request(grpc_request(&[]), true).ok()?;
+            answer.await.ok().map(|answer| answer.status())
+        };
+        let answer = in_a_tunnel_offering(vec![], &ctx, 443, "grpc.test", call);
+        assert_eq!(answer.flatten(), None);
+        ctx.events.as_ref().unwrap().flush();
+        let events = log.snapshot(None, None, false).events;
+        let told: Vec<_> = events
+            .iter()
+            .map(|e| (e.verdict, e.reason.as_str()))
+            .collect();
+        assert_eq!(told, [(LogVerdict::Blocked, "http2-required")]);
     }
 
     /// A relayed gRPC stream appears in the live flow view while it is open, with its byte totals.
