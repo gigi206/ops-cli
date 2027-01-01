@@ -81,6 +81,19 @@ pub(super) fn app_policies_refused(source: &str) -> String {
     )
 }
 
+/// How a refusal for the number of entries or of patterns opens.
+const IT_HOLDS_MORE: &str = "it holds more than";
+
+/// How a refusal for what the patterns weigh or how they are written opens.
+const ITS_PATTERNS: &str = "the patterns of its `re:` rules and its tasks' parameters are";
+
+/// Whether `why` is one of the refusals [`check`] gives.
+pub(super) fn refuses_for(why: &str) -> bool {
+    [IT_HOLDS_MORE, ITS_PATTERNS]
+        .iter()
+        .any(|opens| why.starts_with(opens))
+}
+
 /// Why a project's config that holds `text` is refused whole, if it is. One that is no TOML passes:
 /// the reader it is for says where it stops being some.
 pub(super) fn check(text: &str) -> Result<(), String> {
@@ -91,19 +104,17 @@ pub(super) fn check(text: &str) -> Result<(), String> {
     held.walk_table(&table);
     if held.entries > MAX_ENTRIES {
         return Err(format!(
-            "it holds more than {MAX_ENTRIES} keys and list entries, the most sbx reads of a \
+            "{IT_HOLDS_MORE} {MAX_ENTRIES} keys and list entries, the most sbx reads of a \
              project's config"
         ));
     }
     if held.patterns.len() > MAX_PATTERNS {
         return Err(format!(
-            "it holds more than {MAX_PATTERNS} patterns, in its `re:` rules and its tasks' \
+            "{IT_HOLDS_MORE} {MAX_PATTERNS} patterns, in its `re:` rules and its tasks' \
              parameters, the most sbx reads of a project's config"
         ));
     }
-    weigh(&held.patterns).map_err(|why| {
-        format!("the patterns of its `re:` rules and its tasks' parameters are {why}")
-    })
+    weigh(&held.patterns).map_err(|why| format!("{ITS_PATTERNS} {why}"))
 }
 
 /// Why `patterns` are not read and compiled within the bounds of one file, if they are not. The
@@ -265,5 +276,24 @@ mod tests {
         let broken = format!("network.allow = [\"re:(\", \"re:{heavy}\", \"re:{heavy}\"]");
         assert!(refused(&broken).contains("larger together"));
         assert_eq!(check("network.allow = [\"re:(\", \"re:a\"]"), Ok(()));
+    }
+
+    /// Each refusal for how much a file holds is known for one, and a fault of a value is not.
+    #[test]
+    fn a_refusal_for_how_much_a_file_holds_is_known_for_one() {
+        let rules = |rule: &str, count: usize| {
+            let list = format!("\"re:{rule}\",").repeat(count);
+            format!("network.allow = [{list}]")
+        };
+        for text in [
+            format!("fs.deny = [{}]\n", "\"a\",".repeat(MAX_ENTRIES)),
+            rules("a", MAX_PATTERNS + 1),
+            rules(r"\\w{120}", 2),
+            rules("(?i)[\\\\s\\\\S]", 90),
+        ] {
+            let why = refused(&text);
+            assert!(refuses_for(&why), "{why}");
+        }
+        assert!(!refuses_for("`network.mode`: unknown mode `bogus`"));
     }
 }

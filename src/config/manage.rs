@@ -909,7 +909,8 @@ impl std::fmt::Display for ManageError {
             ManageError::LayerRefused(detail) => write!(
                 f,
                 "the file is refused as it stands, before this edit ({detail}) — nothing was \
-                 written; repair that first: {REPAIR_AS_IT_STANDS}"
+                 written; repair that first: {}",
+                repair_as_it_stands(detail)
             ),
             ManageError::DenyNeedsPosture(at) => write!(
                 f,
@@ -3151,12 +3152,23 @@ fn at_key(fault: &str, key: &str) -> bool {
 const REPAIR_AS_IT_STANDS: &str =
     "`sbx config unset <key>` takes the value at fault out, and `sbx config edit` changes it";
 
+/// [`REPAIR_AS_IT_STANDS`], or the one command that repairs a file refused for how much it holds
+/// ([`super::ceiling::refuses_for`]): no one value is at fault there, and taking a key out is a
+/// write refused for the same reason unless it brings the file back under the bound by itself.
+fn repair_as_it_stands(detail: &str) -> &'static str {
+    match super::ceiling::refuses_for(detail) {
+        true => "`sbx config edit` changes it",
+        false => REPAIR_AS_IT_STANDS,
+    }
+}
+
 /// What is said of the file at `path`, just written whole, that the gate refuses for `detail`.
 fn refused_as_it_stands(path: &Path, detail: &str) -> String {
     format!(
         "{} is refused as it stands ({detail}): a write that repairs nothing in it is refused; \
-         {REPAIR_AS_IT_STANDS}",
-        crate::diag::visible_path(path)
+         {}",
+        crate::diag::visible_path(path),
+        repair_as_it_stands(detail)
     )
 }
 
@@ -5705,7 +5717,8 @@ pub(crate) fn split_key(key: &str) -> Result<Vec<String>, ManageError> {
 /// `key` is the whole dotted key, carried only for the error, and the error names the **parent**:
 /// on a file holding `network = "deny"`, both `add network.allow …` and `set network.stats …` must
 /// say that `network` is a bare posture. Saying the leaf "is an array or table" would point at the
-/// wrong key entirely — nothing of that name is in the file.
+/// wrong key entirely — nothing of that name is in the file. It is named by its whole path: the
+/// `network` of an app is not the one the top of the file may hold beside it.
 fn parent_table_mut<'d>(
     doc: &'d mut DocumentMut,
     parents: &[String],
@@ -5719,11 +5732,15 @@ fn parent_table_mut<'d>(
             table.insert(seg, Item::Table(created));
         }
         // What `seg` holds, should it be no table: the refusal names it.
-        let held = NotTable::of(table.get(seg), &parents[..=depth]);
+        let at = &parents[..=depth];
+        let held = NotTable::of(table.get(seg), at);
         table = table
             .get_mut(seg)
             .and_then(Item::as_table_like_mut)
-            .ok_or_else(|| ManageError::ParentNotTable(seg.to_string(), key.to_string(), held))?;
+            .ok_or_else(|| {
+                let parent = super::schema::render_path(at);
+                ManageError::ParentNotTable(parent, key.to_string(), held)
+            })?;
     }
     Ok(table)
 }
@@ -9969,6 +9986,54 @@ mod tests {
                 "nothing written"
             );
         }
+    }
+
+    /// The key that is no table is named by its whole path: the `network` of an app is not the one
+    /// the top of the same file holds, which is what its last segment alone would name.
+    #[test]
+    fn a_parent_that_is_no_table_is_named_by_its_whole_path() {
+        let tmp = crate::testutil::TmpDir::new();
+        for (text, key, parent) in [
+            (
+                "network = \"deny\"\n[app.demo]\ncmd = \"x\"\nnetwork = 3\n",
+                "app.demo.network.stats",
+                "app.demo.network",
+            ),
+            ("network = 3\n", "network.stats", "network"),
+            ("[app]\ndemo = 3\n", "app.demo.network.stats", "app.demo"),
+        ] {
+            let p = doc_at(tmp.path(), text);
+            let said = set(&p, key, "true").unwrap_err().to_string();
+            let opens = format!("{parent} holds a single value, so {key} cannot be reached");
+            assert!(said.starts_with(&opens), "{text:?}: {said}");
+        }
+    }
+
+    /// A project's file over what sbx reads of one is refused for how much it holds, and no value
+    /// of it is at fault: taking a key out is refused for the same reason until the file is back
+    /// under the bound, so the refusal and the note of an edit name the editor, and no `unset`.
+    #[test]
+    fn a_file_that_holds_too_much_is_sent_to_the_editor_alone() {
+        let tmp = crate::testutil::TmpDir::new();
+        let many: String = (0..200).map(|i| format!("\"re:a{i}\",")).collect();
+        let text = format!("[env]\nA = \"1\"\n[network]\nmode = \"deny\"\nallow = [{many}]\n");
+        let p = doc_at(tmp.path(), &text);
+        let asked = unset(&p, "env.A").unwrap_err();
+        assert!(matches!(asked, ManageError::LayerRefused(_)), "{asked}");
+        let notes = edit_notes(&p, "", text.as_bytes(), &mut Vec::new());
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        for said in [asked.to_string(), notes[0].clone()] {
+            assert!(said.contains("more than 100 patterns"), "{said}");
+            assert!(said.contains("`sbx config edit`"), "{said}");
+            assert!(!said.contains("config unset"), "{said}");
+        }
+        // The control: a value at fault is taken out by its key.
+        let p = doc_at(
+            tmp.path(),
+            "[env]\nA = \"1\"\n[network]\nmode = \"bogus\"\n",
+        );
+        let asked = unset(&p, "env.A").unwrap_err().to_string();
+        assert!(asked.contains("`sbx config unset <key>`"), "{asked}");
     }
 
     /// A value the validation refuses is sent to what takes it, and never back to the verb that
