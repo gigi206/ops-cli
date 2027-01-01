@@ -317,12 +317,7 @@ mod tests {
     fn a_handler_resolves_on_the_cages_path_whatever_path_the_caller_passes() {
         let cage_bin = crate::testutil::TmpDir::new();
         let browser = cage_bin.join("sbx-probe-browser");
-        std::fs::write(&browser, "#!/bin/sh\necho \"opened $1\" >&2\n").unwrap();
-        std::fs::set_permissions(
-            &browser,
-            std::os::unix::fs::PermissionsExt::from_mode(0o755),
-        )
-        .unwrap();
+        crate::testutil::write_script(&browser, "echo \"opened $1\" >&2");
         let handlers = table(&[("https", handler(&["sbx-probe-browser"], OpenMode::Exec))]);
         let dir = crate::testutil::TmpDir::new();
         let script = dir.join("xdg-open");

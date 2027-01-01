@@ -802,6 +802,46 @@ fn attempted<T>(
     }
 }
 
+/// [`provisioned`] for what comes from more servers than the binary cache: `servers` names each
+/// host it is fetched from. While they all take a connection, a failure is the test's, save one
+/// that is their own ([`is_the_servers`]).
+#[track_caller]
+pub(crate) fn provisioned_from<T>(
+    what: &str,
+    servers: &[&str],
+    provision: impl FnMut() -> std::io::Result<T>,
+) -> Option<T> {
+    use std::net::ToSocketAddrs;
+    let takes_one = |server: &&str| {
+        let found = (*server, 443).to_socket_addrs();
+        found.is_ok_and(|mut addrs| {
+            let wait = std::time::Duration::from_secs(5);
+            addrs.any(|addr| std::net::TcpStream::connect_timeout(&addr, wait).is_ok())
+        })
+    };
+    let named = servers.join(", ");
+    match attempted(provision, || servers.iter().all(takes_one)) {
+        Attempted::Done(built) => Some(built),
+        Attempted::OutOfReach(e) => {
+            skip_unreachable!("skipping {what}: not every one of {named} is reachable ({e})");
+            None
+        }
+        Attempted::Failed(e) if is_the_servers(&e.to_string()) => {
+            skip_unreachable!("skipping {what}: one of {named} does not serve it now ({e})");
+            None
+        }
+        Attempted::Failed(e) => panic!("{what}: failed twice, and {named} can be reached: {e}"),
+    }
+}
+
+/// Whether the failure `why`, worded by nix, is a server's that answered: an error of its own or a
+/// quota that is spent, neither of which says anything of what was asked.
+fn is_the_servers(why: &str) -> bool {
+    ["HTTP error 5", "HTTP error 429", "rate limit exceeded"]
+        .iter()
+        .any(|sign| why.contains(sign))
+}
+
 /// A `dbus-daemon` of the test's own, killed when the test ends however it ends.
 pub(crate) struct TestBus(std::process::Child);
 
@@ -2713,6 +2753,34 @@ mod fixture_root_tests {
 #[cfg(test)]
 mod skip_macro_tests {
     use super::{EnvVar, TmpDir, env_lock};
+
+    /// A server that answers with an outage of its own, or with a quota that is spent, excuses the
+    /// test; one that says there is no such file does not, nor does what sbx makes of an answer.
+    #[test]
+    fn a_failure_of_the_servers_is_told_from_one_of_the_test() {
+        for (why, theirs) in [
+            (
+                "unable to download 'https://h.test/x': HTTP error 503",
+                true,
+            ),
+            (
+                "unable to download 'https://h.test/x': HTTP error 429",
+                true,
+            ),
+            (
+                "HTTP error 403: API rate limit exceeded for 192.0.2.1",
+                true,
+            ),
+            (
+                "unable to download 'https://h.test/x': HTTP error 404",
+                false,
+            ),
+            ("parsing JSON from https://h.test/x: expected value", false),
+        ] {
+            assert_eq!(super::is_the_servers(why), theirs, "{why}");
+        }
+    }
+
     /// The three promises of the skip macros, asserted together because they are one contract: a
     /// skip is **recorded** so a run can report it, a host skip **fails** where the host was
     /// declared capable, and a remote skip never does — no setting on this machine makes a binary

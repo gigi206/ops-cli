@@ -2333,35 +2333,51 @@ mod tests {
     /// A throwaway cage whose bwrap ends without a report is let go even when what bwrap started is
     /// still held on the block pipe with bwrap's standard error open: the pipe is released before
     /// the wait, so the child ends and the wait with it.
+    ///
+    /// Run in a process of its own: the ends of the two pipes meant for bwrap cross any exec, so a
+    /// program a neighbouring test started meanwhile would hold the report open while it runs.
     #[test]
     fn a_throwaway_cage_that_reports_nothing_is_not_waited_on_forever() {
-        let tmp = crate::testutil::TmpDir::new();
-        // `--info-fd N --block-fd M` come first, as `with_sync_fds` places them: a child that
-        // closes the report and waits on the block pipe, holding standard error, outlives it.
-        // Through bash, whose redirections take a descriptor of more than one digit.
-        let bwrap = stand_in(
-            &tmp,
-            "bwrap",
-            r#"exec bash -c 'info=$2; block=$4; ( eval "exec $info>&-"; cat <&"$block" >/dev/null ) & exit 0' bash "$@""#,
+        if crate::pathfind::find_on_path("bash").is_none() {
+            skip_incapable!("skipping the cage that reports nothing: no bash on PATH");
+            return;
+        }
+        let entry = concat!(module_path!(), "::a_throwaway_cage_is_let_go");
+        let ran = crate::testutil::run_alone(entry);
+        assert!(
+            ran.ended_well(),
+            "the process ended with {}: {}{}",
+            ran.status,
+            ran.stdout,
+            ran.stderr
         );
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let started = loop {
-                match throwaway_cage(&bwrap) {
-                    Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => {
-                        std::thread::sleep(std::time::Duration::from_millis(20));
-                    }
-                    other => break other.map(|_| ()),
-                }
-            };
-            let _ = tx.send(started);
+    }
+
+    /// What [`a_throwaway_cage_that_reports_nothing_is_not_waited_on_forever`] runs.
+    #[test]
+    #[ignore = "run alone by the test that reads how it ended"]
+    fn a_throwaway_cage_is_let_go() {
+        crate::testutil::when_run_alone(|dir| {
+            let left = Path::new(dir).join("left");
+            let bwrap = Path::new(dir).join("bwrap");
+            // `--info-fd N --block-fd M` come first, as `with_sync_fds` places them: a child that
+            // closes the report and waits on the block pipe, holding standard error, outlives it.
+            // Through bash, whose redirections take a descriptor of more than one digit. The child
+            // writes the file `$0` names before it closes the report.
+            let child = r#": > "$0"; eval "exec $info>&-"; cat <&"$block" >/dev/null"#;
+            crate::testutil::write_script(
+                &bwrap,
+                &format!(
+                    "exec bash -c 'info=$2; block=$4; ( {child} ) & exit 0' {} \"$@\"",
+                    crate::testutil::sh_word(&left)
+                ),
+            );
+            // Ended without a report, not refused before it started: the path that waits was taken.
+            let e = throwaway_cage(&bwrap).expect_err("no report, no cage");
+            assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof, "{e}");
+            assert!(left.exists(), "the stand-in left no child behind it");
+            Ok(())
         });
-        let started = rx
-            .recv_timeout(std::time::Duration::from_secs(20))
-            .expect("the throwaway cage was waited on past the child it left");
-        // Ended without a report, not refused before it started: the path that waits was taken.
-        let e = started.expect_err("no report, no cage");
-        assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof, "{e}");
     }
 
     /// A process that is not a subreaper ends none of its children: what [`put_down`] ends is what
@@ -2719,19 +2735,26 @@ mod tests {
         assert_eq!(child_pid(b"{\"child-pid\": x1,"), None);
     }
 
-    /// Half a wiring is not one: without the socket there is nothing to hand a captured connection
-    /// to, and without `nft` no rule can be installed. Either alone must degrade, never half-wire.
+    /// Part of a wiring is not one: without the socket there is nothing to hand a captured
+    /// connection to, without `nft` no rule can be installed, and without bwrap the tap has no cage
+    /// to run in. Any of the three missing must degrade, never half-wire.
     #[test]
     fn half_a_tap_wiring_is_no_wiring() {
-        for opts in [
-            vec![OsString::from("--tap"), OsString::from("/run/s.sock")],
-            vec![OsString::from("--nft"), OsString::from("/usr/sbin/nft")],
-        ] {
-            let mut argv = opts;
-            argv.push(OsString::from("--"));
-            argv.push(OsString::from("/usr/bin/bwrap"));
+        let options = [
+            ("--tap", "/run/s.sock"),
+            ("--bwrap", "/usr/bin/bwrap"),
+            ("--nft", "/usr/sbin/nft"),
+        ];
+        for given in 0..1 << options.len() {
+            let mut argv: Vec<OsString> = Vec::new();
+            for (at, (option, value)) in options.iter().enumerate() {
+                if given & (1 << at) != 0 {
+                    argv.extend([option.into(), value.into()]);
+                }
+            }
+            argv.extend(["--".into(), "/usr/bin/bwrap".into()]);
             let (tap, _) = split_holder_args(&argv).expect("parsed");
-            assert_eq!(tap, None);
+            assert_eq!(tap.is_some(), given == 0b111, "{argv:?}");
         }
     }
 }

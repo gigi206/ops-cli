@@ -1754,7 +1754,8 @@ mod tests {
     #[test]
     fn every_synthesized_rule_parses_as_a_real_rule() {
         // A candidate must round-trip through the classifier the write path uses, or it would be a
-        // rule the launch then drops. Exercised across all three granularities.
+        // rule the launch then drops. Exercised across all three granularities, and counted: one
+        // the classifier refuses is left out of the rules, where nothing below would see it.
         let events = [
             ev("api.test", 443, None, Some("/v1/chat"), "denied-default"),
             ev(
@@ -1779,13 +1780,35 @@ mod tests {
                 "denied-method",
             ),
         ];
-        for gran in [Granularity::Domain, Granularity::Path, Granularity::Exact] {
-            for rule in rules(&events, gran) {
+        for (gran, learned) in [
+            (Granularity::Domain, 4),
+            (Granularity::Path, 4),
+            // The refusal that carries no method has no exact rule.
+            (Granularity::Exact, 3),
+        ] {
+            let rules = rules(&events, gran);
+            assert_eq!(rules.len(), learned, "at {gran:?}: {rules:?}");
+            for rule in rules {
                 assert!(
                     classify(&rule).is_ok(),
                     "must classify at {gran:?}: {rule:?}"
                 );
             }
+        }
+    }
+
+    /// At `exact`, a refusal with no method a rule can name is told, and teaches no rule.
+    #[test]
+    fn exact_learns_nothing_from_a_refusal_without_a_usable_method() {
+        for (method, why) in [
+            (None, "the refusal carries no method"),
+            (Some("M-SEARCH"), "unusable method `M-SEARCH`"),
+        ] {
+            let refusal = ev("api.test", 443, method, Some("/v1/chat"), "denied-default");
+            let out = synthesize(&[refusal], &empty_policy(), Granularity::Exact);
+            assert!(out.rules.is_empty(), "{method:?}: {:?}", out.rules);
+            let told = format!("skipped `https://api.test` for `exact` — {why}");
+            assert_eq!(out.notes, [told]);
         }
     }
 

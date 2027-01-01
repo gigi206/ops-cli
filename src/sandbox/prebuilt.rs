@@ -2013,6 +2013,7 @@ mod tests {
         }
     }
     use super::super::appimage::AppImage;
+    use super::super::binary::Binary;
     use super::super::deb::Deb;
     use super::super::tarball::Tarball;
     use super::*;
@@ -2458,6 +2459,8 @@ mod tests {
             ("four", Backend::AppImageResolve { command: command() }),
             ("five", Backend::TarballResolve { command: command() }),
             ("six", Backend::DebResolve { command: command() }),
+            ("seven", Backend::Binary("https://example.com/x".into())),
+            ("eight", Backend::BinaryResolve { command: command() }),
         ]
         .into_iter()
         .map(|(name, backend)| pkg(name, backend, true))
@@ -2790,11 +2793,11 @@ mod tests {
         };
         assert_eq!(
             walk(DIRECT_ORDER, false),
-            ["deb:two", "appimage:three", "tarball:one"]
+            ["deb:two", "appimage:three", "tarball:one", "binary:seven"]
         );
         assert_eq!(
             walk(RESOLVE_ORDER, true),
-            ["tarball:five", "deb:six", "appimage:four"]
+            ["tarball:five", "deb:six", "appimage:four", "binary:eight"]
         );
     }
 
@@ -2867,42 +2870,39 @@ error: unable to download 'https://example.com/app.deb': Could not resolve hostn
 
     #[test]
     fn prefetch_hash_folds_the_cause_when_quiet_and_names_the_step_when_loud() {
-        use std::os::unix::fs::PermissionsExt;
-
         let data = TmpDir::new();
         let layout = Layout::under(data.path());
         // A stand-in for the engine, failing the way nix does: a retry `warning:` ahead of the one
         // `error:` line carrying the cause. Both arms run it, so the framing is the only variable.
         // The loud arm inherits its `stderr`, so these two lines reach the terminal during a run.
         let nix = data.path().join("fake-nix");
-        std::fs::write(
+        crate::testutil::write_script(
             &nix,
-            "#!/bin/sh\n\
-             echo \"warning: unable to download 'https://example.com/demo-app.tar.gz': \
+            "echo \"warning: unable to download 'https://example.com/demo-app.tar.gz': \
              retrying (attempt 1/5)\" >&2\n\
              echo \"error: unable to download 'https://example.com/demo-app.tar.gz': \
              HTTP error 404\" >&2\n\
-             exit 1\n",
-        )
-        .expect("the stand-in engine is written");
-        std::fs::set_permissions(&nix, std::fs::Permissions::from_mode(0o755))
-            .expect("the stand-in engine is made executable");
-        let url = "https://example.com/demo-app.tar.gz";
+             exit 1",
+        );
+        let refused = |quiet: bool| {
+            crate::testutil::result_past_etxtbsy("the stand-in engine", || {
+                let url = "https://example.com/demo-app.tar.gz";
+                prefetch_hash(&nix, &layout, url, quiet, None)
+            })
+            .expect_err("the stand-in engine fails")
+            .to_string()
+        };
 
         // An `sbx upgrade` re-resolve captures stderr, so its summary prints the cause in place of
         // the fetch's own multi-line output.
-        let quiet =
-            prefetch_hash(&nix, &layout, url, true, None).expect_err("the stand-in engine fails");
         assert_eq!(
-            quiet.to_string(),
+            refused(true),
             "unable to download 'https://example.com/demo-app.tar.gz': HTTP error 404"
         );
 
         // A first launch has already streamed that output to the terminal, so its error names the
         // step alone rather than repeating what the user just read.
-        let loud =
-            prefetch_hash(&nix, &layout, url, false, None).expect_err("the stand-in engine fails");
-        assert_eq!(loud.to_string(), "nix store prefetch-file failed");
+        assert_eq!(refused(false), "nix store prefetch-file failed");
     }
 
     /// A failed prefetch whose stderr has no `error:` line is reported by that whole stderr, which
@@ -3508,9 +3508,10 @@ error: unable to download 'https://example.com/app.deb': Could not resolve hostn
         assert_eq!(lock_file(&Deb), "deb-packages.lock");
         assert_eq!(lock_file(&AppImage), "appimage-packages.lock");
         assert_eq!(lock_file(&Tarball), "tarball-packages.lock");
+        assert_eq!(lock_file(&Binary), "binary-packages.lock");
         assert_eq!(
-            [Deb.name(), AppImage.name(), Tarball.name()],
-            ["deb", "appimage", "tarball"]
+            [Deb.name(), AppImage.name(), Tarball.name(), Binary.name()],
+            ["deb", "appimage", "tarball", "binary"]
         );
     }
 
@@ -3533,6 +3534,7 @@ error: unable to download 'https://example.com/app.deb': Could not resolve hostn
             (&Deb as &dyn Kind, crate::config::Backend::Deb(url.clone())),
             (&AppImage, crate::config::Backend::AppImage(url.clone())),
             (&Tarball, crate::config::Backend::Tarball(url.clone())),
+            (&Binary, crate::config::Backend::Binary(url.clone())),
         ] {
             assert_eq!(
                 super::super::inspect::prebuilt_lockfile(&backend).as_deref(),
@@ -3611,8 +3613,12 @@ error: unable to download 'https://example.com/app.deb': Could not resolve hostn
             .arg(&payload)
             .arg(".")
             .status();
-        if !made.map(|s| s.success()).unwrap_or(false) {
-            return; // no host `tar`: the phase is a builder's, not this machine's
+        // The phase is a builder's, which brings its own `tar`, and not this machine's.
+        if !made.as_ref().is_ok_and(|status| status.success()) {
+            skip_incapable!(
+                "skipping the bounded unpack: the host's `tar` made no archive: {made:?}"
+            );
+            return;
         }
 
         let run = |ceiling: u64| {
@@ -3673,8 +3679,10 @@ error: unable to download 'https://example.com/app.deb': Could not resolve hostn
             .arg(&payload)
             .args(["a", "b"])
             .status();
-        if !made.map(|s| s.success()).unwrap_or(false) {
-            return; // no host `tar`: the phase is a builder's, not this machine's
+        // The phase is a builder's, which brings its own `tar`, and not this machine's.
+        if !made.as_ref().is_ok_and(|status| status.success()) {
+            skip_incapable!("skipping the cut archive: the host's `tar` made no archive: {made:?}");
+            return;
         }
         let work = tmp.path().join("work");
         std::fs::create_dir_all(&work).expect("work dir");

@@ -1983,6 +1983,11 @@ mod resolve_tests {
     use super::*;
     use crate::testutil::TmpDir;
 
+    /// The host of [`NIXHUB_BASE`].
+    fn nixhub() -> &'static str {
+        NIXHUB_BASE.split('/').nth(2).expect("a URL with a host")
+    }
+
     #[test]
     fn resolves_a_known_package_to_a_pinned_commit_and_attribute() {
         let Some(nix) = store::resolve_nix(None) else {
@@ -1996,13 +2001,11 @@ mod resolve_tests {
             pkg: "jq".into(),
             version: "latest".into(),
         };
-        let pin = match resolve(&nix, &layout, &tool, &current_system(), false) {
-            Ok(p) => p,
-            Err(e) => {
-                // the GET needs the network; treat an unreachable nixhub as a skip
-                skip_unreachable!("skipping nixhub resolution: {e}");
-                return;
-            }
+        let resolved = crate::testutil::provisioned_from("nixhub resolution", &[nixhub()], || {
+            resolve(&nix, &layout, &tool, &current_system(), false)
+        });
+        let Some(pin) = resolved else {
+            return;
         };
         assert!(
             is_commit(&pin.commit),
@@ -2063,19 +2066,20 @@ mod resolve_tests {
         );
 
         // trusted: jq is resolved via nixhub and realised onto a bin dir (needs the net)
-        let out = match provision(
-            &nix,
-            &layout,
-            proj.path(),
-            &files,
-            crate::trust::TrustState::Trusted,
-            &current_system(),
-        ) {
-            Ok(v) => v,
-            Err(e) => {
-                skip_unreachable!("skipping nix-tool provisioning: {e}");
-                return;
-            }
+        let servers = [nixhub(), "github.com", "cache.nixos.org"];
+        let provisioned =
+            crate::testutil::provisioned_from("nix-tool provisioning", &servers, || {
+                provision(
+                    &nix,
+                    &layout,
+                    proj.path(),
+                    &files,
+                    crate::trust::TrustState::Trusted,
+                    &current_system(),
+                )
+            });
+        let Some(out) = provisioned else {
+            return;
         };
         assert_eq!(out.bins.len(), 1, "only the `nix:` tool is provisioned");
         assert_eq!(out.roots.len(), 1, "the provisioned tool surfaces one root");
@@ -2356,18 +2360,57 @@ mod resolve_tests {
         );
     }
 
+    /// Roll the tools `files` declare in `project`, running `meanwhile` while the roll resolves:
+    /// its `nix` is a stand-in that says it has started, waits until `meanwhile` is done, and
+    /// fails.
+    fn roll_resolving_while(
+        layout: &Layout,
+        project: &Path,
+        files: &[(String, Vec<u8>)],
+        system: &str,
+        meanwhile: impl FnOnce(),
+    ) -> Vec<ToolUpgrade> {
+        use crate::testutil::{TmpDir, sh_word, write_script};
+        use std::time::{Duration, Instant};
+        let dir = TmpDir::new();
+        let (started, done) = (dir.join("started"), dir.join("done"));
+        let nix = dir.join("nix");
+        write_script(
+            &nix,
+            &format!(
+                ": > {}\nn=0\n\
+                 while [ ! -e {} ] && [ $n -lt 600 ]; do sleep 0.1; n=$((n+1)); done\n\
+                 exit 1",
+                sh_word(&started),
+                sh_word(&done)
+            ),
+        );
+        std::thread::scope(|threads| {
+            let roll = threads.spawn(|| {
+                let apply = crate::sandbox::RollMode::Apply;
+                upgrade_tools(&nix, layout, project, files, system, apply)
+            });
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !started.exists() && !roll.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let resolving = started.exists() && !roll.is_finished();
+            meanwhile();
+            std::fs::write(&done, b"").expect("let the stand-in go");
+            let outcomes = roll.join().unwrap().expect("the roll");
+            assert!(resolving, "the roll resolved nothing: {outcomes:?}");
+            outcomes
+        })
+    }
+
     /// A roll writes what it decided onto the lock as it reads at the end, under the writer guard: a
-    /// pin a launch wrote while the roll resolved survives, and the roll's pruning still lands. The
-    /// resolution is made to take a second by a stand-in `nix` that sleeps, then fails.
+    /// pin a launch wrote while the roll resolved survives, and the roll's pruning still lands.
     #[test]
     fn a_roll_keeps_a_pin_a_launch_wrote_while_it_resolved() {
         use crate::testutil::TmpDir;
         let data = TmpDir::new();
         let layout = Layout::under(data.path());
         let project = TmpDir::new();
-        let bin = TmpDir::new();
-        let slow_nix = bin.path().join("nix");
-        crate::testutil::write_script(&slow_nix, "sleep 1; exit 1");
         let system = current_system();
         let id = super::super::binds::project_runtime_id(project.path()).expect("project id");
         let lock_path = layout
@@ -2389,30 +2432,14 @@ mod resolve_tests {
             b"[tools]\n\"nix:ripgrep\" = \"latest\"\n".to_vec(),
         )];
 
-        let roll = {
-            let (layout, project, system) =
-                (layout.clone(), project.path().to_path_buf(), system.clone());
-            std::thread::spawn(move || {
-                upgrade_tools(
-                    &slow_nix,
-                    &layout,
-                    &project,
-                    &mise_files,
-                    &system,
-                    crate::sandbox::RollMode::Apply,
-                )
-            })
-        };
         // While the roll resolves, a launch pins a tool of its own, the way `provision` does.
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        {
+        roll_resolving_while(&layout, project.path(), &mise_files, &system, || {
             let _writing =
                 store::hold_lock_for_write(&layout, &lock_path, &|_| {}).expect("the guard");
             let mut theirs = ResolutionLock::read(&lock_path).unwrap();
             theirs.insert("jq", "1.7.1", &system, &pin("1.7.1"));
             theirs.write(&lock_path).expect("the launch's write");
-        }
-        roll.join().unwrap().expect("the roll");
+        });
 
         let after = ResolutionLock::read(&lock_path).unwrap();
         assert!(
@@ -2427,16 +2454,13 @@ mod resolve_tests {
 
     /// A roll prunes an entry no longer declared only while it holds what the roll's snapshot read:
     /// one a launch rewrote while the roll resolved comes from a newer reading of the config, and
-    /// stays. The resolution is made to take a second by a stand-in `nix` that sleeps, then fails.
+    /// stays.
     #[test]
     fn a_roll_keeps_a_stale_entry_a_launch_rewrote_while_it_resolved() {
         use crate::testutil::TmpDir;
         let data = TmpDir::new();
         let layout = Layout::under(data.path());
         let project = TmpDir::new();
-        let bin = TmpDir::new();
-        let slow_nix = bin.path().join("nix");
-        crate::testutil::write_script(&slow_nix, "sleep 1; exit 1");
         let system = current_system();
         let id = super::super::binds::project_runtime_id(project.path()).expect("project id");
         let lock_path = layout
@@ -2458,30 +2482,14 @@ mod resolve_tests {
             b"[tools]\n\"nix:ripgrep\" = \"latest\"\n".to_vec(),
         )];
 
-        let roll = {
-            let (layout, project, system) =
-                (layout.clone(), project.path().to_path_buf(), system.clone());
-            std::thread::spawn(move || {
-                upgrade_tools(
-                    &slow_nix,
-                    &layout,
-                    &project,
-                    &mise_files,
-                    &system,
-                    crate::sandbox::RollMode::Apply,
-                )
-            })
-        };
         // While the roll resolves, a launch whose config declares `oldtool` again pins it anew.
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        {
+        let outcomes = roll_resolving_while(&layout, project.path(), &mise_files, &system, || {
             let _writing =
                 store::hold_lock_for_write(&layout, &lock_path, &|_| {}).expect("the guard");
             let mut theirs = ResolutionLock::read(&lock_path).unwrap();
             theirs.insert("oldtool", "1.0", &system, &pin('b'));
             theirs.write(&lock_path).expect("the launch's write");
-        }
-        let outcomes = roll.join().unwrap().expect("the roll");
+        });
 
         assert_eq!(
             ResolutionLock::read(&lock_path)

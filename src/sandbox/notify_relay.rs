@@ -1695,7 +1695,7 @@ async fn relay(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::{bus_address, test_bus};
+    use crate::testutil::{accept_within, bus_address, test_bus};
 
     /// How long a test waits for a bus, a name or a signal before it fails rather than hangs.
     const SOCKET_WAIT: Duration = Duration::from_secs(10);
@@ -2218,6 +2218,37 @@ mod tests {
         assert!(ids.owns(7, &None));
     }
 
+    /// Wait until a relay's thread is held in `connect`: seen in the same call twice, where one
+    /// that is answered is through it at once.
+    fn once_a_dial_waits() {
+        let held = || -> HashSet<(std::ffi::OsString, String)> {
+            let connect = format!("{} ", libc::SYS_connect);
+            std::fs::read_dir("/proc/self/task")
+                .expect("this process's threads")
+                .flatten()
+                .filter_map(|thread| {
+                    let read = |name| std::fs::read_to_string(thread.path().join(name)).ok();
+                    // The kernel keeps the first fifteen bytes of a thread's name.
+                    let relay = read("comm")?.trim_end() == "sbx-notify-rela";
+                    let call =
+                        read("syscall").filter(|call| relay && call.starts_with(&connect))?;
+                    Some((thread.file_name(), call))
+                })
+                .collect()
+        };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut before = held();
+        loop {
+            std::thread::sleep(Duration::from_millis(50));
+            let now = held();
+            if !now.is_disjoint(&before) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "no relay waits in its dial");
+            before = now;
+        }
+    }
+
     /// A socket at the private bus's name that never serves the relay does not hold the teardown:
     /// the cage can put one there. Both ways it can fail to serve are taken — a listener that
     /// takes the connection and never answers the handshake, and one whose backlog is full, so the
@@ -2234,7 +2265,7 @@ mod tests {
             let host_address = bus_address(&host);
             let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let _daemon = fake_daemon(&host_address, &seen, false);
-            let _silent = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+            let silent = std::os::unix::net::UnixListener::bind(&sock).unwrap();
             let mut _queued = Vec::new();
             if backlog_full {
                 loop {
@@ -2248,9 +2279,24 @@ mod tests {
                     }
                 }
             }
+            if backlog_full && std::fs::read("/proc/thread-self/syscall").is_err() {
+                skip_incapable!("skipping the full backlog: no reading the call a thread is in");
+                return;
+            }
             let relay = NotifyRelay::start_on(sock, Some(host_address), Default::default());
-            // Long enough for the relay to have dialed and to be waiting on the bus.
-            std::thread::sleep(Duration::from_millis(500));
+            let _unanswered = if backlog_full {
+                once_a_dial_waits();
+                None
+            } else {
+                use std::io::Read as _;
+                let mut dialed = accept_within(&silent, "the relay dials the private bus");
+                dialed
+                    .set_read_timeout(Some(Duration::from_secs(30)))
+                    .unwrap();
+                let mut first = [0];
+                dialed.read_exact(&mut first).expect("its handshake");
+                Some(dialed)
+            };
 
             let (tx, rx) = std::sync::mpsc::channel();
             let started = Instant::now();

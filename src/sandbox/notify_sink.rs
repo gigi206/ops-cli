@@ -2446,7 +2446,7 @@ mod tests {
         n.block(net_block("api.example.com:443", "denied-default"));
         // A second sender, alive across the teardown.
         let held = n.tx.clone().expect("an enabled notifier has a sender");
-        drop(n);
+        crate::testutil::returns_within(LONG_ENOUGH, "the teardown", move || drop(n));
         assert_eq!(
             seen.lock().unwrap().len(),
             1,
@@ -3673,49 +3673,91 @@ mod tests {
     /// use — including the answer "there is none", which is an answer and not a reason to look
     /// again. The search weighs every candidate's owner and mode, and on WSL several of those
     /// candidates are on the Windows drive, so repeating it per announcement is the defect.
+    ///
+    /// Run in a process of its own, whose `PATH` holds two directories of the test's: under WSL the
+    /// one this process was given leads to the real launcher, which would raise a real toast.
     #[test]
     fn the_toast_launcher_is_resolved_once_and_then_reused() {
-        let mut sink = WslToastSink {
-            context: "test".into(),
-            // Already made, so the delivery does not also run the two interop round-trips of the
-            // visibility probe, which this test is not about.
-            diagnosed: true,
-            toaster: Toaster::default(),
-        };
-
-        // The invariant is that the slot is filled, not what it was filled with: `Some(None)` —
-        // searched and there is none — is as much an answer as a path, and asserting which one
-        // would be asserting whether this host is WSL.
-        assert!(sink.deliver("first", "body", None).is_ok());
-        assert!(
-            sink.toaster.powershell.is_some(),
-            "the first delivery must record that it searched, whatever it found"
-        );
-
-        // Stand a launcher in the remembered slot. If the delivery searched again it would find
-        // nothing here too, and spawn nothing; a child proves it used what was kept.
         let tmp = crate::testutil::TmpDir::new();
-        let fake = tmp.join("launcher");
-        crate::testutil::write_script(&fake, "exit 0");
-        // Run once first: a neighbouring test's fork may still hold the descriptor the write used,
-        // and the delivery takes a spawn that fails on it for a toast it could not show, not for an
-        // error. One run that starts means no copy is left, and none can be made after.
-        crate::testutil::output_past_etxtbsy(&mut std::process::Command::new(&fake));
-        sink.toaster.powershell = Some(Some(fake.clone()));
-
-        assert!(sink.deliver("second", "body", None).is_ok());
-        assert_eq!(
-            sink.toaster.powershell.as_ref().and_then(Option::as_ref),
-            Some(&fake),
-            "a delivery must not overwrite the launcher it was given"
-        );
-        assert_eq!(
-            sink.toaster.pending.len(),
-            1,
-            "the kept launcher is the one a toast is spawned from"
-        );
-        for (_, child) in &mut sink.toaster.pending {
-            let _ = child.wait();
+        let path = ["first", "second"].map(|dir| tmp.join(dir));
+        for dir in &path {
+            std::fs::create_dir(dir).unwrap();
         }
+        let entry = concat!(module_path!(), "::the_toasts_raised_as_launchers_appear");
+        let ran = crate::testutil::run_within(
+            crate::testutil::alone(entry, tmp.path())
+                .env("PATH", std::env::join_paths(&path).unwrap())
+                .stdin(std::process::Stdio::null()),
+            "the toasts raised alone",
+        );
+        assert!(
+            ran.ended_well(),
+            "the process ended with {}: {}{}",
+            ran.status,
+            ran.stdout,
+            ran.stderr
+        );
+    }
+
+    /// What [`the_toast_launcher_is_resolved_once_and_then_reused`] runs, handed the directory its
+    /// `PATH` names the `first` and the `second` of.
+    #[test]
+    #[ignore = "run alone, since it reads the `PATH` of its process"]
+    fn the_toasts_raised_as_launchers_appear() {
+        crate::testutil::when_run_alone(|tmp| {
+            let stands_in = |dir: &str| {
+                let launcher = std::path::Path::new(tmp).join(dir).join("powershell.exe");
+                crate::testutil::write_script(&launcher, "exit 0");
+                launcher
+            };
+            let sink = || WslToastSink {
+                context: "test".into(),
+                // Already made, so the delivery does not also run the two interop round-trips of
+                // the visibility probe, which this test is not about.
+                diagnosed: true,
+                toaster: Toaster::default(),
+            };
+            // Deliver one, and answer how many toasts it leaves on their way, each waited for.
+            let raised = |sink: &mut WslToastSink| {
+                assert!(sink.deliver("refused", "body", None).is_ok());
+                for (_, child) in &mut sink.toaster.pending {
+                    child.wait().expect("the stand-in ends");
+                }
+                sink.toaster.pending.len()
+            };
+
+            let mut without = sink();
+            assert_eq!(raised(&mut without), 0);
+            assert_eq!(without.toaster.powershell, Some(None), "searched for");
+            let second = stands_in("second");
+            assert_eq!(raised(&mut without), 0, "searched for again");
+
+            let mut with = sink();
+            assert_eq!(raised(&mut with), 1);
+            stands_in("first");
+            assert_eq!(raised(&mut with), 1);
+            assert_eq!(with.toaster.powershell, Some(Some(second)), "kept");
+            Ok(())
+        });
+    }
+
+    /// A bus that takes the connection and never answers is given up on, once the window is over:
+    /// the reconnect runs on the thread the teardown joins.
+    #[test]
+    fn a_bus_that_never_answers_is_given_up_on_once_the_window_is_over() {
+        let tmp = crate::testutil::TmpDir::new();
+        let socket = tmp.join("bus");
+        let _silent = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let address = crate::testutil::bus_address(&socket);
+        let window = Duration::from_millis(200);
+        let connecting = move || {
+            let started = Instant::now();
+            let sink = DesktopSink::connect_within(Some(&address), "sbx".into(), window);
+            (sink.is_some(), started.elapsed())
+        };
+        let (connected, took) =
+            crate::testutil::returns_within(LONG_ENOUGH, "a silent bus", connecting);
+        assert!(!connected, "connected to a bus that said nothing");
+        assert!(took >= window, "given up on after {took:?}");
     }
 }

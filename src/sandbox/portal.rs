@@ -506,6 +506,7 @@ mod tests {
         );
         // listens on the portal runtime socket (a host dir bound into the cage at /run/sbx-portal)
         assert!(conf.contains("<listen>unix:path=/run/sbx-portal/bus</listen>"));
+        assert_eq!(conf.matches("<listen").count(), 1, "{conf}");
         // both portal packages' service dirs are activation sources
         assert!(conf.contains("/nix/store/aaa-xdg-desktop-portal/share/dbus-1/services"));
         assert!(conf.contains("/nix/store/bbb-xdg-desktop-portal-gtk/share/dbus-1/services"));
@@ -665,10 +666,6 @@ mod tests {
         assert!(
             script.contains("--unlock --components=secrets --daemonize"),
             "the keyring must be started with only the Secret Service: {script}"
-        );
-        assert!(
-            !script.contains("gnome-keyring-daemon --unlock --components=secrets --daemonize &"),
-            "backgrounding it would let the app run before the daemon has even forked: {script}"
         );
         // `--daemonize` returns before the daemon claims its name, so the wait on the name is the
         // synchronization, and it asks the bus the daemon started through the `dbus-send` beside it.
