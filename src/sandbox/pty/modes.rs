@@ -198,6 +198,24 @@ mod tests {
         }
     }
 
+    /// Each mode a terminal starts without is ended when it was left on, and each it starts with is
+    /// asked for when it was left off. The numbers are written here and not read from the tables,
+    /// so one lost from them is missed.
+    #[test]
+    fn every_mode_a_program_may_leave_changed_is_put_back() {
+        for mode in [
+            1, 5, 9, 66, 1000, 1001, 1002, 1003, 1004, 1005, 1006, 1015, 1016, 2004, 2026, 2031,
+            2048,
+        ] {
+            let left_on = format!("\x1b[?{mode}h");
+            assert_eq!(after(&left_on), format!("\x1b[?{mode}l"));
+        }
+        for mode in [7, 25] {
+            let left_off = format!("\x1b[?{mode}l");
+            assert_eq!(after(&left_off), format!("\x1b[?{mode}h"));
+        }
+    }
+
     /// The other screen goes by the mode it was asked by, and the keyboard of each screen is put
     /// back while that screen shows.
     #[test]
@@ -205,6 +223,7 @@ mod tests {
         for (output, back) in [
             ("\x1b[?1049h", "\x1b[?1049l"),
             ("\x1b[?47h", "\x1b[?47l"),
+            ("\x1b[?1047h", "\x1b[?1047l"),
             ("\x1b[?1049h\x1b[?1047l", ""),
             ("\x1b[>1u", "\x1b[<1u"),
             ("\x1b[>1u\x1b[>5u\x1b[<u", "\x1b[<1u"),
