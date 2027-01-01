@@ -6202,8 +6202,8 @@ fn is_valid_mise_engine(s: &str) -> bool {
 
 /// An env key usable with `--setenv`: non-empty, and free of `=` and control
 /// characters (NUL, newline). A malformed key — reachable through a quoted TOML
-/// key — is dropped rather than handed to the sandbox.
-fn is_valid_env_key(key: &str) -> bool {
+/// key, in an `[env]` of sbx's or of a mise file — is dropped rather than handed to the sandbox.
+pub(crate) fn is_valid_env_key(key: &str) -> bool {
     !key.is_empty() && !key.contains('=') && !key.chars().any(char::is_control)
 }
 

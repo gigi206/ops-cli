@@ -2347,11 +2347,12 @@ fn a_trusted_mise_env_reaches_the_sandbox_only_once_trusted() {
     let project = TmpDir::prefixed("r", "mise-proj");
     let data = TmpDir::prefixed("r", "mise-data");
     let state = TmpDir::prefixed("r", "mise-state");
-    // a mise file declares an env var; the (empty) .sbx.toml anchors it
+    // a mise file declares an env var, and two under names no environment carries; the (empty)
+    // .sbx.toml anchors it
     std::fs::write(project.path().join(".sbx.toml"), b"").unwrap();
     std::fs::write(
         project.path().join(".mise.toml"),
-        b"[env]\nSBX_MISE_VAR = \"from-mise\"\n",
+        b"[env]\nSBX_MISE_VAR = \"from-mise\"\n\"SBX_ODD=x\" = \"y\"\n\"\" = \"z\"\n",
     )
     .unwrap();
 
@@ -2409,6 +2410,15 @@ fn a_trusted_mise_env_reaches_the_sandbox_only_once_trusted() {
         "from-mise",
         "the mise [env] value did not reach the sandbox"
     );
+    // The two that cannot be set are named, rather than ending the launch.
+    for key in ["SBX_ODD=x", ""] {
+        let said = format!(".mise.toml: ignoring malformed env key `{key}`");
+        assert!(
+            String::from_utf8_lossy(&after.stderr).contains(&said),
+            "{said}: {}",
+            String::from_utf8_lossy(&after.stderr)
+        );
+    }
 }
 
 /// The cage's own mise reads no mise file of a project sbx ignores them in, whatever their name and

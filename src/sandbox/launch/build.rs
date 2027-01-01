@@ -4523,10 +4523,29 @@ fn mise_env(prep: &Prepared) -> Result<Vec<(String, String)>, ExitCode> {
         // resolved on an app's behalf.
         &crate::sandbox::naming::cage_slug(None, &prep.cwd),
     )
+    .map(|env| {
+        let (env, malformed) = without_malformed_keys(env);
+        for key in malformed {
+            let file = &mise_cfg.name;
+            crate::diag::warn_config(&format!("{file}: ignoring malformed env key `{key}`"));
+        }
+        env
+    })
     .map_err(|e| {
         crate::diag::error(&format!("sbx: mise [env] resolution failed: {e}"));
         ExitCode::FAILURE
     })
+}
+
+/// `env`, a project's mise `[env]`, without the keys the `[env]` of a config is refused
+/// ([`crate::config::is_valid_env_key`]), and those keys. mise hands over whatever a quoted TOML
+/// key spells, and bubblewrap ends the launch on an empty one or one that holds a `=`, in a line
+/// that names neither the key nor the file.
+fn without_malformed_keys(env: Vec<(String, String)>) -> (Vec<(String, String)>, Vec<String>) {
+    let (kept, malformed): (Vec<_>, Vec<_>) = env
+        .into_iter()
+        .partition(|(key, _)| crate::config::is_valid_env_key(key));
+    (kept, malformed.into_iter().map(|(key, _)| key).collect())
 }
 
 /// The variables of the host a cage is given, and no other: what a usable session needs of a

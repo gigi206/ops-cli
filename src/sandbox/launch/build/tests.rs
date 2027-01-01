@@ -1,6 +1,17 @@
 use super::*;
 use crate::testutil::TmpDir;
 
+/// A variable of a mise file is held to the name one of a config's `[env]` is: a key no environment
+/// carries as it is written is taken out and named, and the others keep their order.
+#[test]
+fn a_mise_variable_is_held_to_the_name_of_a_configs_own() {
+    let env = ["A", "", "B=C", "1ODD", "D\nE", "F"].map(|key| (key.to_string(), "v".to_string()));
+    let (kept, malformed) = without_malformed_keys(env.to_vec());
+    let kept: Vec<_> = kept.iter().map(|(key, _)| key.as_str()).collect();
+    assert_eq!(kept, ["A", "1ODD", "F"]);
+    assert_eq!(malformed, ["", "B=C", "D\nE"]);
+}
+
 /// What still runs of a session's tasks as it ends is over before what a task writes to is taken
 /// away: here the record of what was signed, for an invocation that lasts as long as that record.
 #[test]

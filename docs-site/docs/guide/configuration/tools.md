@@ -98,7 +98,8 @@ In the cage, mise is told to trust the files of a project you approved, whether 
 declare a tool, so an interactive shell does not ask for a `mise trust` on top of your approval.
 
 A trusted project's mise `[env]` also maps into the cage, extracted by provenance so
-only variables whose source is an authorized mise file are kept.
+only variables whose source is an authorized mise file are kept. One whose name is empty, or holds
+a `=` or a control character, is left out with a warning, as it is from an [`env`](env) of sbx's.
 
 An untrusted project's mise files are withheld whole. The `[env]` is not mapped, no tool is
 installed, and the in-cage mise is kept off the project directory as it is for a project with no
