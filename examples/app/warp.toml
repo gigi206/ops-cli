@@ -30,14 +30,16 @@
 #    the cage needs no browser and no `gui`. The session token persists in the app's isolated
 #    home (`~/.warp/tui`), so later launches stay signed in. (Sign out with `/logout`.)
 #  - **WARP_API_KEY (headless)** — set the `WARP_API_KEY` environment variable; the CLI reads it
-#    directly, so a key is a credential the cage must hold. For a one-shot launch, pass it
-#    without baking it into this file:
-#        sbx app run warp --env WARP_API_KEY=…
-#    (`--env` is an authoritative one-shot override read on the HOST; the value reaches the cage
-#    env for that launch only.) For a persistent injection, uncomment the `[env]` placeholder
-#    below and add a `[secret]` block — but the wire header the CLI sends the key in is NOT yet
-#    verified (observe it with `sbx app run warp --net-learn` after login, or check the egress
-#    log) — until then the device-code login is the supported path.
+#    directly, so a key is a credential the cage must hold. For a one-shot launch, type it
+#    without baking it into this file. `read -rs` shows nothing of it, and neither the shell's
+#    history nor the list of processes holds it:
+#        read -rs KEY && SBX_ENV_WARP_API_KEY="$KEY" sbx app run warp; unset KEY
+#    (`$SBX_ENV_<NAME>` is an authoritative one-shot override read on the HOST, as `--env` is, whose
+#    value a command line would show; it reaches the cage env for that launch only.) For a
+#    persistent injection, uncomment the `[env]` placeholder below and add a `[secret]` block — but
+#    the wire header the CLI sends the key in is NOT yet verified (observe it with
+#    `sbx app run warp --net-learn` after login, or check the egress log) — until then the
+#    device-code login is the supported path.
 #
 # BYOK provider keys (OpenAI / Anthropic / Google / X Premium) are stored by `/api-keys` in the
 # OS "secure storage" — there is no system keyring in the hermetic cage, so in-cage BYOK is

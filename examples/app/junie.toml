@@ -47,9 +47,10 @@
 # CREDENTIAL POSTURE — three ways in, per JetBrains' own docs:
 #   - a **JetBrains account** (OAuth in a browser — the hermetic cage has none, so complete it on
 #     your host, or run the flow in-cage with a Chromium as `examples/app/vibe.toml` shows);
-#   - a **Junie API key** from junie.jetbrains.com/cli, read from `JUNIE_API_KEY` — pass it per
-#     launch (`sbx app run junie --env JUNIE_API_KEY=…`) or inject it host-side (the commented
-#     `[env]` + `[secret]` blocks below);
+#   - a **Junie API key** from junie.jetbrains.com/cli, read from `JUNIE_API_KEY` — inject it
+#     host-side (the commented `[env]` + `[secret]` blocks below), or type it for one launch, where
+#     neither the shell's history nor the list of processes holds it:
+#         read -rs KEY && SBX_ENV_JUNIE_API_KEY="$KEY" sbx app run junie; unset KEY
 #   - **BYOK** against your own provider (Anthropic, OpenAI, Google, xAI, OpenRouter): add that
 #     provider's host to `allow` and its key the same way the BYOK profiles do (see `cline.toml`).
 #

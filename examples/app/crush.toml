@@ -58,11 +58,14 @@
 #    `Environment Variable` table for the full list (24+ providers, all driven
 #    by `*_API_KEY` env vars on the same shape).
 #
-# Pass a key for a single launch without baking it into the profile:
-#     sbx app run crush --env ANTHROPIC_API_KEY=…
-# (`--env` is an authoritative one-shot override read on the HOST; the value
-# reaches the cage env for that launch only, so the key never lands in the
-# committed profile.)
+# Type a key for a single launch without baking it into the profile. `read -rs` shows
+# nothing of it, and neither the shell's history nor the list of processes holds it:
+#     read -rs KEY && SBX_ENV_HYPER_API_KEY="$KEY" sbx app run crush; unset KEY
+# (`$SBX_ENV_<NAME>` is an authoritative one-shot override read on the HOST, as `--env`
+# is, whose value a command line would show; it reaches the cage env for that launch
+# only, so the key never lands in the committed profile. The agent can read it there. To
+# keep it out of the cage, write the provider's `[secret]` block and an `[env]` placeholder
+# instead, as the Anthropic one below: see docs-site/docs/guide/secrets/providers/.)
 #
 # LOCAL MODELS — Ollama, llama.cpp, LM Studio, LiteLLM, omlx on the HOST loopback
 # are reached by naming their port: a `tcp://localhost:<port>` allow rule opens a
@@ -179,7 +182,10 @@ allow = [
     # `crush --model <model>` picks. The first-party `hyper.charm.land` (in the bundle)
     # is enough for the default route; open another only if you switch
     # providers. The matching env var (e.g. `ANTHROPIC_API_KEY`) carries
-    # the key — host-side, injected on the wire, never in the cage.
+    # the key: with the `[secret]` block of that provider it stays on the host and
+    # is injected on the wire, and without one the key you pass is in the cage. The
+    # Anthropic block is written below; `examples/secrets/` has the others. None is
+    # shipped for `hyper.charm.land`: which header its completions take is not established.
     #"{*} https://api.anthropic.com",
     #"{*} https://api.openai.com",
     #"{*} https://generativelanguage.googleapis.com",

@@ -48,7 +48,9 @@
 # Owner's Manual for non-interactive environments. Two ways to supply it:
 #   - host-side injection (the sbx way, key never in the cage): uncomment the `[env]` placeholder
 #     and the `[secret]` block below;
-#   - or pass it for a single launch: `sbx app run amp --env AMP_API_KEY=…` (never baked in here).
+#   - or type it for a single launch, where neither the shell's history nor the list of processes
+#     holds it (never baked in here, and in the cage for that launch):
+#         read -rs KEY && SBX_ENV_AMP_API_KEY="$KEY" sbx app run amp; unset KEY
 # Settings live at `~/.config/amp/settings.json` inside the app's isolated home; AGENTS.md files
 # at `~/.config/amp/AGENTS.md` and `~/.config/AGENTS.md` are auto-included.
 #

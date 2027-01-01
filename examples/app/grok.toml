@@ -97,8 +97,9 @@ mode = "deny"
 allow = [
     # Nothing here: xAI's artifact bucket (path-scoped to the Grok CLI prefix, read-only) and the
     # BYOK API `api.x.ai` arrive with the bundle and are unioned in at resolution. Pair the API
-    # with the [env] + [secret] blocks below, or with a key passed per launch via
-    # `--env XAI_API_KEY=…`.
+    # with the [env] + [secret] blocks below, or with a key typed for one launch, where neither the
+    # shell's history nor the list of processes holds it:
+    #     read -rs KEY && SBX_ENV_XAI_API_KEY="$KEY" sbx app run grok; unset KEY
     # Account path instead of BYOK: the sign-in host and the CLI chat proxy (HTTPS + WebSocket).
     #"{*} https://accounts.x.ai",
     #"{*,WS} https://cli-chat-proxy.grok.com",

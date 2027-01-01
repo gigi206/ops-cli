@@ -75,13 +75,15 @@
 #  - **Local models** — none needed: `/offline-mode` ships llama.cpp in the
 #    binary; `/model` lets the user point at weights on disk.
 #
-# Pass a key for a single launch without baking it into the profile:
-#     sbx app run ante --env ANTHROPIC_API_KEY=…
-# (`--env` is an authoritative one-shot override read on the HOST; the value
-# reaches the cage env for that launch only, so the key never lands in the
-# committed profile. The agent can read it there. To keep it out of the cage,
-# add the provider's `[secret]` block and an `[env]` placeholder instead: see
-# docs-site/docs/guide/secrets/providers/.)
+# Type a key for a single launch without baking it into the profile. `read -rs`
+# shows nothing of it, and neither the shell's history nor the list of processes
+# holds it:
+#     read -rs KEY && SBX_ENV_ANTHROPIC_API_KEY="$KEY" sbx app run ante; unset KEY
+# (`$SBX_ENV_<NAME>` is an authoritative one-shot override read on the HOST, as
+# `--env` is, whose value a command line would show; it reaches the cage env for
+# that launch only, so the key never lands in the committed profile. The agent can
+# read it there. To keep it out of the cage, add the provider's `[secret]` block
+# and an `[env]` placeholder instead: see docs-site/docs/guide/secrets/providers/.)
 #
 # LOCAL MODELS — Ollama / llama.cpp / LM Studio on the HOST loopback are reached
 # by naming their port: a `tcp://localhost:<port>` allow rule opens a listener on
@@ -187,7 +189,7 @@ allow = [
     # the bundle and are unioned in at resolution; GitHub's read lane is sbx's built-in set.
     # Provider BYOK — uncomment the ONE(s) the model you call with
     # `ante /model <id>` picks. The matching env var (e.g. `ANTHROPIC_API_KEY`)
-    # carries the key; pass it per launch with `--env` (see the header), which puts
+    # carries the key; type it per launch (see the header), which puts
     # it in the cage env for that launch only.
     #"{*} https://api.anthropic.com",
     #"{*} https://api.openai.com",

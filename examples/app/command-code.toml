@@ -160,6 +160,8 @@ allow = [
     # <model>` picks the provider; `cmd --list-models` shows the live list). The
     # first-party `api.commandcode.ai` (in the bundle) is enough for `taste-1`; open another
     # only if you switch models.
+    # The key it takes goes in a `[secret]` block of its own (see `examples/secrets/`), with a
+    # placeholder in `[env]`: without one, the key you pass is in the cage.
     #"{*} https://api.openai.com",
     #"{*} https://api.anthropic.com",
     #"{*} https://generativelanguage.googleapis.com",

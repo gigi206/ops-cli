@@ -53,12 +53,13 @@
 # env vars (OPENAI_API_KEY, ANTHROPIC_API_KEY, GOOGLE_API_KEY,
 # OPENROUTER_API_KEY, DOUBAO_API_KEY, …).
 #
-# Pass a key for a single launch without baking it into the profile:
-#     sbx app run trae --env ANTHROPIC_API_KEY=…
-# (`--env` is an authoritative one-shot override read on the HOST; the value
-# reaches the cage env for that launch only, so the key never lands in the
-# committed profile. The agent can read it there. To keep it out of the cage,
-# add the provider's `[secret]` block and an `[env]` placeholder instead: see
+# Type a key for a single launch without baking it into the profile. `read -rs` shows
+# nothing of it, and neither the shell's history nor the list of processes holds it:
+#     read -rs KEY && SBX_ENV_ANTHROPIC_API_KEY="$KEY" sbx app run trae; unset KEY
+# (`$SBX_ENV_<NAME>` is an authoritative one-shot override read on the HOST, as `--env`
+# is, whose value a command line would show; it reaches the cage env for that launch
+# only, so the key never lands in the committed profile. The agent can read it there. To keep it out
+# of the cage, add the provider's `[secret]` block and an `[env]` placeholder instead: see
 # docs-site/docs/guide/secrets/providers/.)
 #
 # LOCAL MODELS — Ollama on the HOST loopback is reached by naming its port:

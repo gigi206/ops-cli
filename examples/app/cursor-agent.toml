@@ -39,15 +39,16 @@
 # strip-and-inject, and this profile ships **no `[secret]` block** (contrast the BYOK profiles like
 # `cline`/`opencode`). Two ways in:
 #
-#   1. API KEY (recommended for the cage) — generate one at cursor.com/dashboard/api, then inject it
-#      for a single caged launch WITHOUT baking it into this file:
-#          sbx app run cursor-agent --env CURSOR_API_KEY=… -- -p "your task"
-#      (`--env` is an authoritative one-shot override read on the HOST; the value reaches the cage
-#      env for that launch only, so the key never lands in the committed profile. `$SBX_ENV_CURSOR_API_KEY`
-#      works too. The CLI also accepts a `--api-key` flag.) This profile ships no `CURSOR_API_KEY`
-#      in `[env]` simply because a committed placeholder is noise here — NOT because it would shadow
-#      the flag: the one-shot override is applied after the app overlay and is the final word, so it
-#      beats a profile `[env]` value of the same key.
+#   1. API KEY (recommended for the cage) — generate one at cursor.com/dashboard/api, then type it
+#      for a single caged launch, WITHOUT baking it into this file. `read -rs` shows nothing of it,
+#      and neither the shell's history nor the list of processes holds it:
+#          read -rs KEY && SBX_ENV_CURSOR_API_KEY="$KEY" sbx app run cursor-agent -- -p "your task"; unset KEY
+#      (`$SBX_ENV_<NAME>` is an authoritative one-shot override read on the HOST, as `--env` is,
+#      whose value a command line would show, as would the CLI's own `--api-key`; it reaches the
+#      cage env for that launch only, so the key never lands in the committed profile.) This profile
+#      ships no `CURSOR_API_KEY` in `[env]` simply because a committed placeholder is noise here —
+#      NOT because it would shadow the flag: the one-shot override is applied after the app overlay
+#      and is the final word, so it beats a profile `[env]` value of the same key.
 #
 #   2. INTERACTIVE `cursor-agent login` — CAVEAT, may not complete inside the cage. Login opens a
 #      browser (or, with NO_OPEN_BROWSER=1, prints the URL); whether it then polls Cursor's backend

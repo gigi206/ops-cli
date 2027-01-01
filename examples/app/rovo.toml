@@ -33,21 +33,16 @@
 #
 #  - **PIPED TOKEN (RECOMMENDED for the cage)** — generate a Rovo-Dev-scoped token at
 #    `https://go.atlassian.com/rovo-dev-api-token` (the binary itself prints this URL
-#    on first launch), then run `acli rovodev auth login` with the token on stdin:
-#        echo "$ATLASSIAN_TOKEN" | acli rovodev auth login \
-#            --site "your-site.atlassian.net" --email "you@example.com" --token
-#    The `auth login` then persists the credentials in `~/.config/acli/` (override
-#    with `$ACLI_CONFIG_DIR`). The cage has no host browser, so the `--web` OAuth
-#    flow is not viable — the basic-auth path is the headless one.
+#    on first launch), then run `acli rovodev auth login` in the cage with the token on
+#    stdin, where neither the shell's history nor the list of processes holds it:
+#        read -rs KEY && printf '%s' "$KEY" | sbx app run rovo -- auth login \
+#            --site "your-site.atlassian.net" --email "you@example.com" --token; unset KEY
+#    The `auth login` then persists the credentials in `~/.config/acli/` of the app's
+#    isolated home (override with `$ACLI_CONFIG_DIR`). The cage has no host browser, so
+#    the `--web` OAuth flow is not viable — the basic-auth path is the headless one.
 #  - **MANUAL PROFILE TOKEN** — generate at
 #    `https://id.atlassian.com/manage-profile/security/api-tokens` and pass the same
 #    way.
-#
-# Pass the token for a single launch without baking it into the profile:
-#     sbx app run rovo --env ATLASSIAN_TOKEN=…
-# (`--env` is an authoritative one-shot override read on the HOST; the value reaches
-# the cage env for that launch only, so the token never lands in the committed
-# profile.)
 #
 # CONFIG + STATE — `~/.config/acli/` (managed by the binary, override with
 # `ACLI_CONFIG_DIR`): credentials, `rovodev` config, session state, recent sites.

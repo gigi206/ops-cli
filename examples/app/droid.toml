@@ -35,13 +35,14 @@
 #
 # Headless use (`droid exec`) reads `FACTORY_API_KEY` from the environment, and the [secret]
 # broker injects an HTTP header on the wire, not an env var, so this profile ships no key and no
-# [env]. For unattended use, pass the key for a single launch, accepting that it then lives in the
-# cage env:
-#     sbx app run droid --env FACTORY_API_KEY=… -- exec "<task>"
-# (`--env` is an authoritative one-shot override read on the HOST; the value reaches the cage env
-# for that launch only, so the key never lands in the committed profile. `$SBX_ENV_FACTORY_API_KEY`
-# works too.) The shipped default is the interactive login above. Either way the sandbox
-# + the egress allowlist bound everything Droid can reach.
+# [env]. For a headless run, type the key for a single launch, accepting that it then lives in the
+# cage env. `read -rs` shows nothing of it, and neither the shell's history nor the list of
+# processes holds it:
+#     read -rs KEY && SBX_ENV_FACTORY_API_KEY="$KEY" sbx app run droid -- exec "<task>"; unset KEY
+# (`$SBX_ENV_<NAME>` is an authoritative one-shot override read on the HOST, as `--env` is, whose
+# value a command line would show; it reaches the cage env for that launch only, so the key never
+# lands in the committed profile.) The shipped default is the interactive login above. Either way
+# the sandbox + the egress allowlist bound everything Droid can reach.
 #
 # BYOK (optional): Droid can talk DIRECTLY to a model provider instead of Factory's gateway by
 # adding a `customModels` entry to `~/.factory/settings.json` (its apiKey may reference an env

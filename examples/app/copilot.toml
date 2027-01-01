@@ -30,9 +30,9 @@
 #    host and type the code there; the CLI polls and stores the token in its own config under
 #    the app's isolated `$HOME`. One-time, and it survives relaunches.
 #  - **A fine-grained PAT** with the "Copilot Requests" permission
-#    (github.com/settings/personal-access-tokens/new), passed for ONE launch and never baked
-#    into this file:
-#        sbx app run copilot --env GH_TOKEN=github_pat_…
+#    (github.com/settings/personal-access-tokens/new), typed for ONE launch and never baked
+#    into this file. Neither the shell's history nor the list of processes holds it:
+#        read -rs KEY && SBX_ENV_GH_TOKEN="$KEY" sbx app run copilot; unset KEY
 #    (`GH_TOKEN` takes precedence over `GITHUB_TOKEN`, per GitHub's docs.)
 #
 # EGRESS. The bundle's hosts come from GitHub's own Copilot allowlist reference, narrowed to what a
@@ -130,6 +130,6 @@ mute = [
 
 [env]
 # No system keyring exists in the hermetic cage; nothing here needs one — the token lands in
-# Copilot's own config file under the app's isolated home. Pass a PAT for a single launch with
-# `--env GH_TOKEN=…` rather than writing it below (a profile is a shared artifact, not a vault).
+# Copilot's own config file under the app's isolated home. Type a PAT for a single launch, as shown
+# at the top, rather than writing it below (a profile is a shared artifact, not a vault).
 #GH_TOKEN = "github_pat_…"

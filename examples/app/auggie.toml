@@ -35,10 +35,10 @@
 #      On the HOST, once:  auggie login   (opens your browser, one-time)
 #                          auggie token print   → a session JSON {accessToken, tenantURL, scopes}
 #      Then inject it for a single caged launch WITHOUT baking it into this file:
-#          sbx app run auggie --env AUGMENT_SESSION_AUTH="$(auggie token print)"
-#      (`--env` is an authoritative one-shot override read on the host; the value reaches the
-#      cage env for that launch only, so the secret never lands in the committed profile. You
-#      can also pass it as $SBX_ENV_AUGMENT_SESSION_AUTH.) Auggie also accepts the pair
+#          SBX_ENV_AUGMENT_SESSION_AUTH="$(auggie token print)" sbx app run auggie
+#      (`$SBX_ENV_<NAME>` is an authoritative one-shot override read on the host, as `--env` is,
+#      whose value the list of processes would show; it reaches the cage env for that launch only,
+#      so the secret never lands in the committed profile.) Auggie also accepts the pair
 #      AUGMENT_API_TOKEN + AUGMENT_API_URL as an equivalent; either works. Headless runs use
 #      `auggie --print "<task>"` (a.k.a. `-p`) with `--quiet` for clean, pipeable output.
 #
@@ -123,9 +123,9 @@ mute = [
 ]
 
 # No [secret] block and no baked [env] credential: Auggie's account token is a session JSON /
-# OAuth credential, not a header-injectable provider key. Provide it at launch (path 1 above) with
-# `--env AUGMENT_SESSION_AUTH=…`, or log in and let it persist in the isolated home. For unattended
-# use you *could* add a local `[env] AUGMENT_SESSION_AUTH = "…"` here yourself (a plaintext token in
-# the config file — your call), accepting it then lives in the isolated cage.
+# OAuth credential, not a header-injectable provider key. Provide it at launch (path 1 above), or
+# log in and let it persist in the isolated home. For unattended use you *could* add a local
+# `[env] AUGMENT_SESSION_AUTH = "…"` here yourself (a plaintext token in the config file — your
+# call), accepting it then lives in the isolated cage.
 [env]
 #AUGMENT_SESSION_AUTH = '{"accessToken":"…","tenantURL":"https://d1.api.augmentcode.com/","scopes":["read","write"]}'

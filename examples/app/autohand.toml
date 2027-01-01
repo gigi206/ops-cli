@@ -133,6 +133,8 @@ allow = [
     # Provider BYOK — uncomment the ONE(s) the model you call with `autohand
     # --model <model>` picks. The first-party `code.autohand.ai` (in the bundle) is
     # enough for the default route; open another only if you switch models.
+    # The key it takes goes in a `[secret]` block of its own (see `examples/secrets/`), with a
+    # placeholder in `[env]`: without one, the key you pass is in the cage.
     #"{*} https://api.openai.com",
     #"{*} https://api.x.ai",
     #"{*} https://api.deepseek.com",

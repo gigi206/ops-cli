@@ -1508,6 +1508,55 @@ fn every_shipped_open_handler_survives_the_validation_that_will_read_it() {
     );
 }
 
+/// No shipped file tells a person to type a credential on a command line, where the shell's history
+/// keeps it and the list of processes shows it: one is typed into a variable of the launch, or
+/// piped.
+#[test]
+fn no_shipped_file_puts_a_credential_on_a_command_line() {
+    let names = |text: &str| -> Vec<String> {
+        let after = text.split("--env ").skip(1);
+        let named = after.filter_map(|rest| rest.split_once('=').map(|(name, _)| name));
+        let credential = |name: &&str| {
+            let ends = ["_KEY", "_TOKEN", "_AUTH", "_SECRET", "_PASSWORD"];
+            !name.contains(char::is_whitespace) && ends.iter().any(|end| name.ends_with(end))
+        };
+        named.filter(credential).map(str::to_string).collect()
+    };
+    assert_eq!(names("sbx app run x --env X_API_KEY=… -- y"), ["X_API_KEY"]);
+    assert!(names("`--env KEY=VALUE`, `--env LANG=C`, `--env` is X_TOKEN=").is_empty());
+    let mut typed = 0;
+    for dir in ["examples/app", "examples/bundle"] {
+        for path in shipped_files(dir) {
+            let text = std::fs::read_to_string(&path).expect("read the file");
+            assert_eq!(names(&text), Vec::<String>::new(), "{}", path.display());
+            typed += text.matches("read -rs KEY && ").count();
+        }
+    }
+    assert!(typed >= 14, "only {typed} profiles say how to type a key");
+}
+
+/// Rovo's command hands its arguments and its input to the vendor's program, which is what its
+/// sign-in takes the token through.
+#[test]
+fn the_rovo_command_hands_its_input_to_the_sign_in_it_is_asked_for() {
+    let path = format!("{}/examples/app/rovo.toml", env!("CARGO_MANIFEST_DIR"));
+    let raw = schema::parse_app(&std::fs::read(path).expect("read the profile")).unwrap();
+    let argv = raw.cmd.expect("the profile declares a command").into_argv();
+    let script = shell_script(&argv).expect("the command is a shell script");
+    let tmp = TmpDir::new();
+    let (bin, home) = (tmp.path().join("bin"), tmp.path().join("home"));
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    crate::testutil::write_script(&bin.join("acli"), "echo \"$*\"; cat");
+    let token = tmp.path().join("token");
+    std::fs::write(&token, "the-token").unwrap();
+    let mut command = shipped_script(script, &home, &before_host_path(&bin));
+    command.args(["rovo", "auth", "login", "--token"]);
+    command.stdin(std::fs::File::open(&token).unwrap());
+    let out = crate::testutil::run_within(&mut command, "the shipped command");
+    assert_eq!(out.stdout, "rovodev auth login --token\nthe-token");
+}
+
 /// The shipped `provision` of `<bundle>`, as the script a shell would run.
 fn shipped_install_step(name: &str) -> String {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

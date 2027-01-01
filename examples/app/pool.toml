@@ -32,12 +32,13 @@
 # so this profile ships **no `[secret]` block** (contrast the BYOK profiles like
 # `cline`/`opencode`). Two ways in:
 #
-#   1. API KEY (recommended for the cage) — set `$POOLSIDE_API_KEY` on the host and
-#      inject it for a single caged launch WITHOUT baking it into this file:
-#          sbx app run pool --env POOLSIDE_API_KEY=… -- "<task>"
-#      (`--env` is an authoritative one-shot override read on the HOST; the value
-#      reaches the cage env for that launch only, so the key never lands in the
-#      committed profile. `$SBX_ENV_POOLSIDE_API_KEY` works too.) This profile ships
+#   1. API KEY (recommended for the cage) — type it for a single caged launch, WITHOUT
+#      baking it into this file. `read -rs` shows nothing of it, and neither the shell's
+#      history nor the list of processes holds it:
+#          read -rs KEY && SBX_ENV_POOLSIDE_API_KEY="$KEY" sbx app run pool -- "<task>"; unset KEY
+#      (`$SBX_ENV_<NAME>` is an authoritative one-shot override read on the HOST, as
+#      `--env` is, whose value a command line would show; it reaches the cage env for
+#      that launch only, so the key never lands in the committed profile.) This profile ships
 #      no `POOLSIDE_API_KEY` in `[env]` simply because a committed placeholder is
 #      noise here — NOT because it would shadow the flag: the one-shot override is
 #      applied after the app overlay and is the final word, so it beats a profile

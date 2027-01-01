@@ -36,8 +36,9 @@
 # in the app's isolated home, or run the whole flow inside the sandbox with an in-cage Chromium
 # (the recipe is in `examples/app/vibe.toml`). The binary also reads `CODEBUDDY_API_KEY` and
 # `CODEBUDDY_AUTH_TOKEN` — observed in the shipped bundle, NOT documented publicly, so treat the
-# headless path as unproven; if it works for you, pass it per launch with
-# `sbx app run codebuddy --env CODEBUDDY_API_KEY=…` rather than baking it into this file.
+# headless path as unproven; if it works for you, type it per launch rather than baking it into this
+# file, where neither the shell's history nor the list of processes holds it:
+#     read -rs KEY && SBX_ENV_CODEBUDDY_API_KEY="$KEY" sbx app run codebuddy; unset KEY
 #
 # INTERNATIONAL vs CHINA. The shipped configuration carries two service families: the
 # international endpoint `www.codebuddy.ai` (the default, which the bundle allows) and a China
