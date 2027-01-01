@@ -1466,6 +1466,53 @@ mod projects_rm_tests {
         );
     }
 
+    /// A tree whose project a session runs in is listed as live, and stays for as long as it runs:
+    /// the home and the store that session runs from are in it. `--force` is for the current
+    /// project alone, which this one is as well.
+    #[test]
+    fn a_tree_a_session_runs_in_is_live_and_is_not_removed() {
+        use crate::session::{Kind, Registry, Session, SessionRuntime};
+        use crate::testutil::{EnvVar, TmpDir, env_lock};
+        let data = TmpDir::new();
+        let _lock = env_lock();
+        let _data = EnvVar::set("SBX_DATA_DIR", data.path());
+        let layout = crate::store::Layout::from_env().expect("a layout under the fixture root");
+        let project = std::env::current_dir().unwrap().canonicalize().unwrap();
+        let id = crate::current_project_id().expect("the current project");
+        let projects = layout.data_dir().join("projects");
+        for tree in [&*id, "0123456789abcdef"] {
+            std::fs::create_dir_all(projects.join(tree).join("home")).unwrap();
+        }
+        let session = Session::current(project, Kind::Run, SessionRuntime::Project).unwrap();
+        let record = Registry::at(layout.data_dir()).register(&session).unwrap();
+
+        let rows = super::collect_project_trees(&layout).unwrap();
+        let told = |tree: &str| {
+            let row = rows.iter().find(|row| row.id == tree).expect("a row");
+            (row.state, row.current)
+        };
+        assert_eq!(told(&id), ("live", true));
+        assert_eq!(told("0123456789abcdef"), ("markerless", false));
+
+        let removal = || {
+            let pal = crate::style::Palette::plain();
+            super::projects_rm(
+                std::slice::from_ref(&id),
+                false,
+                false,
+                true,
+                false,
+                true,
+                &pal,
+            )
+        };
+        assert_eq!(removal(), std::process::ExitCode::FAILURE);
+        assert!(projects.join(&id).join("home").is_dir());
+        std::fs::remove_file(record).unwrap();
+        assert_eq!(removal(), std::process::ExitCode::SUCCESS);
+        assert!(!projects.join(&id).exists());
+    }
+
     /// The sweep's hold on a tree: in use while another holder has its store lock, gone with the
     /// tree, and once held, the sessions read from the registry then, a session recorded since the
     /// sweep's first look among them.
