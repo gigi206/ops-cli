@@ -1111,11 +1111,14 @@ mod tests {
     fn the_rules_for_several_refusals_are_written_at_once() {
         let desk = Desk::new();
         desk.write_global("apps/demo.toml", "cmd = \"demo\"\n");
-        desk.approved("[network]\nmode = \"deny\"\nallow = [\"example.com\"] # kept\n");
-        for app in [Some("demo"), None] {
+        desk.approved(
+            "[network]\nmode = \"deny\"\nallow = [\"example.com\"] # kept\n[proc]\nmode = \"ask\"\n",
+        );
+        for (app, program) in [(Some("demo"), "/usr/bin/jq"), (None, "/usr/bin/git")] {
             let of = [
                 denied("api.test", 443, "GET", "/v1", "denied-default"),
                 denied("b.test", 443, "POST", "/", "denied-default"),
+                started(program),
                 denied("c.test", 443, "POST", "/", "denied-default"),
                 denied("api.test", 443, "WS", "/v1", "denied-default"),
                 denied("api.test", 443, "GET", "/v2", "denied-default"),
@@ -1129,6 +1132,7 @@ mod tests {
                 json!([
                     "api.test",
                     format!("{every}b.test"),
+                    program,
                     format!("{every}c.test"),
                     "{WS} api.test"
                 ]),

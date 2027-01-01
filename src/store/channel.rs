@@ -1429,21 +1429,37 @@ mod tests {
         assert_eq!(got, format!("{NIXPKGS_FLAKE_PREFIX}{REV}"));
     }
 
-    #[test]
-    fn a_malformed_lock_self_heals_instead_of_being_trusted() {
-        // A corrupt lock must fall through to resolution, never become a flake
-        // reference; with a bogus nix that resolution fails, proving we did not
-        // early-return on a garbage revision.
+    /// What a launch on `source` runs on when the global lock holds `held` and nix finds every
+    /// channel at [`OTHER_REV`], and the lock it leaves.
+    fn resolved_over(held: &str, source: Option<&str>) -> (String, Option<(String, String)>) {
+        use crate::testutil::{answering, result_past_etxtbsy, write_script};
         let base = TmpDir::new();
         let layout = Layout::under(&base.join("sbx"));
         std::fs::create_dir_all(layout.data_dir()).unwrap();
-        std::fs::write(layout.data_dir().join(NIXPKGS_LOCK), "garbage\n").unwrap();
+        let lock = layout.data_dir().join(NIXPKGS_LOCK);
+        std::fs::write(&lock, held).unwrap();
+        let nix = base.join("nix");
+        let answer = format!("Revision:     {OTHER_REV}\n");
+        write_script(&nix, &answering(&answer, ""));
+        let target = LockTarget::global(&layout, source);
+        let got = result_past_etxtbsy("nix", || target.resolve(&nix, &layout));
+        (got.expect("resolved anew"), read_lock(&lock).unwrap())
+    }
 
-        assert!(
-            LockTarget::global(&layout, None)
-                .resolve(Path::new(BOGUS_NIX), &layout)
-                .is_err()
-        );
+    /// A corrupt lock never becomes a flake reference, and is no error either: the channel is
+    /// resolved as if it had never been, and the lock written again whole.
+    #[test]
+    fn a_malformed_lock_self_heals_instead_of_being_trusted() {
+        for held in ["garbage\n", "nixos-unstable\nnot-a-rev\n", ""] {
+            assert_eq!(
+                resolved_over(held, None),
+                (
+                    format!("{NIXPKGS_FLAKE_PREFIX}{OTHER_REV}"),
+                    Some((DEFAULT_SOURCE.to_string(), OTHER_REV.to_string()))
+                ),
+                "{held:?}"
+            );
+        }
     }
 
     #[test]
@@ -1616,7 +1632,9 @@ mod tests {
 
         // A lock this process may not read, which a resolution would otherwise rename a new one
         // over. Root reads it regardless.
+        // SAFETY: `geteuid` only reads the caller's identity.
         if unsafe { libc::geteuid() } == 0 {
+            skip_incapable!("skipping the lock that may not be read: root reads it regardless");
             return;
         }
         std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o000)).unwrap();
@@ -1695,24 +1713,17 @@ mod tests {
         assert_eq!(read_lock(&base.join("absent.lock")).unwrap(), None);
     }
 
+    /// A lock pinned to one source does not satisfy a request for another: the catalogue moved, so
+    /// the new source is resolved and takes the lock.
     #[test]
     fn changing_the_source_re_resolves_a_pinned_lock() {
-        // A lock pinned to one source must not satisfy a request for a different
-        // source: the catalogue moved, so it re-resolves (here, against a bogus nix,
-        // so the attempt fails — proving the early return did not fire).
-        let base = TmpDir::new();
-        let layout = Layout::under(&base.join("sbx"));
-        std::fs::create_dir_all(layout.data_dir()).unwrap();
-        std::fs::write(
-            layout.data_dir().join(NIXPKGS_LOCK),
-            format!("nixos-unstable\n{REV}\n"),
-        )
-        .unwrap();
-
-        assert!(
-            LockTarget::global(&layout, Some("nixos-23.11"))
-                .resolve(Path::new(BOGUS_NIX), &layout)
-                .is_err()
+        let held = format!("nixos-unstable\n{REV}\n");
+        assert_eq!(
+            resolved_over(&held, Some("nixos-23.11")),
+            (
+                format!("{NIXPKGS_FLAKE_PREFIX}{OTHER_REV}"),
+                Some(("nixos-23.11".to_string(), OTHER_REV.to_string()))
+            )
         );
     }
 
@@ -1982,35 +1993,29 @@ mod tests {
     #[test]
     fn a_first_pin_keeps_the_revision_a_roll_wrote_while_it_waited() {
         let base = TmpDir::new();
-        let data = base.join("sbx");
-        let layout = Layout::under(&data);
+        let layout = Layout::under(&base.join("sbx"));
         std::fs::create_dir_all(layout.data_dir()).unwrap();
         write_lock(&layout.data_dir().join(NIXPKGS_LOCK), "nixos-unstable", REV).unwrap();
         let app_lock = layout.data_dir().join("apps/demo-app").join(NIXPKGS_LOCK);
 
         let roll = hold_lock_for_write(&layout, &app_lock, &|_| {}).unwrap();
-        let (tell, told) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let layout = Layout::under(&data);
-            let app = LockTarget::app(&layout, "demo-app", None).expect("a valid app name");
-            let _ = tell.send(app.resolve(Path::new(BOGUS_NIX), &layout));
-        });
-        // Long enough for a launch with no guard to have pinned the seed already.
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        assert_eq!(
-            read_lock(&app_lock).unwrap(),
-            None,
-            "the launch waits for the guard"
-        );
         let rolled = "1111111111111111111111111111111111111111";
-        write_lock(&app_lock, "nixos-unstable", rolled).unwrap();
-        drop(roll);
-
-        let got = told
-            .recv_timeout(std::time::Duration::from_secs(30))
-            .expect("the launch ends once the guard is let go");
+        let mut got = None;
+        let waited = crate::testutil::waits_for_the_lock_at(
+            &writer_guard_path(&app_lock),
+            roll,
+            || {
+                assert_eq!(read_lock(&app_lock).unwrap(), None, "pinned under the roll");
+                write_lock(&app_lock, "nixos-unstable", rolled).unwrap();
+            },
+            || {
+                let app = LockTarget::app(&layout, "demo-app", None).expect("a valid app name");
+                got = Some(app.resolve(Path::new(BOGUS_NIX), &layout));
+            },
+        );
+        assert!(waited, "the launch did not wait for the guard");
         assert_eq!(
-            got.unwrap(),
+            got.expect("the launch ran").unwrap(),
             format!("{NIXPKGS_FLAKE_PREFIX}{rolled}"),
             "the launch runs on the roll's revision"
         );
@@ -2036,30 +2041,23 @@ mod tests {
     #[test]
     fn a_first_pin_resolved_without_a_seed_waits_for_the_writer_guard() {
         let base = TmpDir::new();
-        let data = base.join("sbx");
-        let layout = Layout::under(&data);
+        let layout = Layout::under(&base.join("sbx"));
         let lock = global_lock_path(&layout);
 
         let roll = hold_lock_for_write(&layout, &lock, &|_| {}).unwrap();
-        let (tell, told) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let layout = Layout::under(&data);
-            let target = LockTarget::global(&layout, Some(REV));
-            let _ = tell.send(target.resolve(Path::new(BOGUS_NIX), &layout));
-        });
-        // Long enough for a launch with no guard to have pinned already.
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        assert_eq!(
-            read_lock(&lock).unwrap(),
-            None,
-            "the launch waits for the guard"
+        let mut got = None;
+        let waited = crate::testutil::waits_for_the_lock_at(
+            &writer_guard_path(&lock),
+            roll,
+            || assert_eq!(read_lock(&lock).unwrap(), None, "pinned under the roll"),
+            || {
+                let target = LockTarget::global(&layout, Some(REV));
+                got = Some(target.resolve(Path::new(BOGUS_NIX), &layout));
+            },
         );
-        drop(roll);
-
-        let got = told
-            .recv_timeout(std::time::Duration::from_secs(30))
-            .expect("the launch ends once the guard is let go");
-        assert_eq!(got.unwrap(), format!("{NIXPKGS_FLAKE_PREFIX}{REV}"));
+        assert!(waited, "the launch did not wait for the guard");
+        let got = got.expect("the launch ran").unwrap();
+        assert_eq!(got, format!("{NIXPKGS_FLAKE_PREFIX}{REV}"));
         assert_eq!(
             read_lock(&lock).unwrap(),
             Some((REV.to_string(), REV.to_string()))
@@ -2071,31 +2069,26 @@ mod tests {
     #[test]
     fn a_roll_of_the_channel_waits_for_the_writer_guard() {
         let base = TmpDir::new();
-        let data = base.join("sbx");
-        let layout = Layout::under(&data);
+        let layout = Layout::under(&base.join("sbx"));
         std::fs::create_dir_all(layout.data_dir()).unwrap();
         let lock = global_lock_path(&layout);
         write_lock(&lock, "nixos-unstable", REV).unwrap();
         let before = std::fs::read(&lock).unwrap();
 
         let launch = hold_lock_for_write(&layout, &lock, &|_| {}).unwrap();
-        let (tell, told) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let layout = Layout::under(&data);
-            let target = LockTarget::global(&layout, Some(OTHER_REV));
-            let _ = tell.send(target.refresh(Path::new(BOGUS_NIX), &layout));
-        });
-        // Long enough for a roll with no guard to have written already.
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        assert_eq!(
-            std::fs::read(&lock).unwrap(),
-            before,
-            "the roll waits for the guard"
+        let mut rolled = None;
+        let waited = crate::testutil::waits_for_the_lock_at(
+            &writer_guard_path(&lock),
+            launch,
+            || assert_eq!(std::fs::read(&lock).unwrap(), before, "rolled under it"),
+            || {
+                let target = LockTarget::global(&layout, Some(OTHER_REV));
+                rolled = Some(target.refresh(Path::new(BOGUS_NIX), &layout));
+            },
         );
-        drop(launch);
-
-        told.recv_timeout(std::time::Duration::from_secs(30))
-            .expect("the roll ends once the guard is let go")
+        assert!(waited, "the roll did not wait for the guard");
+        rolled
+            .expect("the roll ran")
             .expect("a revision pin rolls with no channel lookup");
         assert_eq!(
             read_lock(&lock).unwrap(),

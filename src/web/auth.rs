@@ -263,6 +263,29 @@ mod tests {
         }
     }
 
+    /// A ticket lives the two minutes the terminal, the help and the guide give its link.
+    #[test]
+    fn a_ticket_lives_as_long_as_its_link_is_said_to() {
+        let gate = gate("127.1.2.3:4000");
+        let before = Instant::now();
+        gate.ticket().unwrap();
+        let until = gate.tickets.lock().unwrap()[0].1;
+        let two_minutes = Duration::from_secs(120);
+        assert!(until >= before + two_minutes && until <= Instant::now() + two_minutes);
+        let guide = include_str!("../../docs-site/docs/guide/cli/web.md");
+        for (said, line) in [
+            (include_str!("mod.rs"), "is good for two minutes."),
+            (guide, "is good for two minutes."),
+            (guide, "opens one session, once, within two minutes."),
+            (
+                include_str!("../help/pages.rs"),
+                "opens one session, once, within two minutes;",
+            ),
+        ] {
+            assert_eq!(said.matches(line).count(), 1, "{line}");
+        }
+    }
+
     #[test]
     fn a_ticket_past_its_time_buys_nothing() {
         let gate = gate("127.1.2.3:4000");

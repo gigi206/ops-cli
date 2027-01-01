@@ -3699,18 +3699,12 @@ this line has no separator at all
         // volume turns out to be.
         assert_eq!(compression(Path::new("/nonexistent-by-construction")), None);
 
-        // The ordinary-directory half asks the same question of a real directory, and that one is
-        // only a question where the fixture root is not itself a compressing volume. It can be: the
-        // root follows `SBX_TEST_TMPDIR`, then `XDG_CACHE_HOME`, and pointing either at an sbx
-        // storage volume — a btrfs the feature under test creates with `btrfs.compression` set,
-        // which children inherit — makes the attribute present and the premise false. Measured
-        // rather than assumed from the filesystem type, because inheritance is what decides it.
+        // Nor does a directory that is there, on a filesystem that knows no such attribute. The
+        // fixtures may lie on a btrfs, such as a volume of sbx's, whose compression each directory
+        // made in it inherits.
         let base = crate::testutil::TmpDir::new();
-        if compression(base.path()).is_some() {
-            skip_incapable!(
-                "skipping: the fixture root is on a compressing volume, so an ordinary directory \
-                 there does carry the attribute"
-            );
+        if fs_kind(base.path()).is_none_or(|kind| kind == FsKind::Btrfs) {
+            skip_incapable!("skipping: a directory of the fixtures may carry the attribute");
             return;
         }
         assert_eq!(compression(base.path()), None);
@@ -5914,36 +5908,35 @@ this line has no separator at all
         let seed = work_path(&image);
         // This test stands in for the first `init`: it holds the image's lock.
         let first = lock_image(&image).expect("locked");
-        let (tx, rx) = std::sync::mpsc::channel();
-        let second = image.clone();
-        std::thread::spawn(move || {
-            let made = init(
-                &second,
-                DEFAULT_SIZE_BYTES,
-                DEFAULT_LABEL,
-                MetadataProfile::default(),
-                &Mkfs::Host(PathBuf::from("/bin/true")),
-            );
-            let _ = tx.send(made);
-        });
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        let mut wrong = Vec::new();
-        if seed.symlink_metadata().is_ok() || image.symlink_metadata().is_ok() {
-            wrong.push("the second init went ahead while the first held the lock".to_string());
-        }
-        // The first makes its image, and lets go.
-        std::fs::write(&image, b"the first one's volume").unwrap();
-        drop(first);
-        match rx.recv_timeout(std::time::Duration::from_secs(30)) {
-            Ok(Err(e)) if e.contains("already exists") => {}
-            other => wrong.push(format!("the second init, once let through: {other:?}")),
-        }
+        let mut second = None;
+        let waited = crate::testutil::waits_for_the_lock_at(
+            &lock_path(&image),
+            first,
+            || {
+                for made in [&seed, &image] {
+                    assert!(made.symlink_metadata().is_err(), "made {}", made.display());
+                }
+                // The first makes its image, and lets go.
+                std::fs::write(&image, b"the first one's volume").unwrap();
+            },
+            || {
+                second = Some(init(
+                    &image,
+                    DEFAULT_SIZE_BYTES,
+                    DEFAULT_LABEL,
+                    MetadataProfile::default(),
+                    &Mkfs::Host(PathBuf::from("/bin/true")),
+                ));
+            },
+        );
+        assert!(waited, "the second init did not wait for the first");
+        let refused = second.expect("the second init ran").expect_err("refused");
+        assert!(refused.contains("already exists"), "{refused}");
         assert_eq!(
             std::fs::read(&image).unwrap(),
             b"the first one's volume",
             "the first one's image was touched"
         );
-        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     /// Under a provisioned mkfs this process already holds the tool store's lock, so an image at
@@ -5976,31 +5969,6 @@ this line has no separator at all
             .expect("init returned rather than waiting on its own lock");
         let err = made.expect_err("refused");
         assert!(err.contains("btrfs-progs"), "{err}");
-    }
-
-    /// `init` promises it "can never destroy a store". The `exists()` check is a separate stat from
-    /// the create, so the atomicity has to come from the open itself: `create_new` refuses an image
-    /// that appeared in between, where `File::create` would have truncated it.
-    #[test]
-    fn init_never_truncates_an_image_that_appears_after_the_existence_check() {
-        let base = crate::testutil::TmpDir::new();
-        let image = base.path().join("vol.btrfs");
-        let nowhere = Mkfs::Host(PathBuf::from("/nonexistent-by-construction"));
-
-        // Stand in for the racing writer by creating the image the `exists()` check did not see:
-        // calling `init` on a path that already holds a store must fail without writing to it.
-        std::fs::write(&image, b"a store lives here").unwrap();
-        assert!(
-            init(
-                &image,
-                DEFAULT_SIZE_BYTES,
-                DEFAULT_LABEL,
-                MetadataProfile::default(),
-                &nowhere
-            )
-            .is_err()
-        );
-        assert_eq!(std::fs::read(&image).unwrap(), b"a store lives here");
     }
 
     /// The formatted volume takes the image's name only where nothing is, and the cleanup removes

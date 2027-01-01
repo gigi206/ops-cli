@@ -1412,6 +1412,23 @@ mod tests {
         assert!(no_temp_left(&dir), "a temp of the engine was left");
     }
 
+    /// The step an earlier launch placed is held to an engine's verdict each time it is asked for:
+    /// one opened to every user since is not handed out to be executed, though its length and its
+    /// marker still say that it is the one sbx placed.
+    #[test]
+    fn a_cgroup_leaf_step_opened_to_every_user_is_not_handed_out() {
+        let base = TmpDir::new();
+        let layout = Layout::under(&base.join("sbx"));
+        let step = ensure_cgroup_leaf(&layout).expect("the step is placed");
+        std::fs::set_permissions(&step, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(placed_intact(&step, proc_shim_blob::CGROUP_LEAF_BIN.len()));
+        let refused = ensure_cgroup_leaf(&layout).expect_err("open to every user");
+        assert!(
+            refused.to_string().contains("is not one to execute"),
+            "{refused}"
+        );
+    }
+
     /// A binary the probe cannot look at is not an absent one.
     ///
     /// Read as absent, an override behind a directory sbx may not search would yield to the next

@@ -922,8 +922,9 @@ fn frame(buf: &mut Vec<u8>, tag: &[u8], bytes: &[u8]) {
     buf.extend_from_slice(bytes);
 }
 
-/// Split a buffer written by [`frame`] back into its `(tag, bytes)` parts, or `None` when it is
-/// not a whole sequence of frames — a truncated or hand-edited record is no record at all.
+/// Split a buffer written by [`frame`] back into its `(tag, bytes)` parts, or `None` when it is not
+/// a whole sequence of frames: a record that ends inside a part is no record at all. One that ends
+/// between two parts is a whole sequence of fewer, and reads back as those.
 fn unframe(mut buf: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
     let mut out = Vec::new();
     while !buf.is_empty() {
@@ -954,7 +955,7 @@ fn approved_path(store_dir: &Path, config_path: &Path) -> Option<PathBuf> {
 
 /// The contents a recorded trust approved: the `.sbx.toml` bytes and the files its trust covers
 /// ([`TrustInputs`]), as they were hashed. `None` when nothing is recorded — never trusted, trusted by a version of sbx
-/// that kept only the hash, or a record that cannot be read back whole.
+/// that kept only the hash, or a record that does not read back as parts ([`unframe`]).
 ///
 /// This is a display input, never a verdict: whether the project is trusted is the marker's hash
 /// alone ([`verdict_for_hash`]), so a record that was tampered with can mislead a diff but cannot
@@ -2612,6 +2613,8 @@ mod tests {
         std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o600)).unwrap();
         if refused {
             assert_eq!(verdict, TrustState::Changed);
+        } else {
+            skip_incapable!("skipping the marker of mode 000: this user reads it regardless");
         }
     }
 
@@ -2657,6 +2660,8 @@ mod tests {
                     shape == "deleted",
                     "the config {shape}: {e}"
                 );
+            } else {
+                skip_incapable!("skipping the {shape} config: this user reads it regardless");
             }
         }
 
@@ -3253,18 +3258,38 @@ mod tests {
         );
     }
 
+    /// A record that ends inside a part is no record. One that ends between its two parts reads
+    /// back as the first, whole: nothing in it tells that there was another.
     #[test]
-    fn a_truncated_record_reads_as_no_record() {
+    fn a_record_that_ends_inside_a_part_reads_as_no_record() {
         let mut buf = Vec::new();
-        frame(&mut buf, b"sbx.toml", b"network = \"none\"\n");
+        let sbx = b"network = \"none\"\n".to_vec();
+        frame(&mut buf, b"sbx.toml", &sbx);
+        let between = buf.len();
         frame(&mut buf, b"mise.toml", b"[tools]\n");
         assert_eq!(unframe(&buf).map(|p| p.len()), Some(2));
         for cut in 1..buf.len() {
-            let parts = unframe(&buf[..cut]);
-            assert!(
-                parts.as_ref().is_none_or(|p| p.len() < 2),
-                "a record cut at {cut} must never read back whole: {parts:?}"
-            );
+            let whole = (cut == between).then(|| vec![("sbx.toml".to_string(), sbx.clone())]);
+            assert_eq!(unframe(&buf[..cut]), whole, "a record cut at {cut}");
+        }
+    }
+
+    /// The store is its user's alone, made so with every directory on the way to it, and made so
+    /// again where it was found open to others: each marker names a project its user trusts.
+    #[test]
+    fn the_trust_store_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TmpDir::new();
+        let cfg = tmp.join(".sbx.toml");
+        std::fs::write(&cfg, b"x = 1\n").unwrap();
+        let (made, found) = (tmp.join("state/trusted"), tmp.join("found"));
+        std::fs::create_dir(&found).unwrap();
+        std::fs::set_permissions(&found, std::fs::Permissions::from_mode(0o755)).unwrap();
+        trust(&made, &cfg).unwrap();
+        trust(&found, &cfg).unwrap();
+        for dir in [made.parent().unwrap(), &made, &found] {
+            let mode = std::fs::metadata(dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "{}", dir.display());
         }
     }
 }

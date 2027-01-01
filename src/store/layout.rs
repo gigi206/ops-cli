@@ -710,8 +710,8 @@ mod tests {
     /// completing an argument would attach a loop device and mount a filesystem, which on a udisks
     /// setup is a password prompt for pressing TAB.
     ///
-    /// A pointer at an image that is not mounted (here, one that does not exist at all) leaves the
-    /// default directory in place and touches nothing.
+    /// A pointer at an image that is not mounted leaves the default directory in place and touches
+    /// nothing.
     #[test]
     fn resolving_without_mounting_follows_a_pointer_no_further_than_reading_it() {
         use crate::testutil::{EnvVar, env_lock};
@@ -719,8 +719,11 @@ mod tests {
         let home = TmpDir::new();
         let data = home.path().join("sbx");
         std::fs::create_dir_all(&data).unwrap();
-        // A pointer at an image nothing has attached — following it would have to mount.
+        // A pointer at what nothing has attached, so following it would have to mount. It is a
+        // directory and no image: a mount of it would take the lock beside it, and end on reading
+        // what it is, short of any device.
         let image = home.path().join("volume.btrfs");
+        std::fs::create_dir(&image).unwrap();
         std::fs::write(
             data.join(crate::storage::POINTER),
             format!("image = \"{}\"\n", image.display()),
@@ -729,14 +732,23 @@ mod tests {
 
         let _over = EnvVar::unset("SBX_DATA_DIR");
         let _xdg = EnvVar::set("XDG_DATA_HOME", home.path());
-        let layout = Layout::from_env_without_mounting().expect("the default directory resolves");
+        let before = crate::testutil::fingerprint(home.path());
+        // A mount looks for its program, and that lookup asks for the layout again: a mount started
+        // here would wait for itself, so the answer is given a time.
+        let layout = crate::testutil::returns_within(
+            std::time::Duration::from_secs(10),
+            "the layout asked for without mounting",
+            Layout::from_env_without_mounting,
+        )
+        .expect("the default directory resolves");
         assert_eq!(
             layout.data_dir(),
             data,
             "an unmounted volume leaves the default directory in place"
         );
-        assert!(
-            !image.exists(),
+        assert_eq!(
+            crate::testutil::fingerprint(home.path()),
+            before,
             "and nothing was created on the way: the pointer was read, not followed"
         );
     }
