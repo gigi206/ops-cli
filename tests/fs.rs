@@ -2471,6 +2471,81 @@ fn test_fs_reports_what_the_masks_would_do_to_each_shape() {
     assert!(open.contains("OPEN"), "{open}");
 }
 
+/// A path that is not there yet is open for the session it is created in, and an entry that names
+/// it covers it from the next launch on: the entry is quoted, where it is a wildcard, a plain name
+/// or the directory above, and it is the one the verdict comes from once the path is there. A path
+/// no entry names is as open once it is there.
+#[test]
+fn test_fs_names_the_entry_a_path_will_meet_once_it_is_there() {
+    let p = masked_project();
+    p.write_project(
+        "[fs]\ndeny = [\"*.key\", \"named\", \"certs/new-*\", \"vault/\"]\n\
+         readonly = [\"*.lock\", \"*.key\", \"kept/\"]\n",
+    );
+    let verdict = |path: &str| -> String {
+        let out = p.run(&["test", "fs", path]);
+        assert!(out.status.success(), "{path}: {:?}", out.status);
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+    let file = |at: &std::path::Path| std::fs::write(at, "").unwrap();
+    let dir = |at: &std::path::Path| std::fs::create_dir_all(at).unwrap();
+    type Make<'a> = &'a dyn Fn(&std::path::Path);
+    let rows: [(&str, &str, &str, Make); 7] = [
+        ("new.key", "deny", "*.key", &file),
+        ("named", "deny", "named", &file),
+        ("certs/new-one", "deny", "certs/new-*", &file),
+        ("vault/inner/token", "deny", "vault/", &dir),
+        ("vault", "deny", "vault/", &dir),
+        ("new.lock", "readonly", "*.lock", &file),
+        ("kept", "readonly", "kept/", &dir),
+    ];
+    for (path, field, entry, make) in rows {
+        let told = verdict(path);
+        let quoted = format!("`[fs] {field}` entry `{entry}`");
+        // An entry that ends in `/` says nothing of a file that takes the name.
+        let created = match entry.trim_end_matches('/') == path && entry.ends_with('/') {
+            true => "names it: created as a directory during a session",
+            false => "names it: created during a session",
+        };
+        let (then, does) = match field {
+            "deny" => ("DENIED", "the next launch closes it"),
+            _ => ("READ-ONLY", "the next launch makes it read-only"),
+        };
+        for said in ["OPEN", &quoted, created, does] {
+            assert!(told.contains(said), "{path}, {said:?}: {told}");
+        }
+        let at = p.proj.path().join(path);
+        make(&at);
+        let told = verdict(path);
+        for said in [then, &quoted] {
+            assert!(told.contains(said), "{path}, once there, {said:?}: {told}");
+        }
+        let _ = std::fs::remove_dir_all(p.proj.path().join("vault"));
+    }
+    for path in [
+        "new.keys",
+        "sub/new.key",
+        "certs/named",
+        "new-one",
+        "main.rs",
+    ] {
+        for there in [false, true] {
+            if there {
+                let at = p.proj.path().join(path);
+                dir(at.parent().unwrap());
+                file(&at);
+            }
+            let told = verdict(path);
+            for said in ["OPEN", "no `[fs]` entry names it"] {
+                assert!(told.contains(said), "{path}, there: {there}: {told}");
+            }
+        }
+    }
+    file(&p.proj.path().join("vault"));
+    let told = verdict("vault");
+    assert!(told.contains("no `[fs]` entry names it"), "a file: {told}");
+}
+
 /// The verdict quotes the start of the entry it comes from, whether it names the path itself or a
 /// directory above it: a project's config holds an entry of any length.
 #[test]

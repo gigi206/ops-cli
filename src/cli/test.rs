@@ -1235,6 +1235,52 @@ fn resolve_under_project(project: &Path, target: &OsStr) -> Result<PathBuf, Stri
     Ok(out)
 }
 
+/// What is said of `path` when nothing is there yet and an entry of `policy` names it, or a
+/// directory above it. The masks are laid on what the launch finds, so what is created later is
+/// open until the next one. `root` is the canonical project and `path` is as
+/// [`resolve_under_project`] gives it.
+///
+/// `deny` is looked through first, since it is what holds where both name a path.
+fn once_it_is_there(
+    root: &Path,
+    policy: &config::fspolicy::FsPolicy,
+    path: &Path,
+) -> Option<String> {
+    let absent = |at: &&Path| {
+        std::fs::symlink_metadata(at).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    };
+    let to_come: Vec<&Path> = path.ancestors().take_while(absent).collect();
+    let named_by = |entry: &str| {
+        let body = entry.trim_end_matches('/');
+        let (dir, last) = body.rsplit_once('/').unwrap_or(("", body));
+        let dir = resolve_under_project(root, OsStr::new(dir)).ok()?;
+        to_come.iter().find(|at| {
+            at.parent() == Some(&*dir)
+                && (at.file_name().and_then(OsStr::to_str))
+                    .is_some_and(|name| config::fspolicy::matches_component(last, name))
+        })
+    };
+    let lists = [
+        ("deny", &policy.deny, "closes it"),
+        ("readonly", &policy.readonly, "makes it read-only"),
+    ];
+    lists.into_iter().find_map(|(field, entries, does)| {
+        entries.iter().find_map(|entry| {
+            let named = named_by(entry)?;
+            // An entry that ends in `/` names a directory alone.
+            let created = match entry.ends_with('/') && *named == path {
+                true => "created as a directory",
+                false => "created",
+            };
+            Some(format!(
+                "nothing is there yet. `[fs] {field}` entry `{}` names it: {created} during a \
+                 session, it is open until that session ends, and the next launch {does}",
+                sandbox::lens::shown_entry(entry)
+            ))
+        })
+    })
+}
+
 /// `sbx test fs <path>`: report what the `[fs]` masks do to one project path, and which entry
 /// decides it.
 fn fs_test(args: &[OsString]) -> ExitCode {
@@ -1371,7 +1417,11 @@ fn fs_test(args: &[OsString]) -> ExitCode {
             "  {dim}in a read-write bind, which `[fs]` entries do not name: the cage writes it{r}",
             dim = pal.dim
         ),
-        None => outln!("  {dim}no `[fs]` entry names it{r}", dim = pal.dim),
+        None => {
+            let why = once_it_is_there(&root, policy, &path);
+            let why = why.as_deref().unwrap_or("no `[fs]` entry names it");
+            outln!("  {dim}{why}{r}", dim = pal.dim);
+        }
     }
 
     // The content lens is the part of the same table this verb cannot answer: it decides at each

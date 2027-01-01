@@ -86,7 +86,10 @@ fs: 2 denied, 1 read-only
 
 The path **need not exist**. A denied directory is an empty one inside the cage, so a file that
 appears there later in the session is unreachable too, and that is the answer this reports: a name
-nothing bears yet still reads as `DENIED`. Symlinks are followed, since a mask names a link's
+nothing bears yet reads as `DENIED` under such a directory. Anywhere else it reads as `OPEN`, since
+the masks are laid on what the launch finds. When an entry names it, as `*.key` does `new.key`, the
+answer says so: the file is open for the session that creates it, and closed from the next launch
+on. Symlinks are followed, since a mask names a link's
 target rather than the link, except on the way to the files git reads, where a link refuses the
 launch and so this report too ([the git files](../configuration/fs#read-only-without-an-entry-the-project-config-and-git)).
 
