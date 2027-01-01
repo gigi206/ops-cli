@@ -14,7 +14,7 @@ mod common;
 use common::fixture::TmpDir;
 use common::procs::{
     any_sleeping_for, becomes_the_cage, comm_of, egress_socket_exists, finish_within,
-    kill_sleeping_for, lists_pid, parse_detach_pid, pids_sleeping_for, wait_until,
+    kill_sleeping_for, lists_pid, output_within, parse_detach_pid, pids_sleeping_for, wait_until,
 };
 
 use std::path::{Path, PathBuf};
@@ -29,14 +29,20 @@ fn sbx() -> Command {
     common::isolated_sbx("")
 }
 
-/// Run `sbx <args>` to completion in `project` with isolated data/state, returning its output.
-fn sbx_run(project: &Path, data: &Path, state: &Path, args: &[&str]) -> std::process::Output {
-    sbx()
-        .args(args)
+/// `sbx <args>` in `project` with isolated data/state.
+fn sbx_in(project: &Path, data: &Path, state: &Path, args: &[&str]) -> Command {
+    let mut cmd = sbx();
+    cmd.args(args)
         .current_dir(project)
         .env("XDG_DATA_HOME", data)
         .env("XDG_STATE_HOME", state)
-        .stdin(Stdio::null())
+        .stdin(Stdio::null());
+    cmd
+}
+
+/// Run `sbx <args>` to completion in `project` with isolated data/state, returning its output.
+fn sbx_run(project: &Path, data: &Path, state: &Path, args: &[&str]) -> std::process::Output {
+    sbx_in(project, data, state, args)
         .output()
         .expect("run sbx")
 }
@@ -85,6 +91,53 @@ impl Drop for Cleanup {
     }
 }
 
+/// The session `cmd`, a launch with `--detach`, starts.
+///
+/// The launch is given the time a first provisioning takes, and its streams are read no longer than
+/// it runs: a session that kept one of them would otherwise be waited for to its end.
+#[track_caller]
+fn starts_detached(cmd: &mut Command) -> u32 {
+    let started = output_within(cmd, Duration::from_secs(600)).expect("the launch returns");
+    let said = String::from_utf8_lossy(&started.stderr);
+    assert!(
+        started.status.success(),
+        "a detached launch must exit 0: {said}"
+    );
+    parse_detach_pid(&started.stderr).unwrap_or_else(|| {
+        panic!("the launch gave no session id with its streams given back: {said:?}")
+    })
+}
+
+/// What a command says on each of its streams before it sleeps for `fingerprint`.
+fn says_then_sleeps(fingerprint: &str) -> String {
+    format!("echo on-its-output; echo on-its-errors >&2; exec sleep {fingerprint}")
+}
+
+/// Detached session `pid` is recorded as one, and its log holds both streams of its command. Read
+/// once the command of [`says_then_sleeps`] sleeps, which is after it wrote to them.
+#[track_caller]
+fn is_marked_and_logged(project: &Path, data: &Path, state: &Path, pid: u32) {
+    let listed = sbx_run(project, data, state, &["session", "ls", "--json"]);
+    let listed = common::json_of(&listed);
+    let of = |s: &&serde_json::Value| s["pid"] == pid;
+    let session = listed["sessions"].as_array().unwrap().iter().find(of);
+    assert_eq!(
+        session.map(|s| &s["detached"]),
+        Some(&serde_json::Value::Bool(true)),
+        "{listed}"
+    );
+    let pid = pid.to_string();
+    let logged = sbx_run(project, data, state, &["session", "logs", &pid, "--all"]);
+    let said = String::from_utf8_lossy(&logged.stdout);
+    for word in ["on-its-output", "on-its-errors"] {
+        assert!(
+            said.lines().any(|line| line == word),
+            "the log of {pid} does not hold `{word}`:\n{said}{}",
+            String::from_utf8_lossy(&logged.stderr)
+        );
+    }
+}
+
 #[test]
 fn detach_runs_an_agent_in_the_background_then_stop_ends_it() {
     // Both daemon paths run under one provisioning: the app `sup` has a network allowlist (the
@@ -101,11 +154,14 @@ fn detach_runs_an_agent_in_the_background_then_stop_ends_it() {
     let state = TmpDir::prefixed("d", "state");
     std::fs::write(
         project.path().join(".sbx.toml"),
-        "[app.sup]\n\
-         cmd = [\"sleep\", \"300.351\"]\n\
-         [app.sup.network]\n\
-         mode = \"deny\"\n\
-         allow = [\"cache.nixos.org\"]\n",
+        format!(
+            "[app.sup]\n\
+             cmd = [\"sh\", \"-c\", \"{}\"]\n\
+             [app.sup.network]\n\
+             mode = \"deny\"\n\
+             allow = [\"cache.nixos.org\"]\n",
+            says_then_sleeps("300.351")
+        ),
     )
     .unwrap();
 
@@ -140,23 +196,12 @@ fn detach_runs_an_agent_in_the_background_then_stop_ends_it() {
     // `sbx app run sup --detach` must return while the agent runs, which is what is looked for once
     // it has: a foreground launch returns only when its agent has exited. It returns only once the
     // cage is ready, so the session is real by the time we get the pid.
-    let started = sbx_run(
+    let sup_pid = starts_detached(&mut sbx_in(
         project.path(),
         data.path(),
         state.path(),
         &["app", "run", "sup", "--detach"],
-    );
-    assert!(
-        started.status.success(),
-        "sbx app run sup --detach must exit 0: {}",
-        String::from_utf8_lossy(&started.stderr)
-    );
-    let sup_pid = parse_detach_pid(&started.stderr).unwrap_or_else(|| {
-        panic!(
-            "could not parse the detached session id from: {}",
-            String::from_utf8_lossy(&started.stderr)
-        )
-    });
+    ));
     cleanup.pids.push(sup_pid);
 
     // It genuinely took the supervised path (the only one with the egress proxy).
@@ -192,6 +237,8 @@ fn detach_runs_an_agent_in_the_background_then_stop_ends_it() {
         String::from_utf8_lossy(&ls.stdout)
     );
 
+    is_marked_and_logged(project.path(), data.path(), state.path(), sup_pid);
+
     // `sbx session stop` tears it down: stopping the supervisor takes the cage with it (`--die-with-parent`).
     let stopped = sbx_run(
         project.path(),
@@ -217,26 +264,12 @@ fn detach_runs_an_agent_in_the_background_then_stop_ends_it() {
     // exec-replaces into bubblewrap (the registered pid is bwrap, pid 1 of the cage's namespace).
     // Same detachment property, the other branch of the daemon.
     let bare = TmpDir::prefixed("d", "bare");
-    let started = sbx()
-        .args(["run", "--detach", "--net", "none", "--", "sleep", "300.352"])
-        .current_dir(bare.path())
-        .env("XDG_DATA_HOME", data.path())
-        .env("XDG_STATE_HOME", state.path())
-        .env("SBX_CONFIG", "[fs]\ngit_writable = true\n")
-        .stdin(Stdio::null())
-        .output()
-        .expect("run sbx");
-    assert!(
-        started.status.success(),
-        "sbx run --detach must exit 0: {}",
-        String::from_utf8_lossy(&started.stderr)
+    let says = says_then_sleeps("300.352");
+    let args = ["run", "--detach", "--net", "none", "--", "sh", "-c", &says];
+    let plain_pid = starts_detached(
+        sbx_in(bare.path(), data.path(), state.path(), &args)
+            .env("SBX_CONFIG", "[fs]\ngit_writable = true\n"),
     );
-    let plain_pid = parse_detach_pid(&started.stderr).unwrap_or_else(|| {
-        panic!(
-            "could not parse the detached session id from: {}",
-            String::from_utf8_lossy(&started.stderr)
-        )
-    });
     cleanup.pids.push(plain_pid);
 
     assert!(
@@ -249,6 +282,7 @@ fn detach_runs_an_agent_in_the_background_then_stop_ends_it() {
         becomes_the_cage(plain_pid),
         "a daemon with nothing to outlive the cage stayed `sbx` beside it"
     );
+    is_marked_and_logged(project.path(), data.path(), state.path(), plain_pid);
     let stopped = sbx_run(
         project.path(),
         data.path(),
@@ -265,6 +299,44 @@ fn detach_runs_an_agent_in_the_background_then_stop_ends_it() {
             !any_sleeping_for("300.352")
         }),
         "the exec-path cage was orphaned after stop"
+    );
+
+    // --- A launch that fails once the daemon is on its own --------------------------------------
+    // Its output has nowhere to go, a file standing where the logs are kept. Nothing is announced,
+    // and no session is left behind.
+    let logs = data.path().join("sbx/logs");
+    std::fs::rename(&logs, data.path().join("sbx/logs.before")).unwrap();
+    std::fs::write(&logs, "").unwrap();
+    let failed = sbx_run(
+        project.path(),
+        data.path(),
+        state.path(),
+        &["app", "run", "sup", "--detach"],
+    );
+    let said = String::from_utf8_lossy(&failed.stderr);
+    assert_eq!(failed.status.code(), Some(1), "{said}");
+    for line in [
+        "sbx: cannot open the session log ",
+        "sbx: the detached session failed to start",
+    ] {
+        assert!(said.contains(line), "{said}");
+    }
+    assert_eq!(parse_detach_pid(&failed.stderr), None, "{said}");
+    // The two sessions stopped above may still be on their way out.
+    let mut listed = serde_json::Value::Null;
+    let none = wait_until(Instant::now() + Duration::from_secs(15), || {
+        listed = common::json_of(&sbx_run(
+            project.path(),
+            data.path(),
+            state.path(),
+            &["session", "ls", "--json"],
+        ));
+        listed["sessions"] == serde_json::json!([])
+    });
+    assert!(none, "a session was left behind: {listed}");
+    assert!(
+        pids_sleeping_for("300.351").is_empty(),
+        "the command of a launch that failed runs"
     );
 }
 
@@ -313,19 +385,8 @@ fn a_detached_session_keeps_no_descriptor_of_its_invoker() {
         .stdin(Stdio::null());
     // Descriptor 9 of the child.
     common::hold_open_at(&mut cmd, from, 9);
-    let started = cmd.output().expect("run sbx");
+    let pid = starts_detached(&mut cmd);
     drop(write);
-    assert!(
-        started.status.success(),
-        "sbx run --detach must exit 0: {}",
-        String::from_utf8_lossy(&started.stderr)
-    );
-    let pid = parse_detach_pid(&started.stderr).unwrap_or_else(|| {
-        panic!(
-            "could not parse the detached session id from: {}",
-            String::from_utf8_lossy(&started.stderr)
-        )
-    });
     cleanup.pids.push(pid);
     assert!(
         egress_socket_exists(data.path()),
