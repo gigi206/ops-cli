@@ -391,7 +391,9 @@ read whole than assemble field by field.
 | `-a, --app <name>` | address the key under that app (`app.<name>.<key>` inline, or `-g` its profile) |
 
 Writing a trusted project file re-arms its [trust gate](../concepts/trust), and a launch
-stops until it is re-approved; pass `--trust` to re-trust in one step. A command that
+stops until it is re-approved; pass `--trust` to re-trust in one step. On a file that had already
+changed since it was trusted, a launch was stopping before the write: the command says that too,
+unless the write gives the file back the contents that were approved. A command that
 changes nothing writes nothing, and so re-arms nothing: setting a key to the value it
 already holds, adding an entry a list already carries, removing one it does not, or
 unsetting a key that was never set all report `no change` and leave the file (and its

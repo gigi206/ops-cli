@@ -703,6 +703,10 @@ fn a_token_a_parser_refuses_is_written_out() {
         (&["help", flag], "help: unknown option"),
         (&["path", flag], "path: unknown argument"),
         (&["web", flag], "web: unexpected argument"),
+        (
+            &["config", "edit", word],
+            "config edit: unexpected argument",
+        ),
         (&["proc", "rules", word], "proc rules: unexpected argument"),
         (
             &["proc", "pending", "allow", "999999.1", word],

@@ -3486,6 +3486,93 @@ fn a_local_write_still_warns_when_it_re_arms_a_trusted_project() {
     );
 }
 
+/// A project approved once and changed since stops a launch whatever is written to it next, a field
+/// that needs no approval included: each writing verb says so, and none that the key waits for an
+/// approval the launch would do without. One put back to what was approved is approved again.
+#[test]
+fn a_write_to_a_project_changed_since_it_was_trusted_says_a_launch_stops() {
+    let fx = Project::new("cfg");
+    let approved = "timezone = \"UTC\"\nnetwork = \"ask\"\n[fs]\ndeny = [\".npmrc\"]\n";
+    let changed = format!("# by hand\n{approved}");
+    fx.write_project(approved);
+    fx.run_ok(&["trust", "--yes", ".sbx.toml"]);
+    let run = |args: &[&str]| {
+        fx.write_project(&changed);
+        let editor = fx.stage_editor("#!/bin/sh\necho '# edited' >> \"$1\"\n");
+        let mut cmd = fx.cmd(args);
+        let out = common::output_ok(cmd.env_remove("VISUAL").env("EDITOR", editor));
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    for args in [
+        &["config", "add", "fs.deny", ".env"][..],
+        &["config", "rm", "fs.deny", ".npmrc"],
+        &["config", "set", "timezone", "Europe/Paris"],
+        &["config", "set", "network", "shared"],
+        &["config", "unset", "timezone"],
+        &["config", "edit"],
+    ] {
+        let said = run(args);
+        assert!(
+            said.contains("had already changed since it was trusted")
+                && said.contains("a launch stops until you run `sbx trust "),
+            "{args:?}:\n{said}"
+        );
+        assert!(
+            !said.contains("re-armed") && !said.contains("applies only once"),
+            "{args:?}:\n{said}"
+        );
+    }
+
+    // The write that undoes the change leaves the contents that were approved, a field that waits
+    // for an approval included. One that leaves them ends the approval they had.
+    for (found, key, value, undone) in [
+        (
+            approved.replace("UTC", "Europe/Paris"),
+            "timezone",
+            "UTC",
+            true,
+        ),
+        (approved.replace("ask", "shared"), "network", "ask", true),
+        (approved.to_string(), "network", "ask", true),
+        (approved.to_string(), "network", "shared", false),
+    ] {
+        fx.write_project(&found);
+        let args = ["config", "set", key, value];
+        let out = fx.run_ok(&args);
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            said.contains("a launch stops"),
+            !undone,
+            "{args:?}:\n{said}"
+        );
+        assert_eq!(said.contains("re-armed"), !undone, "{args:?}:\n{said}");
+        assert!(!said.contains("security field"), "{args:?}:\n{said}");
+    }
+
+    // Nor does an edit that leaves approved contents as they were.
+    fx.write_project(approved);
+    let mut cmd = fx.cmd(&["config", "edit"]);
+    let out = common::output_ok(cmd.env("VISUAL", "true"));
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !said.contains("a launch stops") && !said.contains("security fields"),
+        "{said}"
+    );
+
+    // A review nobody answers leaves the file as it was: a launch stops on it, and not only its
+    // security fields.
+    fx.write_project(&changed);
+    let out = fx
+        .cmd(&["config", "edit", "--trust"])
+        .env("VISUAL", "true")
+        .output();
+    let said = String::from_utf8_lossy(&out.expect("spawn sbx").stderr).into_owned();
+    assert!(
+        said.contains("the file was saved and a launch stops until it is trusted; run `sbx trust "),
+        "{said}"
+    );
+}
+
 #[test]
 fn the_secret_inventory_names_the_source_of_a_task_wire_injection_too() {
     // `--sources` answers "where is the host reading this plaintext from?" — the question that

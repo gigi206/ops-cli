@@ -5828,7 +5828,13 @@ fn a_config_write_names_the_launch_refusal_it_introduces() {
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "approved {approved}:\n{err}");
         assert_eq!(err.matches(STOP).count(), 1, "approved {approved}:\n{err}");
-        assert!(!err.contains(HELD), "approved {approved}:\n{err}");
+        // The gate an earlier write re-armed is told once, as that.
+        let held = usize::from(approved);
+        assert_eq!(
+            err.matches(HELD).count(),
+            held,
+            "approved {approved}:\n{err}"
+        );
     }
 
     // A project config created by an approved write, over the profile it amends.
@@ -5901,7 +5907,7 @@ fn a_key_verb_refuses_a_link_and_names_the_command_that_writes_the_file_it_leads
     // What each verb is given after the scope, and what the file then holds at the table the
     // scope reaches.
     type Holds = fn(&toml::Table) -> bool;
-    let verbs: [(&[&str], Holds); 4] = [
+    let verbs: [(&[&str], Holds); 5] = [
         (&["set", "network.mode", "ask"], |t| {
             t["network"]["mode"].as_str() == Some("ask")
         }),
@@ -5909,6 +5915,12 @@ fn a_key_verb_refuses_a_link_and_names_the_command_that_writes_the_file_it_leads
             t["fs"]["deny"]
                 .as_array()
                 .is_some_and(|deny| deny.len() == 2)
+        }),
+        // A value that begins with `-`, which the command named must not hand over as an option.
+        (&["add", "fs.deny", "--", "-x"], |t| {
+            t["fs"]["deny"]
+                .as_array()
+                .is_some_and(|deny| deny.iter().any(|name| name.as_str() == Some("-x")))
         }),
         (&["rm", "fs.deny", "a b"], |t| {
             t["fs"]["deny"].as_array().is_some_and(Vec::is_empty)
@@ -5956,6 +5968,11 @@ fn a_key_verb_refuses_a_link_and_names_the_command_that_writes_the_file_it_leads
             };
             let args = [&["config", words[0]][..], scope, &words[1..]].concat();
             let (named, _) = refused(&fx, &args, &link, &file);
+            assert_eq!(
+                named.contains(" -- "),
+                words.contains(&"--"),
+                "{at}: {named}"
+            );
             let ran = in_a_shell(&fx, fx.scratch(), &named, "");
             let said = String::from_utf8_lossy(&ran.stderr);
             assert!(ran.status.success(), "{at}: {named}: {said}");

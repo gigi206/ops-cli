@@ -225,8 +225,10 @@ struct Attested<'a> {
 ///
 /// Three answers in one pass, because all come from the same read and all must precede the edit:
 ///
-/// - The returned `was_trusted` is what [`report_write_trust`] needs to say whether this edit
-///   re-armed a gate. It has to be read first: the write changes the file, and so its verdict.
+/// - The returned trust state is what [`report_write_trust`] needs to say whether this edit
+///   re-armed a gate, or left one as it stood. It has to be read first: the write changes the file,
+///   and so its verdict. A file with no gate, or with no store to read a marker from, was never
+///   approved.
 /// - The returned covered files (mise, sops) are the ones this verdict covers, and [`report_write_trust`] hands
 ///   them to [`crate::trust::trust_written`] so the marker attests to what was judged here. A
 ///   second read at bless time would be a second answer, and the project tree is bound read-write
@@ -264,14 +266,27 @@ fn admit_config_write(
     gate: &Gate,
     trust_flag: bool,
     store_dir: Option<&Path>,
-) -> Result<(bool, trust::TrustInputs, Option<config::manage::Admission>), ExitCode> {
+) -> Result<
+    (
+        trust::TrustState,
+        trust::TrustInputs,
+        Option<config::manage::Admission>,
+    ),
+    ExitCode,
+> {
+    const NEVER: trust::TrustState = trust::TrustState::Untrusted;
     if let Some(target) = config::manage::link_at(path) {
+        // A word that begins with `-` is read as an option, unless a `--` has ended them.
+        let ended = match words.iter().any(|word| word.starts_with('-')) {
+            true => "-- ",
+            false => "",
+        };
         let words: Vec<String> = words
             .iter()
             .map(|word| config::view::shell_word(&diag::visible(word)))
             .collect();
         let way = format!(
-            "`sbx config {verb} -c {} {}` writes it",
+            "`sbx config {verb} -c {} {ended}{}` writes it",
             config::manage::path_word(&target),
             words.join(" ")
         );
@@ -282,7 +297,7 @@ fn admit_config_write(
         return Err(ExitCode::FAILURE);
     }
     if !gate.stands() {
-        return Ok((false, trust::TrustInputs::new(), None));
+        return Ok((NEVER, trust::TrustInputs::new(), None));
     }
     let gated = gate.config.as_path();
     if trust_flag {
@@ -291,7 +306,7 @@ fn admit_config_write(
     // No store means no marker can be read and none can be written: `--trust` cannot bless anything,
     // which `report_write_trust` says in its own words. Nothing to admit.
     let Some(dir) = store_dir else {
-        return Ok((false, trust::TrustInputs::new(), None));
+        return Ok((NEVER, trust::TrustInputs::new(), None));
     };
     // Whether the config exists is answered by the read the verdict was computed over. The mise
     // files stay a read of their own: for an absent config the attested inputs are empty, so one
@@ -351,7 +366,7 @@ fn admit_config_write(
     }
     let admission =
         trust_flag.then(|| config::manage::admit_write(path, read).blessing(gated, &mise));
-    Ok((state == trust::TrustState::Trusted, mise, admission))
+    Ok((state, mise, admission))
 }
 
 /// Refuse `--trust` on a gated config at `path` when sbx records no trust for that path, one that
@@ -507,7 +522,7 @@ pub(super) fn config_set(args: &[OsString]) -> ExitCode {
         };
     let reach = config::manage::Reach::of(&scope, app.as_deref(), &path);
     let store_dir = trust::default_store_dir();
-    let (was_trusted, admitted_mise, _admission) = match admit_config_write(
+    let (was, admitted_mise, _admission) = match admit_config_write(
         "set",
         &path,
         &[&key, val],
@@ -545,7 +560,7 @@ pub(super) fn config_set(args: &[OsString]) -> ExitCode {
                 &path,
                 &key,
                 written.ignored,
-                was_trusted,
+                was,
                 trust,
                 store_dir.as_deref(),
                 &gate,
@@ -756,7 +771,7 @@ pub(super) fn config_list_edit(args: &[OsString], op: ListEdit) -> ExitCode {
         };
     let reach = config::manage::Reach::of(&scope, app.as_deref(), &path);
     let store_dir = trust::default_store_dir();
-    let (was_trusted, admitted_mise, _admission) = match admit_config_write(
+    let (was, admitted_mise, _admission) = match admit_config_write(
         verb,
         &path,
         &[&key, entry],
@@ -794,7 +809,7 @@ pub(super) fn config_list_edit(args: &[OsString], op: ListEdit) -> ExitCode {
                 &path,
                 &key,
                 written.ignored || (set.is_none() && launch.reads_the_same(&written.text)),
-                was_trusted,
+                was,
                 trust,
                 store_dir.as_deref(),
                 &gate,
@@ -858,7 +873,7 @@ pub(super) fn config_unset(args: &[OsString]) -> ExitCode {
         };
     let reach = config::manage::Reach::of(&scope, app.as_deref(), &path);
     let store_dir = trust::default_store_dir();
-    let (was_trusted, admitted_mise, _admission) = match admit_config_write(
+    let (was, admitted_mise, _admission) = match admit_config_write(
         "unset",
         &path,
         &[&key],
@@ -884,7 +899,7 @@ pub(super) fn config_unset(args: &[OsString]) -> ExitCode {
                 &path,
                 &key,
                 written.ignored || launch.reads_the_same(&written.text),
-                was_trusted,
+                was,
                 trust,
                 store_dir.as_deref(),
                 &gate,
@@ -1184,9 +1199,8 @@ fn editor_script(editor: &std::ffi::OsStr) -> OsString {
 /// **The file is edited in place.** sbx stages no temporary copy and performs no atomic replace,
 /// because the write is the editor's and the editor owns how it makes it — most replace through a
 /// temporary of their own, some truncate and rewrite. So an editor killed mid-write can leave a
-/// truncated or unparseable config, which the loader then drops whole with a warning; a gated file
-/// in that state also no longer matches its marker, so its security fields are inert until it is
-/// reviewed and re-trusted, which is the fail-safe direction. What sbx does own is what follows: a
+/// truncated or unparseable config; a gated file in that state also no longer matches its marker,
+/// so a launch stops until it is reviewed and trusted again. What sbx does own is what follows: a
 /// non-zero exit stops before anything is trusted, and the trust verdict is read from the file as
 /// the editor left it.
 pub(super) fn config_edit(args: &[OsString]) -> ExitCode {
@@ -1231,8 +1245,12 @@ pub(super) fn config_edit(args: &[OsString]) -> ExitCode {
         );
         return config_usage("edit");
     }
-    if !positionals.is_empty() {
-        return config_usage("edit");
+    if let Some(extra) = positionals.first() {
+        diag::error(&format!(
+            "sbx: config edit: {}",
+            crate::cli::unexpected_argument(extra.as_ref(), &["config", "edit"])
+        ));
+        return ExitCode::from(2);
     }
     let cwd = match config_cwd() {
         Ok(d) => d,
@@ -1299,10 +1317,13 @@ pub(super) fn config_edit(args: &[OsString]) -> ExitCode {
     // once that is confirmed, which is the one case where blessing bytes sbx did not author is what
     // the user asked for. It is the escape hatch the other four verbs point at when they refuse.
     let store_dir = trust::default_store_dir();
-    let was_trusted = gated
-        && store_dir
-            .as_deref()
-            .is_some_and(|d| trust::state(d, &gate.config) == trust::TrustState::Trusted);
+    let standing = || {
+        let store = store_dir.as_deref().filter(|_| gated);
+        store.map_or(trust::TrustState::Untrusted, |d| {
+            trust::state(d, &gate.config)
+        })
+    };
+    let was_trusted = standing() == trust::TrustState::Trusted;
     // The file as the key-writing verbs read it before they write, through the safety gate: what
     // the edit brought is told from what the file already held by it.
     let was = config::safety::read_safe_bytes(&path);
@@ -1315,14 +1336,8 @@ pub(super) fn config_edit(args: &[OsString]) -> ExitCode {
         .unwrap_or_default();
     // Said where the edit ends the approval the file had, whichever way the editor ended.
     let note_rearmed = || {
-        let now = || store_dir.as_deref().map(|d| trust::state(d, &gate.config));
-        if was_trusted && now() == Some(trust::TrustState::Changed) {
-            diag::warn(&format!(
-                "your edit re-armed the trust gate for {shown_gate}"
-            ));
-            diag::hint(&format!(
-                "       a launch stops until you run `sbx trust {word}`, which shows what changed"
-            ));
+        if was_trusted && standing() == trust::TrustState::Changed {
+            note_launch_stops("your edit", true, &gate.config);
         }
     };
     // The flags a command a note below recommends needs to reach the file edited.
@@ -1402,15 +1417,11 @@ pub(super) fn config_edit(args: &[OsString]) -> ExitCode {
     // `Ok` says **`sh`** ran, not that the editor did. `$VISUAL`/`$EDITOR` naming a program this
     // host does not have (`code --wait` over ssh, a container without the editor installed) makes
     // `sh` exit 127 having shown nothing; an editor the user deliberately aborted (`vi`'s `:cq`)
-    // exits non-zero on purpose. Both used to fall through to the `--trust` branch below, which
-    // blessed the whole file — so `sbx config edit --trust` on a cloned repo could print
-    // `sh: 1: code: not found` and then `trusted <path>`, and every later launch honoured a config
-    // the user never saw a byte of. That is the exact inverse of what this verb's skipping of
-    // `admit_config_write` is justified by: what `--trust` blesses here is what the user has seen.
+    // exits non-zero on purpose. In either case the edit that was asked for did not happen, and
+    // there is nothing of the user's for `--trust` to bless.
     //
     // So a non-zero exit stops here, before anything is trusted and before a trust state is
-    // reported for an edit that did not happen. It is also the only way this function's own exit
-    // code can mean anything, since it returned SUCCESS whatever the editor did.
+    // reported for an edit that did not happen.
     //
     // It may have saved the file before it failed, so what is said of the file is read off it.
     if !code.success() {
@@ -1496,10 +1507,10 @@ pub(super) fn config_edit(args: &[OsString]) -> ExitCode {
         return ExitCode::FAILURE;
     } else if trust_flag {
         // The same tail the key-writing verbs use, and a failure for the same reason: the editor
-        // saved the file, so its security fields are on disk and inert until the marker exists.
-        // Reporting success would tell `sbx config edit --trust && sbx run …` that the gate was
-        // armed when it was not, and the launch that follows would run against a config whose
-        // `[network]`, `[binds]`, `[fs]` and `[secret]` are dropped.
+        // saved the file, and no marker stands for what it holds. Reporting success would tell
+        // `sbx config edit --trust && sbx run …` that the config was approved when it was not: a
+        // launch stops on one that changed since it was, and runs without the `[network]`,
+        // `[binds]` and `[secret]` of one that never was.
         //
         // sbx wrote none of these bytes, and the project tree is writable from a cage: what is on
         // disk now may not be what the user saved, nor what they saw in the editor. So they are
@@ -1512,9 +1523,9 @@ pub(super) fn config_edit(args: &[OsString]) -> ExitCode {
         }) {
             return code;
         }
-    } else if was_trusted {
-        note_rearmed();
-    } else if holds_security_fields(&path) {
+    } else if standing() == trust::TrustState::Changed {
+        note_launch_stops("your edit", was_trusted, &gate.config);
+    } else if !was_trusted && holds_security_fields(&path) {
         // The note `set` gives a security field it writes to an untrusted file, for the state the
         // editor leaves: fields that apply only once the file is trusted, or, where no trust can be
         // recorded, never.
@@ -1558,10 +1569,11 @@ fn holds_security_fields(path: &Path) -> bool {
 
 /// Report the trust consequence of a write, the load-bearing UX of `set`/`unset`: the whole-file
 /// trust hash means any edit re-arms the gate. `--trust` re-trusts in one step (blessing the whole
-/// current file); otherwise a write to a previously-trusted file warns that a launch stops until
-/// `sbx trust`, and a write of a security field to an untrusted file notes it needs trust to take
-/// effect ([`trust_note_applies`]), unless the key is one the load ignores (`ignored`). A write of
-/// a field that applies untrusted ([`config::applies_untrusted`]) needs neither. A file no launch
+/// current file); otherwise a write to a file approved before it (`was`) says that a launch stops
+/// until `sbx trust`, whatever the key, and a write of a security field to one never approved notes
+/// it needs trust to take effect ([`trust_note_applies`]), unless the key is one the load ignores
+/// (`ignored`). A write of a field that applies untrusted ([`config::applies_untrusted`]) to such a
+/// file needs no note, nor does one that puts a file back to what was approved. A file no launch
 /// reads a marker for (`gate`, [`scope_trust`]) has no gate to report. `path` is the file written,
 /// and trust is spoken of, and recorded, for the config of its gate.
 #[allow(clippy::too_many_arguments)]
@@ -1569,7 +1581,7 @@ fn report_write_trust(
     path: &Path,
     key: &str,
     ignored: bool,
-    was_trusted: bool,
+    was: trust::TrustState,
     trust_flag: bool,
     store_dir: Option<&Path>,
     gate: &Gate,
@@ -1625,12 +1637,11 @@ fn report_write_trust(
             Err(code) => code,
         };
     }
-    if was_trusted {
-        diag::warn(&format!("this edit re-armed the trust gate for {shown}"));
-        diag::hint(&format!(
-            "       a launch stops until you run `sbx trust {word}`, which shows what changed"
-        ));
-    } else if trust_note_applies(key, ignored) {
+    let was_trusted = was == trust::TrustState::Trusted;
+    let now = store_dir.map(|dir| trust::state(dir, gated));
+    if was_trusted || now == Some(trust::TrustState::Changed) {
+        note_launch_stops("this edit", was_trusted, gated);
+    } else if now != Some(trust::TrustState::Trusted) && trust_note_applies(key, ignored) {
         // Where no trust can be recorded, `sbx trust` refuses too: the field never applies there.
         if trust::records_trust_for(gated) {
             diag::note(&format!(
@@ -1650,16 +1661,32 @@ fn report_write_trust(
     ExitCode::SUCCESS
 }
 
+/// Say that a launch stops on `gated`, whose contents are not the ones approved: `edit` re-armed
+/// its gate where they were (`was_trusted`), and one that had changed already is named as that.
+fn note_launch_stops(edit: &str, was_trusted: bool, gated: &Path) {
+    let shown = diag::visible_path(gated);
+    diag::warn(&match was_trusted {
+        true => format!("{edit} re-armed the trust gate for {shown}"),
+        false => {
+            format!("{shown}, or a file its trust covers, had already changed since it was trusted")
+        }
+    });
+    diag::hint(&format!(
+        "       a launch stops until you run `sbx trust {}`, which shows what changed",
+        config::manage::path_word(gated)
+    ));
+}
+
 /// Record `--trust` for `path` and report the outcome: the whole-file marker on success, a refusal
 /// on each way it can end without one (no trust store to write into, nobody approving what the
 /// review showed, or the store rejecting the file).
 ///
-/// One tail shared by `edit` and the key-writing verbs, because the two states the failure leaves
-/// behind are the same state: the file is on disk carrying security fields, and they are inert
-/// until the marker exists. A `--trust` that could not be recorded is therefore a **failure**, not
-/// a warning — reporting success tells a script (`sbx config … --trust && sbx run …`) that the
-/// security setting took effect when it did not, which is the one direction this must not be wrong
-/// in. `edit` had that wrong on its own copy of these three arms, which is why there is now one.
+/// One tail shared by `edit` and the key-writing verbs, because the failure leaves the same state
+/// behind: the file is on disk, and what it holds is not approved. A launch stops on one that was
+/// approved before, and runs without the security fields of one that never was. A `--trust` that
+/// could not be recorded is therefore a **failure**, not a warning — reporting success tells a
+/// script (`sbx config … --trust && sbx run …`) that the security setting took effect when it did
+/// not, which is the one direction this must not be wrong in.
 ///
 /// `saved` names what the caller already put on disk — "the field was written", "the file was
 /// saved" — so the remediation hint describes the state the user is actually in.
@@ -1681,6 +1708,11 @@ fn record_trust(
     // does.
     let shown = diag::visible_path(path);
     let word = config::manage::path_word(path);
+    // What a launch makes of the file as it is left.
+    let left = |dir: &Path| match trust::state(dir, path) {
+        trust::TrustState::Changed => "and a launch stops until it is trusted",
+        _ => "but does not apply",
+    };
     match store_dir {
         Some(dir) => match attest(dir) {
             TrustOutcome::Recorded => {
@@ -1691,7 +1723,8 @@ fn record_trust(
             TrustOutcome::Declined => {
                 diag::error(&format!("sbx: not trusting {shown}"));
                 diag::hint(&format!(
-                    "       {saved} but does not apply; run `sbx trust {word}`"
+                    "       {saved} {}; run `sbx trust {word}`",
+                    left(dir)
                 ));
                 Err(ExitCode::FAILURE)
             }
@@ -1701,7 +1734,8 @@ fn record_trust(
                 // been looked at.
                 diag::error(&format!("sbx: could not trust {e}"));
                 diag::hint(&format!(
-                    "       {saved} but does not apply; see to that, then run `sbx trust {word}`"
+                    "       {saved} {}; see to that, then run `sbx trust {word}`",
+                    left(dir)
                 ));
                 Err(ExitCode::FAILURE)
             }
@@ -2103,7 +2137,7 @@ mod tests {
             &path,
             "network.stats",
             written.ignored,
-            true,
+            trust::TrustState::Trusted,
             true,
             Some(&store),
             &Gate {
