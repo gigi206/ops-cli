@@ -366,7 +366,7 @@ fn a_readiness_gate_waits_for_the_port_then_starts_the_app_regardless() {
 fn an_expired_readiness_gate_runs_in_bash_and_names_the_budget_it_waited() {
     // The loop is bash's own arithmetic `for`, so it needs no `seq`, and a long budget is a
     // counter rather than a list. Run for real: a port nothing listens on, a 1.5 s budget.
-    let (_held, port) = refusing_port();
+    let (_held, port) = crate::testutil::refusing_port();
     let mut services = std::collections::BTreeMap::new();
     services.insert(
         "slow".to_string(),
@@ -442,29 +442,4 @@ fn a_readiness_gate_opens_as_soon_as_the_port_answers() {
         took < BUDGET / 2,
         "the gate polled on after an answer: {took:?}"
     );
-}
-
-/// A loopback port that refuses every connection for as long as the returned descriptor lives: a
-/// socket bound to it and never listening. Unlike a listener bound and dropped, nothing else in the
-/// test binary can take the port meanwhile and answer the gate.
-fn refusing_port() -> (std::os::fd::OwnedFd, u16) {
-    use std::os::fd::FromRawFd;
-    // SAFETY: plain socket calls on a descriptor this function owns; the address structs are
-    // zeroed and sized for `AF_INET`.
-    unsafe {
-        let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
-        assert!(fd >= 0, "socket: {}", std::io::Error::last_os_error());
-        let owned = std::os::fd::OwnedFd::from_raw_fd(fd);
-        let mut addr: libc::sockaddr_in = std::mem::zeroed();
-        addr.sin_family = libc::AF_INET as libc::sa_family_t;
-        addr.sin_addr.s_addr = u32::from(std::net::Ipv4Addr::LOCALHOST).to_be();
-        let len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
-        let rc = libc::bind(fd, (&raw const addr).cast(), len);
-        assert_eq!(rc, 0, "bind: {}", std::io::Error::last_os_error());
-        let mut bound: libc::sockaddr_in = std::mem::zeroed();
-        let mut bound_len = len;
-        let rc = libc::getsockname(fd, (&raw mut bound).cast(), &mut bound_len);
-        assert_eq!(rc, 0, "getsockname: {}", std::io::Error::last_os_error());
-        (owned, u16::from_be(bound.sin_port))
-    }
 }

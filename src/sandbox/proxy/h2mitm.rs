@@ -2069,6 +2069,7 @@ mod tests {
     // signature; the tests below still spell their own policy imports where they build one.
     use crate::allowlist::EgressPolicy;
     use crate::sandbox::egress_stats::Counts;
+    use crate::testutil::unanswering_at;
 
     /// A header this plane drops from a client is one the HTTP/2 crate refuses on a request it is
     /// asked to send, the authority it writes itself (`host`), or the hop's own credential
@@ -3388,8 +3389,8 @@ mod tests {
     ///
     /// It runs on **its own OS thread with its own runtime**: the proxy's leg is a current-thread
     /// runtime, and an upstream sharing it would be one blocking call away from starving the very
-    /// timers meant to bound the exchange. The thread ends on its own once the proxy's runtime is
-    /// dropped and the connections close.
+    /// timers meant to bound the exchange. The thread ends on its own: a connection that does not
+    /// come is given up on ([`accepted`]), and the ones that came close with the proxy's runtime.
     fn spawn_h2_upstream(
         conns: usize,
         alpn: Vec<Vec<u8>>,
@@ -3404,6 +3405,15 @@ mod tests {
         let mut cfg = super::super::ca::server_tls(ca);
         cfg.alpn_protocols = alpn;
         (spawn_h2_upstream_under(cfg, conns, reply, trace), ca_der)
+    }
+
+    /// The next connection to `listener`, or `None` past a bound no exchange of these tests lasts
+    /// ([`beside_a_tunnel`]): a test that opens fewer connections than its upstream serves would
+    /// otherwise leave the upstream's thread waiting for as long as the tests run.
+    async fn accepted(listener: &tokio::net::TcpListener) -> Option<tokio::net::TcpStream> {
+        let limit = std::time::Duration::from_secs(60);
+        let came = tokio::time::timeout(limit, listener.accept()).await;
+        Some(came.ok()?.ok()?.0)
     }
 
     /// [`spawn_h2_upstream`] under a TLS configuration the test wrote.
@@ -3428,8 +3438,8 @@ mod tests {
                 let listener = tokio::net::TcpListener::from_std(listener).unwrap();
                 let mut live = Vec::new();
                 for _ in 0..conns {
-                    let Ok((sock, _)) = listener.accept().await else {
-                        return;
+                    let Some(sock) = accepted(&listener).await else {
+                        break;
                     };
                     trace.upstream_tcp.fetch_add(1, Ordering::Relaxed);
                     live.push(tokio::spawn(upstream_conn(
@@ -3475,7 +3485,9 @@ mod tests {
                 .unwrap();
             rt.block_on(async move {
                 let listener = tokio::net::TcpListener::from_std(listener).unwrap();
-                let (sock, _) = listener.accept().await.unwrap();
+                let Some(sock) = accepted(&listener).await else {
+                    return;
+                };
                 let tls = acceptor.accept(sock).await.unwrap();
                 let mut conn = h2::server::Builder::new()
                     .initial_window_size(window)
@@ -5755,7 +5767,8 @@ mod tests {
         Arc<H2Trace>,
     ) {
         let trace = Arc::new(H2Trace::default());
-        let (port, upstream_ca) = match listening {
+        // Held until the answer is read, so no other test listens at the port in the meantime.
+        let (_refusing, port, upstream_ca) = match listening {
             true => {
                 let ca = super::super::Ca::ephemeral().unwrap();
                 let name = match presents {
@@ -5766,13 +5779,12 @@ mod tests {
                 cfg.alpn_protocols = alpn;
                 let reply = UpstreamReply::grpc("PONG");
                 let addr = spawn_h2_upstream_under(cfg, 1, reply, Arc::clone(&trace));
-                (addr.port(), ca.ca_cert_der())
+                (None, addr.port(), ca.ca_cert_der())
             }
-            // A port held only long enough to be sure nothing is behind it once released.
             false => {
-                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-                let port = listener.local_addr().unwrap().port();
-                (port, super::super::Ca::ephemeral().unwrap().ca_cert_der())
+                let (held, port) = crate::testutil::refusing_port();
+                let ca = super::super::Ca::ephemeral().unwrap();
+                (Some(held), port, ca.ca_cert_der())
             }
         };
         let trusted_ca = match presents {
@@ -6701,100 +6713,46 @@ mod tests {
         );
     }
 
-    /// Several streams over one tunnel, each sent at its own offset from the start whether or not
-    /// the ones before it were answered, and read back as each one's status and how long its answer
-    /// took from the moment it was sent. The shape in which the streams of a tunnel overlap, which
-    /// [`through_h2_proxy_streams`] never produces since it waits for each answer before sending the
-    /// next request.
-    fn through_h2_proxy_at(
-        ctx: &ProxyCtx,
-        connect_host: &str,
-        port: u16,
-        requests: Vec<(std::time::Duration, Request<()>)>,
-    ) -> Vec<(StatusCode, std::time::Duration)> {
-        let who = super::super::Who::nobody();
-        beside_a_tunnel(ctx, &who, connect_host, port, |near| async move {
-            let (send, conn) = h2::client::handshake(near).await.unwrap();
-            let driver = tokio::spawn(async move {
-                let _ = conn.await;
-            });
-            let started = tokio::time::Instant::now();
-            let streams: Vec<_> = requests
-                .into_iter()
-                .map(|(at, request)| {
-                    let send = send.clone();
-                    tokio::spawn(async move {
-                        tokio::time::sleep_until(started + at).await;
-                        let sent = tokio::time::Instant::now();
-                        let mut send = send.ready().await.unwrap();
-                        let (answer, _) = send.send_request(request, true).unwrap();
-                        let (parts, mut recv) = answer.await.unwrap().into_parts();
-                        while let Some(chunk) = recv.data().await {
-                            let _ = recv.flow_control().release_capacity(chunk.unwrap().len());
-                        }
-                        let _ = recv.trailers().await;
-                        (parts.status, sent.elapsed())
-                    })
-                })
-                .collect();
-            let mut answers = Vec::new();
-            for stream in streams {
-                answers.push(stream.await.unwrap());
-            }
-            driver.abort();
-            answers
-        })
-        .expect("the h2 exchange stalled")
+    /// The status of the stream `request` opens on `send`, once its answer is read to its end.
+    async fn status_of(send: h2::client::SendRequest<Bytes>, request: Request<()>) -> StatusCode {
+        let mut send = send.ready().await.unwrap();
+        let (answer, _) = send.send_request(request, true).unwrap();
+        let (parts, mut recv) = answer.await.unwrap().into_parts();
+        while let Some(chunk) = recv.data().await {
+            let _ = recv.flow_control().release_capacity(chunk.unwrap().len());
+        }
+        let _ = recv.trailers().await;
+        parts.status
     }
 
-    /// [`through_h2_proxy_at`] with every stream sent at once, read back as their statuses.
+    /// Several streams over one tunnel, all sent at once whether or not the ones before them were
+    /// answered, and read back as their statuses. The shape in which the streams of a tunnel
+    /// overlap, which [`through_h2_proxy_streams`] never produces since it waits for each answer
+    /// before sending the next request.
     fn through_h2_proxy_at_once(
         ctx: &ProxyCtx,
         connect_host: &str,
         port: u16,
         requests: Vec<Request<()>>,
     ) -> Vec<StatusCode> {
-        let at_once = requests
-            .into_iter()
-            .map(|request| (std::time::Duration::ZERO, request))
-            .collect();
-        through_h2_proxy_at(ctx, connect_host, port, at_once)
-            .into_iter()
-            .map(|(status, _)| status)
-            .collect()
-    }
-
-    /// A listener on `ip:port` whose accept queue is full, so a connection to it is never
-    /// answered: the kernel drops the SYN of a listener with no room, and the dial waits out its
-    /// bound. The first return value keeps the queue full for as long as it lives.
-    fn unanswering_at(ip: [u8; 4], port: u16) -> (std::os::fd::OwnedFd, std::net::TcpStream) {
-        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-        // SAFETY: plain socket creation; the descriptor is owned at once.
-        let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
-        assert!(fd >= 0);
-        // SAFETY: `fd` was just returned by `socket` and is owned by nothing else.
-        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-        let addr = libc::sockaddr_in {
-            sin_family: libc::AF_INET as libc::sa_family_t,
-            sin_port: port.to_be(),
-            sin_addr: libc::in_addr {
-                s_addr: u32::from_ne_bytes(ip),
-            },
-            sin_zero: [0; 8],
-        };
-        // SAFETY: `addr` is a valid `sockaddr_in` of the length given.
-        let bound = unsafe {
-            libc::bind(
-                fd.as_raw_fd(),
-                (&raw const addr).cast(),
-                std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
-            )
-        };
-        assert_eq!(bound, 0, "{}", std::io::Error::last_os_error());
-        // SAFETY: `fd` is a bound stream socket.
-        assert_eq!(unsafe { libc::listen(fd.as_raw_fd(), 0) }, 0);
-        let filler = std::net::TcpStream::connect((IpAddr::from(ip), port)).unwrap();
-        (fd, filler)
+        let who = super::super::Who::nobody();
+        beside_a_tunnel(ctx, &who, connect_host, port, |near| async move {
+            let (send, conn) = h2::client::handshake(near).await.unwrap();
+            let driver = tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            let streams: Vec<_> = requests
+                .into_iter()
+                .map(|request| tokio::spawn(status_of(send.clone(), request)))
+                .collect();
+            let mut statuses = Vec::new();
+            for stream in streams {
+                statuses.push(stream.await.unwrap());
+            }
+            driver.abort();
+            statuses
+        })
+        .expect("the h2 exchange stalled")
     }
 
     /// Streams of one tunnel that arrive together share the one connection the first of them opens,
@@ -6821,7 +6779,6 @@ mod tests {
                 EgressPolicy::new(vec![classify("grpc.test:*").unwrap()], vec![]).with_pool(reuse),
             )
             .unwrap()
-            .with_timeout(Duration::from_millis(200))
             .with_resolver(Box::new(|_| {
                 Ok(vec![
                     IpAddr::from([127, 0, 0, 2]),
@@ -6829,6 +6786,10 @@ mod tests {
                 ])
             }));
             ctx.upstream_h2 = trusting_h2(upstream_ca.clone());
+            // The dial alone: the proxy's own bound holds the handshakes too, which a busy machine
+            // may take longer over.
+            let judge = ctx.link.judge().unwrap();
+            judge.set_timeout(Duration::from_millis(200));
             let before = trace.upstream_tcp.load(Ordering::SeqCst);
             let statuses = through_h2_proxy_at_once(
                 &ctx,
@@ -6847,13 +6808,13 @@ mod tests {
 
     /// A stream the tunnel's pool serves does not wait for another stream's opening: the check it
     /// needs has a turn of its own. The first stream opens a connection and it is kept; the second
-    /// receives a credential the first did not, so it opens its own, and waits out a dial to an
-    /// address that never answers; the third, sent meanwhile, rides the kept connection.
+    /// receives a credential the first did not, so it opens its own, and waits on a dial to an
+    /// address that does not answer; the third, sent once that dial is under way, rides the kept
+    /// connection to its answer, and the address is let go only after.
     #[test]
     fn a_stream_the_pool_serves_does_not_wait_for_another_streams_opening() {
         use crate::allowlist::classify;
         use crate::sandbox::proxy::HeaderInjection;
-        use std::time::Duration;
         let request = |path: &str| {
             Request::builder()
                 .method(Method::POST)
@@ -6864,51 +6825,50 @@ mod tests {
         };
         let trace = Arc::new(H2Trace::default());
         let (addr, upstream_ca) = spawn_h2_upstream(
-            4,
+            2,
             vec![b"h2".to_vec()],
             UpstreamReply::grpc("PONG"),
             Arc::clone(&trace),
         );
-        let _stalled = unanswering_at([127, 0, 0, 2], addr.port());
+        let stalled = unanswering_at([127, 0, 0, 2], addr.port());
         let (ctx, _stats, _log, _dir) = relaying_ctx(upstream_ca);
-        let ctx = ctx
-            .with_timeout(Duration::from_secs(1))
-            .with_resolver(Box::new(|_| {
-                Ok(vec![
-                    IpAddr::from([127, 0, 0, 2]),
-                    IpAddr::from([127, 0, 0, 1]),
-                ])
-            }))
-            .with_injections(vec![HeaderInjection::fixed(
-                classify("grpc.test:*/pkg.Svc/Secret").unwrap(),
-                "authorization".to_string(),
-                "Bearer sbx-issued".to_string(),
-            )]);
-        let answers = through_h2_proxy_at(
-            &ctx,
-            "grpc.test",
-            addr.port(),
-            vec![
-                (Duration::ZERO, request("/pkg.Svc/Method")),
-                (Duration::from_millis(1200), request("/pkg.Svc/Secret")),
-                (Duration::from_millis(1300), request("/pkg.Svc/Method")),
-            ],
-        );
-        assert!(
-            answers.iter().all(|(status, _)| *status == StatusCode::OK),
-            "{answers:?} {}",
-            trace.render()
-        );
-        assert!(
-            answers[1].1 >= Duration::from_secs(1),
-            "the second stream's opening waited out the dial: {answers:?}"
-        );
-        // Wide of both: sent a tenth of a second into the second stream's dial, the third would
-        // otherwise wait out the rest of it.
-        assert!(
-            answers[2].1 < Duration::from_millis(600),
-            "the third stream was answered while the second was still opening: {answers:?}"
-        );
+        let ctx = ctx.with_injections(vec![HeaderInjection::fixed(
+            classify("grpc.test:*/pkg.Svc/Secret").unwrap(),
+            "authorization".to_string(),
+            "Bearer sbx-issued".to_string(),
+        )]);
+        let judge = ctx.link.judge().unwrap();
+        let who = super::super::Who::nobody();
+        beside_a_tunnel(&ctx, &who, "grpc.test", addr.port(), |near| async move {
+            let (send, conn) = h2::client::handshake(near).await.unwrap();
+            let driver = tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            let first = status_of(send.clone(), request("/pkg.Svc/Method")).await;
+            assert_eq!(first, StatusCode::OK, "the stream whose connection is kept");
+
+            let silent = IpAddr::from([127, 0, 0, 2]);
+            judge.set_resolver(Arc::new(move |_| {
+                Ok(vec![silent, IpAddr::from([127, 0, 0, 1])])
+            }));
+            let opening = tokio::spawn(status_of(send.clone(), request("/pkg.Svc/Secret")));
+            while !judge.dialed().contains(&silent) {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            let third = status_of(send.clone(), request("/pkg.Svc/Method")).await;
+            assert_eq!(
+                third,
+                StatusCode::OK,
+                "the stream the kept connection serves"
+            );
+            assert!(!opening.is_finished(), "the second was still opening");
+
+            // Refused from here on, the second stream's dial moves on to the next address.
+            drop(stalled);
+            assert_eq!(opening.await.unwrap(), StatusCode::OK);
+            driver.abort();
+        })
+        .unwrap_or_else(|| panic!("the h2 exchange stalled: {}", trace.render()));
     }
 
     /// A tunnel puts at most one check and one opening to the supervisor at a time, which is what

@@ -334,7 +334,7 @@ mod tests {
 
     /// A validated client session to a local server that first sends `hello`, then `after` (handed
     /// the server's session and socket) once the client has read it. Returns the client session
-    /// once `after` has run.
+    /// once `after` has run; the server's end stays open until that session is dropped.
     fn connected(
         after: impl FnOnce(&mut StreamOwned<ServerConnection, TcpStream>) + Send + 'static,
     ) -> UpstreamTls {
@@ -354,8 +354,9 @@ mod tests {
             read_rx.recv().unwrap();
             after(&mut tls);
             done_tx.send(()).unwrap();
-            // Held open until the client is done with it.
-            let _ = read_rx.recv();
+            // Held open until the client is done with it, and no longer than a minute.
+            let _ = tls.sock.set_read_timeout(Some(Duration::from_secs(60)));
+            let _ = io::copy(&mut tls.sock, &mut io::sink());
         });
         let client_config = Arc::new(client_tls(roots));
         let name = ServerName::try_from("upstream.test").unwrap();
@@ -367,8 +368,6 @@ mod tests {
         assert_eq!(&hello, b"hello");
         read_tx.send(()).unwrap();
         done_rx.recv().unwrap();
-        // Keep the server's thread (and so its socket) alive past this function.
-        std::mem::forget(read_tx);
         client
     }
 

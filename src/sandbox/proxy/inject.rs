@@ -4114,6 +4114,7 @@ mod tests {
     /// asking it through the set it held until then. It goes once its time is up.
     #[test]
     fn a_replaced_signer_is_kept_for_a_while_then_let_go() {
+        const KEPT: std::time::Duration = std::time::Duration::from_millis(400);
         let (old, old_plugin) = stand_in();
         let creds = Arc::new(default_creds(
             vec![injection("Bearer same"), signed_by(&old, "key-one")],
@@ -4127,7 +4128,8 @@ mod tests {
                 Vec::new(),
             ))
         })
-        .with_retire_after(std::time::Duration::from_millis(400));
+        .with_retire_after(KEPT);
+        let replaced = std::time::Instant::now();
         assert!(
             refresh.on_refusal(&[0]),
             "the signer's key changed, whatever was refused"
@@ -4135,24 +4137,15 @@ mod tests {
 
         let mut byte = [0u8; 1];
         old_plugin
-            .set_read_timeout(Some(std::time::Duration::from_millis(150)))
-            .unwrap();
-        match std::io::Read::read(&mut &old_plugin, &mut byte) {
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) => {}
-            other => panic!("the replaced plugin went at once: {other:?}"),
-        }
-        old_plugin
-            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .set_read_timeout(Some(std::time::Duration::from_secs(30)))
             .unwrap();
         assert_eq!(
             std::io::Read::read(&mut &old_plugin, &mut byte).unwrap(),
             0,
-            "and goes once its time is up"
+            "the replaced plugin goes once its time is up"
         );
+        let after = replaced.elapsed();
+        assert!(after >= KEPT, "it went before its time, after {after:?}");
     }
 
     /// A re-resolved set the proxy was not handed is installed in neither copy: the supervisor's

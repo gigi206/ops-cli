@@ -444,12 +444,6 @@ impl Judge {
     pub(crate) fn serving(&self) -> usize {
         self.serving.load(Ordering::SeqCst)
     }
-
-    /// Let an operator's allow, and what a check kept, lapse after `ttl`.
-    pub(crate) fn with_grant_ttl(mut self, ttl: Duration) -> Self {
-        self.grant_ttl = ttl;
-        self
-    }
 }
 
 #[cfg(test)]
@@ -617,9 +611,10 @@ mod tests {
             Ok(vec![IpAddr::from(LOOPBACK)])
         }));
         assert_eq!(judge.check(1, &asked), Ok(()));
+        let (_held, another) = crate::testutil::refusing_port();
         for other in [
             Asked::inspected("other.test", port, "GET", "/"),
-            Asked::inspected("api.test", port.wrapping_add(1), "GET", "/"),
+            Asked::inspected("api.test", another, "GET", "/"),
             Asked::splice("api.test", port),
         ] {
             let before = resolved.load(Ordering::SeqCst);
@@ -651,22 +646,22 @@ mod tests {
     #[test]
     fn an_allow_and_what_a_check_kept_lapse() {
         let (_listener, port) = listening(LOOPBACK);
-        let ttl = Duration::from_secs(1);
-        let judge =
-            judge(&[], DefaultAction::Ask, vec![IpAddr::from(LOOPBACK)]).with_grant_ttl(ttl);
+        let mut judge = judge(&[], DefaultAction::Ask, vec![IpAddr::from(LOOPBACK)]);
         let asked = Asked::inspected("api.test", port, "GET", "/");
 
+        // What was noted under a bound is read under one it is past.
         judge.grant("api.test", port);
-        std::thread::sleep(ttl + Duration::from_millis(200));
+        judge.grant_ttl = Duration::ZERO;
         assert_eq!(
             judge.check(1, &asked),
             Err(ConnectRefusal::Supervisor),
             "an allow nobody took in time"
         );
 
+        judge.grant_ttl = GRANT_TTL;
         judge.grant("api.test", port);
         assert_eq!(judge.check(2, &asked), Ok(()));
-        std::thread::sleep(ttl + Duration::from_millis(200));
+        judge.grant_ttl = Duration::ZERO;
         assert_eq!(
             judge.connect(&asked, Some(2), 0).map(|_| ()),
             Err(ConnectRefusal::Supervisor),

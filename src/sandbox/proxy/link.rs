@@ -1621,8 +1621,12 @@ mod tests {
             assert_eq!(unnamed.recv_timeout(ANSWER_WAIT), Ok(Verdict::Deny));
             let first = park_on(&link, "first.test");
             let rows = listed(&pending, 1);
-            let second = park_on(&link, "second.test");
-            assert_eq!(second.recv_timeout(ANSWER_WAIT), Ok(Verdict::Deny));
+            // Only while the first waits for its answer: one that times out may leave its place to
+            // the second.
+            if timeout.is_none() {
+                let second = park_on(&link, "second.test");
+                assert_eq!(second.recv_timeout(ANSWER_WAIT), Ok(Verdict::Deny));
+            }
             // One answered before it is announced is not.
             let deadline = Instant::now() + ANSWER_WAIT;
             while policy.mode_for(NotifyEvent::Ask) != NotifyMode::Off
@@ -1658,10 +1662,10 @@ mod tests {
             ]
         );
         assert_eq!(
-            announced(NotifyPolicy::default(), Some(Duration::from_secs(1))),
+            announced(NotifyPolicy::default(), Some(Duration::from_secs(3))),
             [
                 "Waiting: first.test:443|the request waits for your answer, and is refused after \
-              1s · answer it: sbx net pending"
+              3s · answer it: sbx net pending"
             ]
         );
         let off = NotifyPolicy::default().with_event(NotifyEvent::Ask, NotifyMode::Off);
