@@ -933,28 +933,9 @@ fn a_mute_list_classifies_and_expands_groups_like_allow_deny() {
     let (g, _) = make_groups(&[("telemetry", &["play.googleapis.com", "*.datadoghq.com"])]);
     let mut w = Vec::new();
     let field = NetworkField::Table(NetworkTable {
-        reserve: Default::default(),
-        shared_credential: vec![],
         mode: Some("deny".into()),
-        allow: vec![],
-        deny: vec![],
         mute: vec!["@telemetry".into(), "telemetry.example.com".into()],
-        http2: vec![],
-        capture: None,
-        websocket_secret: None,
-        capture_max_kb: None,
-        groups: Default::default(),
-        rest: Default::default(),
-        ask_timeout: None,
-        ask_notice: None,
-        stats: None,
-        default_methods: None,
-        dns_cache_ttl: None,
-        pool: None,
-        idle_timeout: None,
-        max_connections: None,
-        body_max_mb: None,
-        ca_roots: None,
+        ..net_table_defaults()
     });
     let policy = super::validate_network(
         &mut w,
@@ -1402,28 +1383,10 @@ fn raw_network(value: &str) -> RawConfig {
 fn raw_network_table(allow: &[&str], deny: &[&str]) -> RawConfig {
     RawConfig {
         network: Some(NetworkField::Table(NetworkTable {
-            reserve: Default::default(),
-            shared_credential: vec![],
-            mute: vec![],
-            http2: vec![],
-            capture: None,
-            websocket_secret: None,
-            capture_max_kb: None,
-            groups: Default::default(),
-            rest: Default::default(),
             mode: Some("deny".to_string()),
             allow: allow.iter().map(|s| s.to_string()).collect(),
             deny: deny.iter().map(|s| s.to_string()).collect(),
-            ask_timeout: None,
-            ask_notice: None,
-            stats: None,
-            default_methods: None,
-            dns_cache_ttl: None,
-            pool: None,
-            idle_timeout: None,
-            max_connections: None,
-            body_max_mb: None,
-            ca_roots: None,
+            ..net_table_defaults()
         })),
         ..RawConfig::default()
     }
@@ -1776,28 +1739,10 @@ fn an_untrusted_project_app_cannot_widen_its_default_methods() {
     // the app falls to the built-in `{GET,HEAD}`, never all-verbs. (Read-by-default only ever
     // tightens; the only direction an untrusted layer could abuse is widening, which it cannot.)
     let net = NetworkField::Table(NetworkTable {
-        reserve: Default::default(),
-        shared_credential: vec![],
-        mute: vec![],
-        http2: vec![],
-        capture: None,
-        websocket_secret: None,
-        capture_max_kb: None,
-        groups: Default::default(),
-        rest: Default::default(),
         mode: Some("deny".into()),
         allow: vec!["x.com".into()],
-        deny: vec![],
-        ask_timeout: None,
-        ask_notice: None,
-        stats: None,
         default_methods: Some(vec!["*".into()]),
-        dns_cache_ttl: None,
-        pool: None,
-        idle_timeout: None,
-        max_connections: None,
-        body_max_mb: None,
-        ca_roots: None,
+        ..net_table_defaults()
     });
     let project = raw_with_app("probe", raw_app(&["id"], &[], &[], &[], Some(net)));
     let r = resolve_no_plugins(RawConfig::default(), Some((project, TrustState::Untrusted)));
@@ -1990,28 +1935,10 @@ fn network_modes_set_the_egress_default_action() {
     let mut w = Vec::new();
     let tbl = |mode: &str, allow: &[&str], deny: &[&str]| {
         NetworkField::Table(NetworkTable {
-            reserve: Default::default(),
-            shared_credential: vec![],
-            mute: vec![],
-            http2: vec![],
-            capture: None,
-            websocket_secret: None,
-            capture_max_kb: None,
-            groups: Default::default(),
-            rest: Default::default(),
             mode: Some(mode.into()),
             allow: allow.iter().map(|s| s.to_string()).collect(),
             deny: deny.iter().map(|s| s.to_string()).collect(),
-            ask_timeout: None,
-            ask_notice: None,
-            stats: None,
-            default_methods: None,
-            dns_cache_ttl: None,
-            pool: None,
-            idle_timeout: None,
-            max_connections: None,
-            body_max_mb: None,
-            ca_roots: None,
+            ..net_table_defaults()
         })
     };
 
@@ -2097,28 +2024,8 @@ fn a_mode_less_table_inherits_a_filtering_parent_and_keeps_its_own_rules() {
     // A `[network]` table that lists a rule but omits `mode`.
     let no_mode = || {
         NetworkField::Table(NetworkTable {
-            reserve: Default::default(),
-            shared_credential: vec![],
-            mute: vec![],
-            http2: vec![],
-            capture: None,
-            websocket_secret: None,
-            capture_max_kb: None,
-            groups: Default::default(),
-            rest: Default::default(),
-            mode: None,
             allow: vec!["api.foo.com".to_string()],
-            deny: vec![],
-            ask_timeout: None,
-            ask_notice: None,
-            stats: None,
-            default_methods: None,
-            dns_cache_ttl: None,
-            pool: None,
-            idle_timeout: None,
-            max_connections: None,
-            body_max_mb: None,
-            ca_roots: None,
+            ..net_table_defaults()
         })
     };
     let filtering =
@@ -2178,28 +2085,9 @@ fn a_table_names_the_settings_of_the_layer_below_it_gives_up() {
     // The table `sbx net allow --local` writes: a mode and one rule, no settings of its own.
     let one_rule = || {
         NetworkField::Table(NetworkTable {
-            reserve: Default::default(),
-            shared_credential: vec![],
-            mute: vec![],
-            http2: vec![],
-            capture: None,
-            websocket_secret: None,
-            capture_max_kb: None,
-            groups: Default::default(),
-            rest: Default::default(),
             mode: Some("deny".to_string()),
             allow: vec!["example.com".to_string()],
-            deny: vec![],
-            ask_timeout: None,
-            ask_notice: None,
-            stats: None,
-            default_methods: None,
-            dns_cache_ttl: None,
-            pool: None,
-            idle_timeout: None,
-            max_connections: None,
-            body_max_mb: None,
-            ca_roots: None,
+            ..net_table_defaults()
         })
     };
     let warn = |parent: &NetworkPolicy| {
@@ -2279,28 +2167,8 @@ fn a_mode_less_project_network_table_inherits_the_global_mode() {
     let global = raw_network("ask");
     let project = RawConfig {
         network: Some(NetworkField::Table(NetworkTable {
-            reserve: Default::default(),
-            shared_credential: vec![],
-            mute: vec![],
-            http2: vec![],
-            capture: None,
-            websocket_secret: None,
-            capture_max_kb: None,
-            groups: Default::default(),
-            rest: Default::default(),
-            mode: None,
             allow: vec!["api.proj.com".to_string()],
-            deny: vec![],
-            ask_timeout: None,
-            ask_notice: None,
-            stats: None,
-            default_methods: None,
-            dns_cache_ttl: None,
-            pool: None,
-            idle_timeout: None,
-            max_connections: None,
-            body_max_mb: None,
-            ca_roots: None,
+            ..net_table_defaults()
         })),
         ..RawConfig::default()
     };
@@ -2327,28 +2195,8 @@ fn a_mode_less_app_network_table_inherits_the_baseline_mode() {
         RawApp {
             cmd: Some(schema::RawCmd::Line("demo".to_string())),
             network: Some(NetworkField::Table(NetworkTable {
-                reserve: Default::default(),
-                shared_credential: vec![],
-                mute: vec![],
-                http2: vec![],
-                capture: None,
-                websocket_secret: None,
-                capture_max_kb: None,
-                groups: Default::default(),
-                rest: Default::default(),
-                mode: None,
                 allow: vec!["api.app.com".to_string()],
-                deny: vec![],
-                ask_timeout: None,
-                ask_notice: None,
-                stats: None,
-                default_methods: None,
-                dns_cache_ttl: None,
-                pool: None,
-                idle_timeout: None,
-                max_connections: None,
-                body_max_mb: None,
-                ca_roots: None,
+                ..net_table_defaults()
             })),
             ..RawApp::default()
         },
@@ -2374,28 +2222,10 @@ fn a_mode_less_app_network_table_inherits_the_baseline_mode() {
 fn the_pool_toggle_defaults_on_and_is_gated_trusted_only() {
     let pool_table = |pool: Option<bool>| {
         NetworkField::Table(NetworkTable {
-            reserve: Default::default(),
-            shared_credential: vec![],
-            mute: vec![],
-            http2: vec![],
-            capture: None,
-            websocket_secret: None,
-            capture_max_kb: None,
-            groups: Default::default(),
-            rest: Default::default(),
             mode: Some("deny".into()),
             allow: vec!["api.example.com".into()],
-            deny: vec![],
-            ask_timeout: None,
-            ask_notice: None,
-            stats: None,
-            default_methods: None,
-            dns_cache_ttl: None,
             pool,
-            idle_timeout: None,
-            max_connections: None,
-            body_max_mb: None,
-            ca_roots: None,
+            ..net_table_defaults()
         })
     };
     let mut w = Vec::new();
@@ -2446,28 +2276,10 @@ fn the_pool_toggle_defaults_on_and_is_gated_trusted_only() {
 fn ca_roots_defaults_on_and_a_splice_overrides_a_request_to_drop_them() {
     let ca_table = |ca_roots: Option<bool>, entry: &str| {
         NetworkField::Table(NetworkTable {
-            reserve: Default::default(),
-            shared_credential: vec![],
-            mute: vec![],
-            http2: vec![],
-            capture: None,
-            websocket_secret: None,
-            capture_max_kb: None,
-            groups: Default::default(),
-            rest: Default::default(),
             mode: Some("deny".into()),
             allow: vec![entry.into()],
-            deny: vec![],
-            ask_timeout: None,
-            ask_notice: None,
-            stats: None,
-            default_methods: None,
-            dns_cache_ttl: None,
-            pool: None,
-            idle_timeout: None,
-            max_connections: None,
-            body_max_mb: None,
             ca_roots,
+            ..net_table_defaults()
         })
     };
     let roots_of = |network: &NetworkPolicy| match network {
@@ -2537,28 +2349,10 @@ fn ca_roots_defaults_on_and_a_splice_overrides_a_request_to_drop_them() {
 fn dns_cache_ttl_flows_from_the_table_to_the_policy() {
     let dns_table = |ttl: Option<u64>| {
         NetworkField::Table(NetworkTable {
-            reserve: Default::default(),
-            shared_credential: vec![],
-            mute: vec![],
-            http2: vec![],
-            capture: None,
-            websocket_secret: None,
-            capture_max_kb: None,
-            groups: Default::default(),
-            rest: Default::default(),
             mode: Some("deny".into()),
             allow: vec!["cache.nixos.org".into()],
-            deny: vec![],
-            ask_timeout: None,
-            ask_notice: None,
-            stats: None,
-            default_methods: None,
             dns_cache_ttl: ttl,
-            pool: None,
-            idle_timeout: None,
-            max_connections: None,
-            body_max_mb: None,
-            ca_roots: None,
+            ..net_table_defaults()
         })
     };
     let mut w = Vec::new();
@@ -2581,28 +2375,12 @@ fn dns_cache_ttl_flows_from_the_table_to_the_policy() {
 fn the_connection_settings_flow_from_the_table_and_fail_closed_on_a_value_that_would_bite() {
     let conn_table = |idle: Option<&str>, max: Option<usize>, body_mb: Option<u64>| {
         NetworkField::Table(NetworkTable {
-            reserve: Default::default(),
-            shared_credential: vec![],
-            mute: vec![],
-            http2: vec![],
-            capture: None,
-            websocket_secret: None,
-            capture_max_kb: None,
-            groups: Default::default(),
-            rest: Default::default(),
             mode: Some("deny".into()),
             allow: vec!["api.example.com".into()],
-            deny: vec![],
-            ask_timeout: None,
-            ask_notice: None,
-            stats: None,
-            default_methods: None,
-            dns_cache_ttl: None,
-            pool: None,
             idle_timeout: idle.map(str::to_string),
             max_connections: max,
             body_max_mb: body_mb,
-            ca_roots: None,
+            ..net_table_defaults()
         })
     };
     let policy = |w: &mut Vec<String>, idle, max, body_mb| match validate_network(
@@ -2691,28 +2469,10 @@ fn the_websocket_secret_posture_flows_from_the_table_and_fails_closed_on_a_typo(
     use crate::allowlist::WebsocketSecret;
     let table = |raw: Option<&str>| {
         NetworkField::Table(NetworkTable {
-            reserve: Default::default(),
-            shared_credential: vec![],
-            mute: vec![],
-            http2: vec![],
-            capture: None,
-            capture_max_kb: None,
             websocket_secret: raw.map(str::to_string),
-            groups: Default::default(),
-            rest: Default::default(),
             mode: Some("deny".into()),
             allow: vec!["api.example.com".into()],
-            deny: vec![],
-            ask_timeout: None,
-            ask_notice: None,
-            stats: None,
-            default_methods: None,
-            dns_cache_ttl: None,
-            pool: None,
-            idle_timeout: None,
-            max_connections: None,
-            body_max_mb: None,
-            ca_roots: None,
+            ..net_table_defaults()
         })
     };
     let mut w = Vec::new();
@@ -2750,28 +2510,11 @@ fn the_capture_level_flows_from_the_table_to_the_policy_and_fails_closed_on_a_ty
     use crate::sandbox::control::CaptureLevel;
     let capture_table = |level: Option<&str>, kb: Option<u64>| {
         NetworkField::Table(NetworkTable {
-            reserve: Default::default(),
-            shared_credential: vec![],
-            mute: vec![],
-            http2: vec![],
             capture: level.map(str::to_string),
             capture_max_kb: kb,
-            websocket_secret: None,
-            groups: Default::default(),
-            rest: Default::default(),
             mode: Some("deny".into()),
             allow: vec!["api.example.com".into()],
-            deny: vec![],
-            ask_timeout: None,
-            ask_notice: None,
-            stats: None,
-            default_methods: None,
-            dns_cache_ttl: None,
-            pool: None,
-            idle_timeout: None,
-            max_connections: None,
-            body_max_mb: None,
-            ca_roots: None,
+            ..net_table_defaults()
         })
     };
     let mut w = Vec::new();
@@ -2861,28 +2604,10 @@ fn an_untrusted_project_cannot_turn_the_capture_on() {
     use crate::sandbox::control::CaptureLevel;
     let project = || RawConfig {
         network: Some(NetworkField::Table(NetworkTable {
-            reserve: Default::default(),
-            shared_credential: vec![],
-            mute: vec![],
-            http2: vec![],
             capture: Some("bodies".into()),
-            capture_max_kb: None,
-            websocket_secret: None,
-            groups: Default::default(),
-            rest: Default::default(),
             mode: Some("deny".into()),
             allow: vec!["api.example.com".into()],
-            deny: vec![],
-            ask_timeout: None,
-            ask_notice: None,
-            stats: None,
-            default_methods: None,
-            dns_cache_ttl: None,
-            pool: None,
-            idle_timeout: None,
-            max_connections: None,
-            body_max_mb: None,
-            ca_roots: None,
+            ..net_table_defaults()
         })),
         ..RawConfig::default()
     };
@@ -2895,28 +2620,9 @@ fn an_untrusted_project_cannot_turn_the_capture_on() {
     // back to a comparable posture rather than to "no network policy at all".
     let global = || RawConfig {
         network: Some(NetworkField::Table(NetworkTable {
-            reserve: Default::default(),
-            shared_credential: vec![],
-            mute: vec![],
-            http2: vec![],
-            capture: None,
-            websocket_secret: None,
-            capture_max_kb: None,
-            groups: Default::default(),
-            rest: Default::default(),
             mode: Some("deny".into()),
             allow: vec!["api.example.com".into()],
-            deny: vec![],
-            ask_timeout: None,
-            ask_notice: None,
-            stats: None,
-            default_methods: None,
-            dns_cache_ttl: None,
-            pool: None,
-            idle_timeout: None,
-            max_connections: None,
-            body_max_mb: None,
-            ca_roots: None,
+            ..net_table_defaults()
         })),
         ..RawConfig::default()
     };
@@ -2970,28 +2676,9 @@ fn ask_mode_parses_and_carries_an_optional_timeout() {
     use crate::allowlist::DefaultAction;
     let ask_table = |timeout: Option<&str>| {
         NetworkField::Table(NetworkTable {
-            reserve: Default::default(),
-            shared_credential: vec![],
-            mute: vec![],
-            http2: vec![],
-            capture: None,
-            websocket_secret: None,
-            capture_max_kb: None,
-            groups: Default::default(),
-            rest: Default::default(),
             mode: Some("ask".into()),
-            allow: vec![],
-            deny: vec![],
             ask_timeout: timeout.map(|s| s.to_string()),
-            ask_notice: None,
-            stats: None,
-            default_methods: None,
-            dns_cache_ttl: None,
-            pool: None,
-            idle_timeout: None,
-            max_connections: None,
-            body_max_mb: None,
-            ca_roots: None,
+            ..net_table_defaults()
         })
     };
     let mut w = Vec::new();
@@ -3021,28 +2708,9 @@ fn ask_mode_parses_and_carries_an_optional_timeout() {
 
     // An `ask_timeout` under a non-ask mode is moot — warned and ignored.
     let moot = NetworkField::Table(NetworkTable {
-        reserve: Default::default(),
-        shared_credential: vec![],
-        mute: vec![],
-        http2: vec![],
-        capture: None,
-        websocket_secret: None,
-        capture_max_kb: None,
-        groups: Default::default(),
-        rest: Default::default(),
         mode: Some("deny".into()),
-        allow: vec![],
-        deny: vec![],
         ask_timeout: Some("90s".into()),
-        ask_notice: None,
-        stats: None,
-        default_methods: None,
-        dns_cache_ttl: None,
-        pool: None,
-        idle_timeout: None,
-        max_connections: None,
-        body_max_mb: None,
-        ca_roots: None,
+        ..net_table_defaults()
     });
     let moot = validate_network(&mut w, GLOBAL_CONFIG, moot).unwrap();
     assert!(
@@ -3061,28 +2729,9 @@ fn ask_notice_defaults_on_and_can_be_silenced() {
     use crate::allowlist::DefaultAction;
     let ask = |notice: Option<bool>| {
         NetworkField::Table(NetworkTable {
-            reserve: Default::default(),
-            shared_credential: vec![],
-            mute: vec![],
-            http2: vec![],
-            capture: None,
-            websocket_secret: None,
-            capture_max_kb: None,
-            groups: Default::default(),
-            rest: Default::default(),
             mode: Some("ask".into()),
-            allow: vec![],
-            deny: vec![],
-            ask_timeout: None,
             ask_notice: notice,
-            stats: None,
-            default_methods: None,
-            dns_cache_ttl: None,
-            pool: None,
-            idle_timeout: None,
-            max_connections: None,
-            body_max_mb: None,
-            ca_roots: None,
+            ..net_table_defaults()
         })
     };
     let mut w = Vec::new();
@@ -3104,28 +2753,9 @@ fn ask_notice_defaults_on_and_can_be_silenced() {
 
     // An `ask_notice` under a non-ask mode is moot — warned and ignored.
     let moot = NetworkField::Table(NetworkTable {
-        reserve: Default::default(),
-        shared_credential: vec![],
-        mute: vec![],
-        http2: vec![],
-        capture: None,
-        websocket_secret: None,
-        capture_max_kb: None,
-        groups: Default::default(),
-        rest: Default::default(),
         mode: Some("deny".into()),
-        allow: vec![],
-        deny: vec![],
-        ask_timeout: None,
         ask_notice: Some(false),
-        stats: None,
-        default_methods: None,
-        dns_cache_ttl: None,
-        pool: None,
-        idle_timeout: None,
-        max_connections: None,
-        body_max_mb: None,
-        ca_roots: None,
+        ..net_table_defaults()
     });
     let moot = validate_network(&mut w, GLOBAL_CONFIG, moot).unwrap();
     assert!(
@@ -5070,57 +4700,18 @@ fn merge_app_overlays_the_baseline_with_app_precedence() {
     // Baseline D-Bus off, so the app turning it on is an observable *replace* too.
     base.dbus = false;
     let app = ResolvedApp {
-        contract: None,
-        accepts_fresh_releases: Default::default(),
-        provisions: Vec::new(),
-        fs: Default::default(),
-        fs_origin: crate::config::Provenance::Default,
-        notify: None,
-        notify_origin: Default::default(),
-        ssh_agent_confirm: false,
-        ssh_agent_origin: Default::default(),
-        ssh_agent: Vec::new(),
-        cmd: vec!["x".into()],
-        home_scope: AppHomeScope::Global,
         env: vec![("A".into(), "app".into()), ("C".into(), "app".into())],
-        binds: vec![],
-        bind_sources: vec![],
         packages: vec![],
-        open: Default::default(),
-        service: Default::default(),
         network: Some(NetworkPolicy::Isolated),
-        gui: None,
         gpu: Some(true),
-        allow_insecure_http: None,
         audio: Some(true),
         dbus: Some(true),
         limits: crate::sandbox::cgroup::Limits {
             tasks_max: Some("4096".into()),
             ..Default::default()
         },
-        secrets: vec![],
-        tasks: vec![],
-        default_methods: crate::allowlist::Methods::Unspecified,
-        cmd_origin: Default::default(),
-        network_origin: Default::default(),
-        gui_origin: Default::default(),
-        gpu_origin: Default::default(),
-        allow_insecure_http_origin: Default::default(),
-        audio_origin: Default::default(),
-        dbus_origin: Default::default(),
-        forward: vec![],
-        forward_origin: Default::default(),
-        limits_origin: Default::default(),
-        seccomp: Default::default(),
-        seccomp_origin: Default::default(),
         devices: vec![PathBuf::from("/dev/kvm")],
-        devices_origin: Default::default(),
-        proc: None,
-        proc_origin: Default::default(),
-        home_scope_origin: None,
-        warnings: vec![],
-        left_out: Default::default(),
-        refusals: Vec::new(),
+        ..crate::testutil::app_with(vec![])
     };
     base.merge_app(app);
     // The app's device grant unions onto the baseline's (sorted), never replacing it.
@@ -5250,54 +4841,11 @@ fn launching_an_app_takes_its_install_steps() {
 fn merge_app_clears_secrets_when_the_effective_posture_is_not_an_allowlist() {
     let mut base = resolve_no_plugins(raw_network("shared"), None);
     let app = ResolvedApp {
-        contract: None,
-        accepts_fresh_releases: Default::default(),
-        provisions: Vec::new(),
-        fs: Default::default(),
-        fs_origin: crate::config::Provenance::Default,
-        notify: None,
-        notify_origin: Default::default(),
-        ssh_agent_confirm: false,
-        ssh_agent_origin: Default::default(),
-        ssh_agent: Vec::new(),
-        tasks: vec![],
-        cmd: vec!["x".into()],
-        home_scope: AppHomeScope::Global,
-        env: vec![],
-        binds: vec![],
-        bind_sources: vec![],
         packages: vec![],
-        open: Default::default(),
-        service: Default::default(),
-        network: None, // inherits the baseline's shared posture
-        gui: None,
-        gpu: None,
-        allow_insecure_http: None,
-        audio: None,
-        dbus: None,
-        limits: Default::default(),
+        // inherits the baseline's shared posture
+        network: None,
         secrets: vec![a_header_secret()],
-        default_methods: crate::allowlist::Methods::Unspecified,
-        cmd_origin: Default::default(),
-        network_origin: Default::default(),
-        gui_origin: Default::default(),
-        gpu_origin: Default::default(),
-        allow_insecure_http_origin: Default::default(),
-        audio_origin: Default::default(),
-        dbus_origin: Default::default(),
-        forward: vec![],
-        forward_origin: Default::default(),
-        limits_origin: Default::default(),
-        seccomp: Default::default(),
-        seccomp_origin: Default::default(),
-        devices: Vec::new(),
-        devices_origin: Default::default(),
-        proc: None,
-        proc_origin: Default::default(),
-        home_scope_origin: None,
-        warnings: vec![],
-        left_out: Default::default(),
-        refusals: Vec::new(),
+        ..crate::testutil::app_with(vec![])
     };
     base.merge_app(app);
     assert!(base.secrets.is_empty());
@@ -5312,56 +4860,12 @@ fn merge_app_clears_secrets_when_the_effective_posture_is_not_an_allowlist() {
 fn merge_app_keeps_secrets_under_an_allowlist_the_app_declares() {
     let mut base = resolve_no_plugins(raw_network("shared"), None);
     let app = ResolvedApp {
-        contract: None,
-        accepts_fresh_releases: Default::default(),
-        provisions: Vec::new(),
-        fs: Default::default(),
-        fs_origin: crate::config::Provenance::Default,
-        notify: None,
-        notify_origin: Default::default(),
-        ssh_agent_confirm: false,
-        ssh_agent_origin: Default::default(),
-        ssh_agent: Vec::new(),
-        tasks: vec![],
-        cmd: vec!["x".into()],
-        home_scope: AppHomeScope::Global,
-        env: vec![],
-        binds: vec![],
-        bind_sources: vec![],
         packages: vec![],
-        open: Default::default(),
-        service: Default::default(),
         network: Some(NetworkPolicy::Allowlist(Box::new(
             crate::allowlist::EgressPolicy::new(vec![], vec![]),
         ))),
-        gui: None,
-        gpu: None,
-        allow_insecure_http: None,
-        audio: None,
-        dbus: None,
-        limits: Default::default(),
         secrets: vec![a_header_secret()],
-        default_methods: crate::allowlist::Methods::Unspecified,
-        cmd_origin: Default::default(),
-        network_origin: Default::default(),
-        gui_origin: Default::default(),
-        gpu_origin: Default::default(),
-        allow_insecure_http_origin: Default::default(),
-        audio_origin: Default::default(),
-        dbus_origin: Default::default(),
-        forward: vec![],
-        forward_origin: Default::default(),
-        limits_origin: Default::default(),
-        seccomp: Default::default(),
-        seccomp_origin: Default::default(),
-        devices: Vec::new(),
-        devices_origin: Default::default(),
-        proc: None,
-        proc_origin: Default::default(),
-        home_scope_origin: None,
-        warnings: vec![],
-        left_out: Default::default(),
-        refusals: Vec::new(),
+        ..crate::testutil::app_with(vec![])
     };
     base.merge_app(app);
     assert_eq!(base.secrets.len(), 1);
@@ -5373,54 +4877,10 @@ fn merge_app_applies_the_apps_default_methods_to_its_effective_allowlist() {
     use crate::allowlist::{EgressPolicy, Methods, classify};
     let read_default = Methods::Only(vec!["GET".to_string(), "HEAD".to_string()]);
     let app_with = |network: Option<NetworkPolicy>, default_methods: Methods| ResolvedApp {
-        contract: None,
-        accepts_fresh_releases: Default::default(),
-        provisions: Vec::new(),
-        fs: Default::default(),
-        fs_origin: crate::config::Provenance::Default,
-        notify: None,
-        notify_origin: Default::default(),
-        ssh_agent_confirm: false,
-        ssh_agent_origin: Default::default(),
-        ssh_agent: Vec::new(),
-        cmd: vec!["x".into()],
-        home_scope: AppHomeScope::Global,
-        env: vec![],
-        binds: vec![],
-        bind_sources: vec![],
         packages: vec![],
-        open: Default::default(),
-        service: Default::default(),
         network,
-        gui: None,
-        gpu: None,
-        allow_insecure_http: None,
-        audio: None,
-        dbus: None,
-        limits: Default::default(),
-        secrets: vec![],
-        tasks: vec![],
         default_methods,
-        cmd_origin: Default::default(),
-        network_origin: Default::default(),
-        gui_origin: Default::default(),
-        gpu_origin: Default::default(),
-        allow_insecure_http_origin: Default::default(),
-        audio_origin: Default::default(),
-        dbus_origin: Default::default(),
-        forward: vec![],
-        forward_origin: Default::default(),
-        limits_origin: Default::default(),
-        seccomp: Default::default(),
-        seccomp_origin: Default::default(),
-        devices: Vec::new(),
-        devices_origin: Default::default(),
-        proc: None,
-        proc_origin: Default::default(),
-        home_scope_origin: None,
-        warnings: vec![],
-        left_out: Default::default(),
-        refusals: Vec::new(),
+        ..crate::testutil::app_with(vec![])
     };
 
     // (a) the app declares its own allowlist: an unscoped rule inherits the app's read-by-default
@@ -5476,28 +4936,10 @@ fn a_baseline_default_methods_is_ignored_with_a_warning() {
     // ignored (Mode-A `sbx run` stays all-verbs), with a warning so it is not silent.
     let global = RawConfig {
         network: Some(NetworkField::Table(NetworkTable {
-            reserve: Default::default(),
-            shared_credential: vec![],
-            mute: vec![],
-            http2: vec![],
-            capture: None,
-            websocket_secret: None,
-            capture_max_kb: None,
-            groups: Default::default(),
-            rest: Default::default(),
             mode: Some("deny".into()),
             allow: vec!["h.test".into()],
-            deny: vec![],
-            ask_timeout: None,
-            ask_notice: None,
-            stats: None,
             default_methods: Some(vec!["GET".into()]),
-            dns_cache_ttl: None,
-            pool: None,
-            idle_timeout: None,
-            max_connections: None,
-            body_max_mb: None,
-            ca_roots: None,
+            ..net_table_defaults()
         })),
         ..RawConfig::default()
     };
@@ -5540,54 +4982,9 @@ fn merge_app_dedups_a_secret_the_app_redeclares_for_the_same_host_and_header() {
     base.declared_secrets = vec![a_header_secret()];
     base.secrets = vec![a_header_secret()];
     let app = ResolvedApp {
-        contract: None,
-        accepts_fresh_releases: Default::default(),
-        provisions: Vec::new(),
-        fs: Default::default(),
-        fs_origin: crate::config::Provenance::Default,
-        notify: None,
-        notify_origin: Default::default(),
-        ssh_agent_confirm: false,
-        ssh_agent_origin: Default::default(),
-        ssh_agent: Vec::new(),
-        tasks: vec![],
-        cmd: vec!["x".into()],
-        home_scope: AppHomeScope::Global,
-        env: vec![],
-        binds: vec![],
-        bind_sources: vec![],
         packages: vec![],
-        open: Default::default(),
-        service: Default::default(),
-        network: None,
-        gui: None,
-        gpu: None,
-        allow_insecure_http: None,
-        audio: None,
-        dbus: None,
-        limits: Default::default(),
         secrets: vec![a_header_secret()],
-        default_methods: crate::allowlist::Methods::Unspecified,
-        cmd_origin: Default::default(),
-        network_origin: Default::default(),
-        gui_origin: Default::default(),
-        gpu_origin: Default::default(),
-        allow_insecure_http_origin: Default::default(),
-        audio_origin: Default::default(),
-        dbus_origin: Default::default(),
-        forward: vec![],
-        forward_origin: Default::default(),
-        limits_origin: Default::default(),
-        seccomp: Default::default(),
-        seccomp_origin: Default::default(),
-        devices: Vec::new(),
-        devices_origin: Default::default(),
-        proc: None,
-        proc_origin: Default::default(),
-        home_scope_origin: None,
-        warnings: vec![],
-        left_out: Default::default(),
-        refusals: Vec::new(),
+        ..crate::testutil::app_with(vec![])
     };
     base.merge_app(app);
     assert_eq!(
@@ -5609,56 +5006,11 @@ fn merge_app_inherits_a_baseline_secret_when_the_app_opens_a_filtering_posture()
         "the baseline-effective set is cleared under a shared posture"
     );
     let app = ResolvedApp {
-        contract: None,
-        accepts_fresh_releases: Default::default(),
-        provisions: Vec::new(),
-        fs: Default::default(),
-        fs_origin: crate::config::Provenance::Default,
-        notify: None,
-        notify_origin: Default::default(),
-        ssh_agent_confirm: false,
-        ssh_agent_origin: Default::default(),
-        ssh_agent: Vec::new(),
-        cmd: vec!["x".into()],
-        home_scope: AppHomeScope::Global,
-        env: vec![],
-        binds: vec![],
-        bind_sources: vec![],
         packages: vec![],
-        open: Default::default(),
-        service: Default::default(),
         network: Some(NetworkPolicy::Allowlist(Box::new(
             crate::allowlist::EgressPolicy::new(vec![], vec![]),
         ))),
-        gui: None,
-        gpu: None,
-        allow_insecure_http: None,
-        audio: None,
-        dbus: None,
-        limits: Default::default(),
-        secrets: vec![],
-        tasks: vec![],
-        default_methods: crate::allowlist::Methods::Unspecified,
-        cmd_origin: Default::default(),
-        network_origin: Default::default(),
-        gui_origin: Default::default(),
-        gpu_origin: Default::default(),
-        allow_insecure_http_origin: Default::default(),
-        audio_origin: Default::default(),
-        dbus_origin: Default::default(),
-        forward: vec![],
-        forward_origin: Default::default(),
-        limits_origin: Default::default(),
-        seccomp: Default::default(),
-        seccomp_origin: Default::default(),
-        devices: Vec::new(),
-        devices_origin: Default::default(),
-        proc: None,
-        proc_origin: Default::default(),
-        home_scope_origin: None,
-        warnings: vec![],
-        left_out: Default::default(),
-        refusals: Vec::new(),
+        ..crate::testutil::app_with(vec![])
     };
     base.merge_app(app);
     assert_eq!(
@@ -10967,28 +10319,10 @@ fn network_posture_validator() {
 #[test]
 fn a_non_filtering_mode_names_the_fields_it_leaves_inert() {
     let table = |mode: &str, allow: &[&str], ask_timeout: Option<&str>| NetworkTable {
-        reserve: Default::default(),
-        shared_credential: vec![],
-        mute: vec![],
-        http2: vec![],
-        capture: None,
-        websocket_secret: None,
-        capture_max_kb: None,
-        groups: Default::default(),
-        rest: Default::default(),
         mode: Some(mode.to_string()),
         allow: allow.iter().map(|s| s.to_string()).collect(),
-        deny: vec![],
         ask_timeout: ask_timeout.map(str::to_string),
-        ask_notice: None,
-        stats: None,
-        default_methods: None,
-        dns_cache_ttl: None,
-        pool: None,
-        idle_timeout: None,
-        max_connections: None,
-        body_max_mb: None,
-        ca_roots: None,
+        ..net_table_defaults()
     };
     for (mode, policy) in [
         ("shared", NetworkPolicy::Shared),
@@ -11242,28 +10576,8 @@ fn an_unknown_network_mode_is_dropped_with_a_warning() {
     let r = resolve_no_plugins(
         RawConfig {
             network: Some(NetworkField::Table(NetworkTable {
-                reserve: Default::default(),
-                shared_credential: vec![],
-                mute: vec![],
-                http2: vec![],
-                capture: None,
-                websocket_secret: None,
-                capture_max_kb: None,
-                groups: Default::default(),
-                rest: Default::default(),
                 mode: Some("bogus".into()),
-                allow: vec![],
-                deny: vec![],
-                ask_timeout: None,
-                ask_notice: None,
-                stats: None,
-                default_methods: None,
-                dns_cache_ttl: None,
-                pool: None,
-                idle_timeout: None,
-                max_connections: None,
-                body_max_mb: None,
-                ca_roots: None,
+                ..net_table_defaults()
             })),
             ..RawConfig::default()
         },
@@ -11473,28 +10787,9 @@ fn raw_secret_section(secrets: Vec<(String, RawHostSecret)>) -> RawSecretSection
 fn raw_secrets(allow: &[&str], secrets: Vec<(String, RawHostSecret)>) -> RawConfig {
     RawConfig {
         network: Some(NetworkField::Table(NetworkTable {
-            reserve: Default::default(),
-            shared_credential: vec![],
-            mute: vec![],
-            http2: vec![],
-            capture: None,
-            websocket_secret: None,
-            capture_max_kb: None,
-            groups: Default::default(),
-            rest: Default::default(),
             mode: Some("deny".into()),
             allow: allow.iter().map(|s| s.to_string()).collect(),
-            deny: vec![],
-            ask_timeout: None,
-            ask_notice: None,
-            stats: None,
-            default_methods: None,
-            dns_cache_ttl: None,
-            pool: None,
-            idle_timeout: None,
-            max_connections: None,
-            body_max_mb: None,
-            ca_roots: None,
+            ..net_table_defaults()
         })),
         secret: Some(raw_secret_section(secrets)),
         ..RawConfig::default()
@@ -12777,28 +12072,10 @@ fn an_override_reference_to_an_undefined_group_is_dropped_with_a_warning() {
 fn a_one_shot_override_says_what_its_network_table_gives_up() {
     let table = |capture: Option<&str>, allow: &[&str]| {
         NetworkField::Table(NetworkTable {
-            reserve: Default::default(),
-            shared_credential: vec![],
             mode: Some("deny".to_string()),
             allow: allow.iter().map(|h| h.to_string()).collect(),
             capture: capture.map(str::to_string),
-            mute: vec![],
-            http2: vec![],
-            capture_max_kb: None,
-            websocket_secret: None,
-            groups: Default::default(),
-            rest: Default::default(),
-            deny: vec![],
-            ask_timeout: None,
-            ask_notice: None,
-            stats: None,
-            default_methods: None,
-            dns_cache_ttl: None,
-            pool: None,
-            idle_timeout: None,
-            max_connections: None,
-            body_max_mb: None,
-            ca_roots: None,
+            ..net_table_defaults()
         })
     };
     let with_capture = RawConfig {
@@ -13491,28 +12768,10 @@ fn the_egress_stats_toggle_defaults_on_and_is_gated_trusted_only() {
     // A `[network]` table carrying an explicit `stats` value.
     let net = |stats: Option<bool>| RawConfig {
         network: Some(NetworkField::Table(NetworkTable {
-            reserve: Default::default(),
-            shared_credential: vec![],
-            mute: vec![],
-            http2: vec![],
-            capture: None,
-            websocket_secret: None,
-            capture_max_kb: None,
-            groups: Default::default(),
-            rest: Default::default(),
             mode: Some("deny".into()),
             allow: vec!["github.com".into()],
-            deny: vec![],
-            ask_timeout: None,
-            ask_notice: None,
             stats,
-            default_methods: None,
-            dns_cache_ttl: None,
-            pool: None,
-            idle_timeout: None,
-            max_connections: None,
-            body_max_mb: None,
-            ca_roots: None,
+            ..net_table_defaults()
         })),
         ..RawConfig::default()
     };
@@ -13731,28 +12990,10 @@ fn an_apps_network_stats_toggle_is_warned_and_ignored() {
         &[],
         &[],
         Some(NetworkField::Table(NetworkTable {
-            reserve: Default::default(),
-            shared_credential: vec![],
-            mute: vec![],
-            http2: vec![],
-            capture: None,
-            websocket_secret: None,
-            capture_max_kb: None,
-            groups: Default::default(),
-            rest: Default::default(),
             mode: Some("deny".into()),
             allow: vec!["api.example.com".into()],
-            deny: vec![],
-            ask_timeout: None,
-            ask_notice: None,
             stats: Some(false),
-            default_methods: None,
-            dns_cache_ttl: None,
-            pool: None,
-            idle_timeout: None,
-            max_connections: None,
-            body_max_mb: None,
-            ca_roots: None,
+            ..net_table_defaults()
         })),
     );
     let mut r = resolve_no_plugins(raw_with_app("demo", app), None);
@@ -13862,28 +13103,9 @@ fn raw_plugin_defaults(order: &[&str], scheme: &str, locator: Option<&str>) -> R
 /// A trusted-shaped network allowlist for the given hosts.
 fn allowlist_net(allow: &[&str]) -> Option<NetworkField> {
     Some(NetworkField::Table(NetworkTable {
-        reserve: Default::default(),
-        shared_credential: vec![],
-        mute: vec![],
-        http2: vec![],
-        capture: None,
-        websocket_secret: None,
-        capture_max_kb: None,
-        groups: Default::default(),
-        rest: Default::default(),
         mode: Some("deny".into()),
         allow: allow.iter().map(|s| s.to_string()).collect(),
-        deny: vec![],
-        ask_timeout: None,
-        ask_notice: None,
-        stats: None,
-        default_methods: None,
-        dns_cache_ttl: None,
-        pool: None,
-        idle_timeout: None,
-        max_connections: None,
-        body_max_mb: None,
-        ca_roots: None,
+        ..net_table_defaults()
     }))
 }
 

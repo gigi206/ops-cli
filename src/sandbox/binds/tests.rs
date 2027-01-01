@@ -94,6 +94,23 @@ fn base_paths() -> SandboxPaths<'static> {
     }
 }
 
+/// An overlay that brings nothing of a configuration, to be spread over by a test that cares about
+/// one of its fields.
+fn overlay() -> Overlay<'static> {
+    Overlay {
+        env: &[],
+        binds: &[],
+        bin_paths: &[],
+        timezone: DEFAULT_ZONE,
+        fresh_release_tokens: &[],
+        ignore_project_mise: false,
+        mise_files: &[],
+        share_install_pools: false,
+        share_project_pool: false,
+        git_config_read_only: false,
+    }
+}
+
 fn assembled() -> SandboxSpec {
     assembled_with_ssh_config(None)
 }
@@ -104,15 +121,7 @@ fn assembled_from(paths: &SandboxPaths) -> SandboxSpec {
     let env = [("TERM".to_string(), "xterm".to_string())];
     let overlay = Overlay {
         env: &env,
-        binds: &[],
-        bin_paths: &[],
-        timezone: DEFAULT_ZONE,
-        fresh_release_tokens: &[],
-        ignore_project_mise: false,
-        mise_files: &[],
-        share_install_pools: false,
-        share_project_pool: false,
-        git_config_read_only: false,
+        ..overlay()
     };
     assemble(
         paths,
@@ -193,15 +202,7 @@ fn assembled_on_distro() -> SandboxSpec {
     let env = [("TERM".to_string(), "xterm".to_string())];
     let overlay = Overlay {
         env: &env,
-        binds: &[],
-        bin_paths: &[],
-        timezone: DEFAULT_ZONE,
-        fresh_release_tokens: &[],
-        ignore_project_mise: false,
-        mise_files: &[],
-        share_install_pools: false,
-        share_project_pool: false,
-        git_config_read_only: false,
+        ..overlay()
     };
     let mut userland = userland();
     userland.distro = Some(PathBuf::from("/store/distro/rootfs"));
@@ -1014,18 +1015,7 @@ fn assemble_binds_a_device_after_the_minimal_dev() {
     // *after* the minimal `--dev` so the real device layers over the hostless default rather than
     // being shadowed by it. Both granted devices must be present, each after the `--dev`.
     let paths = base_paths();
-    let overlay = Overlay {
-        env: &[],
-        binds: &[],
-        bin_paths: &[],
-        timezone: DEFAULT_ZONE,
-        fresh_release_tokens: &[],
-        ignore_project_mise: false,
-        mise_files: &[],
-        share_install_pools: false,
-        share_project_pool: false,
-        git_config_read_only: false,
-    };
+    let overlay = overlay();
     let devices = [PathBuf::from("/dev/dri"), PathBuf::from("/dev/kvm")];
     let spec = assemble(
         &paths,
@@ -1283,18 +1273,7 @@ fn assemble_emits_launcher_extra_binds_after_the_structural_mounts() {
     // which would cover it otherwise, and carry their declared mode. Every one of them lands after
     // the project too: a `[fs]` mask is one, and would be covered by the tree it closes a file of.
     let paths = base_paths();
-    let overlay = Overlay {
-        env: &[],
-        binds: &[],
-        bin_paths: &[],
-        timezone: DEFAULT_ZONE,
-        fresh_release_tokens: &[],
-        ignore_project_mise: false,
-        mise_files: &[],
-        share_install_pools: false,
-        share_project_pool: false,
-        git_config_read_only: false,
-    };
+    let overlay = overlay();
     let extra = [
         ExtraBind {
             src: PathBuf::from("/data/sbx/egress/proxy.sock"),
@@ -1386,12 +1365,7 @@ fn assemble_with_zone(
         binds: extra_binds,
         bin_paths: extra_bin_paths,
         timezone: zone,
-        fresh_release_tokens: &[],
-        ignore_project_mise: false,
-        mise_files: &[],
-        share_install_pools: false,
-        share_project_pool: false,
-        git_config_read_only: false,
+        ..overlay()
     };
     assemble(
         &paths,
@@ -1697,18 +1671,7 @@ fn build_spec_refuses_an_open_destination_the_cage_pointed_out_of_the_home() {
             mode: crate::config::OpenMode::Exec,
         },
     );
-    let overlay = Overlay {
-        env: &[],
-        binds: &[],
-        bin_paths: &[],
-        timezone: DEFAULT_ZONE,
-        fresh_release_tokens: &[],
-        ignore_project_mise: false,
-        mise_files: &[],
-        share_install_pools: false,
-        share_project_pool: false,
-        git_config_read_only: false,
-    };
+    let overlay = overlay();
     let plan = || {
         build_spec(
             data.path(),
@@ -1779,18 +1742,7 @@ fn a_pin_over_the_home_is_mounted_from_the_directory_the_plan_made() {
             mode: crate::config::OpenMode::Exec,
         },
     );
-    let overlay = Overlay {
-        env: &[],
-        binds: &[],
-        bin_paths: &[],
-        timezone: DEFAULT_ZONE,
-        fresh_release_tokens: &[],
-        ignore_project_mise: false,
-        mise_files: &[],
-        share_install_pools: false,
-        share_project_pool: false,
-        git_config_read_only: false,
-    };
+    let overlay = overlay();
     let planned = build_spec(
         data.path(),
         project.path(),
@@ -1905,18 +1857,7 @@ fn the_seccomp_relaxation_given_is_the_one_the_spec_carries() {
             Runtime::ProjectDefault,
             &userland(),
             &nix_mount(),
-            &Overlay {
-                env: &[],
-                binds: &[],
-                bin_paths: &[],
-                timezone: DEFAULT_ZONE,
-                fresh_release_tokens: &[],
-                ignore_project_mise: false,
-                mise_files: &[],
-                share_install_pools: false,
-                share_project_pool: false,
-                git_config_read_only: false,
-            },
+            &overlay(),
             &[],
             NetPolicy::Shared,
             &Default::default(),
@@ -1951,16 +1892,8 @@ fn the_staged_router_carries_the_cages_final_path() {
     );
     let browser_bin = [PathBuf::from("/store/chromium/bin")];
     let overlay = Overlay {
-        env: &[],
-        binds: &[],
         bin_paths: &browser_bin,
-        timezone: DEFAULT_ZONE,
-        fresh_release_tokens: &[],
-        ignore_project_mise: false,
-        mise_files: &[],
-        share_install_pools: false,
-        share_project_pool: false,
-        git_config_read_only: false,
+        ..overlay()
     };
     let spec = build_spec(
         data.path(),
@@ -2014,18 +1947,7 @@ fn staged_launch(data: &Path, project: &Path, runtime: Runtime, schemes: &[&str]
         }],
         ..Default::default()
     };
-    let overlay = Overlay {
-        env: &[],
-        binds: &[],
-        bin_paths: &[],
-        timezone: DEFAULT_ZONE,
-        fresh_release_tokens: &[],
-        ignore_project_mise: false,
-        mise_files: &[],
-        share_install_pools: false,
-        share_project_pool: false,
-        git_config_read_only: false,
-    };
+    let overlay = overlay();
     let handler = || crate::config::OpenHandler {
         argv: vec!["chromium".to_string()],
         mode: crate::config::OpenMode::Exec,
@@ -2528,15 +2450,8 @@ fn the_cage_s_mise_reads_no_project_file_but_the_covered_ones_whatever_the_confi
         paths.project = Path::new(project);
         let overlay = Overlay {
             env: &env,
-            binds: &[],
-            bin_paths: &[],
-            timezone: DEFAULT_ZONE,
-            fresh_release_tokens: &[],
             ignore_project_mise: *ignore_project_mise,
-            mise_files: &[],
-            share_install_pools: false,
-            share_project_pool: false,
-            git_config_read_only: false,
+            ..overlay()
         };
         let cage = cage_env(&paths, &userland(), &nix, &overlay);
         let mut got: Vec<(&str, &str)> = cage
@@ -2561,16 +2476,9 @@ fn the_cage_s_mise_reads_no_project_file_but_the_covered_ones_whatever_the_confi
         let mut paths = base_paths();
         paths.project = Path::new("/srv/proj");
         let overlay = Overlay {
-            env: &[],
-            binds: &[],
-            bin_paths: &[],
-            timezone: DEFAULT_ZONE,
-            fresh_release_tokens: &[],
             ignore_project_mise,
             mise_files: &listed,
-            share_install_pools: false,
-            share_project_pool: false,
-            git_config_read_only: false,
+            ..overlay()
         };
         let cage = cage_env(&paths, &userland(), &nix, &overlay);
         let read = cage
@@ -2594,18 +2502,7 @@ fn a_writable_nix_mount_is_a_read_write_bind_of_the_per_project_store() {
         writable: true,
         on_btrfs: false,
     };
-    let overlay = Overlay {
-        env: &[],
-        binds: &[],
-        bin_paths: &[],
-        timezone: DEFAULT_ZONE,
-        fresh_release_tokens: &[],
-        ignore_project_mise: false,
-        mise_files: &[],
-        share_install_pools: false,
-        share_project_pool: false,
-        git_config_read_only: false,
-    };
+    let overlay = overlay();
     let spec = assemble(
         &paths,
         &userland(),
@@ -2950,39 +2847,20 @@ fn assemble_binds_the_per_project_mise_pool_and_puts_both_shims_on_path() {
     // ambient env's, not PATH order).
     let pool = Path::new("/data/sbx/projects/abc/apps/demo-app/mise");
     let paths = SandboxPaths {
-        mise_shared_pools: &[],
-        project: Path::new("/home/u/proj"),
-        project_writable: true,
-        distro_writable: &[],
         home_src: Path::new("/data/sbx/apps/demo-app/home"),
         mise_project_src: Some(pool),
         passwd_src: Path::new("/data/sbx/apps/demo-app/etc/passwd"),
         group_src: Path::new("/data/sbx/apps/demo-app/etc/group"),
-        mise_plugin_src: Path::new("/store/mise-plugin"),
-        shell_rc_src: Path::new("/store/bashrc"),
-        contract_src: Path::new("/store/contract.md"),
-        contract_summary_src: Path::new("/store/contract-summary.md"),
         xdg_open_src: Path::new("/data/sbx/apps/demo-app/etc/open/xdg-open"),
         open_router_src: Path::new("/data/sbx/apps/demo-app/etc/open"),
         hosts_src: Path::new("/data/sbx/apps/demo-app/etc/hosts"),
-        ssh_config_src: None,
         machine_id_src: Path::new("/data/sbx/apps/demo-app/etc/machine-id"),
-        resolv_conf_src: None,
-        open_apps_src: None,
-        open_mimeapps_src: None,
+        ..base_paths()
     };
     let env = [("TERM".to_string(), "xterm".to_string())];
     let overlay = Overlay {
         env: &env,
-        binds: &[],
-        bin_paths: &[],
-        timezone: DEFAULT_ZONE,
-        fresh_release_tokens: &[],
-        ignore_project_mise: false,
-        mise_files: &[],
-        share_install_pools: false,
-        share_project_pool: false,
-        git_config_read_only: false,
+        ..overlay()
     };
     let spec = assemble(
         &paths,
@@ -3075,18 +2953,7 @@ fn build_spec_registers_the_nix_plugin_under_both_pools_for_a_global_app() {
     let project = TmpDir::new();
     std::fs::write(project.path().join("README"), b"hi").unwrap();
 
-    let overlay = Overlay {
-        env: &[],
-        binds: &[],
-        bin_paths: &[],
-        timezone: DEFAULT_ZONE,
-        fresh_release_tokens: &[],
-        ignore_project_mise: false,
-        mise_files: &[],
-        share_install_pools: false,
-        share_project_pool: false,
-        git_config_read_only: false,
-    };
+    let overlay = overlay();
     let spec = build_spec(
         data.path(),
         project.path(),
@@ -3213,18 +3080,7 @@ fn every_runtime_names_the_host_directory_a_declared_tool_installs_into() {
     ];
 
     for (runtime, app_declared, project_declared) in cases {
-        let overlay = Overlay {
-            env: &[],
-            binds: &[],
-            bin_paths: &[],
-            timezone: DEFAULT_ZONE,
-            fresh_release_tokens: &[],
-            ignore_project_mise: false,
-            mise_files: &[],
-            share_install_pools: false,
-            share_project_pool: false,
-            git_config_read_only: false,
-        };
+        let overlay = overlay();
         let spec = build_spec(
             data.path(),
             project.path(),
@@ -3287,16 +3143,8 @@ fn the_grant_puts_the_other_apps_pools_behind_the_apps_own_and_read_only() {
 
     let spec_for = |share: bool| {
         let overlay = Overlay {
-            env: &[],
-            binds: &[],
-            bin_paths: &[],
-            timezone: DEFAULT_ZONE,
-            fresh_release_tokens: &[],
-            ignore_project_mise: false,
-            mise_files: &[],
             share_install_pools: share,
-            share_project_pool: false,
-            git_config_read_only: false,
+            ..overlay()
         };
         build_spec(
             data.path(),
@@ -3385,16 +3233,9 @@ fn the_grant_reaches_the_pool_sbx_run_fills_only_from_a_held_descriptor() {
 
     let spec_with = |apps: bool, project_pool: bool| {
         let overlay = Overlay {
-            env: &[],
-            binds: &[],
-            bin_paths: &[],
-            timezone: DEFAULT_ZONE,
-            fresh_release_tokens: &[],
-            ignore_project_mise: false,
-            mise_files: &[],
             share_install_pools: apps,
             share_project_pool: project_pool,
-            git_config_read_only: false,
+            ..overlay()
         };
         build_spec(
             data.path(),
@@ -3904,15 +3745,8 @@ fn a_distribution_cage_takes_its_zone_from_the_image() {
     let zone_env = |distro: bool, env: &[(String, String)]| {
         let overlay = Overlay {
             env,
-            binds: &[],
-            bin_paths: &[],
             timezone: "Europe/Paris",
-            fresh_release_tokens: &[],
-            ignore_project_mise: false,
-            mise_files: &[],
-            share_install_pools: false,
-            share_project_pool: false,
-            git_config_read_only: false,
+            ..overlay()
         };
         let mut userland = userland();
         userland.distro = distro.then(|| PathBuf::from("/store/distro/rootfs"));
@@ -3981,18 +3815,7 @@ fn the_capture_tap_replaces_the_cages_resolver_with_exactly_one_mount() {
     let data = TmpDir::new();
     let project = TmpDir::new();
     std::fs::write(project.path().join("README"), b"hi").unwrap();
-    let overlay = Overlay {
-        env: &[],
-        binds: &[],
-        bin_paths: &[],
-        timezone: DEFAULT_ZONE,
-        fresh_release_tokens: &[],
-        ignore_project_mise: false,
-        mise_files: &[],
-        share_install_pools: false,
-        share_project_pool: false,
-        git_config_read_only: false,
-    };
+    let overlay = overlay();
     let spec_of = |capture: bool| {
         build_spec(
             data.path(),
