@@ -321,9 +321,9 @@ enum ValueKind {
     Projects,
     /// A live `[task.<name>]` declaration.
     Tasks,
-    /// A `[bundle.<name>]` block of the global config.
+    /// A file of `bundles/`, what a `use` entry resolves against.
     Bundles,
-    /// A `[network.groups]` name, what an `@<name>` egress reference resolves against.
+    /// A file of `net-groups/`, what an `@<name>` egress reference resolves against.
     Groups,
     /// A key of the config file a `config` verb reads on the line, one that verb takes.
     ConfigKeys {

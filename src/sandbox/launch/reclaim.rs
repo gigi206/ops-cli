@@ -136,7 +136,7 @@ fn runtime_housekeeping(
         let verb = if prune { "folded" } else { "would be folded" };
         outln!(
             "{h}sbx gc:{r} egress counters — {n}{}{r} finished session file(s) {verb} into one per \
-             project; nothing is discarded (`sbx net stats --reset` is what discards).",
+             project and app; nothing is discarded (`sbx net stats --reset` is what discards).",
             folded.len()
         );
     }

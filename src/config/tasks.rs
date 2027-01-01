@@ -1123,8 +1123,8 @@ fn anchored(pattern: &str) -> String {
 ///
 /// The pattern is compiled here, per call, and the bound holds the author's source rather than a
 /// built regex on purpose: that source is what a task's contract renders and what a reader has to
-/// recognise. The compilation cannot fail, because `bound_of` builds the same anchored form and
-/// refuses the declaration when it does not build, so the error arm below is unreachable from a
+/// recognise. The compilation cannot fail, because [`compile_bound`] builds the same anchored form
+/// and refuses the declaration when it does not build, so the error arm below is unreachable from a
 /// bound this crate produced and exists for the signature rather than for a live call.
 pub(crate) fn check_value(name: &str, value: &str, bound: &ParamBound) -> Result<(), String> {
     // Before the bound, because it is a fact about the value rather than about what was declared:

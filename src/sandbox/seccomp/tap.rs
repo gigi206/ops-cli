@@ -19,8 +19,8 @@
 //!
 //! A few calls are allowed only with some arguments: `socket` only for a Unix socket, `getsockopt`
 //! only to read the original destination of a redirected connection, `setsockopt` only the two
-//! timeouts the tap sets, `fcntl` only to duplicate a descriptor or read and mark its close-on-exec
-//! flag.
+//! timeouts and the `TCP_NODELAY` the tap sets, `fcntl` only to duplicate a descriptor or read and
+//! mark its close-on-exec flag.
 
 use super::{Rules, allowlist};
 use std::io;

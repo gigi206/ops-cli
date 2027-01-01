@@ -1018,7 +1018,7 @@ fn undefined_groups_note(
     }
     let remedy = import_remedy("net groups import", &missing);
     Some(format!(
-        "{} no `[network.groups]` here defines: {} — import {} too ({remedy}), or an app using \
+        "{} no file of `net-groups/` defines: {} — import {} too ({remedy}), or an app using \
          this bundle {}",
         if missing.len() == 1 {
             "this bundle references an egress group"

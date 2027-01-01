@@ -243,6 +243,10 @@ with pipes and redirection). The command's exit status becomes sbx's, so it scri
 command is run via the cage's own `bash` so it resolves on the cage `PATH`, and it is passed
 positionally: no argument is ever interpreted as shell syntax.
 
+Only standard input decides which of the two it is. Piping the output alone, typed at a terminal,
+still runs the command under a pty, which carries its output and its errors on one stream with
+terminal line endings: redirect standard input too (`< /dev/null`) before capturing the output.
+
 A `-- command` runs in the agent's **environment as the cage was launched**: its `PATH`, proxy,
 and CA settings, read from the live agent process, the same path the interactive shell inherits
 (so it does not carry any host secret). Unlike the interactive shell, it does **not** source the
@@ -295,7 +299,7 @@ sbx session attach 12345              # drop into a shell inside that running ag
 exit                                  # leave; the agent keeps running
 
 sbx session attach 12345 -- ps aux    # run one command and print its output
-sbx session attach 12345 -- cat /tmp/agent.log | grep ERROR   # pipe it (clean bytes)
+sbx session attach 12345 -- cat /tmp/agent.log < /dev/null | grep ERROR   # pipe it (clean bytes)
 sbx session attach 12345 -- python3   # interactive tool through a pty
 ```
 

@@ -689,7 +689,7 @@ pub(crate) enum RuleSourceView {
 }
 
 /// One egress rule projected for `sbx net rules`: its kind, its source, its display text, and — for
-/// a rule expanded from a `[network.groups]` group — the group's name (`None` otherwise). In the default
+/// a rule expanded from an egress group — the group's name (`None` otherwise). In the default
 /// (collapsed) view a contiguous run of one group's rules is a single row whose `rule` is `@<name>`;
 /// under `--expand` each rule is its own row carrying `group` so the renderer can note its origin.
 ///

@@ -622,14 +622,14 @@ fn expr_digest(expr: &str) -> String {
 ///
 /// Recording the target is what keeps the stamp honest about a gcroot it does not own alone. The
 /// same out-link is written by every provisioner ([`provision_flake`], [`provision_expr`],
-/// [`provision_licensed`]), the last without a stamp when its reference is not pinned —
-/// `[packages]` roots every entry at `<gcroots>/<name>` whatever backend it declares — so a package
-/// moved from `flake:` to `nix:` and back would find its own digest still stamped over an out-link
-/// the nix build had repointed, and serve nixpkgs' output under the flake package's name without
-/// ever building the flake. A digest alone cannot see that: it describes the expression, and the
-/// expression did not change. Binding it to the target it described makes the reuse answer for the
-/// whole claim, and it holds against any future writer of a gcroot rather than against the ones
-/// known today.
+/// [`provision_licensed`]) — `[packages]` roots every entry at `<gcroots>/<name>` whatever backend
+/// it declares — and not every one of them stamps: a `nix:` build of a reference that is not pinned
+/// leaves the stamp it finds. So a package moved from `flake:` to such a `nix:` and back would find
+/// its own digest still stamped over an out-link the nix build had repointed, and serve nixpkgs'
+/// output under the flake package's name without ever building the flake. A digest alone cannot see
+/// that: it describes the expression, and the expression did not change. Binding it to the target
+/// it described makes the reuse answer for the whole claim, and it holds against any future writer
+/// of a gcroot rather than against the ones known today.
 ///
 /// A stamp from before this shape carries the digest alone, mismatches, and rebuilds once. That is
 /// the only direction this can fail in: it forfeits a short-circuit, never serves a wrong output.
@@ -1174,9 +1174,9 @@ mod tests {
 
         // The second headline, and the one a digest alone cannot answer: the out-link repointed
         // under a stamp nobody updated. That is what a `[packages]` entry moved from `flake:` to
-        // `nix:` and back leaves behind — both roots at `<gcroots>/<name>`, only one of them
-        // stamps — and reusing here would serve nixpkgs' output under the flake package's name
-        // without ever building the flake.
+        // `nix:` and back leaves behind when the `nix:` reference is not pinned — both root at
+        // `<gcroots>/<name>`, and that build stamps nothing — and reusing here would serve nixpkgs'
+        // output under the flake package's name without ever building the flake.
         let other = PathBuf::from("/nix/store/11111111111111111111111111111111-other");
         let other_physical = physical_path(&layout, &other);
         std::fs::create_dir_all(other_physical.join("bin")).unwrap();

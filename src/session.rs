@@ -1480,7 +1480,7 @@ mod tests {
             pid: 4321,
             start_ticks: 99887766,
             kind: Kind::Shell,
-            // an app runtime must round-trip too, so attach can reproduce the app's home
+            // an app runtime must round-trip too: a listing names the app from it
             runtime: SessionRuntime::GlobalApp("demo-tool".to_string()),
             // set, so the round-trip covers the non-default direction: a detached record that
             // parsed back as foreground would make `sbx session ls` hide the one session whose

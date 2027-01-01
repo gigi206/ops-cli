@@ -17,7 +17,7 @@ See also: [Security model](security-model) · [`limits`](../configuration/limits
 Every launch, `sbx run` and `sbx app` alike, goes through the same three always-on layers:
 
 1. **bubblewrap**: namespaces, `no_new_privs`, all capabilities dropped.
-2. **seccomp**: a two-filter syscall denylist (Posture A).
+2. **seccomp**: a syscall denylist in three filters (Posture A).
 3. **cgroup v2**: resource limits to bound denial-of-service, best-effort.
 
 The first two hold for every cage `sbx` builds without exception, the `sbx doctor` smoke included.

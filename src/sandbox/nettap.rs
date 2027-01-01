@@ -141,8 +141,9 @@ const FAKE_TTL: u32 = 5;
 /// EDNS, and the tap answers nothing that needs a bigger one.
 const DNS_MAX: usize = 1232;
 
-/// A ceiling on the connections the tap serves at once, across both its accept loops. The cage can
-/// open as many as it likes — a proxy-blind client under a retry loop is exactly the shape that
+/// A ceiling on the connections each of the tap's two accept loops serves at once: a loop carries
+/// its own count, so a cage may hold this many captures beside as many queries over TCP. The cage
+/// can open as many as it likes — a proxy-blind client under a retry loop is exactly the shape that
 /// arrives in a burst — so the slot travels inside the worker and is released when it ends, the
 /// same discipline (and the same ceiling) the host→cage bridge holds itself to.
 const MAX_CONCURRENT_CONNS: usize = 512;

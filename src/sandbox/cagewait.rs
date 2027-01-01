@@ -4,9 +4,9 @@
 //! captured launch, the smoke probe — each give their run a budget of their own and poll at a
 //! cadence of their own. What happens when the budget runs out is one rule, stated here once.
 //!
-//! That rule is to kill the cage's `bwrap`. It is the pid-namespace init for everything inside, so
-//! killing it tears the cage down with it and nothing the run started outlives the ceiling. A
-//! caller that signalled only the process it spawned would leave the descendants behind.
+//! That rule is to kill the `bwrap` the run spawned. The init of the cage's pid namespace is armed
+//! to die with it (`--die-with-parent`), and the kernel ends everything in a pid namespace with its
+//! init, so nothing the run started outlives the ceiling.
 //!
 //! The budget and the cadence stay the caller's. A download, a build, a launch and a probe are not
 //! the same wait, and folding them onto one pair of constants would be a change of behaviour

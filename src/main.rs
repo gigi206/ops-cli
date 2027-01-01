@@ -1670,8 +1670,8 @@ fn inherited_posture(
 /// Admit one egress rule text into `slot`'s list, or say why it is refused — the single definition
 /// every path that writes a rule into a config goes through.
 ///
-/// A rule reaching a config file has three shapes. A `@<name>` group reference is an alias for a
-/// `[network.groups]` group, expanded at load time and not itself classifiable, so it is validated
+/// A rule reaching a config file has three shapes. A `@<name>` group reference is an alias for an
+/// egress group, expanded at load time and not itself classifiable, so it is validated
 /// as a group name; an undefined reference is not a write-time error (the group may be defined
 /// later) and warns loudly on the next load. Anything else is classified exactly as the config
 /// resolver classifies it — a `*` catch-all, a scheme, an uncompilable regex is refused. And a rule

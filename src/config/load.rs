@@ -253,8 +253,8 @@ fn load_layers(cwd: &Path, source: Source, layer: ProjectLayer<'_>) -> Resolved 
     // Fold each app's `use = [<bundle>, …]` before resolution, so a bundle's contribution is
     // indistinguishable downstream from an entry the app wrote itself — `resolve_app` then gates
     // and layers it with no special casing, exactly as imported profiles ride the global app layer.
-    // Bundles are global-only (like `[network.groups]`): they are honored from the global config, which
-    // is trusted by its location.
+    // Bundles are global-only (like the egress groups): they are honored from the global config's
+    // directory, which is trusted by its location.
     let bundles = std::mem::take(&mut global.bundle);
     // What the fold could not do is reported PER APP, not globally: `sbx config show --app <name>`
     // renders an app's own notes, and a global warning does not appear there — which is exactly
@@ -1080,9 +1080,9 @@ pub(super) fn read_global(warnings: &mut Vec<String>) -> (RawConfig, Option<Stri
     (global, refused)
 }
 
-/// The reusable egress groups declared in the global config (`[network.groups]`), as their raw
+/// The reusable egress groups declared beside the global config (`net-groups/`), as their raw
 /// authored entries keyed by name, plus any load warnings. Global-only — matching the resolver,
-/// which honors groups only from the global config — so this lists exactly the set a `@<name>`
+/// which honors groups only from that directory — so this lists exactly the set a `@<name>`
 /// reference can resolve to. A read-only, network-free view for `sbx net groups`; entries are
 /// returned verbatim (unclassified), so the caller displays them as declared and may flag a
 /// malformed one on its own.

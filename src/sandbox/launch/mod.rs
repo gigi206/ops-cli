@@ -1034,13 +1034,11 @@ fn prebuilt_ctx<'a>(prep: &'a Prepared, app: Option<&'a str>) -> super::prebuilt
 }
 
 /// Launch an interactive shell in the cage for `runtime`, under a pty supervisor so job control
-/// works — the shared body of `sbx run` with no command (the project's default home) and `sbx
-/// session attach` (which reproduces a session's home, including an app's isolated one). The command
-/// is the resolved interactive shell started with `--rcfile` at the synthetic in-cage rc, which
-/// activates mise so the project's activated tools (`mise use`) manage PATH/env in the interactive
-/// shell — mise's documented interactive mechanism. (A non-interactive `sbx run` instead reaches
-/// activated tools through the shims dir on PATH, with no shell to hook.) Assumes stdin is a terminal
-/// (the callers check).
+/// works — what `sbx run` does with no command. The command is the resolved interactive shell
+/// started with `--rcfile` at the synthetic in-cage rc, which activates mise so the project's
+/// activated tools (`mise use`) manage PATH/env in the interactive shell — mise's documented
+/// interactive mechanism. (A non-interactive `sbx run` instead reaches activated tools through the
+/// shims dir on PATH, with no shell to hook.) Assumes stdin is a terminal (the callers check).
 fn launch_interactive_shell(prep: &Prepared, runtime: binds::Runtime, observe: bool) -> ExitCode {
     let cmd = vec![
         prep.userland.shell_bin.clone().into_os_string(),
@@ -1052,8 +1050,8 @@ fn launch_interactive_shell(prep: &Prepared, runtime: binds::Runtime, observe: b
 
 /// Launch `cmd` under the pty supervisor: the cage gets a *private* controlling terminal (so job
 /// control and terminal-resize propagation work inside), while the real launching terminal stays
-/// unreachable — sbx holds the pty master and never execs. Shared by an interactive `sbx run`, `sbx session attach`,
-/// and interactive `sbx app`.
+/// unreachable — sbx holds the pty master and never execs. Shared by an interactive `sbx run` and
+/// an interactive `sbx app`.
 ///
 /// The session is registered and its record held by a [`RecordGuard`] that unlinks it when the
 /// session ends (sbx stays alive as the supervisor, so the record is cleaned promptly rather than
@@ -1069,7 +1067,7 @@ fn launch_pty_supervised(
 ) -> ExitCode {
     // A graphical app's real interface is its window, not this terminal — Ctrl+C is forwarded
     // faithfully but a GUI app may ignore it — so note how to stop it. Only for a foreground app
-    // launch (`Kind::Run`) with a display; a shell (an interactive `sbx run`/`sbx session attach`, `Kind::Shell`) uses
+    // launch (`Kind::Run`) with a display; a shell (`sbx run` with no command, `Kind::Shell`) uses
     // Ctrl+C normally and needs no hint. Computed before `cmd`/`runtime` move into `build`.
     let stop_hint = (matches!(kind, Kind::Run)
         && matches!(prep.cfg.gui, crate::config::GuiPolicy::Wayland))

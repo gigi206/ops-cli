@@ -503,7 +503,6 @@ that is not; a file that already matches its approval is re-recorded without a q
 
 An editor that fails ends the command with exit code 1, and nothing is trusted. It may have
 saved the file first, so sbx says whether the file was changed.
-An editor that exits with an error stops there, with exit code 1 and nothing trusted.
 
 All of this is about a gated file. The global config is trusted by location, exactly as
 it is for the writing verbs above: it carries no marker, so there is none to re-arm and

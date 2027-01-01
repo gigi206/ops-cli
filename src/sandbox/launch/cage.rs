@@ -122,7 +122,7 @@ fn unrecorded_warning(e: &io::Error, detached: bool) -> String {
 }
 
 /// The owned [`crate::session::SessionRuntime`] for a launch's borrowing [`binds::Runtime`], so the
-/// record can outlive the launch and let `sbx session attach` reproduce the same home.
+/// record can outlive the launch and name the home the session runs in.
 fn session_runtime(runtime: binds::Runtime) -> crate::session::SessionRuntime {
     match runtime {
         binds::Runtime::ProjectDefault => crate::session::SessionRuntime::Project,

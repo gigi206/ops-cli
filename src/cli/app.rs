@@ -1026,7 +1026,7 @@ fn report_missing_refs(name: &str, bundles: &[super::MissingRef], groups: &[supe
     if !groups.is_empty() {
         let remedy = import_remedy("net groups import", groups);
         diag::warn(&format!(
-            "'{name}' references {} no `[network.groups]` here defines: {} — import {} too \
+            "'{name}' references {} no file of `net-groups/` defines: {} — import {} too \
              ({remedy}, or re-run with --with-deps), or the app {}",
             if groups.len() == 1 {
                 "an egress group"

@@ -104,7 +104,7 @@ pub(crate) struct Rule {
     pub(crate) kind: RuleKind,
     pub(crate) methods: Methods,
     pub(crate) layer: Layer,
-    /// The `[network.groups]` group this rule was expanded from (`@<name>`), or `None` for a
+    /// The egress group this rule was expanded from (`@<name>`), or `None` for a
     /// directly-written or built-in rule. Display-only provenance for `sbx net rules` — it names
     /// where a rule came from, and is deliberately **excluded from equality** (a rule's identity is
     /// its match, not its origin), so adding it changes no matching, dedup, or policy-comparison

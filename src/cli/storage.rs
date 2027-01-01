@@ -89,7 +89,8 @@ fn image_path(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
     // Checked here, where every subcommand resolves its image, so a path the pointer file cannot
     // carry is refused before anything is created or mounted — `storage::write_pointer` holds the
     // same rule, and would otherwise only reach it once a volume was already up. The default path is
-    // checked too: it is built from the data directory, which `$HOME` or `SBX_DATA_DIR` decides.
+    // checked too: it is built from the plain data directory, which `$XDG_DATA_HOME` or `$HOME`
+    // decides.
     storage::pointer_can_name(&image)?;
     Ok(image)
 }
@@ -674,8 +675,8 @@ fn migrate(args: Vec<OsString>) -> ExitCode {
         Ok(d) => d,
         Err(e) => return fail(e),
     };
-    // The data directory as every refusal below names it: `$XDG_DATA_HOME`'s or `$SBX_DATA_DIR`'s
-    // to spell, so a line break in it is written out rather than starting a line of its own.
+    // The data directory as every refusal below names it: `$XDG_DATA_HOME`'s or `$HOME`'s to
+    // spell, so a line break in it is written out rather than starting a line of its own.
     let shown = diag::visible_path(&dir);
 
     if let Some(read) = store::data_dir_override() {
@@ -1203,8 +1204,7 @@ fn volume_is_empty(mount_point: &Path) -> bool {
 /// before the attempt, sbx clears it and the next `sbx storage migrate` is a plain re-run. When it
 /// was not, the leftovers cannot be swept without destroying what was already there, so they are
 /// named instead: unmentioned, they turn the next attempt into the unrelated-looking
-/// "already holds …" refusal, and `--force` does not rescue it (the copy hits an entry it cannot
-/// recreate over the stale one).
+/// "already holds …" refusal.
 fn volume_after_failed_copy(swept: bool) -> String {
     if swept {
         return " and the volume was cleared, so this can simply be re-run".to_string();
@@ -1761,7 +1761,7 @@ fn creating_line(image: &Path, size: u64) -> String {
 }
 
 /// The line `migrate` opens with: the data directory it copies from and the mount point it copies
-/// to. The data directory is where the environment puts it, `$XDG_DATA_HOME` or `$SBX_DATA_DIR`.
+/// to. The data directory is where the environment puts it, `$XDG_DATA_HOME` or `$HOME`.
 fn migrating_line(dir: &Path, mount_point: &Path) -> String {
     format!(
         "migrating {} → {}",
@@ -2019,8 +2019,9 @@ fn is_launch_invocation(name: &str, rest: &[OsString]) -> bool {
 }
 
 /// Settle where sbx keeps its data, once, when a launch on an eligible host meets a terminal. Called
-/// for every command and cheap in the common case: three predicate checks reject an ordinary launch
-/// before the data directory is even resolved.
+/// for every command, and cheap for one that is no launch, that has no terminal or that names its
+/// data directory: three predicate checks return before the data directory is even resolved. A
+/// launch at a terminal goes on to what the directory holds and what the host can do.
 pub(crate) fn maybe_settle_on_launch(name: &str, rest: &[OsString]) {
     let is_launch = is_launch_invocation(name, rest);
     let is_tty = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();

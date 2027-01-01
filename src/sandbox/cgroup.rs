@@ -3,8 +3,9 @@
 //! An autonomous agent in the open cage can fork-bomb, exhaust memory, or peg the
 //! CPU — accidentally (a runaway build) or deliberately — and nothing in the
 //! namespace/seccomp/egress stack bounds *resource consumption*. This module caps
-//! it by running the cage inside a transient **systemd user scope** carrying the
-//! limits.
+//! the memory and the number of tasks, by running the cage inside a transient
+//! **systemd user scope** carrying the limits. It caps no CPU: the scheduler shares
+//! that one out, and a quota would mostly slow a legitimate build.
 //!
 //! **Why a systemd scope and not a hand-rolled cgroup:** under cgroup v2 the
 //! kernel's delegation rule says you may only manage cgroups in a subtree systemd

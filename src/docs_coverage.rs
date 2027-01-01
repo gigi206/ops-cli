@@ -1777,6 +1777,38 @@ fn code_spans(chars: &[char]) -> Vec<(usize, usize)> {
     out
 }
 
+/// No page of the guide holds a `\n` written as two characters in its prose: pasted from a string
+/// of the sources in place of a line break, it reaches the reader as it is. One in a code span or a
+/// fenced block is text a page means to show.
+#[test]
+fn the_guide_writes_its_line_breaks_as_line_breaks() {
+    let mut read = 0;
+    let mut offenders = Vec::new();
+    for (path, page) in guide_pages() {
+        let mut in_fence = false;
+        for (n, line) in page.lines().enumerate() {
+            if line.trim_start().starts_with("```") {
+                in_fence = !in_fence;
+                continue;
+            }
+            let chars: Vec<char> = line.chars().collect();
+            let spans = code_spans(&chars);
+            for at in chars.windows(2).enumerate() {
+                let (i, ['\\', 'n']) = at else { continue };
+                read += 1;
+                if !in_fence && !spans.iter().any(|&(from, to)| (from..to).contains(&i)) {
+                    offenders.push(format!("{}:{}", path.display(), n + 1));
+                }
+            }
+        }
+    }
+    assert!(
+        read > 0,
+        "no page shows a `\\n` at all: the walk reads nothing"
+    );
+    assert!(offenders.is_empty(), "{}", offenders.join("\n"));
+}
+
 /// The guide writes no em dash of its own, and this is what fails when one arrives.
 ///
 /// The joints an em dash makes are written `:`, `,`, `;` or with parentheses. The rule was applied

@@ -469,9 +469,10 @@ fn mounts_of(pid: u32, project: &Path) -> io::Result<Option<(std::fs::File, std:
 ///
 /// In-cage code cannot forge or drop the mark: creating a mount namespace needs `unshare`, adding a
 /// mount needs `mount`, and removing this one needs `umount2` — the cage's seccomp denylist refuses
-/// all three. The one residual is an operator-installed plugin whose manifest grants a path
-/// containing the project; its fence would then also carry the mark, which is a plugin the operator
-/// chose to trust with the workspace.
+/// all three. A `[seccomp] allow` that re-permits them lets a cage drop its own mark, and `attach`
+/// then finds no cage to enter. The one residual is an operator-installed plugin whose manifest
+/// grants a path containing the project; its fence would then also carry the mark, which is a
+/// plugin the operator chose to trust with the workspace.
 fn in_session_cage(pid: u32, project: &Path) -> bool {
     use std::os::unix::fs::MetadataExt as _;
     let Ok(host) = std::fs::metadata(project) else {
@@ -730,6 +731,11 @@ fn walk_without_links(root: OwnedFd, components: &[&std::ffi::OsStr]) -> Option<
 /// capture tap's parent for the whole session. It is root of that user namespace looking at the
 /// host's files, so it carries the project the way the cage does, and its `environ` is the
 /// launching one: entered, it would give a shell on the host's filesystem under the host's `HOME`.
+///
+/// `bwrap` is told by its name, and not as the init of the cage's pid namespace, because that init
+/// is not the only one: the process that becomes the command is a `bwrap` too until its `execve`,
+/// with the launching environment still its own. A cage whose every process takes that name is
+/// reported as one with nothing to enter.
 ///
 /// One in the host's pid namespace is part of the launch too, on the cage's mounts or not: every
 /// command of a cage runs in the pid namespace bubblewrap makes for it. The keeper of the `[fs]`

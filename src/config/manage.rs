@@ -4842,10 +4842,10 @@ fn admit_rule_edit(path: &Path, before: &str, doc: &DocumentMut) -> Result<(), S
 pub(crate) struct LearnedProcWrite {
     pub(crate) added: Vec<String>,
     pub(crate) already_present: usize,
-    /// The `[proc] mode` as the file had it, or `None` when the file declared no `[proc]` at all.
-    /// Reported by the caller, because moving a cage from `enforce` to `ask` changes what happens to
-    /// a program nobody has spoken about — it waits instead of running — and that is not a thing to
-    /// do quietly.
+    /// The `[proc] mode` as the file had it, or `None` when the file named none, with a `[proc]` or
+    /// without one. Reported by the caller, because moving a cage from `enforce` to `ask` changes
+    /// what happens to a program nobody has spoken about — it waits instead of running — and that
+    /// is not a thing to do quietly.
     pub(crate) previous_mode: Option<String>,
     /// The `deny` rules of the posture below written into a `[proc]` the file did not hold before,
     /// which replaces that posture ([`enforced_deny`]).

@@ -11,10 +11,10 @@ use std::process::ExitCode;
 
 use crate::{allowlist, config, diag, help, style};
 
-/// `sbx net groups [<name>…] [--json]`: list the reusable egress groups declared in the global
-/// config (`[network.groups]`), or resolve named ones to their entries. Groups are global-only (the
-/// resolver honors them only from the global config), so there is no scope flag — this always reads
-/// the global config. Read-only, network-free. With no name it lists each group and its entry count;
+/// `sbx net groups [<name>…] [--json]`: list the reusable egress groups, one file each under
+/// `net-groups/`, or resolve named ones to their entries. Groups are global-only (the resolver
+/// honors them only from the global config's directory), so there is no scope flag — this always
+/// reads that one. Read-only, network-free. With no name it lists each group and its entry count;
 /// with names it prints each named group's authored entries, flagging a malformed or nested one.
 pub(super) fn net_groups_list(args: &[OsString]) -> ExitCode {
     let mut json = false;

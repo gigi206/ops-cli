@@ -204,8 +204,8 @@ fn app_detail_network(
     }
 }
 
-/// The scalar postures, each shown or folded on its own provenance: process/exec, refusal
-/// notifications, display, GPU, plaintext fetches, audio and D-Bus.
+/// The scalar postures, each shown or folded on its own provenance: process/exec, notifications,
+/// display, GPU, plaintext fetches, audio and D-Bus.
 fn app_detail_postures(
     o: &mut String,
     view: &config::view::AppDetailView,

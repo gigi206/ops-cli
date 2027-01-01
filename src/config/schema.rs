@@ -384,11 +384,13 @@ pub(crate) struct RawConfig {
     pub(crate) observe: Option<RawObserve>,
     /// Reusable tool bundles, `[bundle.<name>]` — everything one tool needs to be *installed* and
     /// to *reach its own services*, declared once and folded into any app that names it in `use`.
-    /// A bundle is the map-side companion of a `[network.groups]` group: a group factors out egress
+    /// A bundle is the map-side companion of an egress group: a group factors out egress
     /// entries, which are list items a `@<name>` reference can expand into, while `packages`/`env`
     /// are maps with no slot for such a reference. Bundles are a security-relevant input (they add
-    /// tools, environment, egress rules, and credentials), so they are honored only from the global
-    /// config (trusted by location); a project's `[bundle]` is ignored.
+    /// tools, environment, egress rules, and credentials), so each is declared in a file of its own
+    /// under the global config's `bundles/` (trusted by location), and the reader of that directory
+    /// fills this table. One written in `sbx.toml`, the global one included, is ignored with a
+    /// warning.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) bundle: BTreeMap<String, RawBundle>,
     /// The egress groups declared under `net-groups/`, one file per group, keyed by file name.
@@ -504,7 +506,7 @@ pub(crate) struct RawAppsNetwork {
 /// the command an app launches: `provision` runs before that command and cannot replace it.
 ///
 /// A bundle may not name another bundle: there is no `use` field here, so nesting — and with it
-/// any cycle — is impossible by construction, the same way a `[network.groups]` entry may not be a
+/// any cycle — is impossible by construction, the same way an egress group's entry may not be a
 /// `@other` reference. Its `allow`/`deny`/`mute` entries *may* be `@group` references, because
 /// those are reference sites like an app's own lists: the bundle is folded into the app before
 /// classification, so the group expansion still runs exactly once.
@@ -2459,14 +2461,10 @@ pub(crate) struct NetworkTable {
     /// these entries.
     ///
     /// A group is a *vocabulary*, not a posture: it declares what a name stands for and grants
-    /// nothing on its own. Groups expand into egress rules, so they are read **only from the
-    /// top-level `[network]` of the global config** (trusted by its location). Declared anywhere
-    /// else — a project, an `[app.<name>.network]`, a one-shot override — the table is ignored with
-    /// a warning; those layers reference a global group with `@<name>` instead.
-    ///
-    /// Declaring a group commits the file to the table form of `network`: TOML cannot extend the
-    /// bare-string `network = "deny"` with a `[network.groups]` sub-table, so a config that defines
-    /// groups writes its posture as `[network] mode = "…"`.
+    /// nothing on its own. Groups expand into egress rules, so each is declared in a file of its
+    /// own under the global config's `net-groups/` (trusted by location,
+    /// [`RawConfig::net_group_files`]). Written here, in whichever config, a group is named in a
+    /// warning and ignored; every layer references the groups of that directory with `@<name>`.
     ///
     /// Last of the ordinary fields, with `reserve`, because the two are the sub-tables: TOML emits a
     /// nested table after the scalars of its parent, so a field declared below them would serialize

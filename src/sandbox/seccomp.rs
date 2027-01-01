@@ -354,8 +354,9 @@ fn denied_name(nr: i64) -> Option<&'static str> {
 
 /// The EPERM filter's rules for a given relaxation policy: the unconditional set (minus any
 /// syscall the policy lifts wholesale), plus `clone` filtered on the namespace flags the policy has
-/// not lifted and `ioctl` filtered on the terminal-injection requests the policy has not lifted. A
-/// default (empty) policy reproduces the full mandatory denylist.
+/// not lifted and `ioctl` filtered on the terminal requests it has not lifted: the two that inject
+/// input and the one that changes the line discipline. A default (empty) policy reproduces the full
+/// mandatory denylist.
 fn eperm_rules(policy: &SeccompPolicy) -> Rules {
     let mut m = Rules::new();
     for (_, nr) in eperm_unconditional_named() {

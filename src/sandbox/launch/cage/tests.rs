@@ -142,8 +142,8 @@ fn a_captured_run_keeps_the_head_of_each_stream_and_says_what_it_cut() {
 
 #[test]
 fn session_runtime_maps_each_launch_runtime_to_its_owned_form() {
-    // The owned record runtime `sbx session attach` reads back must mirror the launch-side runtime, so
-    // an app session is reproduced in the app's home rather than the project's default.
+    // The owned record runtime must mirror the launch-side one, so that a listing names the app a
+    // session runs as and the cage's name is derived the way the launch derived it.
     assert_eq!(
         session_runtime(binds::Runtime::ProjectDefault),
         crate::session::SessionRuntime::Project

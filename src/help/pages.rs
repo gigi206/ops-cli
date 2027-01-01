@@ -426,9 +426,10 @@ pub(super) const PAGES: &[Page] = &[
             `path` its first path section (`{*} https://host/v1/*`), `exact` the one endpoint\n\
             (`{POST} https://host/v1/chat`). It is foreground-only (not with `--detach`).\n\n\
             The rules land in the project config by default (`--local`), or in the app's global\n\
-            profile with `-g` — which, for an app defined only inline in a project sbx.toml, writes a\n\
-            partial apps/<name>.toml the inline table then shadows on load; prefer `-g` for an app\n\
-            that is already an imported profile.",
+            profile with `-g`. Prefer `-g` for an app that is already an imported profile: for one\n\
+            defined only inline in a project .sbx.toml, it writes a partial apps/<name>.toml, which\n\
+            holds the rules and no `cmd`. The project's own `network` for that app then replaces\n\
+            those rules when it names a `mode`, and adds to them when it names none.",
     },
     Page {
         path: &["search"],
@@ -478,15 +479,15 @@ pub(super) const PAGES: &[Page] = &[
         summary: "inspect the egress policy, its rules, and parked `ask` requests",
         options: &[],
         details: "The egress-policy surface. `rules` lists the effective allow/deny rules by source;\n\
-            `groups` lists the reusable `[network.groups]` egress groups (referenced by `@<name>`) and\n\
-            resolves one to its entries; `allow`/`deny <rule>` persist a rule to config, or load it\n\
-            into running sessions with `--session`, and `unallow`/`undeny` take one back out of\n\
-            either; `mute`/`unmute <rule>` add/remove a log-suppression (`dontaudit`) rule; `pending`\n\
-            lists and answers requests parked by the `ask` posture; `stats` reports the per-host\n\
-            allow/deny/blocked decision counters launches recorded; `logs` is the live, per-request\n\
-            egress log of a running session; and `live` is a `top`-style view of the egress tunnels\n\
-            currently open. Host-side — no launch, no nix. (Distinct from `sbx test net <url>`, which\n\
-            tests one URL against the policy.)",
+            `groups` lists the reusable egress groups (`net-groups/<name>.toml`, referenced by\n\
+            `@<name>`) and resolves one to its entries; `allow`/`deny <rule>` persist a rule to\n\
+            config, or load it into running sessions with `--session`, and `unallow`/`undeny` take\n\
+            one back out of either; `mute`/`unmute <rule>` add/remove a log-suppression\n\
+            (`dontaudit`) rule; `pending` lists and answers requests parked by the `ask` posture;\n\
+            `stats` reports the per-host allow/deny/blocked decision counters launches recorded;\n\
+            `logs` is the live, per-request egress log of a running session; and `live` is a\n\
+            `top`-style view of the egress tunnels currently open. Host-side — no launch, no nix.\n\
+            (Distinct from `sbx test net <url>`, which tests one URL against the policy.)",
     },
     Page {
         path: &["proc"],
@@ -1938,7 +1939,8 @@ pub(super) const PAGES: &[Page] = &[
             --app <name> addresses an app's config: inline (a project .sbx.toml) it removes\n\
             app.<name>.<key>; with -g it removes the top-level key from the app's profile file\n\
             (apps/<name>.toml). So `unset network.mode --app demo -g` drops a global app's mode,\n\
-            leaving a table that inherits it from the parent layer.",
+            leaving a table that takes a `deny` or an `ask` from the layer below, and is `deny` over\n\
+            any other.",
     },
     Page {
         path: &["config", "path"],
@@ -3164,7 +3166,7 @@ pub(super) const PAGES: &[Page] = &[
             ),
             (
                 "-e, --expand",
-                "expand each `[network.groups]` group to its hosts (each tagged `@<group>`); by default a group shows as one `@<name>` row",
+                "expand each egress group (`net-groups/<name>.toml`) to its hosts (each tagged `@<group>`); by default a group shows as one `@<name>` row",
             ),
             ("--json", "emit the mode and rules as JSON"),
         ],
@@ -3173,7 +3175,7 @@ pub(super) const PAGES: &[Page] = &[
             rule names its layer: an inspected-over-TLS rule shows `https://` (a bare host is https on\n\
             443), an inspected-cleartext rule shows `http://` (default port 80), a raw L4 rule shows\n\
             `tcp://`; a `re:` regex shows neither (its pattern carries its own).\n\
-            A rule that came from a `[network.groups]` group shows as a single `@<name>` reference;\n\
+            A rule that came from an egress group shows as a single `@<name>` reference;\n\
             `--expand` unfolds it to its hosts, each noting its `@<group>` origin (resolve one\n\
             directly with `sbx net groups <name>`). Under `shared`/`none` there are no rules. `--app\n\
             <name>` shows what `sbx app run <name>` would launch with — the same effective policy `sbx\n\

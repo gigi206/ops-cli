@@ -638,9 +638,10 @@ impl ManualInner {
 // ── The live egress event log ─────────────────────────────────────────────────────────────────
 //
 // A bounded, in-memory ring of the decisions the proxy makes, read live by `sbx net logs` over the
-// same per-session control socket. It is **never written to disk and never crosses into the cage**:
-// it lives in the launch process's owner-only RAM for the session's lifetime and dies with it, at
-// the same trust level as the injected secret the proxy already holds. The proxy redacts a request's
+// same per-session control socket. It **never crosses into the cage**: it lives in the launch
+// process's owner-only RAM for the session's lifetime and dies with it, at the same trust level as
+// the injected secret the proxy already holds, and a launch that asked for a record (`[observe]
+// record`) writes each event to an owner-only file too. The proxy redacts a request's
 // query against the configured secret needles *before* pushing, so even in RAM the ring never holds a
 // raw configured secret; the default `sbx net logs` display drops the query entirely.
 

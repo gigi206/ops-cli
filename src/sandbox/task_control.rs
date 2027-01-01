@@ -430,8 +430,10 @@ fn sanitize(text: &str) -> String {
     super::sanitize(text)
 }
 
-/// The session's bounded, in-RAM invocation log. Never written to disk and never readable from the
-/// cage — it is the supervisor's own record for the session's lifetime, and it dies with it.
+/// The session's bounded, in-RAM invocation log. Never readable from the cage — it is the
+/// supervisor's own record for the session's lifetime, and it dies with it. A launch that asked for
+/// a record (`[observe] record`) has each event written to an owner-only file too
+/// ([`TaskLog::with_record`]).
 ///
 /// # The lock recovers from a poisoning, and its critical sections are what make that sound
 ///
@@ -605,11 +607,11 @@ impl TaskLog {
         // every later poll reported the same total again, for the rest of the session, over polls
         // that had lost nothing. Append order is contiguous, so the gap is arithmetic on the oldest
         // entry still held.
-        // `saturating_add`, because `after` is whatever the caller put on the wire — and on this
-        // socket the caller is the cage. `after + 1` at `u64::MAX` panics in every build, the
-        // release profile having carried `overflow-checks` since the day the tests that prove this
-        // arithmetic started describing the shipped binary. Saturating gives the true answer for
-        // that cursor too: nothing can be newer than `u64::MAX`, so nothing was missed.
+        // `saturating_add`, because `after` is whatever the caller put on the wire. The log is
+        // served on the host's socket alone, and a wrong cursor must not end the supervisor all the
+        // same: `after + 1` at `u64::MAX` panics in every build, the release profile carrying
+        // `overflow-checks`. Saturating gives the true answer for that cursor too: nothing can be
+        // newer than `u64::MAX`, so nothing was missed.
         let evicted = match inner.entries.front() {
             Some(oldest) if oldest.cursor > after.saturating_add(1) => oldest.cursor - after - 1,
             _ => 0,
@@ -646,10 +648,10 @@ type Held = Result<TaskOutcome, String>;
 
 /// The finished detached invocations a session is holding for collection.
 ///
-/// In RAM and never on disk, for the same reason as [`TaskLog`]: this holds a command's own output,
-/// which is exactly the class of data the log ring is careful not to leave behind. It dies with the
-/// session, which is also the longest a detached invocation can live — the plane runs in the session's
-/// process, so nothing is ever waiting for a result whose session is gone.
+/// In RAM and never on disk, a recorded session included: this holds a command's own output, which
+/// is exactly the class of data [`TaskLog`] is careful not to keep. It dies with the session, which
+/// is also the longest a detached invocation can live — the plane runs in the session's process, so
+/// nothing is ever waiting for a result whose session is gone.
 ///
 /// Its lock recovers from a poisoning for the same reason and by the same enumeration: the two
 /// critical sections below hold it for a `VecDeque` push, pop and scan, and nothing else, so

@@ -2676,6 +2676,11 @@ fn import_reports_an_egress_group_the_profile_references_and_nothing_defines() {
             && err.contains(&format!("sbx net groups import {}", group.display())),
         "an undefined group must be named with the file that defines it:\n{t}"
     );
+    // A table of that name in `sbx.toml` is ignored: what defines a group is its file.
+    assert!(
+        err.contains("`net-groups/`") && !err.contains("[network.groups]"),
+        "the note names where a group is declared:\n{t}"
+    );
 
     // Control: once the group is defined, the same import says nothing about it. Without this the
     // test above would pass on a warning printed unconditionally.
@@ -2993,6 +2998,10 @@ fn bundle_import_reports_the_groups_the_bundle_itself_references() {
         err.contains("@demo-lane")
             && err.contains(&format!("sbx net groups import {}", group.display())),
         "the bundle's own group reference must be reported at its import:\n{t}"
+    );
+    assert!(
+        err.contains("`net-groups/`") && !err.contains("[network.groups]"),
+        "the note names where a group is declared:\n{t}"
     );
 }
 

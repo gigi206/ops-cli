@@ -169,14 +169,14 @@ const OVERRIDE_SOURCE: &str = "override";
 const PROFILES_DIR: &str = "apps";
 
 /// The directory of imported tool bundles, beside the global config (`…/sbx/bundles/`). One file
-/// per bundle, holding the portable `[bundle.<name>]` fragment `sbx bundle export` writes, whose
-/// *filename* names the bundle it must declare; it is trusted by location, exactly like the global
-/// config. An inline `[bundle.<name>]` in `sbx.toml` is ignored.
+/// per bundle, holding its tables as `sbx bundle export` writes them, whose *filename* is the
+/// bundle's name; it is trusted by location, exactly like the global config. An inline
+/// `[bundle.<name>]` in `sbx.toml` is ignored.
 const BUNDLES_DIR: &str = "bundles";
 /// The directory of imported egress groups, beside the global config (`…/sbx/net-groups/`). One
-/// file per group, holding the portable `[network.groups]` fragment `sbx net groups export` writes,
-/// whose *filename* names the group it must declare. An inline `[network.groups]` entry in
-/// `sbx.toml` is ignored, exactly like an inline bundle.
+/// file per group, holding its `entries` as `sbx net groups export` writes them, whose *filename*
+/// is the group's name. An inline `[network.groups]` entry in `sbx.toml` is ignored, exactly like
+/// an inline bundle.
 const NET_GROUPS_DIR: &str = "net-groups";
 
 /// The search paths an interpreter imports from. No file is named and no command is given, but a
@@ -568,8 +568,8 @@ pub(crate) struct AppsNetwork {
 
 /// The resolved configuration the launcher applies: the layered environment and
 /// the host binds, the declared tools, plus any warnings worth surfacing
-/// (dropped fields, an unparseable or unsafe file). Nothing here is a hard error —
-/// a missing or broken config yields empty defaults, never a failed launch.
+/// (dropped fields, an unparseable or unsafe file). A missing config yields empty
+/// defaults; what a launch must not go on without is in [`Resolved::refusals`].
 #[derive(Clone, Debug)]
 pub(crate) struct Resolved {
     /// Extra environment, in application order; a later entry overrides an earlier
@@ -5744,9 +5744,9 @@ pub(crate) fn parse_duration(raw: &str) -> Result<Option<std::time::Duration>, S
 /// one written beside it.
 pub(crate) const DURATION_MAX_SECS: u64 = 365 * 24 * 3600;
 
-/// Pre-classified reusable egress groups: each `[network.groups]` name mapped to the rules its
-/// entries classify to. Built once from the global config (trusted by location) and consulted
-/// when a `[network]` `allow`/`deny` list references a group with `@<name>`.
+/// Pre-classified reusable egress groups: the name of each file of `net-groups/` mapped to the
+/// rules its entries classify to. Built once from that directory (trusted by location) and
+/// consulted when a `[network]` `allow`/`deny` list references a group with `@<name>`.
 type NetGroups = BTreeMap<String, NetGroup>;
 
 /// One group of [`NetGroups`]: the rules its entries classify to, and how much of its file was left
@@ -5774,7 +5774,7 @@ pub(crate) fn group_ref(entry: &str) -> Option<&str> {
 }
 
 /// Every group referenced across a set of egress entries, sorted and deduplicated — the importers'
-/// view of what a fragment will need from `[network.groups]` before anything is resolved.
+/// view of what a fragment will need from `net-groups/` before anything is resolved.
 pub(crate) fn group_refs<'a>(entries: impl Iterator<Item = &'a String>) -> Vec<String> {
     let mut names: Vec<String> = entries
         .filter_map(|e| group_ref(e))
@@ -5796,7 +5796,7 @@ fn deny_left_out(stops: &str) -> String {
 }
 
 /// Classify the entries of one egress list (`allow`, `deny`, or `mute`), expanding a leading
-/// `@<name>` into the rules of that named group (from `[network.groups]`). A malformed entry is
+/// `@<name>` into the rules of that named group (from `net-groups/`). A malformed entry is
 /// left out with a note that names which list it was in, and it is classified *as* that list, so a
 /// refusal that offers a way out (the bare `*` catch-all) offers the one this list's author wanted.
 /// An unknown `@<name>` reference is left out the same way. Only a leading `@` is a reference: a
@@ -5993,7 +5993,7 @@ pub(crate) fn invalid_net_group_name(name: &str) -> String {
     )
 }
 
-/// Validate and pre-classify the global `[network.groups]` table into a [`NetGroups`] map. Each
+/// Validate and pre-classify the groups of `net-groups/` into a [`NetGroups`] map. Each
 /// group's name is charset-validated (an invalid name is skipped with a warning), and each entry
 /// is classified like an `allow`/`deny` entry — a malformed one is dropped with a warning naming
 /// the group, and how many were dropped, with the keys the file does not have, stays with the group
@@ -6098,7 +6098,7 @@ fn is_valid_uri_scheme(s: &str) -> bool {
         && s.len() <= 64
 }
 
-/// Whether a `[network.groups]` name is a safe, referenceable identifier: the rule a file of its
+/// Whether an egress group's name is a safe, referenceable identifier: the rule a file of its
 /// directory keeps ([`load::is_valid_file_name`]). A group is one file named by it, and `sbx net
 /// groups` reads an argument that begins with `-` as an option, so a group named that way could be
 /// imported and never shown. The charset also keeps a reference `@<name>` unambiguous and the name

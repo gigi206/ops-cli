@@ -10,8 +10,9 @@
 //! Same shape and the same security as the filesystem and exec lenses ([`super::fs_control`],
 //! [`super::proc_control`]): the socket is bound under the `0700` data dir and is **never** bound
 //! into the cage — in Mode B the in-cage agent is the adversary, so it must not read (or amend) the
-//! record of what it asked for. The ring is never written to disk, is owner-only RAM for the
-//! session's lifetime, and dies with it.
+//! record of what it asked for. The ring is owner-only RAM for the session's lifetime and dies with
+//! it; a launch that asked for a record (`[observe] record`) also writes an owner-only file under
+//! the data dir, which outlives the session ([`super::lens`]).
 //!
 //! The wire protocol is the line-based one its siblings use (one command per connection): `LOG`
 //! returns the retained events (a `dropped=` line when the ring evicted some the reader has not
