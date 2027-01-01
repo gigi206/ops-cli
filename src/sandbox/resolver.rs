@@ -353,16 +353,25 @@ pub(super) fn cage_spec_for(plan: &CagePlan<'_>) -> io::Result<SandboxSpec> {
     for program in &programs {
         binds.push((program.name.clone(), program.bind_src()?));
     }
-    let spec =
-        cage_spec(plugin, &allow_env, &env_paths, &binds, &closure, &brokers).map_err(|e| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "cannot build the plugin sandbox for `{}`: {e:?}",
-                    plugin.called
-                ),
-            )
-        })?;
+    let private_keys = is_own_directory(Path::new(HOST_PRIVATE_KEYS));
+    let spec = cage_spec(
+        plugin,
+        &allow_env,
+        &env_paths,
+        &binds,
+        &closure,
+        &brokers,
+        private_keys,
+    )
+    .map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "cannot build the plugin sandbox for `{}`: {e:?}",
+                plugin.called
+            ),
+        )
+    })?;
 
     // The cage's environment travels on a descriptor rather than the argument list, and the reason
     // is this cage in particular: a plugin's `allow_env` is how it is handed its *own* credential (a
@@ -989,10 +998,10 @@ const HOST_CERTIFICATES: &[&str] = &[
 /// with a directory above it.
 const HOST_PRIVATE_KEYS: &str = "/etc/ssl/private";
 
-/// Whether the host has [`HOST_PRIVATE_KEYS`] as a directory of its own. bubblewrap can make none
-/// on a read-only bind, and one that is a link is left as it is.
-fn host_keeps_private_keys() -> bool {
-    std::fs::symlink_metadata(HOST_PRIVATE_KEYS).is_ok_and(|held| held.is_dir())
+/// Whether `path` is a directory of its own, which is where an empty one can be laid over a
+/// read-only bind: bubblewrap can make none there, and one that is a link is left as it is.
+fn is_own_directory(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|held| held.is_dir())
 }
 
 /// Locate every program the manifest declares, on **sbx's own `PATH`** — the one the user's
@@ -1407,9 +1416,9 @@ fn outside_userland(name: &str, first: &Path) -> String {
 }
 
 /// Build the cage for one resolver run. Pure: a plugin grant, the already-resolved `allow_env`
-/// values and the already-located `programs` in, a [`SandboxSpec`] out, so the bind/env/network
-/// shape is testable without launching bubblewrap. All it asks of the host is whether it has
-/// [`HOST_PRIVATE_KEYS`] to cover.
+/// values, the already-located `programs` and whether the host has [`HOST_PRIVATE_KEYS`] to cover
+/// (`private_keys`) in, a [`SandboxSpec`] out, so the bind/env/network shape is testable without
+/// launching bubblewrap.
 fn cage_spec(
     plugin: &CagePlan<'_>,
     allow_env: &[(String, String)],
@@ -1417,6 +1426,7 @@ fn cage_spec(
     programs: &[(String, PathBuf)],
     closure: &[(PathBuf, PathBuf)],
     brokers: &[&super::broker::Reachable],
+    private_keys: bool,
 ) -> Result<SandboxSpec, SpecError> {
     let ro = |p: &str| Mount::RoBind {
         src: PathBuf::from(p),
@@ -1474,7 +1484,7 @@ fn cage_spec(
         {
             mounts.push(ro_try(f));
         }
-        if host_keeps_private_keys() {
+        if private_keys {
             mounts.push(Mount::Tmpfs {
                 dest: PathBuf::from(HOST_PRIVATE_KEYS),
             });
@@ -1894,7 +1904,7 @@ mod tests {
             brokers: std::slice::from_ref(&reachable),
             ..plan_for(&p, "test://x")
         };
-        let spec = cage_spec(&plan, &[], &[], &[], &[], &[&reachable]).expect("valid spec");
+        let spec = cage_spec(&plan, &[], &[], &[], &[], &[&reachable], false).expect("valid spec");
         let argv = super::super::argv::to_argv(&spec);
         assert!(
             argv.windows(3).any(|w| w[0] == "--ro-bind"
@@ -2035,7 +2045,7 @@ mod tests {
             brokers: std::slice::from_ref(&reachable),
             ..plan_for(&p, "test://x")
         };
-        let spec = cage_spec(&plan, &[], &[], &[], &[], &[&reachable]).expect("valid spec");
+        let spec = cage_spec(&plan, &[], &[], &[], &[], &[&reachable], false).expect("valid spec");
         let argv = super::super::argv::to_argv(&spec);
         let raw = argv
             .iter()
@@ -2057,8 +2067,8 @@ mod tests {
     fn the_plugin_is_bound_after_the_filesystems_the_cage_mounts_for_itself() {
         let dir = TmpDir::new();
         let p = plugin_in(dir.path(), SandboxGrant::default());
-        let spec =
-            cage_spec(&plan_for(&p, "test://x"), &[], &[], &[], &[], &[]).expect("valid spec");
+        let spec = cage_spec(&plan_for(&p, "test://x"), &[], &[], &[], &[], &[], false)
+            .expect("valid spec");
         let plugin = spec
             .mounts
             .iter()
@@ -2098,12 +2108,40 @@ mod tests {
             resolve_brokers(&plan).is_empty(),
             "a name no `[broker.<name>]` bound resolves to nothing"
         );
-        let spec = cage_spec(&plan, &[], &[], &[], &[], &[]).expect("valid spec");
+        let spec = cage_spec(&plan, &[], &[], &[], &[], &[], false).expect("valid spec");
         let argv = super::super::argv::to_argv(&spec);
         assert!(
             !argv.iter().any(|a| a.to_string_lossy().contains("broker")),
             "nothing broker-shaped may reach the cage: {argv:?}"
         );
+    }
+
+    /// A plugin reaches the brokers its grant names, and no other one this launch stood up: a name
+    /// nothing answers is not answered by whichever broker there is.
+    #[test]
+    fn a_plugin_reaches_the_brokers_its_grant_names_and_no_other() {
+        let grant = SandboxGrant {
+            brokers: vec!["b".to_string(), "absent".to_string()],
+            ..Default::default()
+        };
+        let (_dir, p) = fake_resolver_with("exit 0", grant);
+        let brokers = ["a", "b"].map(|name| standing(name, &format!("/run/{name}.sock"), &[]));
+        let plan = CagePlan {
+            brokers: &brokers,
+            ..plan_for(&p, "test://x")
+        };
+        let reached = resolve_brokers(&plan);
+        let reached: Vec<&str> = reached.iter().map(|broker| &*broker.name).collect();
+        assert_eq!(reached, ["b"]);
+
+        let spec = cage_spec_for(&plan).expect("valid spec");
+        let bound: Vec<&Path> = (spec.mounts.iter())
+            .filter_map(|mount| match mount {
+                Mount::RoBind { src, .. } if src.starts_with("/data/sbx/broker") => Some(&**src),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(bound, [brokers[1].src.as_path()]);
     }
 
     /// The denylist a grant is held to names every filesystem this cage mounts for itself.
@@ -2126,8 +2164,8 @@ mod tests {
             brokers: vec![],
         };
         let p = plugin_in(dir.path(), grant);
-        let spec =
-            cage_spec(&plan_for(&p, "test://x"), &[], &[], &[], &[], &[]).expect("valid spec");
+        let spec = cage_spec(&plan_for(&p, "test://x"), &[], &[], &[], &[], &[], false)
+            .expect("valid spec");
 
         let named: Vec<&str> = CAGE_OWN_FILESYSTEMS
             .iter()
@@ -2168,6 +2206,7 @@ mod tests {
             &[],
             &[],
             &[],
+            false,
         )
         .expect("valid spec");
         let argv = super::super::argv::to_argv(&spec);
@@ -2220,27 +2259,65 @@ mod tests {
         let staged = plugin_in(dir.path(), grant);
         let named = ("CERT".to_string(), "/etc/ssl/private/named.key".to_string());
         let plan = plan_for(&staged, "vault://x");
-        let spec = cage_spec(&plan, &[], &[named], &[], &[], &[]).expect("valid spec");
-        let argv = super::super::argv::to_argv(&spec);
-        assert!(
-            !argv.iter().any(|a| a == "--unshare-net"),
-            "network grant shares the net"
-        );
-        assert!(contains_pair(&argv, "--ro-bind-try", "/etc/resolv.conf"));
-        for certificates in HOST_CERTIFICATES {
-            assert!(contains_pair(&argv, "--ro-bind-try", certificates));
+        let named = [named];
+        for private_keys in [true, false] {
+            let spec = cage_spec(&plan, &[], &named, &[], &[], &[], private_keys);
+            let argv = super::super::argv::to_argv(&spec.expect("valid spec"));
+            assert!(
+                !argv.iter().any(|a| a == "--unshare-net"),
+                "network grant shares the net"
+            );
+            assert!(contains_pair(&argv, "--ro-bind-try", "/etc/resolv.conf"));
+            for certificates in HOST_CERTIFICATES {
+                assert!(contains_pair(&argv, "--ro-bind-try", certificates));
+            }
+            // The host's private keys are covered where it has any: after the bind that holds
+            // them, which would otherwise cover the cover, and before the ones the manifest or the
+            // user names, which the cover would otherwise hide.
+            let at = |what: &str, path: &str| argv.windows(2).position(|w| w == [what, path]);
+            let bound = at("--ro-bind-try", "/etc/ssl").expect("the certificates are bound");
+            let covered = at("--tmpfs", HOST_PRIVATE_KEYS);
+            assert_eq!(covered.is_some(), private_keys);
+            let under = covered.unwrap_or(bound);
+            assert!(bound <= under);
+            for key in ["client.key", "named.key"] {
+                let key = at("--ro-bind-try", &format!("{HOST_PRIVATE_KEYS}/{key}"));
+                assert!(under < key.expect("a path that is named is bound"));
+            }
         }
-        // The host's private keys are covered where it has any: after the bind that holds them,
-        // which would otherwise cover the cover, and before the ones the manifest or the user
-        // names, which the cover would otherwise hide.
-        let at = |what: &str, path: &str| argv.windows(2).position(|w| w == [what, path]);
-        let covered = at("--tmpfs", HOST_PRIVATE_KEYS);
-        assert_eq!(covered.is_some(), host_keeps_private_keys());
-        let bound = at("--ro-bind-try", "/etc/ssl").expect("the certificates are bound");
-        for key in ["client.key", "named.key"] {
-            let key = at("--ro-bind-try", &format!("{HOST_PRIVATE_KEYS}/{key}"));
-            let key = key.expect("a path that is named is bound");
-            assert!(bound < covered.unwrap_or(bound + 1) && covered.unwrap_or(bound) < key);
+    }
+
+    /// A plugin is run with the cover its host calls for, which is asked of the host itself.
+    #[test]
+    fn a_plugin_is_run_with_the_cover_its_host_calls_for() {
+        let grant = SandboxGrant {
+            network: true,
+            ..Default::default()
+        };
+        let (_dir, p) = fake_resolver_with("exit 0", grant);
+        let spec = cage_spec_for(&plan_for(&p, "test://x")).expect("valid spec");
+        let argv = super::super::argv::to_argv(&spec);
+        assert_eq!(
+            contains_pair(&argv, "--tmpfs", HOST_PRIVATE_KEYS),
+            is_own_directory(Path::new(HOST_PRIVATE_KEYS))
+        );
+    }
+
+    /// Only a directory of the host's own is one to cover: a link there is left as it is, and a
+    /// place that is absent cannot be made on a read-only bind.
+    #[test]
+    fn a_link_and_an_absent_place_are_no_directory_to_cover() {
+        let dir = TmpDir::new();
+        std::fs::create_dir(dir.join("kept")).unwrap();
+        std::os::unix::fs::symlink(dir.join("kept"), dir.join("link")).unwrap();
+        std::fs::write(dir.join("file"), "").unwrap();
+        for (name, own) in [
+            ("kept", true),
+            ("link", false),
+            ("file", false),
+            ("absent", false),
+        ] {
+            assert_eq!(is_own_directory(&dir.join(name)), own, "{name}");
         }
     }
 
@@ -2263,6 +2340,7 @@ mod tests {
             &[("vault".to_string(), resolved.clone())],
             &[],
             &[],
+            false,
         )
         .expect("valid spec");
         let argv = super::super::argv::to_argv(&spec);
@@ -2291,8 +2369,16 @@ mod tests {
     fn cage_spec_leaves_the_path_alone_when_no_program_is_declared() {
         let dir = TmpDir::new();
         let staged = plugin_in(dir.path(), SandboxGrant::default());
-        let spec =
-            cage_spec(&plan_for(&staged, "test://x"), &[], &[], &[], &[], &[]).expect("valid spec");
+        let spec = cage_spec(
+            &plan_for(&staged, "test://x"),
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            false,
+        )
+        .expect("valid spec");
         let env = super::super::argv::env_args(&spec);
         assert!(contains_setenv(&env, "PATH", "/usr/bin:/bin"), "{env:?}");
         assert!(
@@ -2328,8 +2414,16 @@ mod tests {
             ..SandboxGrant::default()
         };
         let staged = plugin_in(dir.path(), grant);
-        let spec =
-            cage_spec(&plan_for(&staged, "test://x"), &[], &[], &[], &[], &[]).expect("valid spec");
+        let spec = cage_spec(
+            &plan_for(&staged, "test://x"),
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            false,
+        )
+        .expect("valid spec");
         let argv = super::super::argv::to_argv(&spec);
         let bind = argv
             .iter()
@@ -2364,8 +2458,16 @@ mod tests {
             ),
         ];
         let staged = plugin_in(dir.path(), SandboxGrant::default());
-        let spec = cage_spec(&plan_for(&staged, "test://x"), &[], &[], &[], &closure, &[])
-            .expect("valid spec");
+        let spec = cage_spec(
+            &plan_for(&staged, "test://x"),
+            &[],
+            &[],
+            &[],
+            &closure,
+            &[],
+            false,
+        )
+        .expect("valid spec");
         let argv = super::super::argv::to_argv(&spec);
         for (_, dest) in &closure {
             let p = dest.to_string_lossy().to_string();
@@ -2394,6 +2496,7 @@ mod tests {
             &[],
             &[(physical.clone(), logical.clone())],
             &[],
+            false,
         )
         .expect("valid spec");
         let argv = super::super::argv::to_argv(&spec);
@@ -2515,6 +2618,7 @@ mod tests {
             &[],
             &[],
             &[],
+            false,
         )
         .expect("valid spec");
         let argv = super::super::argv::to_argv(&spec);
@@ -2612,7 +2716,8 @@ mod tests {
                     ..SandboxGrant::default()
                 },
             );
-            let spec = cage_spec(&plan_for(&p, "test://x"), &[], &[], &[], &[], &[]).unwrap();
+            let spec =
+                cage_spec(&plan_for(&p, "test://x"), &[], &[], &[], &[], &[], false).unwrap();
             let env = super::super::argv::env_args(&spec);
             let argv: Vec<String> = super::super::argv::to_argv(&spec)
                 .iter()
@@ -3181,6 +3286,22 @@ printf 'run-%s' "$n""#,
         let (_dir, p) = fake_resolver("printf 'resolved:%s' \"$1\"");
         let out = run(&bwrap, &p, "test://hello", &[]).expect("the resolver should run");
         assert_eq!(out, "resolved:test://hello");
+    }
+
+    /// A value that is not UTF-8 is refused rather than read as best it can be: what would replace
+    /// the bytes it cannot hold is a secret nobody has, sent in the place of the real one.
+    #[test]
+    fn a_value_that_is_not_utf8_is_refused_and_not_mended() {
+        let Some(bwrap) = sandbox_prereqs() else {
+            skip_incapable!("skipping resolver run: no bwrap or no capability-bearing userns");
+            return;
+        };
+        let (_dir, p) = fake_resolver(r"printf 'a\377b'");
+        let err = run(&bwrap, &p, "test://x", &[]).unwrap_err().to_string();
+        assert_eq!(
+            err,
+            "the `test` resolver plugin produced output that is not valid UTF-8"
+        );
     }
 
     // --- the deadline ---
