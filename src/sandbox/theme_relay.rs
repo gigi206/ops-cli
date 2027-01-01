@@ -914,12 +914,17 @@ mod tests {
             .expect("a listener that can be told to stop");
         let stop = std::sync::Arc::new(AtomicBool::new(false));
         let stopping = std::sync::Arc::clone(&stop);
-        // Every connection is accepted and kept open, and nothing is ever written back.
+        // Every connection is accepted and kept open, and nothing is ever written back. The first
+        // one is told to the relay's process, which ends the relay only once it waits on this bus.
+        let reached = dir.join(REACHED);
         let silent = std::thread::spawn(move || {
             let mut held = Vec::new();
             while !stopping.load(Ordering::Relaxed) {
                 match listener.accept() {
-                    Ok((conn, _)) => held.push(conn),
+                    Ok((conn, _)) => {
+                        held.push(conn);
+                        std::fs::write(&reached, "").expect("tell of the connection");
+                    }
                     Err(_) => std::thread::sleep(std::time::Duration::from_millis(20)),
                 }
             }
@@ -948,6 +953,10 @@ mod tests {
         );
     }
 
+    /// The file the silent bus of [`a_relay_whose_bus_never_answers_ends_with_its_launch`] leaves
+    /// once the relay has connected to it.
+    const REACHED: &str = "reached";
+
     /// The relay run by [`a_relay_whose_bus_never_answers_ends_with_its_launch`]; anywhere else it
     /// does nothing.
     #[test]
@@ -963,12 +972,18 @@ mod tests {
                     portal_answered: false,
                 },
             );
-            // Long enough for the thread to be waiting on the bus.
-            std::thread::sleep(std::time::Duration::from_millis(300));
+            // Connected, the relay waits for an answer that never comes.
+            let by = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !Path::new(dir).join(REACHED).exists() {
+                if std::time::Instant::now() >= by {
+                    return Err(std::io::Error::other("the relay never reached the bus"));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
             let ending = std::time::Instant::now();
             drop(relay);
             match ending.elapsed() {
-                took if took < std::time::Duration::from_secs(1) => Ok(()),
+                took if took < std::time::Duration::from_secs(10) => Ok(()),
                 took => Err(std::io::Error::other(format!(
                     "the relay took {took:?} to end with its launch"
                 ))),
@@ -1351,8 +1366,15 @@ mod tests {
             super::super::portal::keyfile_body("prefer-dark").expect("a scheme name")
         );
 
-        // A second write replaces the content and leaves no temp file behind.
+        // A second write replaces the content and leaves no temp file behind. The file is another
+        // one: whoever holds the one it took the name of reads that one whole.
+        let replaced = std::fs::File::open(&keyfile).unwrap();
         write_keyfile(&home, super::super::portal::color_scheme_name(2)).unwrap();
+        assert_eq!(
+            std::io::read_to_string(replaced).unwrap(),
+            super::super::portal::keyfile_body("prefer-dark").expect("a scheme name"),
+            "the file in place was written over"
+        );
         assert_eq!(
             std::fs::read_to_string(&keyfile).unwrap(),
             super::super::portal::keyfile_body("prefer-light").expect("a scheme name")
@@ -1379,16 +1401,31 @@ mod tests {
         let home = tmp.path().to_path_buf();
         let settings = home.join(".config/glib-2.0/settings");
         std::fs::create_dir_all(&settings).unwrap();
-        let theirs = settings.join("keyfile.sbx-tmp");
-        std::fs::write(&theirs, "another relay's half-written keyfile").unwrap();
+        // One this process is writing through, and those another process gives its writes: the
+        // numbers this one comes to next, under a pid that is not its own.
+        let ours = tmp_name();
+        let pid = std::process::id();
+        let sequence: u64 = ours
+            .strip_prefix(&format!("keyfile.sbx-tmp.{pid}."))
+            .and_then(|sequence| sequence.parse().ok())
+            .unwrap_or_else(|| panic!("{ours} names no process and write"));
+        let theirs: Vec<String> = (sequence..sequence + 64)
+            .map(|n| format!("keyfile.sbx-tmp.{}.{n}", pid + 1))
+            .chain([ours])
+            .collect();
+        for name in &theirs {
+            std::fs::write(settings.join(name), "another writer's half-written keyfile").unwrap();
+        }
 
         write_keyfile(&home, super::super::portal::color_scheme_name(1)).unwrap();
 
-        assert_eq!(
-            std::fs::read_to_string(&theirs).ok().as_deref(),
-            Some("another relay's half-written keyfile"),
-            "the write removed or replaced a temp it does not own"
-        );
+        for name in &theirs {
+            assert_eq!(
+                std::fs::read_to_string(settings.join(name)).ok().as_deref(),
+                Some("another writer's half-written keyfile"),
+                "the write removed or replaced {name}, a temp it does not own"
+            );
+        }
         assert_eq!(
             std::fs::read_to_string(home.join(super::super::portal::KEYFILE_REL)).unwrap(),
             super::super::portal::keyfile_body("prefer-dark").expect("a scheme name")

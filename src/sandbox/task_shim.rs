@@ -513,7 +513,8 @@ mod tests {
             script.contains("head='/store/coreutils/bin/head'"),
             "{script}"
         );
-        // Nothing is invoked bare: the only command words are the quoted variables above.
+        // Neither of the two is invoked bare. That nothing else is, [`run_client`] holds the client
+        // to, which runs it with a `PATH` that finds nothing.
         for bare in [" socat ", " head ", "$(socat", "`socat"] {
             assert!(
                 !script.contains(bare),
@@ -614,23 +615,26 @@ mod tests {
     fn client_answering_with(reply: &str, status: i32) -> (crate::testutil::TmpDir, PathBuf) {
         let dir = crate::testutil::TmpDir::new();
         let socat = dir.path().join("socat");
-        std::fs::write(
-            &socat,
-            format!(
-                "#!/bin/sh\ncat >/dev/null\nprintf '%s' {}\nexit {status}\n",
-                quote_sh(reply)
-            ),
-        )
-        .expect("write the stub");
-        std::fs::set_permissions(&socat, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        // What the shell does by itself and nothing else: the `PATH` it is run with is the
+        // client's.
+        let answers = format!(
+            "while read -r _; do :; done\nprintf '%s' {}\nexit {status}",
+            quote_sh(reply)
+        );
+        crate::testutil::write_script(&socat, &answers);
         let path = dir.path().join("task-client");
         // The stand-in is named from the directory the client runs in (`run_client`), the way a
         // launch names a store path: the fixture root never enters the script.
+        // The cage's `head` is GNU's, and a host may carry another one, which ends with 0 when its
+        // reader leaves, and keep GNU's under `gnuhead`.
+        let head = crate::pathfind::find_on_path("gnuhead")
+            .or_else(|| crate::pathfind::find_on_path("head"))
+            .expect("head");
         write(
             &path,
             Path::new("/usr/bin/bash"),
             Path::new("./socat"),
-            Path::new("/usr/bin/head"),
+            &head,
             "/tmp/sbx-task.sock",
             Duration::from_secs(30),
         )
@@ -643,18 +647,24 @@ mod tests {
         format!("'{}'", text.replace('\'', r"'\''"))
     }
 
+    /// Run the client at `path` as the cage does, under a `PATH` that finds nothing: a command it
+    /// named by its word alone would be the agent's to choose, and here is not found.
     fn run_client(path: &Path, args: &[&str]) -> (i32, String, String) {
         // Through the shared wait, because the client was written by this same test binary a moment
         // ago: see `testutil::output_past_etxtbsy`.
         let out = crate::testutil::output_past_etxtbsy(
             std::process::Command::new(path)
                 .args(args)
+                .env("PATH", "/nonexistent")
+                .env("LC_ALL", "C")
                 .current_dir(path.parent().expect("the client sits in its fixture")),
         );
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(!said.contains("not found"), "{args:?}: {said}");
         (
             out.status.code().unwrap_or(-1),
             String::from_utf8_lossy(&out.stdout).into_owned(),
-            String::from_utf8_lossy(&out.stderr).into_owned(),
+            said,
         )
     }
 
@@ -825,22 +835,7 @@ mod tests {
             "exit 3\nstdout {}\n{printed}\nstderr -1\nok\n",
             printed.len()
         );
-        let (dir, client) = client_answering(&reply);
-        // The cage's `head` is GNU's, and a host may carry another one, which ends with 0 when its
-        // reader leaves, and keep GNU's under `gnuhead`.
-        let head = crate::pathfind::find_on_path("gnuhead")
-            .or_else(|| crate::pathfind::find_on_path("head"))
-            .expect("head");
-        let _ = std::fs::remove_file(&client);
-        write(
-            &client,
-            Path::new("/usr/bin/bash"),
-            Path::new("./socat"),
-            &head,
-            "/tmp/sbx-task.sock",
-            Duration::from_secs(30),
-        )
-        .expect("write the client");
+        let (dir, _client) = client_answering(&reply);
         let run = |to: &str| {
             let out = crate::testutil::output_past_etxtbsy(
                 std::process::Command::new("/usr/bin/bash")
@@ -879,17 +874,19 @@ mod tests {
     /// The code a run exits with follows the host's rule ([`crate::cli::task::exit_byte`]) for any
     /// value the plane's `exit` line could carry: the expected code is the host's own answer for the
     /// same line, so the two ends cannot drift apart unseen. A value no process returns is a
-    /// failure, never success. Every value is asked before anything is asserted.
+    /// failure, never success. What the operation printed on each of its two streams comes with it.
+    /// Every value is asked before anything is asserted.
     #[test]
     fn a_runs_exit_code_follows_the_hosts_rule() {
         let mut wrong = Vec::new();
         for written in ["7", "abc", "-3", "300", "99999999999999999999"] {
-            let (_dir, client) = client_answering(&format!("exit {written}\nok\n"));
-            let (code, _, err) = run_client(&client, &["task", "run", "build"]);
+            let reply = format!("exit {written}\nstdout 4\nsaid\nstderr 4\ntold\nok\n");
+            let (_dir, client) = client_answering(&reply);
+            let (code, out, err) = run_client(&client, &["task", "run", "build"]);
             let host = i32::from(crate::cli::task::exit_byte(written.parse().unwrap_or(-1)));
-            if code != host {
+            if (code, out.as_str(), err.as_str()) != (host, "said", "told") {
                 wrong.push(format!(
-                    "`exit {written}`: the client exits {code}, the host {host}: {err}"
+                    "`exit {written}`: the client exits {code}, the host {host}: {out:?}, {err:?}"
                 ));
             }
         }

@@ -1755,6 +1755,24 @@ mod tests {
                 get(writable)
             );
         }
+        assert_eq!(get("MISE_OFFLINE"), "1", "a task fetches nothing");
+    }
+
+    /// The pool is its user's alone, made so with every directory on the way to it, and made so
+    /// again where it was found open to others.
+    #[test]
+    fn the_pool_directory_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let base = TmpDir::new();
+        let (made, found) = (base.join("made/task-mise"), base.join("found"));
+        std::fs::create_dir(&found).unwrap();
+        std::fs::set_permissions(&found, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_pool_dir(&made).unwrap();
+        ensure_pool_dir(&found).unwrap();
+        for dir in [made.parent().unwrap(), &made, &found] {
+            let mode = std::fs::metadata(dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "{}", dir.display());
+        }
     }
 
     /// The invariant the whole pool rests on: the install bakes absolute paths into what it writes —
@@ -1831,36 +1849,28 @@ mod tests {
     /// waits that long without a word reads as a hang.
     #[test]
     fn a_fill_that_waits_for_another_is_told_the_lock_before_it_waits() {
-        use std::sync::mpsc;
+        use std::sync::Mutex;
         let base = TmpDir::new();
-        let pool = base.join("task-mise");
+        let (pool, lock) = (base.join("task-mise"), base.join("task-mise.lock"));
         let held = lock_pool(&pool, &|_| panic!("nothing else holds the pool's lock")).unwrap();
-
-        let (said, waiting) = mpsc::channel();
-        let (took, taken) = mpsc::channel();
-        let contender = pool.clone();
-        let handle = std::thread::spawn(move || {
-            let lock =
-                lock_pool(&contender, &|lock| said.send(lock.to_path_buf()).unwrap()).unwrap();
-            took.send(()).unwrap();
-            drop(lock);
-        });
-
-        assert_eq!(
-            waiting.recv_timeout(Duration::from_secs(2)).ok(),
-            Some(base.join("task-mise.lock")),
-            "the second fill waited without being told the lock it waits for"
+        let (said, took) = (Mutex::new(Vec::new()), Mutex::new(false));
+        let waited = crate::testutil::waits_for_the_lock_at(
+            &lock,
+            held,
+            || {
+                let told = said.lock().unwrap().clone();
+                assert_eq!(told, [lock.as_path()], "told the lock, and before it waits");
+                assert!(!*took.lock().unwrap(), "the first still holds the lock");
+            },
+            || {
+                let waiting = |lock: &Path| said.lock().unwrap().push(lock.to_path_buf());
+                let held = lock_pool(&pool, &waiting).expect("the lock, once let go");
+                *took.lock().unwrap() = true;
+                drop(held);
+            },
         );
-        assert!(
-            taken.recv_timeout(Duration::from_millis(300)).is_err(),
-            "the second fill took the lock while the first still held it"
-        );
-        drop(held);
-        assert!(
-            taken.recv_timeout(Duration::from_secs(2)).is_ok(),
-            "the second fill did not take the lock once the first let it go"
-        );
-        handle.join().unwrap();
+        assert!(waited, "the second fill did not wait for the first");
+        assert!(*took.lock().unwrap(), "nor take the lock once it was free");
     }
 
     /// A tool that cannot be installed costs the task that declares it, and no other: mise records
@@ -1869,27 +1879,18 @@ mod tests {
     /// names the tool the pool lacks and not the one it has.
     #[test]
     fn a_tool_that_cannot_be_installed_leaves_the_others_in_the_pool() {
-        use std::os::unix::fs::PermissionsExt as _;
         let base = TmpDir::new();
         let pool = base.join("task-mise");
         let asked = ["jq".to_string(), "nope".to_string()];
         let launcher = base.join("launcher");
-        std::fs::write(
-            &launcher,
-            format!(
-                "#!/bin/sh\n[ \"$1\" = --etxtbsy-probe ] && exit 0\ncd '{}' || exit 9\n\
-                 mkdir -p installs/jq/1.8.2 config\n\
-                 case \"$*\" in *' nope') echo 'mise ERROR no nope' >&2; exit 1 ;; esac\n\
-                 printf '[tools]\\njq = \"latest\"\\n' > config/config.toml\n",
-                pool.display()
-            ),
-        )
-        .expect("write the launcher");
-        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755))
-            .expect("make the launcher executable");
-        crate::testutil::output_past_etxtbsy(
-            std::process::Command::new(&launcher).arg("--etxtbsy-probe"),
+        let fills = format!(
+            "cd {} || exit 9\n\
+             mkdir -p installs/jq/1.8.2 config\n\
+             case \"$*\" in *' nope') echo 'mise ERROR no nope' >&2; exit 1 ;; esac\n\
+             printf '[tools]\\njq = \"latest\"\\n' > config/config.toml",
+            crate::testutil::sh_word(&pool)
         );
+        crate::testutil::write_script(&launcher, &fills);
         let outcome = ensure(
             &launcher,
             &[],

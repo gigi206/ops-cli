@@ -584,6 +584,38 @@ pub(crate) fn elf_file(wide: bool, segments: &[(u32, &[u8])]) -> Vec<u8> {
     file
 }
 
+/// A process a test started, killed and reaped when this is dropped, with what it started below it:
+/// a failed assertion would otherwise leave them running after the tests.
+pub(crate) struct Spawned(pub(crate) std::process::Child);
+
+impl std::ops::Deref for Spawned {
+    type Target = std::process::Child;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Spawned {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for Spawned {
+    fn drop(&mut self) {
+        // One that was waited for has given its pid back, which may be another process's by now.
+        if !matches!(self.0.try_wait(), Ok(None)) {
+            return;
+        }
+        let below = crate::session::descendants(self.0.id());
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+        for (pid, start_ticks) in below {
+            crate::session::signal_if_match(pid, start_ticks, libc::SIGKILL);
+        }
+    }
+}
+
 /// Wait for `pid`, a child the test forked, and return its wait status: a wait a signal
 /// interrupted is retried, and any other failure fails the test.
 ///
@@ -3675,6 +3707,7 @@ mod helper_tests {
         let sock = dir.join("server");
         leave_stale_socket(&sock);
         let serving_after = Duration::from_millis(300);
+        let started = Instant::now();
         let server = {
             let sock = sock.clone();
             std::thread::spawn(move || {
@@ -3683,7 +3716,6 @@ mod helper_tests {
                 UnixListener::bind(&sock).unwrap()
             })
         };
-        let started = Instant::now();
         assert!(accepts_within(&sock, Duration::from_secs(10), || true));
         assert!(
             started.elapsed() >= serving_after,
@@ -3703,6 +3735,39 @@ mod helper_tests {
             "a server that is gone held the wait for {:?}",
             started.elapsed()
         );
+    }
+
+    /// A process let go of by its test ends, and so does the one it started.
+    #[test]
+    fn a_spawned_process_goes_with_what_it_started() {
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+        // Nothing of this process's: one that outlived it would hold its output open.
+        let started = Command::new("sh")
+            .args(["-c", "sleep 300 & wait"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        let started = Spawned(started.unwrap());
+        let parent = started.id();
+        let by = Instant::now() + Duration::from_secs(30);
+        let (pid, start) = loop {
+            if let [below] = crate::session::descendants(parent)[..] {
+                break below;
+            }
+            assert!(Instant::now() < by, "the shell never started its own");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        drop(started);
+        assert!(!Path::new(&format!("/proc/{parent}")).exists());
+        while crate::session::incarnation_is_live(pid, start) {
+            assert!(
+                Instant::now() < by,
+                "{pid} outlived the one that started it"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// A parenthesis is closed by the one that matches it, counted like a brace: a `)` inside a

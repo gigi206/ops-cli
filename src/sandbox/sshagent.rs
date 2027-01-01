@@ -1368,6 +1368,26 @@ mod tests {
         assert!(host.seen.is_empty());
     }
 
+    /// A signature request that names no key whole is refused before the host's agent is asked
+    /// anything, and recorded as what it is.
+    #[test]
+    fn a_malformed_signature_request_is_refused_without_asking_the_host() {
+        let filter = Filter::new(&["work-key".into()]);
+        let ring = AgentRing::new(16);
+        let mut host = FakeAgent::new(vec![answer(&[id(b"blob-one", "work-key")])]);
+        let reply = respond(
+            &[SIGN_REQUEST, 0xff],
+            &mut host,
+            &mut Conn::new(&filter, &ring),
+        )
+        .unwrap();
+        assert_eq!(reply, vec![FAILURE]);
+        assert!(host.seen.is_empty());
+        let events = ring.snapshot(None).events;
+        let told: Vec<_> = events.iter().map(|e| (e.kind, e.detail.as_str())).collect();
+        assert_eq!(told, [(AgentKind::Refuse, "a malformed signature request")]);
+    }
+
     #[test]
     fn a_malformed_answer_admits_nothing() {
         // Truncated key set, count larger than the bytes can hold, wrong type: each yields no
@@ -1417,16 +1437,8 @@ mod tests {
 
     /// A throwaway `ssh-agent`, killed when the test ends whatever the outcome.
     struct ThrowawayAgent {
-        pid: u32,
+        _running: crate::testutil::Spawned,
         sock: PathBuf,
-    }
-
-    impl Drop for ThrowawayAgent {
-        fn drop(&mut self) {
-            // SAFETY: the pid is the one this test spawned and has not reaped, so it names that
-            // process or nothing at all.
-            unsafe { libc::kill(self.pid as libc::pid_t, libc::SIGTERM) };
-        }
     }
 
     /// The agent at `path`, where no cage writes.
@@ -1466,21 +1478,25 @@ mod tests {
         }
 
         let sock = dir.join("agent.sock");
-        let out = std::process::Command::new("ssh-agent")
-            .args(["-s", "-a"])
+        // In the foreground: an agent that detaches is no child of this process, which could then
+        // neither wait for it nor be sure its pid still names it.
+        let running = std::process::Command::new("ssh-agent")
+            .args(["-D", "-a"])
             .arg(&sock)
-            .output()
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .spawn()
             .expect("ssh-agent runs");
-        assert!(out.status.success(), "starting the agent: {out:?}");
-        // `ssh-agent -s` prints shell assignments; the pid is the one this test must reap.
-        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-        let pid: u32 = stdout
-            .split("SSH_AGENT_PID=")
-            .nth(1)
-            .and_then(|rest| rest.split(';').next())
-            .and_then(|n| n.trim().parse().ok())
-            .expect("the agent announces its pid");
-        let agent = ThrowawayAgent { pid, sock };
+        let mut running = crate::testutil::Spawned(running);
+        let limit = std::time::Duration::from_secs(30);
+        let serving = crate::testutil::accepts_within(&sock, limit, || {
+            matches!(running.try_wait(), Ok(None))
+        });
+        assert!(serving, "the agent never listened");
+        let agent = ThrowawayAgent {
+            _running: running,
+            sock,
+        };
 
         let out = ssh("ssh-add", &agent.sock, &["alpha", "beta"], dir);
         assert!(out.status.success(), "loading the keys: {out:?}");
@@ -1542,8 +1558,9 @@ mod tests {
             // A well-formed 256-byte frame, sent one byte at a time: well inside the per-read
             // timeout each time, and well past the whole budget in total. The length has to be a
             // real one, or the frame is refused for its size before any deadline is reached.
+            // Sent whole it takes a quarter of a minute; the broker letting go ends it sooner.
             let frame = [0u8, 0, 1, 0];
-            for byte in frame.iter().chain(std::iter::repeat(&0xAAu8)).take(20) {
+            for byte in frame.iter().chain(&[0xAAu8; 256]) {
                 if held.write_all(&[*byte]).is_err() {
                     return;
                 }
@@ -1564,7 +1581,7 @@ mod tests {
         )
         .expect("a trickling connection ends cleanly rather than erroring");
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(1),
+            started.elapsed() < std::time::Duration::from_secs(10),
             "the budget ends it at the deadline, not the client at its leisure: {:?}",
             started.elapsed()
         );
@@ -1619,6 +1636,9 @@ mod tests {
         let host_sock = at(&agent.sock);
         let ring = Arc::new(AgentRing::new(64));
         let served = ring.clone();
+        // Never joined: the accept loop has no end of its own, and goes with the process here as it
+        // does in a launch. It waits on a socket nobody can reach once this test's directory is
+        // gone.
         std::thread::spawn(move || {
             serve(
                 listener,
@@ -2071,14 +2091,31 @@ mod tests {
         );
 
         // The load-bearing half: that environment is *sbx's*, never the cage's. The launcher hands
-        // a resolved `[env]` to the cage and to nothing else, and this module reads the variable in
-        // exactly one place — the process read inside `askpass`. Pinned against the source, because
-        // a second read added later is precisely the mistake that would not fail any other test.
-        let source = include_str!("sshagent.rs");
+        // a resolved `[env]` to the cage and to nothing else, and the variable is read in exactly
+        // one place, the process read inside `askpass`. Pinned against the sources, because a
+        // second read added later is precisely the mistake that would not fail any other test. A
+        // read by way of a constant shows as one more file that names the variable: the other three
+        // that do hold it among the names a config may not set, or drop it from what git is given.
+        let (mut naming, mut reading) = (Vec::new(), Vec::new());
+        for (name, text) in crate::testutil::shipped_sources("src") {
+            let named = |needle: &str| vec![name.clone(); text.matches(needle).count()];
+            naming.extend(named("\"SSH_ASKPASS\""));
+            reading.extend(named("var_os(\"SSH_ASKPASS\")"));
+            reading.extend(named("var(\"SSH_ASKPASS\")"));
+        }
         assert_eq!(
-            source.matches("var_os(\"SSH_ASKPASS\")").count(),
-            1,
+            reading,
+            ["src/sandbox/sshagent.rs"],
             "the askpass may be resolved from one place only: sbx's own environment"
+        );
+        assert_eq!(
+            naming,
+            [
+                "src/config/mod.rs",
+                "src/config/tasks.rs",
+                "src/plugins/stores.rs",
+                "src/sandbox/sshagent.rs",
+            ]
         );
     }
 

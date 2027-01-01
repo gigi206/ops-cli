@@ -682,5 +682,7 @@ mod tests {
                 .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
             "suffix should be lowercase hex: {name}"
         );
+        let other = ScratchDir::new().expect("a second scratch dir beside the first");
+        assert_ne!(scratch.path(), other.path(), "the suffix is drawn for each");
     }
 }

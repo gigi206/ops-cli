@@ -754,7 +754,7 @@ fn signal_each(processes: &[(u32, u64)], signal: libc::c_int) {
 /// A pidfd that cannot be opened means nothing is signalled: without it the identity cannot be held
 /// still, and this is a sweep of things that are already meant to be dying, not a step a launch
 /// depends on.
-fn signal_if_match(pid: u32, start_ticks: u64, signal: libc::c_int) {
+pub(crate) fn signal_if_match(pid: u32, start_ticks: u64, signal: libc::c_int) {
     let Ok(pidfd) = open_pidfd(pid) else {
         return;
     };
@@ -1266,7 +1266,7 @@ fn from_hex(s: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::TmpDir;
+    use crate::testutil::{Spawned, TmpDir};
 
     #[test]
     fn union_cage_members_keeps_scope_members_when_the_ppid_subtree_misses_them() {
@@ -1432,7 +1432,7 @@ mod tests {
 
     /// Spawn a quiet child process and build a [`Session`] that points at it, with its real start
     /// time — so `stop` exercises the genuine pidfd signalling path against a live process.
-    fn spawn_session(cmd: &str, args: &[&str]) -> (std::process::Child, Session) {
+    fn spawn_session(cmd: &str, args: &[&str]) -> (Spawned, Session) {
         let child = std::process::Command::new(cmd)
             .args(args)
             .stdin(std::process::Stdio::null())
@@ -1440,6 +1440,7 @@ mod tests {
             .stderr(std::process::Stdio::null())
             .spawn()
             .expect("spawn test child");
+        let child = Spawned(child);
         let pid = child.id();
         let start_ticks = read_start_ticks(pid).expect("read the child's start time");
         let session = Session {
@@ -1838,32 +1839,41 @@ mod tests {
     /// dropped it would be seen here rather than at the next pid the kernel recycles.
     #[test]
     fn a_cage_member_is_signalled_only_under_the_start_time_recorded() {
-        let mut child = std::process::Command::new("sleep")
+        let child = std::process::Command::new("sleep")
             .arg("30")
             .spawn()
             .expect("sleep");
+        let mut child = Spawned(child);
         let pid = child.id();
         let start = read_start_ticks(pid).expect("the child's start time");
 
+        // The signal the process ends on tells which of the two reached it: the first that kills is
+        // the one the kernel reports, and a SIGKILL is never behind a SIGTERM.
         signal_if_match(pid, start.wrapping_add(1), libc::SIGKILL);
-        // Waited for, and read through `try_wait` rather than through the start time: a process
-        // killed but not yet reaped is a zombie whose `/proc/<pid>/stat` still carries the very
-        // start time recorded, so reading that would call a killed child alive, and the test would
-        // pass with the guard removed.
-        std::thread::sleep(Duration::from_millis(200));
-        assert!(
-            child.try_wait().expect("the child can be polled").is_none(),
-            "a wrong start time must signal nothing"
-        );
-
-        signal_if_match(pid, start, libc::SIGKILL);
+        signal_if_match(pid, start, libc::SIGTERM);
         let status = child.wait().expect("the child is reaped");
         use std::os::unix::process::ExitStatusExt;
         assert_eq!(
             status.signal(),
-            Some(libc::SIGKILL),
-            "the recorded incarnation is signalled"
+            Some(libc::SIGTERM),
+            "a wrong start time must signal nothing, and the recorded one is signalled"
         );
+    }
+
+    /// A process of another user's is not a live session of this one, running as it is: every
+    /// record names a process of the user who keeps the registry, so a pid that may not be
+    /// signalled is one the kernel gave to somebody else since.
+    #[test]
+    fn a_process_this_user_may_not_signal_is_not_a_live_session() {
+        // SAFETY: signal 0 delivers nothing, and the call takes no pointer.
+        let sent = unsafe { libc::kill(1, 0) };
+        if sent == 0 {
+            skip_incapable!("skipping another user's process: this user may signal pid 1");
+            return;
+        }
+        let refused = io::Error::last_os_error().raw_os_error();
+        assert_eq!(refused, Some(libc::EPERM), "pid 1 is running");
+        assert!(!pid_is_live(1));
     }
 
     /// A process that has exited but not been reaped is not a live session.
@@ -2119,6 +2129,7 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(20));
         };
+        signal_if_match(kid_pid, kid_start, libc::SIGKILL);
         assert!(child_gone, "stopping the parent orphaned its child");
     }
 
@@ -2303,23 +2314,29 @@ mod tests {
         assert!(!path.exists());
     }
 
+    /// The registry's directory is its user's alone, made so, and made so again where it was found
+    /// open to others.
     #[test]
     fn register_creates_an_owner_only_directory() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = TmpDir::new();
-        let reg = Registry::at(dir.path());
-        reg.register(
-            &Session::current(PathBuf::from("/work/p"), Kind::Run, SessionRuntime::Project)
-                .unwrap(),
-        )
-        .unwrap();
+        for found in [None, Some(0o755)] {
+            let dir = TmpDir::new();
+            let sessions = dir.path().join("sessions");
+            if let Some(mode) = found {
+                std::fs::create_dir(&sessions).unwrap();
+                let open = std::fs::Permissions::from_mode(mode);
+                std::fs::set_permissions(&sessions, open).unwrap();
+            }
+            let reg = Registry::at(dir.path());
+            reg.register(
+                &Session::current(PathBuf::from("/work/p"), Kind::Run, SessionRuntime::Project)
+                    .unwrap(),
+            )
+            .unwrap();
 
-        let mode = std::fs::metadata(dir.path().join("sessions"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(mode, 0o700);
+            let mode = std::fs::metadata(&sessions).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "found at {found:?}");
+        }
     }
 
     #[test]
@@ -2374,22 +2391,33 @@ mod tests {
         // A handler that does nothing: the point is only that the signal is delivered rather than
         // killing the test process, and that it interrupts the `poll` below.
         extern "C" fn noop(_: libc::c_int) {}
+        /// What `SIGUSR1` did before this test, which it does again once the test is over.
+        struct Before(libc::sigaction);
+        impl Drop for Before {
+            fn drop(&mut self) {
+                // SAFETY: the disposition is the one the kernel reported below, whole.
+                unsafe { libc::sigaction(libc::SIGUSR1, &self.0, std::ptr::null_mut()) };
+            }
+        }
         // SAFETY: installing a no-op handler for a signal this test alone sends, and sends only to
-        // the thread it names below.
-        unsafe {
+        // the thread it names below. Zeroes are a valid `sigaction`, and both outlive the call.
+        let _before = unsafe {
             let mut sa: libc::sigaction = std::mem::zeroed();
             sa.sa_sigaction = noop as *const () as usize;
             // No `SA_RESTART`: an automatically restarted `poll` would never surface the `EINTR`
             // this test is about.
             sa.sa_flags = 0;
             libc::sigemptyset(&mut sa.sa_mask);
-            libc::sigaction(libc::SIGUSR1, &sa, std::ptr::null_mut());
-        }
+            let mut before: libc::sigaction = std::mem::zeroed();
+            assert_eq!(libc::sigaction(libc::SIGUSR1, &sa, &mut before), 0);
+            Before(before)
+        };
 
-        let mut child = std::process::Command::new("/bin/sh")
+        let child = std::process::Command::new("/bin/sh")
             .args(["-c", "sleep 1"])
             .spawn()
             .unwrap();
+        let mut child = Spawned(child);
         let pidfd = open_pidfd(child.id()).unwrap();
 
         // The identifier crosses a thread boundary, and its type is not the same on both targets
@@ -2443,18 +2471,18 @@ mod tests {
     /// less than a millisecond before its end.
     #[test]
     fn a_window_under_a_millisecond_is_waited_out() {
-        let mut child = std::process::Command::new("/bin/sh")
+        let child = std::process::Command::new("/bin/sh")
             .args(["-c", "sleep 5"])
             .spawn()
             .unwrap();
+        let child = Spawned(child);
         let pidfd = open_pidfd(child.id()).unwrap();
         let window = Duration::from_micros(500);
         let start = std::time::Instant::now();
         let exited = wait_for_exit(pidfd, window);
         let waited = start.elapsed();
         close_fd(pidfd);
-        let _ = child.kill();
-        let _ = child.wait();
+        drop(child);
         assert!(!exited, "the child outlives the window");
         assert!(
             waited >= window,

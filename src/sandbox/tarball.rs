@@ -337,13 +337,7 @@ mod tests {
                 main: "",
             },
         );
-        let body = expr
-            .split_once("installPhase = ''\n")
-            .expect("the expression carries an installPhase")
-            .1
-            .split_once("\n  '';")
-            .expect("the installPhase is terminated")
-            .0;
+        let body = phase_of(&expr, "installPhase");
         // `$out` is relative, `out` below `work`, and the phase runs from `work`. The phase
         // expands `$out` unquoted, which the store path a build is given makes safe, since it
         // holds no blank and no quote; a fixture root may hold either, and `out` holds neither
@@ -364,6 +358,14 @@ mod tests {
         } else {
             Err(text(&out.stderr).replace(&format!("{}/", work.display()), ""))
         }
+    }
+
+    /// The body of the phase `name` in `expr`, as the builder's shell is given it.
+    fn phase_of<'a>(expr: &'a str, name: &str) -> &'a str {
+        let (_, rest) = expr
+            .split_once(&format!("{name} = ''\n"))
+            .unwrap_or_else(|| panic!("the expression carries no {name}"));
+        rest.split_once("\n  '';").expect("a phase that ends").0
     }
 
     /// Write `path` as a stub program, executable or not, creating its parent directories. The
@@ -543,6 +545,55 @@ mod tests {
         assert!(expr.contains("meta.mainProgram = \"demo-app\";"));
         // no leftover placeholder
         assert!(!expr.contains('@'), "unreplaced placeholder in:\n{expr}");
+    }
+
+    /// The generated `unpackPhase`, run on an archive whose one member is setuid and setgid, as a
+    /// bundle's `chrome-sandbox` is: it unpacks, and the file holds neither bit.
+    #[test]
+    fn the_unpack_phase_restores_no_special_bit() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TmpDir::new();
+        plant(&tmp.join("payload/chrome-sandbox"), true);
+        let archived = std::process::Command::new("tar")
+            .args(["--mode=6755", "-czf", "demo.tar.gz"])
+            .args(["-C", "payload", "chrome-sandbox"])
+            .current_dir(tmp.path())
+            .status();
+        if !archived.is_ok_and(|status| status.success()) {
+            skip_incapable!("skipping the unpack of a setuid member: no `tar` that archives one");
+            return;
+        }
+        let expr = derivation_expr(
+            "github:NixOS/nixpkgs/abc",
+            "x86_64-linux",
+            NAME,
+            URL,
+            HASH,
+            &prebuilt::Decor {
+                libs: &[],
+                main: "",
+            },
+        );
+        // `$src` is relative, for the reason `$out` is in `install_on_tree`.
+        let unpack = format!(
+            "set -eo pipefail\nsrc=demo.tar.gz\n{}",
+            phase_of(&expr, "unpackPhase")
+        );
+        let out = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(&unpack)
+            .current_dir(tmp.path())
+            .output()
+            .expect("bash runs");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let unpacked = std::fs::metadata(tmp.join("extracted/chrome-sandbox")).unwrap();
+        let mode = unpacked.permissions().mode() & 0o7777;
+        assert_eq!(mode & 0o7000, 0, "unpacked at {mode:o}");
+        assert_eq!(mode & 0o100, 0o100, "and is a program still: {mode:o}");
     }
 
     #[test]
