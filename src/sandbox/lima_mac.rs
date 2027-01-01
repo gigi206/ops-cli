@@ -441,8 +441,7 @@ mod tests {
         std::fs::write(&secret, "a file of the Mac\n").unwrap();
         std::os::unix::fs::symlink(&secret, mac.queue().join("sbx-1.note")).unwrap();
         let fifo = mac.queue().join("sbx-2.note");
-        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
-        assert!(made.unwrap().success());
+        crate::testutil::make_fifo(&fifo);
         let within = mac.queue().join("sbx-3.note");
         std::fs::create_dir(&within).unwrap();
         std::fs::write(within.join("held"), "in a directory\n").unwrap();

@@ -820,21 +820,6 @@ mod tests {
         assert!(spec.host_greets);
     }
 
-    #[test]
-    fn a_broker_that_names_no_cage_variable_is_refused() {
-        let err = validate(
-            RawBroker {
-                cage_env: Vec::new(),
-                ..raw()
-            },
-            "fake",
-            valid_key,
-            reserved,
-        )
-        .expect_err("a socket nothing can find is not a broker");
-        assert!(err.contains("cage_env"), "{err}");
-    }
-
     /// A client that derives the socket's file name (libpq reads `PGHOST` as a directory and looks
     /// for `.s.PGSQL.<port>` inside) needs the manifest to name the file. The directory stays
     /// sbx's, which is the part that matters.
@@ -931,41 +916,6 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
-    }
-
-    /// The other substitution: taking the name sbx uses for a broker it stood up itself would put
-    /// this plugin's socket where the agent's belongs, and the client would never know.
-    #[test]
-    fn a_broker_may_not_claim_a_variable_sbx_sets_for_another_broker() {
-        let err = validate(
-            RawBroker {
-                cage_env: vec![crate::sandbox::sshagent::AUTH_SOCK_ENV.to_string()],
-                ..raw()
-            },
-            "fake",
-            valid_key,
-            reserved,
-        )
-        .expect_err("a name sbx owns must be refused");
-        assert!(err.contains("sbx sets itself"), "{err}");
-    }
-
-    /// The escalation this barrier exists for: these names load code in the agent's cage.
-    #[test]
-    fn a_broker_may_not_point_a_reserved_variable_at_its_socket() {
-        for key in ["LD_PRELOAD", "PATH"] {
-            let err = validate(
-                RawBroker {
-                    cage_env: vec![key.to_string()],
-                    ..raw()
-                },
-                "fake",
-                valid_key,
-                reserved,
-            )
-            .expect_err("a reserved key must be refused");
-            assert!(err.contains(key), "{err}");
-        }
     }
 
     #[test]

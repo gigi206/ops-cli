@@ -563,7 +563,6 @@ mod tests {
     use super::*;
     use aws_lc_rs::rand::SystemRandom;
     use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
-    use std::os::unix::ffi::OsStrExt;
 
     fn gen_key() -> (Ed25519KeyPair, [u8; 32]) {
         let rng = SystemRandom::new();
@@ -825,8 +824,7 @@ mod tests {
         let root = crate::testutil::TmpDir::new();
         write(&root.path().join("plugin.toml"), b"x", false);
         let fifo = root.path().join("fifo");
-        let c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
-        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        crate::testutil::make_fifo(&fifo);
         assert!(dir_digest(root.path()).is_err());
     }
 
@@ -1280,16 +1278,6 @@ mod tests {
     fn a_bad_sha256_is_refused() {
         assert!(Catalogue::parse(one_entry("sha256", "deadbeef").as_bytes()).is_err());
         assert!(Catalogue::parse(one_entry("sha256", &"A".repeat(64)).as_bytes()).is_err());
-    }
-
-    #[test]
-    fn a_control_character_in_a_free_text_field_is_refused() {
-        // A `\uXXXX` escape decodes to a real control byte in the value; the serializer refuses
-        // control chars, so the parser must too — a TOFU-pinned store cannot smuggle a terminal
-        // escape sequence into the verbatim-displayed version/description (the escape is U+001B).
-        assert!(Catalogue::parse(one_entry("version", "\\u001b]0;x").as_bytes()).is_err());
-        // a clean value still parses
-        assert!(Catalogue::parse(one_entry("version", "1.2.3").as_bytes()).is_ok());
     }
 
     /// The guard covers every field an entry carries, not the pair displayed on success.

@@ -141,9 +141,7 @@ fn an_entry_is_held_without_being_opened() {
     for name in ["link", "closed", "config"] {
         assert_eq!(covered(name), Spelled::Once, "{name}");
     }
-    let fifo = std::ffi::CString::new(at("CONFIG").as_os_str().as_bytes()).unwrap();
-    // SAFETY: `fifo` is a live NUL-terminated path for the duration of the call.
-    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    crate::testutil::make_fifo(&at("CONFIG"));
     assert_eq!(covered("config"), Spelled::Once, "beside a FIFO");
 }
 

@@ -727,13 +727,7 @@ fn a_device_and_a_fifo_are_served_without_changing_what_the_cage_gets() {
     // blocking read into a spurious `EAGAIN` in the caller's hands.
     let dir = TmpDir::new();
     let pipe = dir.join("pipe");
-    let c = std::ffi::CString::new(pipe.as_os_str().as_encoded_bytes()).expect("fixture path");
-    // SAFETY: c is a live NUL-terminated path for the duration of the call.
-    assert_eq!(
-        unsafe { libc::mkfifo(c.as_ptr(), 0o600) },
-        0,
-        "make the fixture pipe"
-    );
+    crate::testutil::make_fifo(&pipe);
 
     // A writer for the whole run, so the read side completes rather than waiting for one, and a
     // bounded read so the payload ends rather than following the pipe forever.
@@ -2269,9 +2263,7 @@ pub(super) fn opens_of_each_kind(dir: &std::path::Path) -> std::fs::File {
     use std::io::Write as _;
     std::fs::write(dir.join("plain"), "here\n").expect("a file");
     let pipe = dir.join("pipe");
-    let c = std::ffi::CString::new(pipe.as_os_str().as_encoded_bytes()).expect("fixture path");
-    // SAFETY: c is a live NUL-terminated path for the duration of the call.
-    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0, "a pipe");
+    crate::testutil::make_fifo(&pipe);
     let mut held = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -2799,13 +2791,7 @@ fn a_parked_fifo_read_is_released_when_the_caller_is_gone() {
     // that moment, until it execs, and a second reader would take the copy for its own.
     let (released, joined) = (dir.join("released"), dir.join("joined"));
     for fifo in [&released, &joined] {
-        let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).expect("fifo path");
-        // SAFETY: c is a live NUL-terminated path for the duration of the call.
-        assert_eq!(
-            unsafe { libc::mkfifo(c.as_ptr(), 0o600) },
-            0,
-            "make the FIFO"
-        );
+        crate::testutil::make_fifo(fifo);
     }
     let wait = |fifo: &std::path::Path, wanted: bool| {
         let probe = o_path_probe(fifo);
@@ -2854,13 +2840,9 @@ fn a_parked_fifo_read_that_cannot_be_released_waits_for_its_writer() {
     }
     let dir = TmpDir::new();
     let fifo = dir.join("pipe");
-    let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).expect("fifo path");
-    // SAFETY: c is a live NUL-terminated path for the duration of the call.
-    assert_eq!(
-        unsafe { libc::mkfifo(c.as_ptr(), 0o400) },
-        0,
-        "make the FIFO"
-    );
+    crate::testutil::make_fifo(&fifo);
+    let read_only = std::os::unix::fs::PermissionsExt::from_mode(0o400);
+    std::fs::set_permissions(&fifo, read_only).expect("close the FIFO to writers");
     let asked = std::sync::Arc::new(AtomicUsize::new(0));
     let probe = o_path_probe(&fifo);
     let (tx, rx) = std::sync::mpsc::channel();
@@ -3912,9 +3894,7 @@ fn a_fifo_does_not_wedge_the_supervisor() {
     need_host_programs!("/bin/cat", "/bin/sh", "/usr/bin/timeout");
     let dir = TmpDir::new();
     let fifo = dir.join("pipe");
-    let cfifo = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).expect("fifo path");
-    // SAFETY: cfifo is a live NUL-terminated path for the duration of the call.
-    assert_eq!(unsafe { libc::mkfifo(cfifo.as_ptr(), 0o600) }, 0, "mkfifo");
+    crate::testutil::make_fifo(&fifo);
     let clean = dir.join("ordinary.txt");
     std::fs::write(&clean, b"read after the fifo\n").expect("write the fixture");
 

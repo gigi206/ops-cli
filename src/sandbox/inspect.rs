@@ -1347,7 +1347,6 @@ mod tests {
     /// pins the *open*, which is the half that decides whether the host command returns at all.
     #[test]
     fn a_cage_chosen_backend_file_is_read_only_when_it_is_a_bounded_regular_file() {
-        use std::os::unix::ffi::OsStrExt as _;
         let dir = crate::testutil::TmpDir::new();
         let tmp = dir.path();
         let installs = tmp.join(".local/share/mise/installs");
@@ -1364,9 +1363,7 @@ mod tests {
         // at all is what this half of the test proves.
         std::fs::create_dir_all(installs.join("python")).unwrap();
         let fifo = installs.join("python/.mise.backend.toml");
-        let path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
-        // SAFETY: `mkfifo` only creates a FIFO at the given path and touches nothing else.
-        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        crate::testutil::make_fifo(&fifo);
 
         // A regular file whose real value sits past the ceiling: the payload cannot make the host
         // read (and hold) a file of its own choosing in size.

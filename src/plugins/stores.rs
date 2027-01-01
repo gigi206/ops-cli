@@ -2428,10 +2428,7 @@ mod tests {
         let layout = crate::store::Layout::under(data.path());
 
         // a public key that does not match the signing key
-        let rng = SystemRandom::new();
-        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
-        let other = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
-        let wrong: [u8; 32] = other.public_key().as_ref().try_into().unwrap();
+        let wrong = pubkey_of(&keypair());
 
         let err = add(&layout, "default", &url, wrong, &git).unwrap_err();
         assert!(err.contains("signature"), "{err}");
@@ -4479,14 +4476,6 @@ mod tests {
         assert_eq!(publish(repo.path(), &key, None).unwrap().rev, 3);
     }
 
-    /// Make `path` a FIFO.
-    fn mkfifo(path: &Path) {
-        use std::os::unix::ffi::OsStrExt as _;
-        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
-        // SAFETY: `mkfifo` reads the NUL-terminated path, which outlives the call.
-        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0, "mkfifo");
-    }
-
     /// Run `f` on another thread and give it ten seconds. A call still running then is waiting on
     /// `fifo`, so the FIFO is opened read-write, which never blocks on Linux and stands in for
     /// whichever end the call waits for; the call is let return, and `None` says it waited.
@@ -4530,7 +4519,7 @@ mod tests {
                 if shape == "link" {
                     std::os::unix::fs::symlink(&target, repo.path().join(name)).unwrap();
                 } else {
-                    mkfifo(&repo.path().join(name));
+                    crate::testutil::make_fifo(&repo.path().join(name));
                 }
                 let key = repo.path().join("store.key");
                 let (dir, key_path) = (repo.path().to_path_buf(), key.clone());
@@ -4764,7 +4753,7 @@ mod tests {
         }
 
         let fifo = dir.path().join("fifo-written");
-        mkfifo(&fifo);
+        crate::testutil::make_fifo(&fifo);
         let path = fifo.clone();
         match within_or_released(&fifo, move || overwrite(&path, b"catalogue\n")) {
             None => failed.push("the writer waited on a FIFO for a reader".to_string()),
@@ -4773,7 +4762,7 @@ mod tests {
         }
 
         let fifo = dir.path().join("fifo-read");
-        mkfifo(&fifo);
+        crate::testutil::make_fifo(&fifo);
         let path = fifo.clone();
         match within_or_released(&fifo, move || read_plain_file_if_present(&path, CATALOGUE)) {
             None => failed.push("the reader waited on a FIFO for a writer".to_string()),

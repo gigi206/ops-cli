@@ -1969,9 +1969,7 @@ mod tests {
             std::fs::write(at(file), b"").unwrap();
         }
         let _listener = std::os::unix::net::UnixListener::bind(at("socket")).unwrap();
-        let fifo = std::ffi::CString::new(at("fifo").as_os_str().as_encoded_bytes()).unwrap();
-        // SAFETY: the path is NUL-terminated and outlives the call.
-        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        crate::testutil::make_fifo(&at("fifo"));
         std::os::unix::fs::symlink(at("config/sbx"), at("link")).unwrap();
         let exec = at("plugin/resolve");
         std::fs::write(&exec, b"#!/bin/sh\n").unwrap();
