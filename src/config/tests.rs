@@ -365,34 +365,25 @@ fn an_unreadable_one_shot_deny_stops_an_app_that_filters_over_a_project_that_has
     assert!(!refused(""));
 }
 
-/// A group the resolver refuses is left out of the groups it builds, in the words of the verb that
-/// lists them.
-///
-/// The resolver refuses a name outside `[A-Za-z0-9._-]`, and every launch ignores such a group and
-/// every reference to it. A listing that showed it as defined would make two truths about one file,
-/// so both take the sentence from one place. The witness is the valid group beside it, which stays.
+/// A group whose file has a name no reference could resolve is not one of the groups listed, and
+/// the listing says so once. The witness is the valid group beside it, which stays.
 #[test]
-fn a_net_group_the_resolver_refuses_is_withheld_from_the_listing_too() {
-    let mut warnings = Vec::new();
-    let raw = ["good", "bad name"]
-        .map(|name| {
-            (
-                name.to_string(),
-                vec!["api.example.test".to_string()].into(),
-            )
-        })
-        .into_iter()
-        .collect();
-    let groups = build_net_groups(&mut warnings, raw);
-    assert!(groups.contains_key("good"), "the valid group resolves");
-    assert!(!groups.contains_key("bad name"));
-    let why = warnings
-        .iter()
-        .find(|w| w.contains("bad name"))
-        .unwrap_or_else(|| panic!("{warnings:?}"));
-    // The sentence the listing verb prints is the resolver's own, so the two cannot describe one
-    // group differently.
-    assert_eq!(*why, super::invalid_net_group_name("bad name"));
+fn a_net_group_no_reference_resolves_is_withheld_from_the_listing() {
+    let _lock = crate::testutil::env_lock();
+    let config = crate::testutil::TmpDir::new();
+    let _config = crate::testutil::EnvVar::set("XDG_CONFIG_HOME", config.path());
+    let dir = config.join("sbx/net-groups");
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in ["good", "bad name"] {
+        let file = dir.join(format!("{name}.toml"));
+        std::fs::write(file, "entries = [\"api.example.test\"]\n").unwrap();
+    }
+    let (groups, said) = net_groups();
+    assert_eq!(groups.keys().collect::<Vec<_>>(), ["good"]);
+    assert!(
+        said.len() == 1 && said[0].contains("bad name") && said[0].contains("usable group name"),
+        "{said:?}"
+    );
 }
 
 /// A tool bundle and an egress group keep the name rule an app keeps, being as it is a file of

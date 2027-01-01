@@ -5988,15 +5988,6 @@ fn read_as_nothing_when_bare(segments: &[String]) -> bool {
         || matches!(own, [task, defaults] if task == "task" && defaults == "defaults")
 }
 
-/// What a net group whose name the resolver refuses earns, written once: the resolver says it, and
-/// so must the inventory verbs, or `sbx net groups` describes a group no policy will ever have.
-pub(crate) fn invalid_net_group_name(name: &str) -> String {
-    format!(
-        "{GLOBAL_CONFIG}: ignoring net group `{}`: a name must be {FILE_NAME_RULE}",
-        crate::sandbox::sanitize(name)
-    )
-}
-
 /// Validate and pre-classify the groups of `net-groups/` into a [`NetGroups`] map. Each group's
 /// name is charset-validated (an invalid name is skipped with a warning), and each entry is
 /// classified like an `allow`/`deny` entry — a malformed one is dropped with a warning naming the
@@ -6020,7 +6011,10 @@ fn build_net_groups(
     let mut groups = NetGroups::new();
     for (name, schema::RawGroupFile { entries, rest }) in raw {
         if !is_valid_group_name(&name) {
-            warnings.push(invalid_net_group_name(&name));
+            warnings.push(format!(
+                "{GLOBAL_CONFIG}: ignoring net group `{}`: a name must be {FILE_NAME_RULE}",
+                crate::sandbox::sanitize(&name)
+            ));
             continue;
         }
         let mut rules = Vec::new();

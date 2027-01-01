@@ -1089,19 +1089,8 @@ pub(super) fn read_global(warnings: &mut Vec<String>) -> (RawConfig, Option<Stri
 pub(crate) fn net_groups() -> (BTreeMap<String, Vec<String>>, Vec<String>) {
     let mut warnings = Vec::new();
     let (global, _refused) = read_global(&mut warnings);
-    // A name the resolver refuses is withheld here too, with the resolver's own sentence. The
-    // listing verbs read this map, and a group whose name no policy will ever accept was shown as
-    // defined, answered for by name, and re-exported — while `net rules --expand` and every launch
-    // ignored it. Two truths about one file, and the raw name printed to a terminal besides.
-    let mut groups = global.net_group_files;
-    groups.retain(|name, _| {
-        let ok = super::is_valid_group_name(name);
-        if !ok {
-            warnings.push(super::invalid_net_group_name(name));
-        }
-        ok
-    });
-    let entries = groups.into_iter().map(|(name, file)| (name, file.entries));
+    let groups = global.net_group_files.into_iter();
+    let entries = groups.map(|(name, file)| (name, file.entries));
     (entries.collect(), warnings)
 }
 
