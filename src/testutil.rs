@@ -258,7 +258,8 @@ pub(crate) fn write_script(path: &Path, body: &str) {
 /// A command that runs `argv`, a script a cage would run, on the host, in `dir` and with `dir` as
 /// its home. The scripts that wrap a launch read and write the mise pool and the mise config of
 /// their home, which must not be that of whoever runs the suite. `MISE_DATA_DIR` is left out, so
-/// the pool is the one below `dir` unless the caller sets another.
+/// the pool is the one below `dir` unless the caller sets another, and so are the variables that
+/// name a shell's startup files wherever its home is ([`STARTUP_FILES`]).
 pub(crate) fn in_own_home(argv: &[OsString], dir: &Path) -> std::process::Command {
     let mut command = std::process::Command::new(&argv[0]);
     command
@@ -266,7 +267,29 @@ pub(crate) fn in_own_home(argv: &[OsString], dir: &Path) -> std::process::Comman
         .current_dir(dir)
         .env("HOME", dir)
         .env_remove("MISE_DATA_DIR");
+    for name in STARTUP_FILES {
+        command.env_remove(name);
+    }
     command
+}
+
+/// The variables that name a shell's startup files: bash's and the POSIX one's, and the directory
+/// zsh reads its own from, and writes its completion dump to.
+const STARTUP_FILES: [&str; 3] = ["BASH_ENV", "ENV", "ZDOTDIR"];
+
+/// A script run in a home of its own is handed no variable that leads out of it: whoever runs the
+/// suite may export one, and their startup files would run in the test.
+#[test]
+fn a_script_in_its_own_home_is_led_to_no_startup_file_of_the_hosts() {
+    let command = in_own_home(&["sh".into()], Path::new("/own"));
+    let unset = |name: &str| {
+        command
+            .get_envs()
+            .any(|given| given == (OsStr::new(name), None))
+    };
+    for name in ["MISE_DATA_DIR", "BASH_ENV", "ENV", "ZDOTDIR"] {
+        assert!(unset(name), "{name}");
+    }
 }
 
 /// The names whose value a preamble changes for the command it `exec`s: every word of its script is

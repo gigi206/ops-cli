@@ -159,12 +159,12 @@ fn a_script_is_handed_the_callers_arguments_whatever_its_shells_options() {
                 .stdin(std::process::Stdio::null());
             // An interactive shell takes the terminal it finds for itself.
             super::detach::away_from_the_terminal(&mut command);
-            let out = command.output().expect("run the shell");
+            let out = crate::testutil::run_within(&mut command, shell);
             assert_eq!(
                 std::fs::read_to_string(&read).unwrap_or_default(),
                 "demo\none\ntwo\n",
                 "{cmd:?}: {}",
-                String::from_utf8_lossy(&out.stderr)
+                out.stderr
             );
         }
     }

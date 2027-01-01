@@ -4725,8 +4725,10 @@ enum EnvLayer {
     Passthrough,
     /// sbx's hermetic CA bundle.
     Cacert,
-    /// The Wayland GUI hole. Its keys (`WAYLAND_DISPLAY`/`XDG_RUNTIME_DIR`) collide with nothing
-    /// else, so the position is immaterial; it sits here to keep one documented order.
+    /// The holes of the display, the GPU and the sound. Some of their keys are ones a project sets
+    /// too, among them `PYTHONPATH`, `LD_LIBRARY_PATH`, `ALSA_CONFIG_DIR` and the GPU's driver
+    /// paths: below [`EnvLayer::Mise`] and [`EnvLayer::Config`], so that the project's value is the
+    /// one the cage reads, beside sbx's own on a [`KEPT_LISTS`] key.
     Gui,
     /// The variable that has the cage's mise trust an approved project's files.
     MiseTrust,

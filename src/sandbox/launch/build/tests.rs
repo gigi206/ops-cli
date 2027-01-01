@@ -1947,19 +1947,35 @@ fn a_configuration_that_steers_sbx_own_steps_is_told_what_the_filter_leaves_out(
 }
 
 /// A launch that has both a filter and the private bus says the filter does not reach what the bus
-/// starts, naming the filter it has; one that lacks either says nothing.
+/// starts, naming the filter it has: the exec policy, the content scan, or both. One that lacks
+/// either the filter or the bus says nothing.
 #[test]
 fn a_filter_beside_the_private_bus_says_what_it_does_not_cover() {
-    let mut cfg = crate::testutil::resolved_channels(None, None);
-    assert_eq!(unfiltered_bus_warning(&cfg, true), None);
-    cfg.proc = crate::proc_policy::ProcPolicy::new(
-        crate::proc_policy::ProcMode::Enforce,
-        &[],
-        &["demo-tool".to_string()],
-    );
-    assert_eq!(unfiltered_bus_warning(&cfg, false), None);
-    let said = unfiltered_bus_warning(&cfg, true).expect("both are on");
-    assert!(said.starts_with("`[proc]` does not cover"), "{said}");
+    let open = crate::testutil::resolved_channels(None, None);
+    assert_eq!(unfiltered_bus_warning(&open, true), None);
+    for (proc, scan, named) in [
+        (true, false, "`[proc]`"),
+        (false, true, "`[fs] scan`"),
+        (true, true, "`[proc]` and `[fs] scan`"),
+    ] {
+        let mut cfg = crate::testutil::resolved_channels(None, None);
+        if proc {
+            cfg.proc = crate::proc_policy::ProcPolicy::new(
+                crate::proc_policy::ProcMode::Enforce,
+                &[],
+                &["demo-tool".to_string()],
+            );
+        }
+        if scan {
+            cfg.fs.scan = vec!["sk-[a-z]+".to_string()];
+        }
+        assert_eq!(unfiltered_bus_warning(&cfg, false), None, "{named}");
+        let said = unfiltered_bus_warning(&cfg, true).expect("both are on");
+        assert!(
+            said.starts_with(&format!("{named} does not cover")),
+            "{said}"
+        );
+    }
 }
 
 #[test]
@@ -2120,28 +2136,31 @@ fn a_launch_with_no_wraps_leaves_the_command_untouched() {
     assert_eq!(wrap_cage_command(cmd.clone(), vec![]), cmd);
 }
 
-/// The precedence is the enum's, not the caller's. Listing the layers backwards must produce
-/// exactly the same environment as listing them in order — that is the whole reason the sources
-/// carry a tag instead of riding an argument list, where two of them swapped would compile in
-/// silence and change which CA the cage trusts.
+/// The precedence is the enum's, not the caller's: the layers listed backwards come out in the
+/// order of their precedence, every one in its place. That is the whole reason the sources carry a
+/// tag instead of riding an argument list, where two of them swapped would compile in silence and
+/// change which CA the cage trusts.
 #[test]
 fn the_layer_decides_precedence_not_the_order_the_caller_lists_them_in() {
-    let key = "SSL_CERT_FILE".to_string();
-    let in_order = vec![
-        (EnvLayer::Passthrough, vec![(key.clone(), "/host".into())]),
-        (EnvLayer::Cacert, vec![(key.clone(), "/hermetic".into())]),
-        (EnvLayer::Egress, vec![(key.clone(), "/mitm".into())]),
-        (EnvLayer::Config, vec![(key.clone(), "/cfg".into())]),
+    let in_order = [
+        (EnvLayer::Passthrough, "the host's"),
+        (EnvLayer::Cacert, "the hermetic bundle"),
+        (EnvLayer::Gui, "a display hole"),
+        (EnvLayer::MiseTrust, "the files mise trusts"),
+        (EnvLayer::Mise, "the project's mise file"),
+        (EnvLayer::Egress, "the proxy's"),
+        (EnvLayer::SshAgent, "the agent's"),
+        (EnvLayer::Broker, "a broker's"),
+        (EnvLayer::Task, "the task plane's"),
+        (EnvLayer::Config, "the configuration's"),
     ];
-    let mut backwards = in_order.clone();
-    backwards.reverse();
-
-    assert_eq!(extra_cage_env(in_order.clone()), extra_cage_env(backwards));
-    assert_eq!(
-        extra_cage_env(in_order).last().map(|(_, v)| v.clone()),
-        Some("/cfg".to_string()),
-        "the config layer stays last however the caller lists it"
-    );
+    let backwards = in_order.iter().rev().map(|(layer, value)| {
+        let set = ("SSL_CERT_FILE".to_string(), (*value).to_string());
+        (*layer, vec![set])
+    });
+    let env = extra_cage_env(backwards.collect());
+    let values: Vec<&str> = env.iter().map(|(_, value)| value.as_str()).collect();
+    assert_eq!(values, in_order.map(|(_, value)| value));
 }
 
 /// A caller contributing one layer in two pieces must keep the pieces in the order it gave
