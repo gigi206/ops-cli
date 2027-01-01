@@ -664,12 +664,9 @@ fn unpack_into(
         // The commands run on the base, before the mountpoints and before the check: they see the
         // image as the image published it, but for a link where their own cage mounts something
         // ([`super::build::run`]), and a command that removes something a userland has to supply is
-        // caught by the check afterwards rather than hidden by a mountpoint created over it. Then
-        // the base digest is recorded, because the key that names this tree is a hash of it and
-        // cannot be read backwards.
+        // caught by the check afterwards rather than hidden by a mountpoint created over it.
         if let Some(build) = build {
-            super::build::run(&rootfs, build)?;
-            std::fs::write(partial.join(BASE_FILE), digest.as_bytes())?;
+            derive(&partial, digest, build)?;
         }
         crate::sandbox::binds::create_distro_mountpoints(&rootfs)
     })();
@@ -695,6 +692,14 @@ fn unpack_into(
             "cannot place the unpacked root filesystem for {digest}: {e}"
         ))
     })
+}
+
+/// Run `build`'s commands on the image unpacked under `tree`, then record there the digest `base`
+/// it was unpacked from: the key that names the tree is a hash of it and cannot be read backwards
+/// ([`recorded_base`]).
+fn derive(tree: &Path, base: &str, build: &super::build::Context<'_>) -> io::Result<()> {
+    super::build::run(&tree.join("rootfs"), build)?;
+    std::fs::write(tree.join(BASE_FILE), base.as_bytes())
 }
 
 /// Whether the image whose root is `root` carries `path`, an absolute path in it, and `image` how

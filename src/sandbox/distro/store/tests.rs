@@ -484,16 +484,18 @@ fn a_dry_run_reports_the_new_digest_and_leaves_the_lock() {
 }
 
 /// Two `run` lists name two userlands, whatever bytes their commands carry: a command is hashed
-/// behind its length, so one holding a NUL does not run into the next.
+/// behind its length, so one holding a NUL does not run into the next. So do two bases under one
+/// list, or an image that moved would keep the tree built on the one before it.
 #[test]
 fn two_run_lists_never_share_a_key() {
-    let base = format!("sha256:{}", "1".repeat(64));
-    let key = |run: &[&str]| {
+    let on = |base: &str, run: &[&str]| {
         derived_key(
-            &base,
+            &format!("sha256:{}", base.repeat(64)),
             &run.iter().map(|c| c.to_string()).collect::<Vec<_>>(),
         )
     };
+    let key = |run: &[&str]| on("1", run);
+    assert_ne!(key(&["a"]), on("2", &["a"]), "another base");
     for (one, other) in [
         (&["a\0bc"][..], &["a", "bc"][..]),
         (&["a", "bc"][..], &["ab", "c"][..]),
@@ -632,23 +634,52 @@ fn a_launch_takes_the_base_a_roll_left() {
         let rootfs = image_dir(&layout, &derived_key(&base, run)).join("rootfs");
         supply_dangling(&rootfs);
 
-        let nowhere = Path::new("/nonexistent");
-        let build = crate::sandbox::distro::build::Context {
-            commands: run,
-            bwrap: nowhere,
-            ca_bundle: nowhere,
-            network: &crate::config::NetworkPolicy::Shared,
-            layout: &layout,
-            project_root: nowhere,
-            nix_store: nowhere,
-            socat: nowhere,
-            shell: nowhere,
-            limits: &Default::default(),
-            slug: "demo-app",
-        };
         let ask = || Err(io::Error::other("the registry was asked"));
-        let found = provision(&layout, nowhere, tag, &lock, "p1", &ask, Some(&build));
+        let found = building(&layout, run, |build| {
+            provision(&layout, build.bwrap, tag, &lock, "p1", &ask, Some(build))
+        });
         assert_eq!(found.expect("no registry is asked"), rootfs);
+    }
+}
+
+/// `with` given a build of `run` whose programs are nowhere, so nothing of it can be started.
+fn building<T>(
+    layout: &Layout,
+    run: &[String],
+    with: impl FnOnce(&crate::sandbox::distro::build::Context<'_>) -> T,
+) -> T {
+    let nowhere = Path::new("/nonexistent");
+    with(&crate::sandbox::distro::build::Context {
+        commands: run,
+        bwrap: nowhere,
+        ca_bundle: nowhere,
+        network: &crate::config::NetworkPolicy::Shared,
+        layout,
+        project_root: nowhere,
+        nix_store: nowhere,
+        socat: nowhere,
+        shell: nowhere,
+        limits: &Default::default(),
+        slug: "demo-app",
+    })
+}
+
+/// What a build leaves beside its tree is the base the next launch reads there; a build that fails
+/// leaves none.
+#[test]
+fn a_build_records_the_base_a_launch_reads_back() {
+    let tmp = crate::testutil::TmpDir::new();
+    let layout = layout_under(&tmp.join("data"));
+    let base = format!("sha256:{}", "7".repeat(64));
+    let lock = tmp.join(DISTRO_LOCK);
+    for (run, built) in [(&[][..], true), (&["true".to_string()][..], false)] {
+        let key = derived_key(&base, run);
+        let tree = image_dir(&layout, &key);
+        std::fs::create_dir_all(tree.join("rootfs")).unwrap();
+        let derived = building(&layout, run, |build| derive(&tree, &base, build));
+        assert_eq!(derived.is_ok(), built, "{derived:?}");
+        let recorded = recorded_base(&layout, &lock, &key).unwrap();
+        assert_eq!(recorded, built.then(|| base.clone()));
     }
 }
 
