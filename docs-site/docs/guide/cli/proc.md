@@ -364,8 +364,8 @@ that the layer closes nothing. The table stays, even with nothing left in it, an
 the one of the layer below: a note then says so and gives the command that takes it out, as
 [`sbx net unallow`](net#sbx-net-unallow-undeny-and-unmute) does.
 
-Read the result back with [`sbx config show`](config), **not** with [`rules`](#rules): that
-lists the live `--session` overlay, which holds no rule of a config file.
+Read the result back with [`sbx config show --details`](config), **not** with [`rules`](#rules):
+that lists the live `--session` overlay, which holds no rule of a config file.
 
 `--session` takes the rule back from the running session(s) instead: one loaded with `--session`, or
 kept from an answer to a [pending exec](#pending). It writes nothing, and its scope and its exit codes
@@ -388,10 +388,11 @@ sbx proc rules [-a|--app <name>] [--all] [--json]
 
 List the live `--session` rule overlay of the running enforcing session(s): the rules loaded with
 `sbx proc allow`/`deny --session`, which nothing else surfaces (the config-file `[proc]` rules are
-shown by [`sbx config show`](config)). Scopes to the current project by default; `-a <app>` narrows
-it to one app's sessions, `--all` widens it to every session. A rule given a time with `--for` is
-listed with what is left of it (`left`, in seconds, under `--json`). A session in scope that does not
-answer in full is named, and the listing exits 1, as it does when the session registry it takes its sessions from cannot be read
+shown by [`sbx config show --details`](config)). Scopes to the current project by default;
+`-a <app>` narrows it to one app's sessions, `--all` widens it to every session. A rule given a time
+with `--for` is listed with what is left of it (`left`, in seconds, under `--json`). A session in
+scope that does not answer in full is named, and the listing exits 1, as it does when the session
+registry it takes its sessions from cannot be read
 ([exit codes](../reference/exit-codes#a-listing-that-could-not-read-a-session-exits-1)).
 
 ```sh

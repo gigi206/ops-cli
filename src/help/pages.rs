@@ -645,7 +645,7 @@ pub(super) const PAGES: &[Page] = &[
         options: &[
             (
                 "<rule>",
-                "an exec-target glob (`*`/`?`). Without a `/` it matches the basename (`curl` blocks any `curl` on PATH); with a `/` it matches the full exec path (`/usr/bin/*`, `/nix/store/*/bin/git`)",
+                "an exec-target glob (`*`/`?`). Without a `/` it matches the basename (`curl` matches any `curl` on PATH); with a `/` it matches the full exec path (`/usr/bin/*`, `/nix/store/*/bin/git`)",
             ),
             ("-l, --local", "write the project .sbx.toml (the default)"),
             ("-g, --global", "write the global sbx.toml"),
@@ -710,8 +710,8 @@ pub(super) const PAGES: &[Page] = &[
             state, so there is nothing to guard here.\n\
             \n\
             An emptied list is dropped rather than left as `allow = []`. Read the result back with\n\
-            `sbx config show`, not `sbx proc rules` — that lists the live `--session` overlay, which\n\
-            holds no rule of a config file.\n\
+            `sbx config show --details`, not `sbx proc rules` — that lists the live `--session`\n\
+            overlay, which holds no rule of a config file.\n\
             \n\
             A table left with no key stays, and still replaces the one of the layer below. Where that\n\
             changes the policy, a note says so and gives the command that takes the table out.\n\
@@ -796,8 +796,8 @@ pub(super) const PAGES: &[Page] = &[
             enforcement off; it empties what enforcement acts on.\n\
             \n\
             An emptied list is dropped rather than left as `deny = []`. Read the result back with\n\
-            `sbx config show`, not `sbx proc rules` — that lists the live `--session` overlay, which\n\
-            holds no rule of a config file.\n\
+            `sbx config show --details`, not `sbx proc rules` — that lists the live `--session`\n\
+            overlay, which holds no rule of a config file.\n\
             \n\
             A table left with no key stays, and still replaces the one of the layer below. Where that\n\
             changes the policy, a note says so and gives the command that takes the table out.\n\
@@ -821,8 +821,9 @@ pub(super) const PAGES: &[Page] = &[
         ],
         details: "Lists the exec rules loaded live with `sbx proc allow`/`deny --session` across the running\n\
             enforcing session(s). These are session-scoped and never written to config, so nothing else\n\
-            surfaces them — the config-file `[proc]` rules are shown by `sbx config show`. Scopes to the\n\
-            current project by default; `-a <app>` narrows it to one app's sessions, `--all` widens it.\n\
+            surfaces them — the config-file `[proc]` rules are shown by `sbx config show --details`.\n\
+            Scopes to the current project by default; `-a <app>` narrows it to one app's sessions,\n\
+            `--all` widens it.\n\
             A rule given a time with `--for` is listed with what is left of it.",
     },
     Page {
@@ -4325,6 +4326,8 @@ pub(super) const PAGES: &[Page] = &[
         synopsis: "sbx plugins store rm <name>",
         summary: "remove a configured remote store",
         options: &[("<name>", "the configured store to remove")],
-        details: "",
+        details: "Forgets the store and its trusted key, and removes what was fetched of it. The plugins\n\
+            installed from it stay, and go on working: `sbx plugins rm` takes one out. Without the\n\
+            store `sbx plugins upgrade` has nothing newer to offer them.",
     },
 ];

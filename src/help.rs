@@ -17,10 +17,9 @@
 //! but never *offered*: they stay out of the listings and out of completion.
 //!
 //! Option descriptions duplicate knowledge that also lives in each handler's argument
-//! parser — a deliberate, documented maintenance seam (options change rarely, and the
-//! table and the parsers all live next to each other in `main.rs`). The guard test
-//! enforces the one invariant the structure is exposed to: every dispatched command
-//! and verb resolves to a page.
+//! parser, under `src/cli/` — a deliberate, documented maintenance seam, since options change
+//! rarely. The guard test enforces the one invariant the structure is exposed to: every
+//! dispatched command and verb resolves to a page.
 //!
 //! The table lives in [`pages`], as one flat const — that single definition site is what makes it
 //! the source of truth — and the painting in [`mod@render`]. This file owns the page type, the
