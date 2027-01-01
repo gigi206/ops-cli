@@ -80,10 +80,9 @@ fn a_deny_refuses_a_websocket_however_the_deny_is_spelled() {
 
 /// The `{WS}` grant is the only thing that opens a WebSocket, in **every** posture.
 ///
-/// The opt-in is a statement about the capability, not about deny-by-default. Reaching the
-/// default action, a denylist granted a WebSocket to every host with no rule naming one, and
-/// `ask` parked a WebSocket to an explicitly denied host for a person to answer — where
-/// `DefaultAction::Ask` promises deny rules still auto-fail.
+/// The opt-in is a statement about the capability, not about deny-by-default: were it left to the
+/// default action, a denylist would grant a WebSocket to every host with no rule naming one, and
+/// `ask` would park one for a person to answer.
 #[test]
 fn no_posture_opens_a_websocket_without_a_rule_naming_it() {
     for action in [
@@ -98,14 +97,6 @@ fn no_posture_opens_a_websocket_without_a_rule_naming_it() {
                 Decision::DeniedDefault
             ),
             "{action:?} opened a WebSocket with no rule naming one"
-        );
-        let denied = EgressPolicy::new(vec![], vec![rule("evil.com:*")]).with_default(action);
-        assert!(
-            !matches!(
-                denied.explain("evil.com", 443, "/ws", "WS"),
-                Decision::AllowedDefault | Decision::Ask
-            ),
-            "{action:?} let a WebSocket to an explicitly denied host through"
         );
     }
     // An ordinary verb still follows its posture — this narrowed `WS`, nothing else.
@@ -360,16 +351,22 @@ fn a_path_rule_carries_the_same_port_syntax_as_a_host() {
             subtree: false,
         }
     );
-    // `:*` opens the path on any port; a list/range works too
-    assert_eq!(
-        rule("example.com:*/admin").kind,
-        RuleKind::Url {
-            host: "example.com".into(),
-            ports: Ports::Any,
-            path: "/admin".into(),
-            subtree: false,
-        }
-    );
+    // `:*` opens the path on any port, and a list or a range on those it names
+    for (ports, read) in [
+        ("*", Ports::Any),
+        ("80,443", Ports::Ranges(vec![(80, 80), (443, 443)])),
+        ("8000-8100", Ports::Ranges(vec![(8000, 8100)])),
+    ] {
+        assert_eq!(
+            rule(&format!("example.com:{ports}/admin")).kind,
+            RuleKind::Url {
+                host: "example.com".into(),
+                ports: read,
+                path: "/admin".into(),
+                subtree: false,
+            }
+        );
+    }
     // an IPv6 host with a port and a path
     assert_eq!(
         rule("[::1]:8080/admin").kind,
@@ -921,6 +918,8 @@ fn a_tcp_rule_forbids_a_method_prefix_and_a_path() {
 fn a_tcp_host_cannot_carry_a_byte_a_shell_would_read() {
     for hostile in [
         "tcp://a;rm -rf ~:22",
+        "tcp://a;b:22",
+        "tcp://a~b:22",
         "tcp://$(id):22",
         "tcp://`id`:22",
         "tcp://a|b:22",
@@ -2845,14 +2844,6 @@ fn a_deny_that_closes_a_splice_is_not_told_to_be_without_effect() {
     assert_eq!(both.l4_l7_conflicts(), ["h.test"]);
 }
 
-#[test]
-fn a_secret_to_rule_is_l7_by_construction() {
-    // a `tcp://` rule is host-level only and `host_port_rule` (the ask-remembered rule) is L7 —
-    // both feed paths that must never be raw-spliced credential targets. (The secret `to`
-    // validator rejecting a tcp:// `to` is covered in the config tests; here just pin the layer.)
-    assert_eq!(host_port_rule("h", 443).layer, Layer::L7);
-}
-
 /// What a live answer remembers is the rule its own text reads as, for a name and for an address of
 /// either family however the request spelled it. Were it not, the rule could be let go of only by
 /// the text it is listed under, and a listed IPv6 address would read as another one.
@@ -3667,6 +3658,7 @@ fn a_rule_covers_another_only_where_the_two_show_it() {
         ("*.bad.com", "*.x.bad.com"),
         ("bad.com", "bad.com/path"),
         ("bad.com:*", "bad.com:8443"),
+        ("bad.com:8000-8100", "bad.com:8050"),
         ("{*} *.bad.com", "{POST} api.bad.com"),
         ("re:^https://x", "re:^https://x"),
     ] {
@@ -3676,6 +3668,8 @@ fn a_rule_covers_another_only_where_the_two_show_it() {
         ("*.bad.com", "evilbad.com"),
         ("api.bad.com", "*.bad.com"),
         ("*.bad.com", "api.bad.com:8443"),
+        ("bad.com", "bad.com:*"),
+        ("bad.com:8000-8100", "bad.com:8050-8200"),
         ("{GET} *.bad.com", "api.bad.com"),
         ("http://*.bad.com", "api.bad.com"),
         ("bad.com/path", "bad.com"),

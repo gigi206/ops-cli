@@ -842,10 +842,7 @@ fn the_proto_column_names_the_transport_in_render_and_json() {
 
     for (ev, tok) in [(&https, "https"), (&http, "http"), (&tcp, "tcp")] {
         let line = render_log_line(ev, 42, &view, &p);
-        assert!(
-            line.contains(tok),
-            "the {tok} transport shows in the line: {line}"
-        );
+        assert_eq!(line.split_whitespace().nth(2), Some(tok), "{line}");
         assert_eq!(
             log_event_json(ev, 7, None, None, &view, None)["proto"],
             serde_json::json!(tok),
@@ -853,11 +850,13 @@ fn the_proto_column_names_the_transport_in_render_and_json() {
         );
     }
 
-    // A request refused before its transport was known renders and serializes as `-`.
+    // A request refused before its transport was known renders and serializes as `-`, and so does
+    // the host of one that named none.
     let mut other = log_event(4, "", None, None, Blocked, "bad-request");
     other.proto = Proto::Other;
     let line = render_log_line(&other, 42, &view, &p);
-    assert_eq!(line.split_whitespace().nth(2), Some("-"), "{line}");
+    let shown: Vec<_> = line.split_whitespace().skip(2).take(2).collect();
+    assert_eq!(shown, ["-", "-"], "{line}");
     assert_eq!(
         log_event_json(&other, 7, None, None, &view, None)["proto"],
         serde_json::json!("-")

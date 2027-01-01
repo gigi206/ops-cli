@@ -500,13 +500,9 @@ impl AionUi {
 
     /// Play the command, and give what it said on its standard error.
     fn launch(&self) -> String {
-        let path = [self.app().join("bin"), "/usr/bin".into(), "/bin".into()];
+        let path = before_host_path(&self.app().join("bin"));
         let out = crate::testutil::run_within(
-            &mut shipped_script(
-                &self.script,
-                &self.home(),
-                &std::env::join_paths(path).unwrap(),
-            ),
+            &mut shipped_script(&self.script, &self.home(), &path),
             "the shipped wrapper",
         );
         assert!(
@@ -2569,10 +2565,7 @@ impl KiroStep {
     /// Runs the shipped step, and returns what it said on stderr.
     fn run(&self, upgrade: bool, search: Search) -> String {
         let path = match search {
-            Search::Host => {
-                std::env::join_paths([self.bin.as_path(), "/usr/bin".as_ref(), "/bin".as_ref()])
-                    .unwrap()
-            }
+            Search::Host => before_host_path(&self.bin),
             Search::WriterOnly => self.bin.clone().into_os_string(),
         };
         let out = crate::testutil::run_within(

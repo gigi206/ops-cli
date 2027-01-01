@@ -4144,9 +4144,8 @@ fn the_shipped_profiles_import_and_resolve() {
 
         // Whatever `network` the file declares must survive resolution — intent-anchored on the raw
         // text, so this names no profile. A top-level scalar `network = "shared"|"none"` must resolve
-        // to that exact posture (a profile like `t3code`, whose proxy-blind Node backend cannot be
-        // filtered, ships `shared` on purpose — see its header); a `[network]` filtering table must
-        // resolve to an allowlist. The regression this guards is a silently dropped `[network]`: the
+        // to that exact posture; a `[network]` filtering table must resolve to an allowlist. The
+        // regression this guards is a silently dropped `[network]`: the
         // profile's own rules would go missing and the launch would fall back to the ruleless
         // deny-by-default baseline, which opens nothing the profile asked for. That baseline is an
         // allowlist too, so what tells the two apart is the layer the posture came from.
