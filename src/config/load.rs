@@ -78,6 +78,13 @@ impl Resolved {
             .filter(|why| why.starts_with(UNREAD_GLOBAL) || why.starts_with(UNREAD_PROJECT))
     }
 
+    /// Why the global config could not be read, when it is there and could not: what it declares is
+    /// unknown, where a resolution holding none of it reads as a config that declares nothing.
+    pub(crate) fn unread_global(&self) -> Option<&str> {
+        self.unread_layers()
+            .find(|why| why.starts_with(UNREAD_GLOBAL))
+    }
+
     /// Whether this resolution is without some of what the project gives its apps, which it gives
     /// more of than sbx reads: what approving the project grants cannot be listed from it.
     pub(crate) fn leaves_app_rules_out(&self) -> bool {
@@ -95,7 +102,7 @@ impl Resolved {
         };
         let refusals = || self.refusals.iter();
         SetAside {
-            global: refusals().any(|why| why.starts_with(UNREAD_GLOBAL)),
+            global: self.unread_global().is_some(),
             project: refusals().any(|why| why.starts_with(UNREAD_PROJECT) || changed(why)),
         }
     }

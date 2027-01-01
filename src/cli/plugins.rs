@@ -1102,22 +1102,27 @@ fn plugins_install(source: Option<&OsString>) -> ExitCode {
     }
 }
 
-/// What a plugin's page leaves out when the current directory cannot be read.
+/// What a plugin's page leaves out when the config is not read.
 const GRANT_UNREAD: &str = "what the config grants this plugin is not shown";
 
 /// The config the current directory resolves, for the lines of a plugin's page or install that
-/// read it. `None` when the directory cannot be read, which is said here, once, followed by
+/// read it. `None` when the directory cannot be read, or the global config, the one layer that
+/// binds a broker and configures a plugin. Which one is said here, once, followed by
 /// `consequence`: those lines would otherwise answer "nothing configured" about a config no one
 /// looked at.
 fn config_here(consequence: &str) -> Option<crate::config::Resolved> {
-    match std::env::current_dir() {
-        Ok(cwd) => Some(crate::config::load(&cwd)),
-        Err(e) => {
-            diag::warn(&format!(
-                "plugins: cannot read the current directory ({e}) — {consequence}"
-            ));
-            None
-        }
+    let unread = |why: &str| {
+        diag::warn(&format!("plugins: {why} — {consequence}"));
+        None
+    };
+    let cwd = match std::env::current_dir() {
+        Ok(cwd) => cwd,
+        Err(e) => return unread(&format!("cannot read the current directory ({e})")),
+    };
+    let resolved = crate::config::load(&cwd);
+    match resolved.unread_global() {
+        Some(why) => unread(&diag::one_line(why)),
+        None => Some(resolved),
     }
 }
 
@@ -1193,7 +1198,7 @@ fn provision_configured_programs(layout: &store::Layout, dir_name: &str) -> Exit
     };
     let Some(resolved) = config_here(&format!(
         "`{} programs` is not read, so nothing it names is built: if it names a program the plugin \
-         runs, build it {}, from a readable current directory",
+         runs, build it {} once it can be read",
         crate::config::table_header("plugin", plugin_name),
         plugins::rebuild_remedy(&layout.plugins_dir().join(dir_name))
     )) else {

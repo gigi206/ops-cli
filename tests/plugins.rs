@@ -2428,10 +2428,10 @@ fn run_from_a_removed_cwd(args: &[&str], home: &Path) -> (i32, String, String) {
     both(&mut sh)
 }
 
-/// A plugin's page and its install read the config of the current directory, and one that cannot
-/// be read is said rather than taken for a config naming nothing: the page told a broker grant
-/// "no `[broker.agent]` binds it — the plugin runs without it" about a config no one looked at, and
-/// an install skipped building the programs `[plugin.<name>]` names without a word.
+/// A plugin's page and its install read the config of the current directory. Where that directory
+/// cannot be read, both say so: taken for a config naming nothing, the page would answer that no
+/// `[broker.agent]` binds the broker of the grant, and the install would leave the programs of
+/// `[plugin.<name>]` unbuilt without a word.
 #[test]
 fn an_unreadable_current_directory_is_said_rather_than_read_as_no_config() {
     let home = TmpDir::new("plugins");
@@ -2458,6 +2458,62 @@ fn an_unreadable_current_directory_is_said_rather_than_read_as_no_config() {
         !out.contains("no `[broker.agent]` binds it") && out.contains("cannot be told"),
         "the page does not answer for a config it did not read:\n{out}"
     );
+}
+
+/// The global config is the one that binds a broker and configures a plugin. One that is there and
+/// cannot be read is told from one that says nothing, by the page of each kind of plugin, by the
+/// document and by the install, each naming the file's trouble once.
+#[test]
+fn a_global_config_that_cannot_be_read_is_told_from_one_that_says_nothing() {
+    let home = TmpDir::new("plugins");
+    let src = TmpDir::new("plugins");
+    let grant = "[sandbox]\nprograms=[\"sbxnowhere\"]\n";
+    let resolver = local_plugin(src.path(), "vault", "kp");
+    let manifest = resolver.join("plugin.toml");
+    let mut text = std::fs::read_to_string(&manifest).unwrap();
+    text.push_str("[sandbox]\nprograms=[\"sbxnowhere\"]\nbrokers=[\"agent\"]\n");
+    std::fs::write(&manifest, text).unwrap();
+    let broker = local_broker(src.path(), "agent", grant);
+    let signer = local_signer(src.path(), "stamp", "authorization", grant);
+    let config = home.path().join("sbx/sbx.toml");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+
+    for (text, unread) in [("", 0), ("not toml [", 1)] {
+        std::fs::write(&config, text).unwrap();
+        let said = |args: &[&str]| {
+            let (code, out, err) = run_both(args, home.path());
+            assert_eq!(code, 0, "{args:?}: {err}");
+            let times = err
+                .matches("the global config exists but cannot be read")
+                .count();
+            assert_eq!(times, unread, "{args:?} over `{text}`: {err}");
+            // On one line with what it costs, whatever lines the parser's words take.
+            let whole = |line: &str| {
+                line.contains("the global config exists but cannot be read")
+                    && (line.contains(" is not read, so nothing it names is built")
+                        || line.ends_with("is not shown"))
+            };
+            assert_eq!(err.lines().filter(|l| whole(l)).count(), unread, "{err}");
+            (out, err)
+        };
+        for (dir, name) in [(&resolver, "vault"), (&broker, "agent"), (&signer, "stamp")] {
+            let (_, err) = said(&["plugins", "install", dir.to_str().unwrap()]);
+            let remedy = format!("`sbx plugins upgrade {name}` once it can be read");
+            assert_eq!(err.contains(&remedy), unread == 1, "{err}");
+        }
+        let (resolver, _) = said(&["plugins", "info", "kp"]);
+        let (broker, _) = said(&["plugins", "info", "agent"]);
+        said(&["plugins", "info", "stamp"]);
+        for page in [resolver, broker] {
+            assert_eq!(page.contains("cannot be told"), unread == 1, "{page}");
+        }
+        let (document, _) = said(&["plugins", "info", "agent", "--json"]);
+        let document: serde_json::Value = serde_json::from_str(&document).unwrap();
+        assert_eq!(document["broker"]["bound_known"], unread == 0, "{document}");
+        for name in ["vault", "agent", "stamp"] {
+            run(&["plugins", "rm", name], home.path());
+        }
+    }
 }
 
 /// `plugins info` answers "why is my setting not applying" for the whole `[plugin.<name>]` table:
