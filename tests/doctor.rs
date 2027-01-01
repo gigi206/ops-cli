@@ -176,7 +176,8 @@ fn doctor_prints_the_preflight_structure() {
 }
 
 /// A mise shim named `bwrap` ahead on `PATH` is not the engine: the next one is, and where the shim
-/// is all there is, the engine is missing and the shim is named with the reason.
+/// is all there is, the engine is missing and the shim is named with the reason. There is no nix
+/// there either, and what to install is said of each.
 ///
 /// The next one is a program of the fixture's, which the engine's check takes on its owner and its
 /// mode without running it: that check then names it on every host, whatever the checks after it
@@ -208,6 +209,7 @@ fn a_mise_shim_is_never_the_sandbox_engine() {
             .env("XDG_DATA_HOME", data.path())
             // An engine named there is taken before any is looked for on `PATH`.
             .env_remove("SBX_BWRAP_BIN")
+            .env_remove("SBX_NIX_BIN")
             .env("PATH", path)
             .output()
             .expect("spawn sbx doctor");
@@ -215,15 +217,30 @@ fn a_mise_shim_is_never_the_sandbox_engine() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         let engine = the_check(&stdout, "bubblewrap");
         assert!(!engine.text.contains(&shim), "{stdout}");
+        if alone && !cfg!(feature = "bundled-nix") {
+            let nix = the_check(&stdout, "nix");
+            assert_eq!(
+                (nix.tag, detail(nix.text, "nix")),
+                ("FAIL", Some("not found"))
+            );
+            assert_eq!(verdict(&out), 1, "{stdout}");
+            assert!(
+                stderr.contains("install nix (the store engine sbx drives daemonlessly)"),
+                "{stderr}"
+            );
+        }
         if cfg!(feature = "bundled-bwrap") {
             continue;
         }
         if alone {
             assert_eq!(engine.tag, "FAIL", "{stdout}");
-            assert!(
-                stderr.contains(&format!("{shim} is a mise shim")),
-                "{stderr}"
-            );
+            assert_eq!(verdict(&out), 1, "{stdout}");
+            for said in [
+                &format!("{shim} is a mise shim"),
+                "install bubblewrap (the sandbox engine)",
+            ] {
+                assert!(stderr.contains(said), "{stderr}");
+            }
         } else {
             assert_eq!(engine.tag, "ok", "{stdout}");
             assert!(
