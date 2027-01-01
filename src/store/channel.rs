@@ -1202,14 +1202,14 @@ mod tests {
         );
     }
 
-    /// Both spellings of a pinned revision are written by hand, and only the bare one reached the
+    /// Both spellings of a pinned revision are written by hand, and both reach the
     /// witness. `github:NixOS/nixpkgs/<rev>` attests nothing the bare form does not: GitHub keeps
     /// pull-request heads in the upstream repository's reference space, so a commit pushed to a
     /// fork and never merged is served whole under the upstream name. The two forms resolve to the
-    /// same revision, so the spelling alone decided whether the warning could fire.
+    /// same revision, so the spelling alone must not decide whether the warning can fire.
     ///
     /// Asked of the pure decision rather than of `resolve_source_rev`, which spawns nix and reaches
-    /// GitHub: what changed is which sources carry a revision worth witnessing.
+    /// GitHub: what is pinned is which sources carry a revision worth witnessing.
     #[test]
     fn both_spellings_of_a_pinned_nixpkgs_revision_are_witnessed() {
         const PINNED: &str = "044bfe75bfe4c7bbe043dc17b5e42ea823b84a09";
@@ -1281,9 +1281,9 @@ mod tests {
 
     /// A comparison that fails while the endpoint answers is read as a revision the repository does
     /// not have, and the warning that follows tells the user the index may be hostile. One failed
-    /// request was enough for it, so an ancestor of `master` whose single comparison failed was
-    /// reported as outside `master`'s history. The comparison is now asked again, uncached, and
-    /// only a second failure accuses.
+    /// request is not enough for it: an ancestor of `master` whose single comparison failed would
+    /// be reported as outside `master`'s history. The comparison is asked again, uncached, and only
+    /// a second failure accuses.
     ///
     /// The other arms hold what the retry must not change: an endpoint that does not answer is no
     /// evidence and costs no second comparison, and a comparison that answers costs no control.
@@ -1849,9 +1849,8 @@ mod tests {
     fn refresh_of_a_revision_pin_reports_itself_even_when_the_witness_cannot_run() {
         // A 40-hex source resolves to itself without a channel lookup, so refreshing a fixed pin
         // reports the same revision as previous and new. `BOGUS_NIX` is the point: the pinned form
-        // is still witnessed against the repository, and that witness spawns nix — this pins that
-        // a witness which cannot run degrades to the pin rather than failing the refresh. It is
-        // not, as the name used to say, a path that never reaches nix at all.
+        // is still witnessed against the repository, and that witness spawns nix — this pins that a
+        // witness which cannot run degrades to the pin rather than failing the refresh.
         let base = TmpDir::new();
         let layout = Layout::under(&base.join("sbx"));
         std::fs::create_dir_all(layout.data_dir()).unwrap();
@@ -2261,8 +2260,8 @@ mod tests {
     fn the_engine_takes_its_own_source_and_falls_back_to_the_global_one() {
         let base = TmpDir::new();
         let layout = Layout::under(base.path());
-        // With none of its own it tracks the global source, which is what happened before the
-        // field existed; the lock it writes to is its own either way.
+        // With none of its own it tracks the global source; the lock it writes to is its own either
+        // way.
         assert_eq!(
             LockTarget::engine(&layout, None, Some("nixos-23.11")).source,
             "nixos-23.11"

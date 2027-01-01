@@ -1591,10 +1591,9 @@ fn every_check_doctor_prints_is_named_on_its_page() {
 /// them.
 ///
 /// Both lists claim to be complete, and both are written by hand, so a new category lands in the
-/// table beside the code that emits it and the guide keeps a shorter list that still says
-/// "every refusal". That is what happened: five categories, `asked-denied` among them, were
-/// answered by the proxy and shown by `sbx net logs` while appearing nowhere in the guide, so a
-/// reader who met one had no page to look it up on.
+/// table beside the code that emits it and the guide keeps a shorter list that still says "every
+/// refusal". A category answered by the proxy and shown by `sbx net logs` while appearing nowhere
+/// in the guide would leave the reader who meets it with no page to look it up on.
 ///
 /// The rustdoc table is the source of truth because it sits next to the emitting code; this only
 /// asserts that the guide names each of its tokens. It says nothing about the reverse direction:
@@ -1861,15 +1860,14 @@ fn the_guide_writes_its_line_breaks_as_line_breaks() {
 
 /// The guide writes no em dash of its own, and this is what fails when one arrives.
 ///
-/// The joints an em dash makes are written `:`, `,`, `;` or with parentheses. The rule was applied
-/// across the whole guide once and came back anyway, eight prose occurrences at a time, because
-/// nothing failed when one was introduced: it surfaced only when someone counted. That is the shape
-/// this module exists to move to build time.
+/// The joints an em dash makes are written `:`, `,`, `;` or with parentheses. A rule applied by
+/// hand comes back undone, one prose occurrence at a time, because nothing fails when one is
+/// introduced: it surfaces only when someone counts. That is the shape this module exists to move
+/// to build time.
 ///
 /// **The exception is real and cannot be dropped**: a line that quotes what the binary prints
 /// carries whatever punctuation the binary uses, and rewriting it would make the page lie about the
-/// screen. So a dash is accepted in exactly two positions, and both were measured before being
-/// allowed.
+/// screen. So a dash is accepted in exactly two positions.
 ///
 /// Inside a fenced block, unconditionally. The fence's tag does not separate a transcript from an
 /// authored snippet, so it cannot be the discriminator: the `sh` blocks of the `proc` and `fs` pages

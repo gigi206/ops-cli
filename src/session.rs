@@ -868,9 +868,9 @@ impl Registry {
         let final_path = self.dir.join(&name);
         // Staged and renamed by [`crate::sandbox::atomicfile`], whose temp is a dotfile — `list`
         // skips dotfiles, so an in-flight registration is never parsed or pruned by a concurrent
-        // lister — and carries the pid and a per-call counter. The name alone, which this wrote
-        // before, is shared by any two writers of the same record: the second truncates the inode
-        // the first is still filling, and the rename then publishes one writer's head over the
+        // lister — and carries the pid and a per-call counter. A temp named for the record alone
+        // would be shared by any two writers of that record: the second would truncate the inode
+        // the first is still filling, and the rename would then publish one writer's head over the
         // other's tail.
         crate::sandbox::atomicfile::write_atomic(&final_path, serialize(session).as_bytes())?;
         Ok(final_path)
@@ -1111,11 +1111,9 @@ fn parse_record(bytes: &[u8]) -> Option<Session> {
 ///
 /// The start time alone cannot see a process that has *finished*: a zombie's
 /// `/proc/<pid>/stat` still carries the original one, so the match holds for a
-/// session that ended. [`pid_is_live`] is what excludes it, and why it reads the
-/// state rather than only signalling — this was once judged a brief transient
-/// that self-clears on the next listing, which is true only where something
-/// reaps. A detached session's daemon is orphaned to init by design, so where
-/// init does not reap, nothing clears it.
+/// session that ended. [`pid_is_live`] is what excludes it, and why it reads the state rather than
+/// only signalling. That state does not always clear itself: a detached session's daemon is
+/// orphaned to init by design, so where init does not reap, nothing clears it.
 fn is_alive(session: &Session) -> bool {
     incarnation_is_live(session.pid, session.start_ticks)
 }
@@ -1383,9 +1381,9 @@ mod tests {
 
     #[test]
     fn a_session_answers_to_the_name_its_listing_leads_with_and_to_its_pid() {
-        // The defect this pins: `sbx session ls` printed NAME first, every addressing verb took
-        // only the pid, and the refusal sent the reader back to the listing they had just copied
-        // the name from.
+        // `sbx session ls` prints NAME first, so every addressing verb takes the name as well as
+        // the pid: refusing it would send the reader back to the listing they have just copied it
+        // from.
         let s = session_at("/home/me/web", 12377, 7, Kind::Shell);
         let name = crate::sandbox::cage_name(s.app(), &s.project);
 
@@ -1850,8 +1848,8 @@ mod tests {
         signal_if_match(pid, start.wrapping_add(1), libc::SIGKILL);
         // Waited for, and read through `try_wait` rather than through the start time: a process
         // killed but not yet reaped is a zombie whose `/proc/<pid>/stat` still carries the very
-        // start time recorded, so reading that would have called a killed child alive. Measured —
-        // the first version of this test passed with the guard removed.
+        // start time recorded, so reading that would call a killed child alive, and the test would
+        // pass with the guard removed.
         std::thread::sleep(Duration::from_millis(200));
         assert!(
             child.try_wait().expect("the child can be polled").is_none(),

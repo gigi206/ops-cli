@@ -689,12 +689,12 @@ fn out_links(gcroot: &Path) -> impl Iterator<Item = PathBuf> + '_ {
 /// that does not arise rather than a case being handled.
 ///
 /// Through [`crate::sandbox::atomicfile::write_atomic`] rather than a temp-and-rename written out
-/// here, which is what this was, and for the reasons that one states: its temp name carries a
-/// sequence number as well as the pid, so two stamps written in one process cannot collide on it —
-/// a roll walks every declared package — it opens `create_new` with `O_NOFOLLOW`, and it syncs the
-/// bytes and the directory entry before returning. What that last one buys is narrow but real: a
-/// stamp is read back to *skip* a build, so a present, right-sized file of zeros after a power cut
-/// is the one content it must never come back holding.
+/// here, for the reasons that one states: its temp name carries a sequence number as well as the
+/// pid, so two stamps written in one process cannot collide on it — a roll walks every declared
+/// package — it opens `create_new` with `O_NOFOLLOW`, and it syncs the bytes and the directory
+/// entry before returning. What that last one buys is narrow but real: a stamp is read back to
+/// *skip* a build, so a present, right-sized file of zeros after a power cut is the one content it
+/// must never come back holding.
 fn write_expr_stamp(stamp: &Path, digest: &str, target: &Path) {
     let Some(target) = target.to_str() else {
         return;

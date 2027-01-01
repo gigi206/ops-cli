@@ -2735,9 +2735,9 @@ pub(crate) const NAMES_NIX_DOES_NOT_READ_BARE: [&str; 13] = [
 /// network hiccup then reads as "this host cannot sandbox", which is the single distinction the
 /// task exists to make.
 ///
-/// There is no exception for a reason that names both. The sites that once said "host cannot
-/// sandbox (no userns/bwrap, or the base cache is unreachable)" could not tell which half had
-/// failed, so they now go through `probe_or_skip!`, which can.
+/// There is no exception for a reason that names both. A site that says "host cannot sandbox (no
+/// userns/bwrap, or the base cache is unreachable)" cannot tell which half failed, so such a site
+/// goes through `probe_or_skip!`, which can.
 ///
 /// The integration suites' two gate macros are not exceptions but the property made structural: a
 /// site written with `probe_or_skip!` cannot name an off-host reason, because the macro writes the

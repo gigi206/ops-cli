@@ -577,14 +577,12 @@ fn read_only_told(image: &Path, free: Option<u64>) -> String {
 
 /// Refuse a mount point whose options say `noexec`, or pass it through.
 ///
-/// Applied wherever a mount point is **returned**, not only where one is created. The check used to
-/// sit after the `udisksctl mount` in [`up`] alone, which put it behind two early returns that skip
-/// it — `ensure_mounted` hands back `State::Mounted` without looking, and `up` does the same. So it
-/// ran on exactly one call in a volume's life: the one that performed the transition. Worse, it
-/// poisoned itself — a refusal returned `Err` without unmounting, leaving the volume mounted, so the
-/// very next call saw `State::Mounted` and returned that noexec mount point with no complaint at all.
-///
-/// `State::Mounted` has carried `options` all along; both early returns simply discarded it.
+/// Applied wherever a mount point is **returned**, not only where one is created. After the
+/// `udisksctl mount` in [`up`] alone, it would sit behind two early returns that skip it, those of
+/// `ensure_mounted` and `up` for a volume already up, and run on exactly one call in a volume's
+/// life: the one that performs the transition. A refusal there would also undo itself — the volume
+/// stays mounted, so the very next call would return that noexec mount point with no complaint at
+/// all. `State::Mounted` carries `options` for this.
 fn refuse_noexec(mount_point: PathBuf, options: &str) -> Result<PathBuf, String> {
     if mount_is_noexec(options) {
         return Err(format!(
@@ -600,10 +598,10 @@ fn refuse_noexec(mount_point: PathBuf, options: &str) -> Result<PathBuf, String>
 /// of those is affected, but a data directory may well sit under such a path.
 ///
 /// Decoded through bytes rather than chars, and reassembled once at the end. Pushing each input
-/// byte as a `char` re-encoded everything above ASCII: a path under `/media/josé` came back as
-/// `/media/josÃ©`, which matches no mount point, so `state` reported a mounted volume as detached
-/// and `up` would try to mount it again. Only the escapes are ASCII; every other byte of the path,
-/// UTF-8 or not, is carried through untouched.
+/// byte as a `char` would re-encode everything above ASCII: a path under `/media/josé` would come
+/// back as `/media/josÃ©`, which matches no mount point, so `state` would report a mounted volume
+/// as detached and `up` would try to mount it again. Only the escapes are ASCII; every other byte
+/// of the path, UTF-8 or not, is carried through untouched.
 fn unescape_mountinfo(b: &[u8]) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -3125,10 +3123,10 @@ this line has no separator at all
         assert_eq!(mp, PathBuf::from("/run/media/u/my vol"));
     }
 
-    /// The escapes are ASCII; everything else on the line is UTF-8 that must survive untouched.
-    /// A byte-at-a-time `as char` re-encoded every byte above ASCII, so a data directory under an
-    /// accented path never matched its own mount point: `state` called a mounted volume detached,
-    /// and `up` set out to mount it a second time.
+    /// The escapes are ASCII; everything else on the line is UTF-8 that must survive untouched. A
+    /// byte-at-a-time `as char` would re-encode every byte above ASCII, and a data directory under
+    /// an accented path would never match its own mount point: `state` would call a mounted volume
+    /// detached, and `up` would set out to mount it a second time.
     #[test]
     fn a_mount_point_outside_ascii_survives_unescaping() {
         let table = "41 30 7:60 / /run/media/josé/my\\040vol rw - btrfs /dev/loop3 rw\n";
@@ -3964,10 +3962,10 @@ this line has no separator at all
 
     /// A pointer that exists and cannot be read is not a machine without one.
     ///
-    /// The two answers used to be the same `None`, and the one that follows from it is the
-    /// permissive reading: `follow_volume` stops looking, the layout falls back to the default
-    /// data directory, and a fresh empty store is provisioned there while the adopted volume still
-    /// holds everything. `sbx storage status` then reports no volume adopted, which invites an
+    /// Answered with the same `None`, it would get the permissive reading: `follow_volume` would
+    /// stop looking, the layout would fall back to the default data directory, and a fresh empty
+    /// store would be provisioned there while the adopted volume still holds
+    /// everything. `sbx storage status` would then report no volume adopted, which invites an
     /// `adopt` that overwrites the pointer. Absence stays free; anything else is propagated, the
     /// way [`loops_for`] and the config loader's global layer propagate theirs.
     #[test]
@@ -4689,10 +4687,11 @@ this line has no separator at all
     /// Every entry keeps its own modification time, directories and symlinks included.
     ///
     /// What the doc above promises is that a copied tree is indistinguishable from the original to
-    /// anything that looks at timestamps, and only files were carrying theirs: a directory's date
-    /// is rewritten by every entry created inside it, so a copy left each one at the moment it was
-    /// written rather than at the moment the original was. A store normalises its dates, which is
-    /// what makes the difference visible there rather than merely present.
+    /// anything that looks at timestamps, and a file's own date is not enough for that: a
+    /// directory's date is rewritten by every entry created inside it, so a copy that did not set
+    /// it back would leave each one at the moment it was written rather than at the moment the
+    /// original was. A store normalises its dates, which is what makes the difference visible there
+    /// rather than merely present.
     #[test]
     fn a_copied_tree_keeps_the_dates_of_its_directories_and_links() {
         use std::os::unix::fs::MetadataExt;
@@ -5480,11 +5479,11 @@ this line has no separator at all
         );
     }
 
-    /// The `noexec` refusal used to live only after the `udisksctl mount` in `up`, which put it
-    /// behind two early returns that skip it: `ensure_mounted` and `up` both hand back
-    /// `State::Mounted` without looking at the options it carries. So it ran on exactly one call in
-    /// a volume's life — and since the refusal returned `Err` without unmounting, the volume it had
-    /// just refused stayed up, and the *next* call took the early return and accepted it.
+    /// The `noexec` refusal is asked wherever a mount point is handed back, and not only after the
+    /// `udisksctl mount` in `up`. There it would sit behind the two early returns of
+    /// `ensure_mounted` and `up`, which hand back a volume already up. It would run on exactly one
+    /// call in a volume's life — and a volume that refusal left up would be accepted by the *next*
+    /// call, through the early return.
     ///
     /// The decision itself is what is pinned here; that the two hand-backs go through it is
     /// [`a_volume_already_up_is_handed_back_and_nothing_is_asked_of_udisks`]'s.

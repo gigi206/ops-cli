@@ -794,7 +794,7 @@ mod tests {
     }
 
     /// A tree as deep as a walk by full path reads is hashed, where a descent spending a stack
-    /// frame per level overflowed the thread and aborted the process. In a process of its own,
+    /// frame per level would overflow the thread and abort the process. In a process of its own,
     /// since an overflow ends the whole of it.
     #[test]
     fn a_tree_as_deep_as_a_checkout_writes_is_hashed_without_overflowing() {
@@ -1172,8 +1172,7 @@ mod tests {
         let mut path = "plugins/pass".to_string();
         let mut sha256 = "a".repeat(64);
         let mut description = "a credential resolver".to_string();
-        // Absent unless the test sets it, which is the shape of every entry listed before there
-        // was a second kind.
+        // Absent unless the test sets it: an entry may leave its `type` out.
         let mut plugin_type = String::new();
         match field {
             "type" => plugin_type = format!("type = \"{value}\"\n"),
@@ -1219,8 +1218,7 @@ mod tests {
         assert!(err.contains("missing `scheme`"), "{err}");
     }
 
-    /// An entry with no `type` is the shape every catalogue had before there were two kinds, and
-    /// it still means what it meant then.
+    /// An entry may leave its `type` out, and it then describes a resolver.
     #[test]
     fn an_entry_without_a_type_is_a_resolver() {
         let cat = Catalogue::parse(one_entry("version", "1.0.0").as_bytes()).expect("parses");
@@ -1298,8 +1296,8 @@ mod tests {
     ///
     /// `type`, `scheme`, `path`, `sha256` and the entry name reach a terminal mainly through a
     /// *refusal*, and every one of those refusals quotes the value it is refusing, so leaving them
-    /// unguarded made the refusal itself the injection. For the same reason the guard runs before
-    /// the shape checks rather than beside them.
+    /// unguarded would make the refusal itself the injection. For the same reason the guard runs
+    /// before the shape checks rather than beside them.
     #[test]
     fn a_control_character_is_refused_in_every_catalogue_field() {
         const ESC: char = '\u{1b}';

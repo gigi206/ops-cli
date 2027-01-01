@@ -378,12 +378,13 @@ mod tests {
     /// A manifest cannot name a forbidden header in a spelling the guard misses and the wire folds.
     ///
     /// `header_name_eq` treats `_` as `-` on the injection path — deliberately, so a *client*
-    /// cannot dodge a strip with an alternate spelling. This guard compared exactly, so a
-    /// *manifest* could: `content_length` passed validation, then `reserialize_request` recognised
-    /// it as `Content-Length`, dropped the client's real one and emitted the plugin's. The
-    /// streaming path adds no length of its own, so the upstream received a head with neither
-    /// `Content-Length` nor `Transfer-Encoding` and a body behind it — the CL/TE desync the list
-    /// exists to prevent, on a connection that then goes back to the pool.
+    /// cannot dodge a strip with an alternate spelling. This guard folds the two as well, since an
+    /// exact comparison would let a *manifest* do it: `content_length` would pass validation, then
+    /// `reserialize_request` would recognise it as `Content-Length`, drop the client's real one and
+    /// emit the plugin's. The streaming path adds no length of its own, so the upstream would
+    /// receive a head with neither `Content-Length` nor `Transfer-Encoding` and a body behind it —
+    /// the CL/TE desync the list exists to prevent, on a connection that then goes back to the
+    /// pool.
     #[test]
     fn a_forbidden_header_cannot_be_smuggled_past_the_guard_with_an_underscore() {
         for spelling in [

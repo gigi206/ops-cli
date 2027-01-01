@@ -706,9 +706,9 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     /// The completion oracle runs on a keystroke, so it resolves the layout without acting. The
-    /// ordinary resolution follows a volume pointer by **mounting** the volume: completing an
-    /// argument attached a loop device and mounted a filesystem, which on a udisks setup is a
-    /// password prompt for pressing TAB.
+    /// ordinary resolution follows a volume pointer by **mounting** the volume: through it,
+    /// completing an argument would attach a loop device and mount a filesystem, which on a udisks
+    /// setup is a password prompt for pressing TAB.
     ///
     /// A pointer at an image that is not mounted (here, one that does not exist at all) leaves the
     /// default directory in place and touches nothing.

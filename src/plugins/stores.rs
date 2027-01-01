@@ -2066,11 +2066,9 @@ mod tests {
 
     /// The `pubkey` doc names its readers, so the count has to be kept honest by something.
     ///
-    /// It listed one and was wrong about a second: `update` was said never to read the file, and it
-    /// does — after a verification failure, to name the likeliest cause. Two more readers had
-    /// appeared since the sentence was written and were not in it. A doc that enumerates is worth
-    /// more than one that summarises only while the enumeration is true, and nothing but a count
-    /// notices when a fifth reader arrives.
+    /// A doc that enumerates is worth more than one that summarises only while the enumeration is
+    /// true, and nothing but a count notices when a fifth reader arrives. A reader is easy to leave
+    /// out: `update` reads the file only after a verification failure, to name the likeliest cause.
     #[test]
     fn every_repo_pubkey_reader_is_named_in_its_doc() {
         let source = include_str!("stores.rs");
@@ -2111,9 +2109,9 @@ mod tests {
     }
 
     /// `pubkey` is a root file of a freshly cloned, entirely untrusted repository, and it is read
-    /// **before** the catalogue and its signature — earlier than anything there is to verify. It was
-    /// the one store-root read that went through a plain `read_to_string`, so it followed a leaf
-    /// symlink and had no ceiling: `pubkey -> /dev/zero` read until the host ran out of memory.
+    /// **before** the catalogue and its signature — earlier than anything there is to verify. A
+    /// plain `read_to_string` would follow a leaf symlink and have no ceiling:
+    /// `pubkey -> /dev/zero` would read until the host ran out of memory.
     #[test]
     fn the_repo_pubkey_is_read_under_the_same_guard_as_the_catalogue() {
         let dir = crate::testutil::TmpDir::new();

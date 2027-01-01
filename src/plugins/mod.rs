@@ -3230,10 +3230,10 @@ mod tests {
     /// No grant path may name sbx's own control plane, whatever kind declares it.
     ///
     /// The `state` grant is a boolean and never a path so that a plugin cannot pick a directory —
-    /// its own, or another plugin's. `allow_paths` is a path, and it had no denylist at all, while
-    /// the sibling surface, a project config's `binds`, has one and is held to it. The sharpest
-    /// target is the global config directory: `[plugin.<name>] env` carries other plugins'
-    /// credentials there in the clear, which is what the table is for.
+    /// its own, or another plugin's. `allow_paths` is a path, so it is held to a denylist, as the
+    /// sibling surface, a project config's `binds`, is. The sharpest target is the global config
+    /// directory: `[plugin.<name>] env` carries other plugins' credentials there in the clear,
+    /// which is what the table is for.
     #[test]
     fn no_grant_path_may_name_sbxs_own_control_plane() {
         let roots = vec![
@@ -3306,9 +3306,9 @@ mod tests {
     /// A resolver claims its scheme, so the resolution path can always tell two apart. A `name`
     /// is what a *config* writes: `[plugin.<name>] env` is applied to every plugin whose name
     /// matches, and that table is where a token for one plugin is put, so two resolvers answering
-    /// to one name each receive the other's credentials. The sweep that already disabled a broker
-    /// and a signer sharing a name did not look at resolvers at all. Its two arms are the witness
-    /// here: distinct names stay live.
+    /// to one name would each receive the other's credentials. The sweep that disables a broker and
+    /// a signer sharing a name therefore looks at resolvers too. Two resolvers under distinct
+    /// names, which stay live, are the witness.
     #[test]
     fn two_resolvers_under_one_name_are_disabled_like_two_under_one_scheme() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -3769,9 +3769,9 @@ mod tests {
     /// The cross-type sweep has to read the conflict map, not just the two indexes.
     ///
     /// `claim` removes an ambiguous key from its index, so a name already ambiguous *within* one
-    /// type is no longer there to be compared against the other type. Two brokers and one signer
-    /// named `gpg-agent` therefore left the signer live under a name every surface reports as
-    /// ambiguous — and `sign = "gpg-agent"` resolved to it.
+    /// type is not there to be compared against the other type. On the indexes alone, two brokers
+    /// and one signer named `gpg-agent` would leave the signer live under a name every surface
+    /// reports as ambiguous — and `sign = "gpg-agent"` would resolve to it.
     #[test]
     fn a_name_ambiguous_within_one_type_still_disables_the_other_types_claimant() {
         let root = crate::testutil::TmpDir::new();
@@ -4538,8 +4538,9 @@ mod tests {
     #[test]
     fn a_relative_literal_path_is_refused() {
         assert!(expand_allow_path("allow_paths", "relative/path", &Expansion::default()).is_err());
-        // Two manifest keys reach this function, and a refusal names the one the entry is in. Every
-        // message said `allow_paths`, so a bad `mask_paths` entry sent its author to the wrong list.
+        // Two manifest keys reach this function, and a refusal names the one the entry is in: a
+        // message that always said `allow_paths` would send the author of a bad `mask_paths` entry
+        // to the wrong list.
         for (field, entry) in [
             ("mask_paths", "relative/path"),
             ("mask_paths", ""),
@@ -4556,11 +4557,11 @@ mod tests {
 
     /// A grant path that climbs with `..` is refused, at admission and by the control-plane check
     /// every spawn applies. That check resolves a path as far as it exists, and a `..` behind a
-    /// missing component stops the walk: `/h/.config/nope/../sbx` came back as written and,
-    /// compared component by component, was inside no root. The mount is a `try`, so it bound
-    /// nothing while `nope` was missing and the check refused it once `nope` existed; a component
-    /// appearing between the two was the one way to the root. No manifest needs `..`, so it is
-    /// refused rather than resolved. Every admitted shape is reported.
+    /// missing component stops the walk: `/h/.config/nope/../sbx` would come back as written and,
+    /// compared component by component, be inside no root. The mount is a `try`, so it would bind
+    /// nothing while `nope` is missing, and the check would refuse it as soon as `nope` exists; a
+    /// component appearing between the two would be the one way to the root. No manifest needs
+    /// `..`, so it is refused rather than resolved. Every admitted shape is reported.
     #[test]
     fn a_grant_path_that_climbs_with_dot_dot_is_refused() {
         let roots = vec![PathBuf::from("/h/.config/sbx")];
@@ -4596,12 +4597,12 @@ mod tests {
 
     #[test]
     fn an_unset_variable_drops_its_entry_instead_of_refusing_the_plugin() {
-        // An entry needing an unset variable is dropped, not fatal. Refusing disabled the whole
-        // plugin over one optional path: `$XDG_RUNTIME_DIR` is unset under cron, a session-less
-        // ssh or a container, and `pass://` then vanished from the registry entirely. Dropping
-        // matches what the mount already does — every grant path is a `--ro-bind-try`, so an
-        // absent one is skipped — and it only ever gives the cage *less*. The runner warns, so
-        // the narrower grant is stated rather than silent.
+        // An entry needing an unset variable is dropped, not fatal. Refusing would disable the
+        // whole plugin over one optional path: `$XDG_RUNTIME_DIR` is unset under cron, a
+        // session-less ssh or a container, and `pass://` would then vanish from the registry
+        // entirely. Dropping matches what the mount already does — every grant path is a
+        // `--ro-bind-try`, so an absent one is skipped — and it only ever gives the cage *less*.
+        // The runner warns, so the narrower grant is stated rather than silent.
         let exp = Expansion {
             home: Some(PathBuf::from("/home/u")),
             runtime: None,
@@ -5559,8 +5560,8 @@ mod tests {
 
     /// A staging directory, and every directory the copy makes in it, is created fresh and never
     /// adopted. A recursive create accepts a name that already resolves to a directory, a link to
-    /// one included, so a link planted at the destination redirected the whole copy into its
-    /// target. Both shapes refuse now and leave what was there untouched; a fresh destination, the
+    /// one included, so a link planted at the destination would redirect the whole copy into its
+    /// target. Both shapes are refused and leave what is there untouched; a fresh destination, the
     /// witness, still receives the tree.
     #[test]
     fn a_copy_never_adopts_what_already_sits_at_its_destination() {
@@ -5625,7 +5626,7 @@ mod tests {
     /// The source is read from the descriptor it was opened on, never by its path again. With the
     /// path swapped for a link to another tree once the root is open, as a cage writing the source
     /// during an install could, the copy still takes the tree that was opened, down to a file in a
-    /// subdirectory: a path walk resolved the link and copied the decoy instead.
+    /// subdirectory: a path walk would resolve the link and copy the decoy instead.
     #[test]
     fn a_source_swapped_for_a_link_after_it_was_opened_is_not_followed() {
         use std::os::unix::ffi::OsStrExt;
@@ -5970,8 +5971,8 @@ mod tests {
     /// Something other than a plugin directory under the name an install takes is refused with
     /// the one way out that works. Discovery names a link and skips it, and `sbx plugins rm`
     /// removes only a plugin directory, so the "already installed — remove it first with
-    /// `sbx plugins rm`" remedy, reached by following the link, sent the user to a command that
-    /// refuses it. Each shape sits in a tree of its own and every miss is reported.
+    /// `sbx plugins rm`" remedy, reached by following the link, would send the user to a command
+    /// that refuses it. Each shape sits in a tree of its own and every miss is reported.
     #[test]
     fn install_refuses_a_link_or_a_file_under_its_name_with_a_way_out_that_works() {
         let src_root = crate::testutil::TmpDir::new();
@@ -6281,8 +6282,8 @@ mod tests {
     /// A plugin's name is one namespace across every type, so a name held by a plugin of *another*
     /// type, or one already contested, refuses the install as a broker's name does. The registry
     /// disables a resolver that shares its name with any plugin, because `[plugin.<name>] env` is
-    /// applied to every plugin of that name; an install that only weighed a resolver's scheme, and
-    /// a broker's or signer's name against those two types, succeeded into that disabled state.
+    /// applied to every plugin of that name; an install that weighed only a resolver's scheme, and
+    /// a broker's or signer's name against those two types, would succeed into that disabled state.
     /// Each shape is placed in a tree of its own and every admission is reported, so a guard that
     /// covers one shape cannot stand in for the others.
     #[test]

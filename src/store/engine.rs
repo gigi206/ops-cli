@@ -1350,10 +1350,10 @@ mod tests {
 
     /// The trusted `PATH` scan takes the first candidate that passes and skips the rest.
     ///
-    /// The same ordering `pick_engine_bin` applies to an engine, on the host tools that had only
-    /// the absolute-entry half of the rule: a world-writable early match must not shadow a sound
-    /// later one, and a list with nothing sound must resolve to nothing rather than to its first
-    /// entry. The verdict is injected, so the process `PATH` is never touched.
+    /// The same ordering `pick_engine_bin` applies to an engine, on the host tools: a
+    /// world-writable early match must not shadow a sound later one, and a list with nothing sound
+    /// must resolve to nothing rather than to its first entry. The verdict is injected, so the
+    /// process `PATH` is never touched.
     #[test]
     fn the_trusted_path_scan_skips_an_untrusted_match_for_a_later_sound_one() {
         let early = PathBuf::from("/early/nft");
@@ -1414,9 +1414,9 @@ mod tests {
 
     /// A binary the probe cannot look at is not an absent one.
     ///
-    /// Read as absent, an override behind a directory sbx may not search yielded to the next tier
-    /// in silence, which is the substitution a present override is refused to prevent. A name with
-    /// nothing there, or behind a component that is not a directory, still reads as absent: that
+    /// Read as absent, an override behind a directory sbx may not search would yield to the next
+    /// tier in silence, which is the substitution a present override is refused to prevent. A name
+    /// with nothing there, or behind a component that is not a directory, does read as absent: that
     /// is what lets a stale override fall through.
     #[test]
     fn an_engine_the_probe_cannot_read_is_untrusted_and_a_missing_one_is_absent() {
