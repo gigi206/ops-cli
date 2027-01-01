@@ -1767,50 +1767,58 @@ mod tests {
     }
 
     /// The relay ends on the child's exit, not on the last copy of the slave closing, and passes on
-    /// what the child wrote before it exited. Run alone, in a process whose stdin is `/dev/null`,
-    /// so the relay reads no terminal and its standard output is this test's to read.
+    /// what the child wrote before it exited, whether what the child left behind is quiet or goes
+    /// on writing. Run alone, in a process whose stdin is `/dev/null`, so the relay reads no
+    /// terminal and its standard output is this test's to read.
     #[test]
     fn the_relay_ends_when_the_child_exits_though_something_it_left_holds_the_terminal() {
-        let started = Instant::now();
-        let ran = crate::testutil::run_within(
-            crate::testutil::alone(
-                concat!(
-                    module_path!(),
-                    "::a_relay_whose_child_leaves_a_holder_behind"
-                ),
-                "",
-            )
-            .stdin(std::process::Stdio::null()),
-            "the relay whose child leaves a holder behind",
-        );
-        assert!(
-            ran.ended_well(),
-            "the process ended with {}: {}{}",
-            ran.status,
-            ran.stdout,
-            ran.stderr
-        );
-        assert!(
-            ran.stdout.contains("written before the exit"),
-            "what the child wrote before it exited must reach the terminal: {}",
-            ran.stdout
-        );
-        assert!(
-            started.elapsed() < Duration::from_secs(8),
-            "the relay waited for the holder ({:?})",
-            started.elapsed()
-        );
+        for holder in ["quiet", WRITES_ON] {
+            let started = Instant::now();
+            let ran = crate::testutil::run_within(
+                crate::testutil::alone(
+                    concat!(
+                        module_path!(),
+                        "::a_relay_whose_child_leaves_a_holder_behind"
+                    ),
+                    holder,
+                )
+                .stdin(std::process::Stdio::null()),
+                "the relay whose child leaves a holder behind",
+            );
+            assert!(
+                ran.ended_well(),
+                "{holder}: the process ended with {}: {}{}",
+                ran.status,
+                ran.stdout,
+                ran.stderr
+            );
+            assert!(
+                ran.stdout.contains("written before the exit"),
+                "what the child wrote before it exited must reach the terminal: {}",
+                ran.stdout
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(8),
+                "{holder}: the relay waited for the holder ({:?})",
+                started.elapsed()
+            );
+        }
     }
+
+    /// What [`a_relay_whose_child_leaves_a_holder_behind`] is run with for a holder that writes
+    /// more often than the relay waits for the master to be quiet.
+    const WRITES_ON: &str = "writes on";
 
     /// The relay run by
     /// [`the_relay_ends_when_the_child_exits_though_something_it_left_holds_the_terminal`];
     /// anywhere else it does nothing. The child leaves a grandchild holding the slave for ten
-    /// seconds, writes a line and exits with 3; the relay must answer 3 well before the grandchild
-    /// lets the slave go.
+    /// seconds, writing to it all along under [`WRITES_ON`], writes a line and exits with 3; the
+    /// relay must answer 3 well before the grandchild lets the slave go.
     #[test]
     #[ignore = "run alone by the test that reads how it ended, with stdin off any terminal"]
     fn a_relay_whose_child_leaves_a_holder_behind() {
-        crate::testutil::when_run_alone(|_| {
+        crate::testutil::when_run_alone(|holder| {
+            let writes_on = holder == WRITES_ON;
             let mut pair = [-1 as libc::c_int; 2];
             // SAFETY: `openpty` fills the two out-params; the name, termios and size are null.
             assert_eq!(
@@ -1833,8 +1841,9 @@ mod tests {
                 0
             );
             let (read_fd, write_fd) = (ends[0], ends[1]);
-            // SAFETY: the child runs only `close`, `fork`, `getpid`, `write`, `sleep` and `_exit`,
-            // all async-signal-safe, on descriptors and local arrays prepared before the fork.
+            // SAFETY: the child runs only `close`, `fork`, `getpid`, `write`, `sleep`, `usleep` and
+            // `_exit`, which take no lock and allocate nothing, on descriptors and local arrays
+            // prepared before the fork.
             let child = unsafe { libc::fork() };
             assert!(child >= 0, "fork failed");
             if child == 0 {
@@ -1843,7 +1852,12 @@ mod tests {
                     if libc::fork() == 0 {
                         let pid = libc::getpid().to_ne_bytes();
                         libc::write(write_fd, pid.as_ptr().cast(), pid.len());
-                        libc::sleep(10);
+                        for _ in 0..500 {
+                            if writes_on {
+                                libc::write(slave, b".".as_ptr().cast(), 1);
+                            }
+                            libc::usleep(20_000);
+                        }
                         libc::_exit(0);
                     }
                     let line = b"written before the exit\n";
@@ -1883,6 +1897,37 @@ mod tests {
                 took < Duration::from_secs(5),
                 "the relay ended only after {took:?}, with the holder gone rather than the child"
             );
+            Ok(())
+        });
+    }
+
+    /// A stop this process was started ignoring is still ignored while the relay runs, and the
+    /// resize beside it is caught. Run alone: what a signal does is the whole process's.
+    #[test]
+    fn a_stop_ignored_from_the_start_stays_ignored() {
+        let ran = crate::testutil::run_alone(concat!(
+            module_path!(),
+            "::a_relay_installed_where_a_stop_is_ignored"
+        ));
+        assert!(ran.ended_well(), "{}{}", ran.stdout, ran.stderr);
+    }
+
+    /// The relay installed by [`a_stop_ignored_from_the_start_stays_ignored`]; anywhere else it
+    /// does nothing.
+    #[test]
+    #[ignore = "run alone by the test that reads how it ended"]
+    fn a_relay_installed_where_a_stop_is_ignored() {
+        crate::testutil::when_run_alone(|_| {
+            // SAFETY: sets one signal's disposition to the kernel's own, in a process of its own.
+            unsafe { libc::signal(libc::SIGTERM, libc::SIG_IGN) };
+            let relay = SignalRelay::install()?;
+            for signal in [libc::SIGTERM, libc::SIGWINCH] {
+                // SAFETY: a plain integer; the signal is handled on this thread before it returns.
+                unsafe { libc::raise(signal) };
+            }
+            let caught = drain_signals(relay.read_fd());
+            assert!(caught.resized, "the relay is installed");
+            assert!(!caught.stop, "a stop ignored from the start is not caught");
             Ok(())
         });
     }
