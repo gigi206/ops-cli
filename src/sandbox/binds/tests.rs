@@ -324,7 +324,7 @@ fn a_declared_distribution_supplies_its_own_fhs_so_sbx_emits_none_of_it() {
 }
 
 #[test]
-fn no_distribution_leaves_the_mount_plan_exactly_as_it_was() {
+fn no_distribution_adds_neither_a_root_nor_a_writable_ancestor() {
     let spec = assembled();
     assert!(
         !spec
@@ -1280,7 +1280,8 @@ fn a_bind_the_project_covers_is_named_rather_than_silently_lost() {
 #[test]
 fn assemble_emits_launcher_extra_binds_after_the_structural_mounts() {
     // The egress machinery binds (the socket, the CA) must land *after* the tmpfs each sits on,
-    // which would cover it otherwise, and carry their declared mode.
+    // which would cover it otherwise, and carry their declared mode. Every one of them lands after
+    // the project too: a `[fs]` mask is one, and would be covered by the tree it closes a file of.
     let paths = base_paths();
     let overlay = Overlay {
         env: &[],
@@ -1343,6 +1344,14 @@ fn assemble_emits_launcher_extra_binds_after_the_structural_mounts() {
             .position(|pair| pair[0] == "--tmpfs" && pair[1] == dest)
             .unwrap_or_else(|| panic!("no tmpfs at {dest}: {text:?}"))
     };
+    let project = text
+        .windows(2)
+        .position(|pair| pair == ["/home/u/proj", "/home/u/proj"])
+        .expect("the project is mounted at its own path");
+    assert!(
+        sock.min(ca) > project,
+        "a launcher's mount must follow the project: {text:?}"
+    );
     assert!(
         sock > tmpfs("/tmp"),
         "the socket must follow the tmpfs it sits on: {text:?}"
@@ -3474,8 +3483,8 @@ fn the_grant_reaches_the_pool_sbx_run_fills_only_from_a_held_descriptor() {
 fn distro_mountpoints_cover_every_structural_destination() {
     // The list of mountpoints a provisioned tree carries is written by hand, and a structural mount
     // added later would otherwise land on a destination no image has and no launch can create. Each
-    // destination has to be accounted for by exactly one of the three: the image supplies it, the
-    // tree carries a mountpoint for it, or a tmpfs covers the directory it is under.
+    // destination has to be accounted for: the image supplies it, the tree carries a mountpoint for
+    // it, or a tmpfs covers the directory it is under.
     //
     // The ssh client configuration is one of them on a launch that needs it, and `distro_writable`,
     // which reads the binds, does not see it: the tree carries a mountpoint for it like the others.
@@ -3698,15 +3707,18 @@ fn the_mountpoints_a_tree_is_given_are_empty_and_of_the_right_kind() {
 
     crate::sandbox::binds::create_distro_mountpoints(&rootfs).unwrap();
 
-    assert!(rootfs.join("nix").is_dir());
-    assert!(rootfs.join("etc/machine-id").is_file());
-    assert!(rootfs.join("var/lib/dbus/machine-id").is_file());
     let meta = |rel: &str| std::fs::symlink_metadata(rootfs.join(rel)).unwrap();
+    for (path, kind) in crate::sandbox::binds::DISTRO_MOUNTPOINTS {
+        let meta = meta(path.trim_start_matches('/'));
+        let of_its_kind = match kind {
+            Mountpoint::Dir => meta.is_dir(),
+            Mountpoint::File => meta.is_file(),
+        };
+        assert!(of_its_kind, "`{path}`: {:?}", meta.file_type());
+    }
     for rel in ["etc/resolv.conf", "etc/hosts"] {
-        assert!(meta(rel).is_file(), "`{rel}` is an empty file, not a link");
         assert_eq!(meta(rel).len(), 0, "`{rel}`");
     }
-    assert!(meta("usr/share/zoneinfo").is_dir());
     assert_eq!(
         std::fs::read(&outside).unwrap(),
         b"host",

@@ -36,7 +36,8 @@ fn a_scope_is_percent_encoded_so_the_query_cannot_be_read_two_ways() {
 
 #[test]
 fn only_a_bearer_challenge_is_followed() {
-    // `Basic` would mean presenting a credential sbx neither has nor was given.
+    // `Basic` names nowhere to ask for a token: a declared credential answers it, or nothing does
+    // ([`basic_answer`]).
     assert!(
         token("Basic realm=\"private\"", None, far())
             .unwrap()

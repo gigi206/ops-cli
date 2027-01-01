@@ -517,8 +517,8 @@ fn the_cage_builds_a_fresh_derivation_offline_from_the_seeded_base() {
     }
 
     // hello: realised into the shared store but NOT a seeded root — the discriminant's
-    // non-seeded dependency. (jq was the original probe but is now in the curated base
-    // toolset, so it IS seeded and could no longer serve as the non-seeded discriminant.)
+    // non-seeded dependency. A tool of the curated base toolset, `jq` among them, is seeded and
+    // would tell nothing apart.
     let hello = crate::store::provision(
         &nix,
         &layout,
@@ -951,7 +951,7 @@ fn a_mise_used_tool_is_activated_on_path_in_a_later_launch() {
         )
     };
 
-    // the shared store must stay byte-identical across the whole sequence
+    // the shared store must keep the same names and sizes across the whole sequence
     let shared_paths = layout.store_dir().join("nix").join("store");
     let before = fingerprint(&shared_paths);
 
@@ -959,7 +959,7 @@ fn a_mise_used_tool_is_activated_on_path_in_a_later_launch() {
     // home, builds tree into the project's own store. The tool has to sit OUTSIDE the
     // curated base toolset (`fhs::BASE_TOOLS`): a base tool's own bin is already on PATH,
     // which would muddy the shim-vs-real-bin distinction this test asserts. That rules out
-    // `jq`, and now `rg`, `fd` and `yq` as well.
+    // `jq`, `rg`, `fd` and `yq`.
     let (ok, _out, err) = run_script("mise use -g nix:tree 1>&2");
     assert!(ok, "`mise use -g nix:tree` failed:\n{err}");
 
