@@ -319,9 +319,9 @@ mod tests {
     const HASH: &str = "sha256-+mBp+wPrJRV/HpaimQHcqBuwqZcPWTbKJVNCVW7ELgo=";
 
     /// The `deb:` twin holds a GitHub release asset to TLS whatever the launch allows
-    /// (`a_github_release_asset_is_held_to_tls_whatever_the_launch_allows` there); this backend
-    /// passed the launch's flag through instead, so the same asset was refused for one backend and
-    /// accepted for the other.
+    /// (`a_github_release_asset_is_held_to_tls_whatever_the_launch_allows` there), and so does this
+    /// backend: passing the launch's flag through would refuse the same asset for one backend and
+    /// accept it for the other.
     #[test]
     fn a_github_release_asset_is_held_to_tls_whatever_the_launch_allows() {
         let http_asset = serde_json::json!({
@@ -477,10 +477,9 @@ mod tests {
 
     #[test]
     fn select_appimage_asset_prefers_the_plain_arch_build_over_a_same_arch_gpu_variant() {
-        // The `deb:` twin of this case was fixed once (see `select_deb_asset_prefers_…` in
-        // `super::super::deb`); this backend shared the rule but not the fix, and selected the
-        // variant. The arch token sorts `x86_64-vulkan.appimage` before `x86_64.appimage`
-        // (`-` < `.`), so a first-contains match takes the variant; the terminal-arch preference in
+        // The `deb:` twin of this case is `select_deb_asset_prefers_…` in `super::super::deb`. The
+        // arch token sorts `x86_64-vulkan.appimage` before `x86_64.appimage` (`-` < `.`), so a
+        // first-contains match would take the variant; the terminal-arch preference in
         // `prebuilt::select_release_asset` selects the plain build for both backends alike.
         let json = serde_json::json!({
             "assets": [

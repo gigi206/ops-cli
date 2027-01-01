@@ -458,12 +458,12 @@ mod tests {
     /// through it.
     ///
     /// The case the module exists for, and the one that needs no race at all: in-cage code replaces
-    /// a directory in the middle of a tree it holds read-write with a link to somewhere it owns, and
-    /// the next launch walks the same chain. What the descriptor walk adds on top of this is the
-    /// window *inside* one walk, between a component's check and the resolution that walks through
-    /// it. That window is closed by construction rather than by this test: racing it against the
-    /// previous implementation does not reach it, so there is no red to calibrate against and the
-    /// property is asserted where it can be — the elsewhere stays untouched.
+    /// a directory in the middle of a tree it holds read-write with a link to somewhere it owns,
+    /// and the next launch walks the same chain. What the descriptor walk adds on top of this is
+    /// the window *inside* one walk, between a component's check and the resolution that walks
+    /// through it. That window is closed by construction rather than by this test: a race cannot be
+    /// made to land in it on demand, so the property is asserted where it can be — the elsewhere
+    /// stays untouched.
     #[test]
     fn a_component_exchanged_between_two_walks_is_refused_on_the_second() {
         let base = crate::testutil::TmpDir::new();
@@ -551,8 +551,7 @@ mod tests {
     /// Two launches of the same project walk the same chain at once — the "second terminal" case
     /// `miseplugin::register` is tested for. A component absent a moment ago can be created by the
     /// other thread in between, so `AlreadyExists` has to be re-read rather than propagated, the
-    /// way `create_dir_all` tolerates it. This caught a real regression when the walk first
-    /// replaced `create_dir_all`.
+    /// way `create_dir_all` tolerates it.
     #[test]
     fn concurrent_walks_of_one_chain_all_succeed() {
         let tmp = TmpDir::new();

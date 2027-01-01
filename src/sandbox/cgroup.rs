@@ -259,18 +259,16 @@ fn delegated_controllers() -> Vec<String> {
 /// [`delegation_root`] answers this wherever the caller sits inside the user's own slice. Where it
 /// does not, a user manager may still be running and `systemd-run --user` still register its scope
 /// under `user@<uid>.service`: WSL2 starts every process launched through `wsl.exe` under
-/// `/init.scope`, outside that slice entirely, so consulting only the caller's own path found no
-/// controller and dropped the limits for every launch on such a host. The canonical service path is
+/// `/init.scope`, outside that slice entirely, so consulting only the caller's own path would find
+/// no controller and drop the limits for every launch on such a host. The canonical service path is
 /// therefore the fallback, and whether it names a real delegation root is left to the read: a host
-/// with no user manager has no such directory, yields no controller, and degrades as it did before.
+/// with no user manager has no such directory, yields no controller, and degrades.
 ///
-/// **The limit, written because dropping a gate widens what the others carry.** The caller's own
-/// cgroup no longer stands between a launch and `systemd-run`, so the manager socket [`limiter`]
-/// looks for ([`manager_answers`]) is what now separates the shape this comment used to exclude, a container that
-/// bind-mounts the host's `/sys/fs/cgroup` and `/run/user/<uid>`, from a launch that execs a
+/// **The limit.** The caller's own cgroup does not stand between a launch and `systemd-run`, so the
+/// manager socket [`limiter`] looks for ([`manager_answers`]) is what separates a container that
+/// bind-mounts the host's `/sys/fs/cgroup` and `/run/user/<uid>` from a launch that execs a
 /// launcher no manager will answer. A socket that belongs to no manager able to register a scope is
-/// the residual, and it ends the launch at `systemd-run`, which names
-/// itself.
+/// the residual, and it ends the launch at `systemd-run`, which names itself.
 fn controller_source(cgroup_path: &str, uid: u32) -> String {
     delegation_root(cgroup_path, uid)
         .unwrap_or_else(|| format!("/user.slice/user-{uid}.slice/user@{uid}.service"))
@@ -280,13 +278,13 @@ fn controller_source(cgroup_path: &str, uid: u32) -> String {
 /// own cgroup is `cgroup_path`, or `None` when there is no user manager to delegate.
 ///
 /// When the process already runs inside that service tree (a desktop terminal spawned by the user
-/// manager) its own `user@<uid>.service` component is the root. But a login/SSH/TTY session lives at
-/// `/user.slice/user-<uid>.slice/session-N.scope` — a *sibling* of `user@<uid>.service`, with no
+/// manager) its own `user@<uid>.service` component is the root. But a login/SSH/TTY session lives
+/// at `/user.slice/user-<uid>.slice/session-N.scope` — a *sibling* of `user@<uid>.service`, with no
 /// `/user@` in its own path — while `systemd-run --user` still registers its scope under
 /// `user@<uid>.service`; so for a process under this user's slice the canonical service path is the
-/// sound controller upper bound, and searching only the current path (the old behavior) wrongly
-/// found nothing and dropped the limits for every SSH launch. A cgroup outside this user's slice (a
-/// system service, a container) has no user manager and yields `None`.
+/// sound controller upper bound, and searching only the current path would wrongly find nothing and
+/// drop the limits for every SSH launch. A cgroup outside this user's slice (a system service, a
+/// container) has no user manager and yields `None`.
 fn delegation_root(cgroup_path: &str, uid: u32) -> Option<String> {
     if let Some(i) = cgroup_path.find("/user@") {
         let end = cgroup_path[i + 1..]
@@ -414,10 +412,9 @@ fn mounted_exec(path: &Path) -> bool {
 /// Whether the user manager under the runtime directory `runtime` has its private socket,
 /// `systemd/private`, which is where `systemd-run --user` reaches it.
 ///
-/// The session bus beside it is not a way in. Measured on systemd 259: with `systemd/private`
-/// missing and `bus` answering, `systemd-run --user --scope` fails ("Failed to connect to user scope
-/// bus via local transport") without trying the bus, so a launch let through on the bus alone
-/// would stop there.
+/// The session bus beside it is not a way in: with `systemd/private` missing and `bus` answering,
+/// `systemd-run --user --scope` fails ("Failed to connect to user scope bus via local transport")
+/// without trying the bus, so a launch let through on the bus alone would stop there.
 ///
 /// The socket is looked at, not dialled: a connection closed before the manager's handshake ends is
 /// one the manager writes to its journal as failed, once per launch. A socket a crashed manager left
@@ -431,9 +428,9 @@ fn manager_answers(runtime: &Path) -> bool {
 /// Why [`limiter`] produced no launcher, carried back so `doctor` can say which of the four it
 /// was without searching again.
 ///
-/// The report used to re-derive this: it called [`limiter`], then ran the trusted lookup a second
-/// time to choose its sentence, which printed that lookup's refusal line twice for one note. A
-/// decision that has already been made travels with its reason instead.
+/// A decision that has already been made travels with its reason. Re-deriving it in the report, by
+/// calling [`limiter`] and then running the trusted lookup a second time to choose the sentence,
+/// would print that lookup's refusal line twice for one note.
 enum LimiterMiss {
     /// Nothing named `systemd-run` on `PATH`.
     Absent,
@@ -576,7 +573,7 @@ fn scope_prefix(systemd_run: &Path, props: &[String], cage_slug: &str) -> Vec<Os
     // fixed thing: systemd 254 made it an option and left it *off* for `--scope` "for backward
     // compatibility reasons", and a later systemd turned it on. A launch that doubles its dollars
     // to survive the substitution is therefore correct on exactly one of those, and broken on the
-    // other — measured, as a preamble arriving at the shell with `$$` still in it.
+    // other, where a preamble arrives at the shell with `$$` still in it.
     //
     // Asking for it off makes the question moot: nothing substitutes, so nothing needs escaping.
     // Where the option does not exist the systemd predates it, and that is precisely the era whose
@@ -817,11 +814,11 @@ enum Occupancy {
     /// A live cage always holds its monitor. The outer bwrap is the process the scope was created
     /// for — `systemd-run --scope` execs it in place, through the leaf step where one was placed —
     /// and it waits on the init for as long as the init lives, so the init's parent is inside the
-    /// scope's subtree, the set this reads ([`subtree_procs`]). An init whose parent is outside it has
-    /// been reparented to the user's subreaper: its monitor died while the init was still setting
-    /// up, before the init re-armed its own parent-death signal, and the payload runs on with no one
-    /// to stop it — held open, in the case measured, by the egress forwarder long after the command
-    /// had exited. Read from the processes themselves rather than from the launcher's pid, so it
+    /// scope's subtree, the set this reads ([`subtree_procs`]). An init whose parent is outside it
+    /// has been reparented to the user's subreaper: its monitor died while the init was still
+    /// setting up, before the init re-armed its own parent-death signal, and the payload runs on
+    /// with no one to stop it — held open, for one, by the egress forwarder long after the command
+    /// has exited. Read from the processes themselves rather than from the launcher's pid, so it
     /// does not depend on which pid namespace the reader shares with the launcher.
     Unmonitored,
     /// Anything else, every unreadable case included.
@@ -1277,8 +1274,8 @@ mod tests {
     /// That host's `systemd-run --user` nevertheless creates a scope under `user@<uid>.service` and
     /// accepts the limit properties, with `cpu`, `memory` and `pids` all delegated.
     ///
-    /// Reading nothing was therefore not the same as having nothing delegated, and every cage
-    /// launched under WSL2 ran uncapped on a host that would have enforced the caps.
+    /// Reading nothing is therefore not the same as having nothing delegated. Taken for it, every
+    /// cage launched under WSL2 would run uncapped on a host that would have enforced the caps.
     #[test]
     fn a_caller_outside_the_user_slice_still_names_the_canonical_delegation_root() {
         // The WSL2 shape: launched through `wsl.exe`, outside the user slice entirely.
@@ -1521,8 +1518,8 @@ mod tests {
     #[test]
     fn neither_branch_rewrites_a_dollar_in_the_program_or_its_arguments() {
         // Composition hands every byte through as written, program and arguments alike: the wrapped
-        // branch keeps the launcher from substituting rather than pre-escaping for it, so there is
-        // no longer a form that differs between what is composed and what bwrap receives.
+        // branch keeps the launcher from substituting rather than pre-escaping for it, so what is
+        // composed and what bwrap receives are one form.
         let bwrap = Path::new("/opt/pre$fix/bwrap");
         let argv = vec![
             OsString::from("--setenv"),
@@ -1563,8 +1560,8 @@ mod tests {
     /// Driven through the production composition — [`Scope::wrapper`] builds the prefix and
     /// [`compose`] splices the command in — rather than through an invocation assembled here. They
     /// have to be the same one: a hand-written prefix goes on agreeing with itself while the launch
-    /// it stands for breaks, and that is precisely how a doubled dollar shipped, on every host
-    /// whose launcher did not undo the doubling.
+    /// it stands for breaks, and a doubled dollar would then go unseen on every host whose launcher
+    /// does not undo the doubling.
     ///
     /// Skips (does not fail) where no user session can create a scope, so it is silent on a
     /// headless host yet has teeth on a session.
@@ -1814,8 +1811,8 @@ mod tests {
         assert!(!is_reclaimable(true, Occupancy::Running));
     }
 
-    /// The shape measured on a host whose launcher was killed as its cage appeared: the init and
-    /// the forwarder it kept, the init reparented to the user's subreaper, the monitor gone.
+    /// The shape a launcher killed as its cage appears leaves behind: the init and the forwarder it
+    /// kept, the init reparented to the user's subreaper, the monitor gone.
     #[test]
     fn a_cage_init_whose_parent_is_outside_the_cgroup_reads_unmonitored() {
         let tmp = TmpDir::new();
@@ -1880,9 +1877,9 @@ mod tests {
     /// The sweep never reclaims a scope whose cage lives below the scope's own cgroup.
     ///
     /// A cage that moved into a cgroup under its scope's leaves the scope's `cgroup.procs` empty.
-    /// Read alone, that file made a dead launcher's scope look over, and the sweep stopped the unit
-    /// with the cage still running in it. A cgroup further down that cannot be read is a part of the
-    /// cage the sweep did not see, so it keeps the scope too.
+    /// Read alone, that file would make a dead launcher's scope look over, and the sweep would stop
+    /// the unit with the cage still running in it. A cgroup further down that cannot be read is a
+    /// part of the cage the sweep did not see, so it keeps the scope too.
     #[test]
     fn the_sweep_keeps_a_scope_whose_cage_runs_below_it() {
         let proc_root = TmpDir::new();
@@ -2127,9 +2124,8 @@ mod tests {
             vec![mine],
             "walking this user's slice finds this user's scope and nothing else"
         );
-        // teeth: the common parent really does reach the other user's identically-named scope, so
-        // rooting the walk there is what put a foreign cgroup in front of the sweep and the
-        // teardown.
+        // teeth: the common parent really does reach the other user's identically-named scope, so a
+        // walk rooted there would put a foreign cgroup in front of the sweep and the teardown.
         assert!(
             cage_scope_dirs_under(&slices).contains(&theirs),
             "the shared parent reaches another user's scope, which is why it is not the root"
@@ -2481,9 +2477,9 @@ mod tests {
 
     /// A byte quantity has to fit the `u64` systemd counts in, not merely look like one.
     ///
-    /// `99E` is well formed and means 99 exbibytes. It was accepted here, written into the unit,
-    /// and refused when the scope was created — so every launch of that project failed, at a point
-    /// where the config value that caused it is no longer in view.
+    /// `99E` is well formed and means 99 exbibytes. Accepted here, it would be written into the
+    /// unit and refused when the scope is created — so every launch of that project would fail, at
+    /// a point where the config value that caused it is out of view.
     #[test]
     fn a_byte_quantity_too_large_for_systemd_is_refused_where_it_is_still_named() {
         for over in ["99E", "1024E", "99999P", "18446744073709551616"] {

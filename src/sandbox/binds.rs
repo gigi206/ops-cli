@@ -772,11 +772,12 @@ impl ExtraBind {
 ///
 /// A pin is a host directory bound over itself, or a root bound from the empty decoy, and
 /// bubblewrap binds the host's view of a directory, which carries none of the cage's own mounts
-/// below it. Appended at the end of the plan, a read-write pin covered whatever had been mounted
-/// beneath it: a read-only bind there took writes again, and a file bound there from elsewhere (a
-/// broker's socket at its host path) gave way to the host's own. Laid right after the mount that covers its path, it binds the view that mount
-/// already shows and adds only the mountpoint, and what was mounted beneath it afterwards stays on
-/// top. A covered mountpoint still refuses a rename, so the holds were never what was lost.
+/// below it. Appended at the end of the plan, a read-write pin would cover whatever is mounted
+/// beneath it: a read-only bind there would take writes again, and a file bound there from
+/// elsewhere (a broker's socket at its host path) would give way to the host's own. Laid right
+/// after the mount that covers its path, it binds the view that mount already shows and adds only
+/// the mountpoint, and what was mounted beneath it afterwards stays on top. A covered mountpoint
+/// still refuses a rename, so the holds are not what that order would lose.
 ///
 /// Three rules hold whatever the pins' producer decided:
 /// - **A pin lands only on a host bind of its own path**, and a read-write pin only on a read-write
@@ -1248,10 +1249,10 @@ fn cage_mounts(
         // trust is hermetic. Bound at the two standard certificate paths a Linux toolchain
         // looks for by default — the NixOS `ca-bundle.crt` (nix's own libcurl) and the
         // Debian/OpenSSL `ca-certificates.crt` (a tool that reads the system store and does
-        // not honor the CA-bundle env variables, e.g. mise's HTTP client) — both naming the
-        // same bundle. This replaces a bind of the host's `/etc/ssl`, so the cage no longer
-        // depends on — nor sees — the host's certificates. DNS stays host-provided for a
-        // network-sharing shell (absent is fine; an isolated posture ignores it).
+        // not honor the CA-bundle env variables, e.g. mise's HTTP client) — both naming the same
+        // bundle. The host's `/etc/ssl` is not bound, so the cage neither depends on the host's
+        // certificates nor sees them. DNS stays host-provided for a network-sharing shell (absent
+        // is fine; an isolated posture ignores it).
         Mount::RoBind {
             src: userland.ca_bundle_src.clone(),
             dest: PathBuf::from(CAGE_CA_BUNDLE),

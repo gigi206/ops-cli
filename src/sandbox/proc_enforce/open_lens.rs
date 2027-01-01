@@ -831,11 +831,11 @@ pub(super) enum Uncovered {
 /// memory — says nothing about the cage: reporting it fails an open that had every right to succeed,
 /// and tells the caller its own descriptors ran out when they did not.
 ///
-/// One definition, because the two places that ask are written apart and only one of them used to
-/// ask. The reopen that *serves* an open carried this list; the `O_PATH` probe that *examines* the
-/// path did not, and passed whatever it got straight back — so a supervisor under descriptor
-/// pressure answered `EMFILE` to a cage that had every descriptor it needed. A rule stated in one
-/// site's comment is a rule the other site misses.
+/// One definition, because the places that ask are written apart, among them the reopen that
+/// *serves* an open and the `O_PATH` probe that *examines* the path. A probe that passed whatever
+/// it got straight back would have a supervisor under descriptor pressure answer `EMFILE` to a cage
+/// that has every descriptor it needs. A rule stated in one site's comment is a rule the other
+/// sites miss.
 pub(super) fn errno_describes_the_file(e: libc::c_int) -> bool {
     matches!(
         e,

@@ -84,12 +84,13 @@ fn optional_layer<T>(
 /// binds the launch keeps, then the project root, in the mode it is mounted in (`project_writable`,
 /// read-only at or under one of sbx's roots).
 ///
-/// The project is the one that used to be missing, and it is the one most likely to contain a
-/// control-plane root. `binds::build_spec` binds it at its own path *structurally* — it
-/// is the work surface, not a configured bind — so it never appeared in `cfg.binds` and never
-/// reached [`crate::config::control_plane_pins`]. A session launched from a directory containing a
-/// root therefore handed the cage sbx's data dir, trust store and global config read-write and
-/// unpinned; `cd ~ && sbx run` is the whole of it, since all three roots live under `$HOME`.
+/// The project is the source most likely to contain a control-plane root, and the easiest to leave
+/// out: `binds::build_spec` binds it at its own path *structurally* — it is the work surface, not a
+/// configured bind — so it never appears in `cfg.binds`, which is what
+/// [`crate::config::control_plane_pins`] would otherwise be given. Without it, a session launched
+/// from a directory containing a root would hand the cage sbx's data dir, trust store and global
+/// config read-write and unpinned; `cd ~ && sbx run` is the whole of it, since all three roots live
+/// under `$HOME`.
 ///
 /// Pure, and separate from the launch it serves, so the containment can be asserted without one.
 ///
@@ -99,8 +100,8 @@ fn optional_layer<T>(
 /// be a project, so this is the unusual case) is carried through as written rather than dropped —
 /// pinning on the literal path is worth more than pinning on nothing.
 ///
-/// The mode matters: a project inside one of sbx's roots that contains another (the trust store
-/// under the config home) was passed as read-write, and the directories between the two were
+/// The mode matters: passed as read-write, a project inside one of sbx's roots that contains
+/// another (the trust store under the config home) would have the directories between the two
 /// pinned read-write inside sbx's own tree.
 fn pin_sources(
     binds: &[crate::config::Bind],
@@ -3479,15 +3480,15 @@ pub(super) fn build(
     // capabilities (no `CAP_SYS_ADMIN` in the cage's user namespace), and a nested namespace, which
     // `[seccomp] allow` can reopen, receives the pins locked. Keeping the capabilities is what would
     // break it.
-    // The project counts as one of those read-write binds, and used not to. It is bound read-write
-    // at its own path by `binds::build_spec` structurally rather than as a config bind, so it never
-    // reached this computation — and a session launched from a directory that *contains* a
+    // The project counts as one of those read-write binds. It is bound read-write at its own path
+    // by `binds::build_spec` structurally rather than as a config bind, so it has to be named to
+    // this computation: without it, a session launched from a directory that *contains* a
     // control-plane root (`cd ~ && sbx run` is the whole of it, since sbx's roots live under
-    // `$HOME` by default) handed the cage sbx's data dir, trust store and global config read-write,
-    // unpinned.
-    // `build_spec`'s own doc states the contract that closes it — "a caller launching an untrusted
-    // actor must first confine the project root" — and no caller implements it, so pinning is what
-    // this one can do without changing which directories a person may launch from.
+    // `$HOME` by default) would hand the cage sbx's data dir, trust store and global config
+    // read-write, unpinned. `build_spec`'s own doc states the contract that closes it — "a caller
+    // launching an untrusted actor must first confine the project root" — and no caller implements
+    // it, so pinning is what this one can do without changing which directories a person may launch
+    // from.
     //
     // Pins cover the project that *contains* a root, and only that. A project root **equal** to one
     // gets no pin from here and can get none: a pin is a mountpoint on the path between the bind and
@@ -3776,17 +3777,14 @@ pub(super) fn build(
     // above happened to run in — and nested **around the composed startup**, which is the whole
     // point of doing it here rather than before the composition.
     //
-    // An install step is not a peer of the command; it is the thing that finishes making the command
-    // runnable, so it needs everything the command needs. Wrapped the other way round the step ran
-    // *outside* every layer: before the mise equip lanes, so a step asking `mise where` about a
-    // package found nothing and failed the launch before the equip that would have installed it; and
-    // before the egress forwarder, so a step that downloads got its `https_proxy` pointed at a port
-    // with nothing listening yet. `provision`'s own documentation already says a step runs "in the
-    // same cage, under the same posture and allowlist" as the command, and this is what makes that
-    // true.
-    //
-    // `WrapLayer`'s ordering is unchanged: this moves the composed startup to where the app's bare
-    // command already was, so every pairwise constraint the enum documents holds exactly as before.
+    // An install step is not a peer of the command; it is the thing that finishes making the
+    // command runnable, so it needs everything the command needs. Wrapped the other way round the
+    // step would run *outside* every layer: before the mise equip lanes, so a step asking
+    // `mise where` about a package would find nothing and fail the launch before the equip that
+    // would have installed it; and before the egress forwarder, so a step that downloads would get
+    // its `https_proxy` pointed at a port with nothing listening yet. `provision`'s own
+    // documentation says a step runs "in the same cage, under the same posture and allowlist" as
+    // the command, and this is what makes that true.
     let startup_cmd = wrap_cage_command(startup_cmd, wraps);
     // The netns holder, decided **before** the spec is built, because two things downstream read
     // the same answer and they must not be able to disagree: the holder itself, and the cage's

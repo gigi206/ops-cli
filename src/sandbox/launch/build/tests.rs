@@ -293,7 +293,7 @@ fn the_link_follows_whatever_tz_will_finally_read() {
         declared_zone(&env(&[]), Some("Europe/Paris")),
         Some("Europe/Paris")
     );
-    // `TZ` alone — the case that used to move the clock and leave the link behind.
+    // `TZ` alone — the case where the clock could move and leave the link behind.
     assert_eq!(
         declared_zone(&env(&[("TZ", "Asia/Tokyo")]), None),
         Some("Asia/Tokyo")
@@ -311,9 +311,9 @@ fn the_link_follows_whatever_tz_will_finally_read() {
 }
 
 /// The project root reaches the control-plane pin computation, which is the whole point: it is
-/// bound read-write structurally rather than as a config bind, so it used to be invisible here
-/// — and `cd ~ && sbx run` then handed the cage sbx's own data dir, trust store and global
-/// config read-write with nothing pinning them.
+/// bound read-write structurally rather than as a config bind, so a computation that read the
+/// config binds alone would not see it — and `cd ~ && sbx run` would then hand the cage sbx's own
+/// data dir, trust store and global config read-write with nothing pinning them.
 #[test]
 fn the_project_root_is_one_of_the_binds_the_control_plane_is_pinned_against() {
     let tmp = crate::testutil::TmpDir::new();
@@ -355,10 +355,10 @@ fn the_one_place(source: &str, needle: &str, what: &str) -> usize {
 }
 
 /// The pins are computed from the config binds the launch keeps, decided before them. A read-only
-/// bind decides pins (its roots, and the intermediates it spares), and the filter that drops a
-/// read-only bind the launch cannot establish used to run after them: a bind dropped there left
-/// the directories it had spared writable and unpinned. Nothing on this path is observable without
-/// a launch, so the order is pinned against the source.
+/// bind decides pins (its roots, and the intermediates it spares), so the filter that drops a
+/// read-only bind the launch cannot establish has to run before them: a bind dropped after them
+/// would leave the directories it had spared writable and unpinned. Nothing on this path is
+/// observable without a launch, so the order is pinned against the source.
 #[test]
 fn the_pins_are_computed_from_the_binds_the_launch_keeps() {
     let source = crate::testutil::production_half(include_str!("../build.rs"));
@@ -379,8 +379,8 @@ fn the_pins_are_computed_from_the_binds_the_launch_keeps() {
 }
 
 /// It arrives in the mode it is mounted in, last, as it is mounted after the config's binds. A
-/// project inside one of sbx's roots is mounted read-only, and passed as read-write it had the
-/// directories between it and a root nested inside it pinned read-write, inside sbx's own tree.
+/// project inside one of sbx's roots is mounted read-only, and passed as read-write it would have
+/// the directories between it and a root nested inside it pinned read-write, inside sbx's own tree.
 #[test]
 fn the_project_is_a_pin_source_in_the_mode_it_is_mounted_in() {
     let tmp = crate::testutil::TmpDir::new();
@@ -937,8 +937,8 @@ fn a_control_plane_pin_that_lands_on_an_fs_mask_is_dropped() {
 }
 
 /// What the cage finds at `path` once `mounts` are laid in order: the last one at the path or at a
-/// directory above it. That is the rule measured with bubblewrap, which binds the host's view of a
-/// directory and so covers every mount the cage had below it.
+/// directory above it. That is bubblewrap's rule: it binds the host's view of a directory and so
+/// covers every mount the cage had below it.
 fn found_at<'m>(
     mounts: &'m [crate::sandbox::spec::Mount],
     path: &Path,
@@ -1228,8 +1228,8 @@ echo end"#;
 /// `~/.config`, declared after a read-write home, still refuses a write, a file bound there from
 /// elsewhere (a broker's socket at its host path) is still the bound one, and a project in
 /// `~/.config` keeps its `.git` and its own root from being renamed. Laid at the end of the plan,
-/// the read-write `~/.config` pin covered the first two, taking the write and showing the host's
-/// file; the renames were refused either way, a covered mountpoint still being one, and are
+/// the read-write `~/.config` pin would cover the first two, taking the write and showing the
+/// host's file; the renames are refused either way, a covered mountpoint still being one, and are
 /// asserted so that stays true.
 #[test]
 fn a_mount_beneath_a_pin_keeps_its_effect_inside_the_cage() {
@@ -2027,15 +2027,15 @@ fn egress_ca_overrides_the_structural_cacert() {
 /// cage-suite and docs guards are, because the alternative is no check at all.
 ///
 /// What it protects is not a style preference. An install step finishes making the command
-/// runnable, so it needs everything the command needs. Composed *after* the wraps it ran outside
-/// every layer: before the mise equip lanes, so a step asking `mise where` about a package found
-/// nothing and aborted the launch before the equip that would have installed it; and before the
-/// egress forwarder, so a step that downloads got `https_proxy` pointed at a port with nothing
-/// listening. Measured on three shipped bundles whose step does exactly that.
+/// runnable, so it needs everything the command needs. Composed *after* the wraps it would run
+/// outside every layer: before the mise equip lanes, so a step asking `mise where` about a package
+/// would find nothing and abort the launch before the equip that would have installed it; and
+/// before the egress forwarder, so a step that downloads would get `https_proxy` pointed at a port
+/// with nothing listening. Shipped bundles have a step that does exactly that.
 #[test]
 fn the_wraps_nest_around_the_composed_startup_and_not_the_bare_command() {
-    // The whole file is production code now that the tests live in this sibling, so no cut is
-    // needed to keep the tests' own calls to these helpers out of the search.
+    // The whole file is production code, since the tests live in this sibling, so no cut is needed
+    // to keep the tests' own calls to these helpers out of the search.
     let body = include_str!("../build.rs");
     let compose = the_one_place(
         body,
@@ -3368,12 +3368,12 @@ fn a_launch_tells_only_what_it_does_without_bind_fd() {
 }
 
 /// Every withholding of a launch is announced as a trust drop, and only those: the resolution's own
-/// drops first, then one line for the withheld packages and one for the `nix:` tools of a cage that
-/// equips, each closing on its verdict's reason so the notifier and the detached log both read it
-/// as one. Read off the resolution's warnings alone, an untrusted project's withheld packages and
-/// tools would reach neither. A cage that does not equip withholds no `nix:` tool, a trusted
-/// project withholds nothing, and a mise file held back announces nothing of its own. Every case is
-/// checked before the test fails.
+/// drops first, then one line for the withheld packages, one for the `nix:` tools of a cage that
+/// equips, and one for a mise file held back, each closing on its verdict's reason so the notifier
+/// and the detached log both read it as one. Read off the resolution's warnings alone, an untrusted
+/// project's withheld packages and tools would reach neither. A cage that does not equip withholds
+/// no `nix:` tool, and a trusted project withholds nothing. Every case is checked before the test
+/// fails.
 #[test]
 fn every_withholding_of_a_launch_is_announced_as_a_trust_drop() {
     use crate::trust::TrustState;

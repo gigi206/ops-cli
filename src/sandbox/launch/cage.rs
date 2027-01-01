@@ -675,11 +675,11 @@ pub(super) fn supervise(
     // The child of the fork below: it calls only async-signal-safe functions (`login_tty`,
     // `execve`, `_exit`) on the prebuilt argv and environment, and never returns.
     //
-    // What it exits with when it cannot get there is [`CAGE_NEVER_STARTED`] rather than the `127`
-    // this used: `supervise` carries the child's status out as the launch's own, so `127` reached
-    // the caller indistinguishable from the cage's own "command not found" — the same number for
-    // "the cage said your program does not exist" and "the cage was never entered". The two call
-    // for opposite next steps, and the second is the one nothing else reports.
+    // What it exits with when it cannot get there is [`CAGE_NEVER_STARTED`] rather than `127`:
+    // `supervise` carries the child's status out as the launch's own, so `127` would reach the
+    // caller indistinguishable from the cage's own "command not found" — the same number for "the
+    // cage said your program does not exist" and "the cage was never entered". The two call for
+    // opposite next steps, and the second is the one nothing else reports.
     let in_child = move |slave: libc::c_int| -> std::convert::Infallible {
         // First, and through the same helper the `Command` paths use: bwrap reads these descriptors
         // by number off its own argument list, so an exec that dropped them would have it open

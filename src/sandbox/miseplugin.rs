@@ -516,11 +516,11 @@ mod tests {
     }
 
     /// `plugins_dir` sits under the cage's own `$HOME`, so every component of it is one in-cage
-    /// code can replace with a symlink and leave for the next launch. Two things here used to
+    /// code can replace with a symlink and leave for the next launch. Two things here must not
     /// follow such a link: the placement, which would register the plugin outside the pool, and the
     /// `remove_dir_all(&link)` fallback, which recursively deletes whatever sits at
-    /// `<plugins_dir>/nix` — so `ln -s /home/user/somewhere ~/.local/share/mise/plugins` had the
-    /// next launch delete `/home/user/somewhere/nix` outright.
+    /// `<plugins_dir>/nix` — so `ln -s /home/user/somewhere ~/.local/share/mise/plugins` would have
+    /// the next launch delete `/home/user/somewhere/nix` outright.
     #[test]
     fn register_refuses_a_plugins_dir_the_cage_pointed_out_of_the_home() {
         let home = TmpDir::new();

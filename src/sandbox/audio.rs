@@ -574,12 +574,12 @@ mod tests {
             get(&full, "PULSE_SERVER").as_deref(),
             Some("unix:/run/sbx-pulse")
         );
-        // All three client libraries (native libpulse + ALSA libasound + PortAudio) are on the loader
-        // path — the last so `sounddevice`'s `find_library` shim can resolve `libportaudio.so.2` — then
-        // the base C++ runtime, so a voice STT engine's `dlopen`ed native library finds
-        // `libstdc++.so.6` (it is not on NIX_LD_LIBRARY_PATH, which `dlopen` ignores). The base glibc
-        // is not: ahead of a nix binary's RUNPATH it made the engine's `mise`, built against a newer
-        // glibc, load the base `libm` and refuse to start.
+        // All three client libraries (native libpulse + ALSA libasound + PortAudio) are on the
+        // loader path — the last so `sounddevice`'s `find_library` shim can resolve
+        // `libportaudio.so.2` — then the base C++ runtime, so a voice STT engine's `dlopen`ed
+        // native library finds `libstdc++.so.6` (it is not on NIX_LD_LIBRARY_PATH, which `dlopen`
+        // ignores). The base glibc is not: ahead of a nix binary's RUNPATH it would make the
+        // engine's `mise`, built against a newer glibc, load the base `libm` and refuse to start.
         assert_eq!(
             get(&full, "LD_LIBRARY_PATH").as_deref(),
             Some(
@@ -860,8 +860,8 @@ mod tests {
 
     #[test]
     fn stage_atomically_rewrites_a_stale_file_when_the_content_changes() {
-        // A new sbx release ships an updated shim; the staged file must be replaced, not kept stale.
-        // (This is the bug that left the pre-certifi sitecustomize on disk after an upgrade.)
+        // A new sbx release ships an updated shim; the staged file must be replaced, not kept
+        // stale.
         let dir = crate::testutil::TmpDir::new();
         let d = dir.path().join("audio");
 

@@ -1164,11 +1164,12 @@ mod tests {
     ///
     /// mise records the spec verbatim (`node = "22"`) and materializes `latest`, `22` and `22.3` as
     /// **symlinks** beside `22.3.0`, which the install reader skips — so a rule that looked for a
-    /// directory of that name could never find one. The two halves of the satisfaction rule then
-    /// disagreed permanently: the config half passed, the installs half could not, and the token was
-    /// reported missing forever. The cost is not one failed task: `ensure`'s warm short-circuit
-    /// never fires, so every launch of the project pays a bwrap + mise install-cage run before the
-    /// agent starts, and the task still gets no shims on its `PATH`.
+    /// directory of that name could never find one. The two halves of the satisfaction rule would
+    /// then disagree permanently: the config half would pass, the installs half could not, and the
+    /// token would be reported missing forever. The cost is not one failed task: `ensure`'s warm
+    /// short-circuit would never fire, so every launch of the project would pay a bwrap + mise
+    /// install-cage run before the agent starts, and the task would still get no shims on its
+    /// `PATH`.
     #[test]
     fn a_declared_alias_or_partial_version_is_satisfied_by_the_concrete_install_it_names() {
         let base = TmpDir::new();

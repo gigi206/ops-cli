@@ -151,8 +151,7 @@ fn a_service_starts_after_the_install_and_before_the_command() {
 fn a_failed_service_does_not_fail_the_launch_but_a_failed_install_does() {
     // The two are joined differently on purpose. An install that did not finish must never
     // reach the app (it would run against a half-equipped cage); a service that will not start
-    // leaves a degraded app, which is the trade the hand-written `nohup` already made — and the
-    // app is the thing the person asked for.
+    // leaves a degraded app — and the app is the thing the person asked for.
     let steps = vec![crate::config::BundleProvision {
         bundle: "alpha".into(),
         argv: vec!["install-it".into()],
@@ -327,8 +326,8 @@ fn a_repeated_environment_key_is_answered_with_the_value_the_cage_will_see() {
 #[test]
 fn a_readiness_gate_waits_for_the_port_then_starts_the_app_regardless() {
     // The gate exists so the app does not race the service. It must not become a way for a slow
-    // auxiliary process to prevent the app from running at all, so expiry is a message on
-    // stderr and the launch goes on — which is what the hand-written probe it replaces did.
+    // auxiliary process to prevent the app from running at all, so expiry is a message on stderr
+    // and the launch goes on.
     let mut services = std::collections::BTreeMap::new();
     services.insert(
         "chroma".to_string(),

@@ -402,10 +402,8 @@ mod tests {
     /// `argv.rs` and the filters' in `seccomp.rs`, and leaves inside a
     /// [`crate::sandbox::argv::CageCommand`], whose only ways out hand it to the exec.
     ///
-    /// This asked the other question before: whether every file that stages one also prepares the
-    /// exec that inherits it. That needed a list of the ways to stage one, and the list was short
-    /// twice, once missing two harnesses that spawned bubblewrap directly and once every plugin
-    /// cage; both times a suite that launches real cages found what reading did not. The type now
+    /// The other question, whether every file that stages one also prepares the exec that inherits
+    /// it, would need a list of the ways to stage one, and such a list is easily short. The type
     /// answers that question for every caller of `compose`, at compile time. What it cannot see is
     /// a descriptor made outside it: [`super::write`] and the filters' own entry points are visible
     /// to the whole of `sandbox`, and a file made there and handed to a `Command` by hand is the

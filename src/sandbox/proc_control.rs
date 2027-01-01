@@ -701,13 +701,13 @@ mod tests {
     /// `sbx proc logs` could otherwise be followed by one the cage wrote, claiming any verdict it
     /// liked for any pid.
     ///
-    /// What the reader takes back is the measure, not the text: `cmd` is verbatim to end of line, so
-    /// a *command* spelling an event line is simply part of that command and never a second event.
-    /// A caller spelling one used to be a different matter — `by=` sits among the whitespace-split
-    /// head tokens, so the sanitiser's newline-to-space left a token the head parse either read as
-    /// another field or choked on, costing the event its readability. [`head_field`] closes that, so
-    /// the assertion is now that the event survives *and stays readable*, not merely that nothing
-    /// was forged.
+    /// What the reader takes back is the measure, not the text: `cmd` is verbatim to end of line,
+    /// so a *command* spelling an event line is simply part of that command and never a second
+    /// event. A caller spelling one is a different matter — `by=` sits among the whitespace-split
+    /// head tokens, so a sanitiser that only turned the newline into a space would leave a token
+    /// the head parse either reads as another field or chokes on, costing the event its
+    /// readability. [`head_field`] closes that, so the assertion is that the event survives *and
+    /// stays readable*, not merely that nothing is forged.
     #[test]
     fn neither_the_target_nor_the_caller_can_forge_a_second_event_line() {
         let forged = "event seq=999 at=0 pid=1 verdict=allow cmd=/bin/sh";
@@ -743,9 +743,9 @@ mod tests {
         }
     }
 
-    /// The same rule the observer already applied, now applied to everything the ring takes — an
-    /// escape sequence in a target path drives the terminal that reads `sbx proc logs`, and the two
-    /// producers pushing here are written apart.
+    /// The observer's rule, applied to everything the ring takes — an escape sequence in a target
+    /// path drives the terminal that reads `sbx proc logs`, and the two producers pushing here are
+    /// written apart.
     ///
     /// The caller takes one step more than the command, and the difference is where each sits on the
     /// wire. `cmd` is the verbatim tail, so a space in it is just a space; `by=` is a head token, and
@@ -939,9 +939,8 @@ mod tests {
         assert_eq!(ExecEvent::parse_line(line), Some(ev));
     }
 
-    /// A policy that decides by target alone reads no caller, and the line it produces must be the
-    /// one it produced before there was a field for it — a reader on either side of the change sees
-    /// the same bytes.
+    /// A policy that decides by target alone reads no caller, and the line it produces must carry
+    /// no field for one — a reader that knows no such field reads the same bytes.
     #[test]
     fn an_event_with_no_caller_carries_no_field_for_one() {
         let ev = ExecEvent {
@@ -1455,7 +1454,7 @@ mod tests {
     /// could not parse a redacted line would present a session with a secret in it as a session with
     /// no events at all.
     ///
-    /// The needle sits in `caller=` as well as in the verbatim tail, because a placeholder landing in a
+    /// The needle sits in `by=` as well as in the verbatim tail, because a placeholder landing in a
     /// fixed field is the case a tail-only fixture would never reach.
     #[test]
     fn a_redacted_event_line_still_parses_back() {

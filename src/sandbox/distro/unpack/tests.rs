@@ -92,8 +92,9 @@ fn a_layer_is_refused_by_the_budget_the_layers_before_it_spent() {
 }
 
 /// The unpack takes the room the store's filesystem had free as its fourth argument, and a layer
-/// past it is refused: the parent reads the figure, since the cage has no view of that filesystem.
-/// An unpack given fewer arguments applies nothing.
+/// past it is refused. The figure is the parent's to read, since the cage has no view of that
+/// filesystem; the one here is written by the test, which holds the cage's side alone. An unpack
+/// given fewer arguments applies nothing.
 #[test]
 fn the_unpack_is_held_to_the_room_it_is_told_the_filesystem_has() {
     let tmp = TmpDir::new();

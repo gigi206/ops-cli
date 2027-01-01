@@ -710,13 +710,13 @@ fn note_trust_drops(
 /// this writer without anyone revisiting it. A launch that needs no guard carries no needle set,
 /// and then the note goes out as the terminal already had it.
 ///
-/// The lock is taken through [`crate::sandbox::locks::read_locked`], not `read().ok()`. This is one of
-/// several readers of the set ([`Needles`](crate::sandbox::notify_sink::Needles)), and a panic on a
-/// thread that writes to it poisons the `RwLock` for this one. `read().ok()` turned that
-/// into `None` — the branch that writes the warning **unredacted** — so the one event most likely to
-/// leave a half-finished credential set behind would also have been the event that stopped redacting
-/// against it. Recovering the set is what the rest of the crate does with a poisoned lock, and it is
-/// the fail-closed reading here: a set filled by a thread that later panicked still names real
+/// The lock is taken through [`crate::sandbox::locks::read_locked`], not `read().ok()`. This is one
+/// of several readers of the set ([`Needles`](crate::sandbox::notify_sink::Needles)), and a panic
+/// on a thread that writes to it poisons the `RwLock` for this one. `read().ok()` would turn that
+/// into `None` — the branch that writes the warning **unredacted** — so the one event most likely
+/// to leave a half-finished credential set behind would also be the event that stops redacting
+/// against it. Recovering the set is what the rest of the crate does with a poisoned lock, and it
+/// is the fail-closed reading here: a set filled by a thread that later panicked still names real
 /// credentials.
 fn trust_drop_notes(
     warnings: &[String],
@@ -744,8 +744,9 @@ fn trust_drop_notes(
 /// up. The parent sees the pipe close as failure.
 ///
 /// The launch's guard is handed in and dropped first, as the supervised exit drops it: a bare
-/// `process::exit` runs no destructors, so a failure after `build` left the proxy's sockets, the
-/// CA and the other runtime files in place until a later launch swept them by pid.
+/// `process::exit` runs no destructors, so a failure after `build` would otherwise leave the
+/// proxy's sockets, the CA and the other runtime files in place until a later launch sweeps them by
+/// pid.
 fn fail_detached(write_fd: libc::c_int, guard: Option<LaunchGuard>) -> ! {
     drop(guard);
     // SAFETY: `write_fd` is the readiness pipe's write end, owned by this daemon since the fork and

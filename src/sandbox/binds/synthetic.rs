@@ -99,9 +99,9 @@ pub(crate) fn hosts_contents(
 /// `/etc/machine-id`, `/var/lib/dbus/machine-id`, or MAC, so a desktop app that fingerprints the
 /// machine (some editors read `cat /var/lib/dbus/machine-id /etc/machine-id || hostname` to build
 /// a device id) falls back to hashing an empty string — producing the *same* id in every such cage,
-/// which the app's server-side anti-abus then reads as one machine running countless accounts. A
-/// per-home synthetic id gives each app a distinct, persistent machine identity instead. The input is
-/// domain-separated so the raw home path is not recoverable from the id.
+/// which the app's server-side abuse detection then reads as one machine running countless
+/// accounts. A per-home synthetic id gives each app a distinct, persistent machine identity
+/// instead. The input is domain-separated so the raw home path is not recoverable from the id.
 ///
 /// The path is hashed as sbx holds it and not resolved: the data directory as `$SBX_DATA_DIR` or
 /// `$XDG_DATA_HOME` spells it, or the mount point of the storage volume it was moved to. The same

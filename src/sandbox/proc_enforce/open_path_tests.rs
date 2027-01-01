@@ -117,10 +117,11 @@ fn ending_supervision_leaves_nothing_parked_and_no_descriptor_open() {
 }
 
 /// The parked registry is the third producer on the line-based control wire that
-/// `ExecRing::push_verdict` guards, and it was the one written apart. `dispatch_enforced` renders
-/// a park as `pending id=… pid=… path={path}` and the client reads the reply with `.lines()`,
-/// stopping at the first bare `ok` — so a newline in a target the cage named would end the row
-/// and let what follows read as another park that never happened, or hide a real one behind it.
+/// `ExecRing::push_verdict` guards, and it is written apart from the other two. `dispatch_enforced`
+/// renders a park as `pending id=… pid=… path={path}` and the client reads the reply with
+/// `.lines()`, stopping at the first bare `ok` — so a newline in a target the cage named would end
+/// the row and let what follows read as another park that never happened, or hide a real one behind
+/// it.
 #[test]
 fn a_parked_path_carries_no_byte_that_could_forge_a_row_on_the_wire() {
     let pending = PendingExec::new();
@@ -272,9 +273,9 @@ fn a_read_failed_for_a_reason_of_this_process_is_unread_and_no_other_is() {
 ///
 /// The caller is parked in its call, so a read of its numbers or of the cage's `/proc` that failed
 /// for want of a descriptor has not shown either gone. Taken for an absence, `/proc/self/fd/<n>`
-/// was decided as a name that reaches nothing, and an interpreter the policy denies ran behind it
-/// while the caller's kernel walked `self` to its own entry: a supervisor short of descriptors is
-/// all it takes.
+/// would be decided as a name that reaches nothing, and an interpreter the policy denies would run
+/// behind it while the caller's kernel walks `self` to its own entry: a supervisor short of
+/// descriptors is all it takes.
 ///
 /// Run in a process of its own, whose descriptor table is filled and then given one number back:
 /// one is enough for the read of the caller's `status`, not for a walk, which holds two at once.

@@ -101,8 +101,7 @@ fn a_document_signed_by_another_key_is_refused_before_the_key_is_used() {
     // fingerprint gate passes, and the same call now fails on the document instead. Two distinct
     // refusals for two distinct reasons — which is what "the fingerprint is compared first" means,
     // and a single collapsed error would not show. The document carries one signature and it names
-    // another issuer, so the refusal comes from choosing the packet rather than from verifying it:
-    // one step earlier than it used to, and the same fact.
+    // another issuer, so the refusal comes from choosing the packet rather than from verifying it.
     let past_the_pin = verify_clearsigned(CLEARSIGNED, &other, &other.fingerprint)
         .expect_err("a document this key did not sign must not verify");
     assert!(
@@ -149,10 +148,10 @@ fn a_second_signature_is_refused_rather_than_searched_for_a_good_one() {
 ///
 /// An apt repository rotating its signing key publishes exactly this: the old key and the new one
 /// over the same `InRelease`, so a client holding either keeps working. Refusing on the packet
-/// count made such a document a hard error rather than a fall back to unpinned, so a pinned
-/// repository stopped working the day it rotated. The bypass the count was there to stop is the
-/// arm above, and it is still refused: two packets naming the pinned issuer leave the choice here
-/// rather than to the key.
+/// count would make such a document a hard error rather than a fall back to unpinned, so a pinned
+/// repository would stop working the day it rotates. The bypass such a count would stop is the arm
+/// above, and it is refused all the same: two packets naming the pinned issuer leave the choice
+/// here rather than to the key.
 #[test]
 fn a_document_signed_by_two_issuers_verifies_under_the_pinned_one() {
     let doc = split_clearsigned(CLEARSIGNED).unwrap();

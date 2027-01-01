@@ -288,9 +288,9 @@ mod tests {
         // No unpack, and said so explicitly: stdenv would otherwise try to treat the file as an
         // archive and fail the build on a program that is perfectly fine.
         assert!(expr.contains("dontUnpack = true;"), "{expr}");
-        // Asserted on what an unpack *is* rather than on one spelling of it: `tar -xz` stopped being
-        // the tarball backend's command when its unpack gained a ceiling, and an assertion naming a
-        // command nobody emits any more passes for the wrong reason.
+        // Asserted on what an unpack *is* rather than on one spelling of it: the tarball backend's
+        // command is not a bare `tar -xz`, and an assertion naming a command nobody emits would
+        // pass for the wrong reason.
         assert!(
             !expr.contains("tar -x") && !expr.contains("unpackPhase"),
             "nothing is extracted here: {expr}"

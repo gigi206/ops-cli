@@ -93,10 +93,10 @@ fn a_detached_start_that_is_never_answered_is_given_up_on() {
 /// unterminated line is host memory the cage could take.
 ///
 /// The peer holds its end **open**, and that is what makes this test measure the ceiling. A
-/// flood that ends in EOF is refused for having no final newline whatever the ceiling is, so a
-/// test written that way passes with the bound removed: measured, and it did. Here an unbounded
-/// read has nothing to return and the answer never comes, which the timeout turns into a
-/// failure rather than a hang. The flood is finite for the same reason it is written at all.
+/// flood that ends in EOF is refused for having no final newline whatever the ceiling is, so a test
+/// written that way passes with the bound removed. Here an unbounded read has nothing to return and
+/// the answer never comes, which the timeout turns into a failure rather than a hang. The flood is
+/// finite for the same reason it is written at all.
 #[test]
 fn a_request_line_that_never_ends_is_refused_rather_than_buffered() {
     let (ours, theirs) = UnixStream::pair().expect("socketpair");
@@ -296,11 +296,12 @@ fn a_field_is_charged_the_map_entry_it_becomes() {
 
 /// A payload ends where its length says, on an empty line.
 ///
-/// The line after the value was read and thrown away whatever it held. A value longer than declared
-/// was admitted cut to its length, its tail taken for the closing line; one shorter than declared
-/// took the start of the next line into the value. A closing line too long to read was skipped as
-/// well, and the read went on from the middle of it: what followed was taken for a field of its
-/// own, so a request carried a field its framing never declared.
+/// Were the line after the value read and thrown away whatever it held, a value longer than
+/// declared would be admitted cut to its length, its tail taken for the closing line, and one
+/// shorter than declared would take the start of the next line into the value. A closing line too
+/// long to read, skipped as well, would have the read go on from the middle of it: what follows
+/// would be taken for a field of its own, so a request would carry a field its framing never
+/// declared.
 #[test]
 fn a_payload_that_does_not_end_at_its_declared_length_is_refused() {
     for request in [&b"param k 3\nabcdef\nrun\n"[..], b"param k 5\nabc\nrun\n"] {
@@ -362,12 +363,11 @@ fn an_ordinary_request_passes_every_bound() {
 /// One probe of the crossing socket: `Some(reply)` when the plane served it, `None` when it
 /// refused the connection.
 ///
-/// A refusal is **not** an empty read, and measuring it as one is what a first version of this
-/// did. The plane closes a refused connection while the request is still unread in its receive
-/// queue, and a Unix socket closed that way resets: the caller sees `ECONNRESET`, not an
-/// end-of-file. Emptiness alone would also match a connection that was served but slow to
-/// answer, which is a loaded machine rather than a ceiling, so the two are told apart by how
-/// the read ended.
+/// A refusal is **not** an empty read, and must not be measured as one. The plane closes a refused
+/// connection while the request is still unread in its receive queue, and a Unix socket closed that
+/// way resets: the caller sees `ECONNRESET`, not an end-of-file. Emptiness alone would also match a
+/// connection that was served but slow to answer, which is a loaded machine rather than a ceiling,
+/// so the two are told apart by how the read ended.
 fn probe_plane(socket: &Path) -> Option<Vec<u8>> {
     let Ok(mut probe) = UnixStream::connect(socket) else {
         return None;
@@ -396,10 +396,9 @@ fn probe_plane(socket: &Path) -> Option<Vec<u8>> {
 
 /// A connection past the ceiling is refused instead of pinning another host thread.
 ///
-/// Each connection is served on its own thread of the sbx process, and a `RUN` holds its thread
-/// for as long as the task's timeout allows. This was the only accept loop in the binary
-/// without a ceiling, of four, so a caller opening connections in a loop spawned host threads
-/// until the process could not make another.
+/// Each connection is served on its own thread of the sbx process, and a `RUN` holds its thread for
+/// as long as the task's timeout allows. Without a ceiling, a caller opening connections in a loop
+/// would spawn host threads until the process could not make another.
 ///
 /// The held connections say nothing: each is accepted and then blocks reading its first line,
 /// which is how a slot is held for as long as the test keeps its end open.
@@ -470,12 +469,11 @@ fn cage_conn_of(
 
 /// A connection that says nothing is given up on instead of holding its thread and its slot.
 ///
-/// This socket is bound host-side and mounted into the cage, and it had no read deadline at
-/// all: every other cage-facing socket in the binary bounds its first message, and this one
-/// accepted a connection, took one of [`MAX_CONCURRENT_CONNS`] slots and a host thread, and
-/// then blocked in `read` for as long as the peer cared to stay quiet. Thirty-two of those and
-/// the plane the agent invokes tasks through answers nobody for the rest of the session —
-/// silently, since a connection refused by the ceiling is deliberately not logged.
+/// This socket is bound host-side and mounted into the cage. With no read deadline, a connection
+/// would be accepted, take one of [`MAX_CONCURRENT_CONNS`] slots and a host thread, and then block
+/// in `read` for as long as the peer cares to stay quiet. Thirty-two of those and the plane the
+/// agent invokes tasks through would answer nobody for the rest of the session — silently, since a
+/// connection refused by the ceiling is deliberately not logged.
 ///
 /// The caller's end stays **open** and simply says nothing, which is what makes this measure
 /// the deadline: a peer that closed would be given up on at end-of-file whatever the deadline
@@ -1155,9 +1153,9 @@ fn plane_with_output(body: &str) -> Option<(TmpDir, TmpDir, TaskPlane)> {
 ///
 /// This is the case the admission split exists for. A task's output directory is one per *task*,
 /// so two invocations at once would interleave in it — and a detached caller stops listening the
-/// moment it has an id, so discovering that inside the thread would mean handing back an id for
-/// an invocation that died on a refusal nobody ever saw. The assertion that carries it is the
-/// **absent id**: refused before admission, not after.
+/// moment it has its answer, so discovering that inside the thread would mean answering `ok` for an
+/// invocation that died on a refusal nobody ever saw. What carries it is the **error in the answer
+/// itself**, with nothing running behind it: refused at admission, not after.
 #[test]
 fn a_second_detached_writer_is_refused_before_it_is_given_an_id() {
     let Some((_data, _project, plane)) = plane_with_output("sleep 3\nprintf 'wrote\\n'\n") else {
@@ -1214,8 +1212,8 @@ fn a_second_detached_writer_is_refused_before_it_is_given_an_id() {
 /// An operation that takes longer than an instant still answers the in-cage caller.
 ///
 /// The transport under the client is `socat`, which by default gives the far end half a second
-/// after this side stops writing and then tears the connection down — so an operation that runs
-/// for two seconds returned a truncated answer, while the very same call succeeded host-side.
+/// after this side stops writing and then tears the connection down — so an operation that runs for
+/// two seconds would return a truncated answer, while the very same call succeeds host-side.
 ///
 /// A declared operation is a command being run; taking time is its normal case, not its edge.
 #[test]
@@ -2282,8 +2280,8 @@ fn detached_invocations_are_capped_while_they_are_live() {
     }
 }
 
-/// The four things a session can say about an invocation's result are kept apart, because they
-/// call for different things: wait, look elsewhere, or stop looking.
+/// Three of the things a session can say about an invocation's result are kept apart, because they
+/// call for different things: stop looking, wait, or look elsewhere.
 #[test]
 fn a_result_tells_running_from_foreground_from_unknown() {
     let Some((_data, plane, _script)) = plane_with_launcher("exec sleep 20\n") else {
@@ -2733,7 +2731,8 @@ fn an_awkward_parameter_crosses_the_wire_byte_identical() {
     // the command wrote and not how a failed exec is worded. See
     // [`super::super::task::TaskEngine::with_launcher`]: with `/nonexistent/bwrap` the
     // wording is the host's -- `systemd-run` names the program under a scope, a bare
-    // `Command::spawn` names nothing without one -- so the assertion measured the user manager.
+    // `Command::spawn` names nothing without one -- so the assertion would measure the user
+    // manager.
     let Some((_data, _plane, script)) =
         plane_and_client_with_launcher(vec![probe_task()], "echo '<<STDERR-MARKER>>' >&2; ends 7")
     else {
@@ -3317,17 +3316,13 @@ fn entry(id: u64, task: &str, exit: i32) -> LogEntry {
     }
 }
 
-// The log is the trustworthy record: the timestamp is stamped host-side and the substitution
-// count is host-side — none of it is anything a caller can forge. The id is the *invocation's*,
-// carried in rather than counted here, so one number names an invocation everywhere.
 /// A cursor at `u64::MAX` is answered, not panicked on.
 ///
-/// `after` is whatever the caller wrote on the wire, and on the cage-facing socket the caller is
-/// the adversary. The eviction gap was `oldest.cursor > after + 1`, which at `u64::MAX` panics in
-/// a debug build — while the ring's lock is held, so it would poison the log for the rest of the
-/// session — and wraps in a release one into an eviction count that was never true. The `TaskLog`
-/// doc gives "no arithmetic that can overflow" as a reason the lock cannot be poisoned, so this
-/// was the one line falsifying its own guarantee.
+/// `after` is whatever the caller wrote on the wire. The log is served on the host's socket alone,
+/// and a wrong cursor must not end the supervisor all the same. An eviction gap asked as
+/// `oldest.cursor > after + 1` would panic at `u64::MAX` — while the ring's lock is held, so it
+/// would poison the log for the rest of the session. The `TaskLog` doc gives "no arithmetic that
+/// can overflow" as a reason the lock cannot be poisoned, and this holds it to that.
 #[test]
 fn a_cursor_at_the_end_of_the_number_line_is_answered_not_panicked_on() {
     let log = TaskLog::new();
@@ -3343,6 +3338,9 @@ fn a_cursor_at_the_end_of_the_number_line_is_answered_not_panicked_on() {
     );
 }
 
+// The log is the trustworthy record: the timestamp is stamped host-side and the substitution count
+// is host-side — none of it is anything a caller can forge. The id is the *invocation's*, carried
+// in rather than counted here, so one number names an invocation everywhere.
 #[test]
 fn the_log_keeps_the_invocations_own_id_and_stamps_the_time() {
     let log = TaskLog::new();
@@ -3621,8 +3619,8 @@ fn a_control_character_cannot_forge_a_second_log_line() {
 
 /// What a reader is told is the gap between **its own cursor** and the window it is handed, on
 /// the terms every other feed answers on: a `--follow` tick prints "earlier event(s) evicted
-/// from a ring before this poll". A lifetime total answers a different question, and answering
-/// it here made every poll after the first eviction report the same number again, for the rest
+/// from a ring before this poll". A lifetime total answers a different question, and answering it
+/// here would have every poll after the first eviction report the same number again, for the rest
 /// of the session, over polls that had lost nothing.
 #[test]
 fn the_ring_evicts_the_oldest_and_reports_the_gap_the_reader_missed() {
@@ -3635,8 +3633,8 @@ fn the_ring_evicts_the_oldest_and_reports_the_gap_the_reader_missed() {
     assert_eq!(entries.len(), LOG_CAPACITY);
     assert_eq!(dropped, 3);
 
-    // A reader already at the head has missed nothing, however much the ring has evicted over
-    // its life. This is the poll that used to keep reporting the total.
+    // A reader already at the head has missed nothing, however much the ring has evicted over its
+    // life. This is the poll a lifetime total would be wrong on.
     let (nothing, dropped, _) = log.since(head);
     assert!(nothing.is_empty());
     assert_eq!(dropped, 0, "a caught-up reader has lost nothing");
@@ -3693,8 +3691,6 @@ fn an_answer_without_its_closing_ok_is_not_a_result() {
     assert_eq!(whole.stdout.as_deref(), Some(&b"ok"[..]));
 }
 
-// The nonce must survive the socket: a `${NAME@nonce}` in the text is unforgeable only because
-// the nonce arrives out of band. Computing it and dropping it here would remove the property.
 /// A declared payload longer than what arrived is an error, on the same terms the server side
 /// of this protocol already holds a short payload to (`read_exact` in `read_payloads`).
 ///
@@ -3763,6 +3759,8 @@ fn an_answer_field_that_does_not_parse_is_an_error() {
     assert_eq!((whole.stdout, whole.stderr), (None, Some(b"no".to_vec())));
 }
 
+// The nonce must survive the socket: a `${NAME@nonce}` in the text is unforgeable only because the
+// nonce arrives out of band. Computing it and dropping it here would remove the property.
 #[test]
 fn the_nonce_crosses_the_wire_out_of_band() {
     let raw = "exit 0\nredacted 1\nnonce a91f3c\nstdout 21\ntok=${DEMO@a91f3c} ok\nstderr -1\nok\n";
@@ -3845,7 +3843,7 @@ fn a_task_record_reads_back_as_the_invocations_that_were_logged() {
 ///
 /// The cage is the party that types these names, and the quota is what the whole plane rests on:
 /// spend it and every later invocation is refused, the operator's own included. Charging a slot for
-/// a name the session does not declare turned `RUN <anything>` into a way to close the plane in
+/// a name the session does not declare would turn `RUN <anything>` into a way to close the plane in
 /// five hundred keystrokes without ever running a command.
 ///
 /// The log is asserted too, because the obvious repair trades one unbounded thing for another: a

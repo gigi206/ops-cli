@@ -126,14 +126,12 @@ fn the_generated_argv_launches_a_working_hermetic_shell() {
 
 /// The nix-ld substitution that replaces the global `LD_LIBRARY_PATH` with the
 /// shim must hold both ends at once: a *foreign* binary (one that hard-codes the
-/// standard interpreter path and finds libc only through the loader) still runs,
-/// now served by the shim via `NIX_LD`; AND a nix tool from a *different* channel,
-/// and so a different glibc, runs without a skew. The old global `LD_LIBRARY_PATH`
-/// served foreign binaries but forced every tool onto the base glibc — an ABI
-/// mismatch (`GLIBC_PRIVATE`) for a differently-pinned one — while the shim serves
-/// foreign binaries and leaves each nix tool on its own glibc via RPATH. Both
-/// halves share one base userland (and so provision and run sequentially), which
-/// keeps a cold-cache suite run from standing up two userlands at once.
+/// standard interpreter path and finds libc only through the loader) still runs, served by the shim
+/// via `NIX_LD`; AND a nix tool from a *different* channel, and so a different glibc, runs without
+/// a skew. A global `LD_LIBRARY_PATH` would serve foreign binaries but force every tool onto the
+/// base glibc — an ABI mismatch (`GLIBC_PRIVATE`) for a differently-pinned one — while the shim
+/// serves foreign binaries and leaves each nix tool on its own glibc via RPATH. Both halves share
+/// one base userland, and so provision and run sequentially.
 #[test]
 fn the_nix_ld_shim_serves_foreign_binaries_and_unskews_cross_channel_tools() {
     use std::os::unix::fs::PermissionsExt;
@@ -321,10 +319,10 @@ fn the_cage_runs_from_a_writable_per_project_store_seeded_with_the_base_closure(
         return;
     };
     // The userland resolving says the cache answered *then*, not that it will answer for what this
-    // test provisions next — `hello` and `patchelf` are exactly the packages a local cache is
-    // likeliest to lack while the base closure is warm. Asked with the helper the mise smokes
-    // already use, so an unreachable cache is counted the way the line above counts it rather than
-    // failing on a `provision` that was never this test's subject.
+    // test provisions next — `hello` is exactly the kind of package a local cache is likeliest to
+    // lack while the base closure is warm. Asked with the helper the mise smokes already use, so an
+    // unreachable cache is counted the way the line above counts it rather than failing on a
+    // `provision` that was never this test's subject.
     if !cache_reachable() {
         skip_unreachable!("skipping: the binary cache is unreachable, and this test provisions");
         return;
@@ -466,8 +464,8 @@ fn the_cage_runs_from_a_writable_per_project_store_seeded_with_the_base_closure(
             .trim(),
         "poison"
     );
-    // ...and the shared store's content paths are byte-identical — the write could
-    // not reach it (it is not in the cage), the multi-tenant non-negotiable.
+    // ...and the shared store's content paths have the same names and sizes — the write could not
+    // reach it (it is not in the cage), the multi-tenant non-negotiable.
     assert_eq!(
         before,
         fingerprint(&shared_paths),
@@ -509,10 +507,10 @@ fn the_cage_builds_a_fresh_derivation_offline_from_the_seeded_base() {
         return;
     };
     // The userland resolving says the cache answered *then*, not that it will answer for what this
-    // test provisions next — `hello` and `patchelf` are exactly the packages a local cache is
-    // likeliest to lack while the base closure is warm. Asked with the helper the mise smokes
-    // already use, so an unreachable cache is counted the way the line above counts it rather than
-    // failing on a `provision` that was never this test's subject.
+    // test provisions next — `hello` is exactly the kind of package a local cache is likeliest to
+    // lack while the base closure is warm. Asked with the helper the mise smokes already use, so an
+    // unreachable cache is counted the way the line above counts it rather than failing on a
+    // `provision` that was never this test's subject.
     if !cache_reachable() {
         skip_unreachable!("skipping: the binary cache is unreachable, and this test provisions");
         return;
@@ -688,7 +686,7 @@ fn the_cage_builds_a_fresh_derivation_offline_from_the_seeded_base() {
         String::from_utf8_lossy(&out.stderr)
     );
 
-    // the shared store is byte-identical: the in-cage build could not reach it
+    // the shared store has the same names and sizes: the in-cage build could not reach it
     assert_eq!(
         before,
         fingerprint(&shared_paths),
@@ -702,13 +700,13 @@ fn the_cage_builds_a_fresh_derivation_offline_from_the_seeded_base() {
 /// nixhub and builds it into the project's **own** writable store. Two things are
 /// proven: the tool genuinely installs and runs (the plugin path works end to end
 /// against the relocated single-user store), read off what mise installed, since the base
-/// userland carries a jq of its own, and — the multi-tenant boundary — the
-/// **shared store stays byte-identical**, since an in-cage install can only reach
-/// the project's store. Untrusted by construction (no `sbx trust`): the open-cage
-/// self-equip posture works regardless of trust, unlike host-side provisioning.
+/// userland carries a jq of its own, and — the multi-tenant boundary — the **shared store keeps the
+/// same names and sizes**, since an in-cage install can only reach the project's store. Untrusted
+/// by construction (no `sbx trust`): the open-cage self-equip posture works regardless of trust,
+/// unlike host-side provisioning.
 ///
-/// This is the project's first *network* smoke (nixhub + the binary cache), heavier
-/// than the offline ones; it skips when the network is unreachable, and uses jq
+/// A *network* smoke, which needs nixhub and the binary cache. It skips when the binary cache is
+/// unreachable; nixhub is not probed, so a nixhub that does not answer fails it. It uses jq
 /// (cache-substitutable) to stay fast.
 #[test]
 fn the_cage_self_equips_a_nix_tool_via_mise() {
@@ -846,8 +844,8 @@ fn the_cage_self_equips_a_nix_tool_via_mise() {
         "the self-equipped jq did not run: {}",
         marker("JQVER")
     );
-    // the boundary: the shared store is byte-identical — the in-cage install
-    // could not reach it
+    // the boundary: the shared store has the same names and sizes — the in-cage install could not
+    // reach it
     assert_eq!(
         before,
         fingerprint(&shared_paths),
@@ -858,14 +856,14 @@ fn the_cage_self_equips_a_nix_tool_via_mise() {
 /// The activation payoff: a tool the agent *activates* in the cage (`mise use -g
 /// nix:<pkg>`) is on PATH in a **later, separate** launch — without re-declaring it
 /// and without touching the project's repo. Both mechanisms are proven against a
-/// fresh spec over the same project: the **shims dir on PATH** for the
-/// non-interactive `sbx run` (a bare `jq` resolves *through the shim*), and
-/// **`mise activate`** for the interactive shell (bash started with the synthetic
-/// `--rcfile` puts the *real* tool bin on PATH). The first cage activates jq into the
-/// project's own store and persistent home; the second is a brand-new spec, so "on
-/// PATH" can only come from the persisted activation. The shared store stays
-/// byte-identical throughout. A network smoke (the activation needs jq actually
-/// installed): it skips when the cache is unreachable.
+/// fresh spec over the same project: the **shims dir on PATH** for the non-interactive `sbx run` (a
+/// bare `tree` resolves *through the shim*), and **`mise activate`** for the interactive shell
+/// (bash started with the synthetic `--rcfile` puts the *real* tool bin on PATH). The first cage
+/// activates `tree` into the project's own store and persistent home; the second is a brand-new
+/// spec, so "on PATH" can only come from the persisted activation. The shared store keeps the same
+/// names and sizes throughout. A network smoke (the activation needs `tree` actually installed): it
+/// skips when the binary cache is unreachable, and fails when nixhub, which is not probed, does not
+/// answer.
 #[test]
 fn a_mise_used_tool_is_activated_on_path_in_a_later_launch() {
     let Some((bwrap, nix)) = prerequisites() else {
@@ -894,9 +892,9 @@ fn a_mise_used_tool_is_activated_on_path_in_a_later_launch() {
     let proj = project.path().canonicalize().unwrap();
     let id = super::project_runtime_id(&proj).expect("project id");
 
-    // Run `script` in a fresh spec over the same project — exactly as a separate
-    // launch would: re-seed (a top-up, so jq installed by an earlier cage survives),
-    // back `/nix` read-write, build, run. Returns (success, stdout, stderr).
+    // Run `script` in a fresh spec over the same project — exactly as a separate launch would:
+    // re-seed (a top-up, so the `tree` installed by an earlier cage survives), back `/nix`
+    // read-write, build, run. Returns (success, stdout, stderr).
     let run_script = |script: &str| {
         let store = super::super::projectstore::prepare(
             &super::super::projectstore::Engine::for_tests(&nix_store, &bwrap),
@@ -1008,7 +1006,7 @@ fn a_mise_used_tool_is_activated_on_path_in_a_later_launch() {
         marker("ACT_VER")
     );
 
-    // the shared store is byte-identical — every launch only read it
+    // the shared store has the same names and sizes — every launch only read it
     assert_eq!(
         before,
         fingerprint(&shared_paths),

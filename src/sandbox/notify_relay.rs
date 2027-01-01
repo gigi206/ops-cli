@@ -2792,13 +2792,13 @@ mod tests {
     /// A host signal crosses into the cage only for a notification the cage itself raised.
     ///
     /// The host daemon's `ActionInvoked` and `NotificationClosed` fire for every application on the
-    /// user's desktop, and the relay re-emitted both onto the private bus unfiltered — a broadcast
-    /// any process in the cage can subscribe to. What that carried is small but real: whether a
+    /// user's desktop, and re-emitting both onto the private bus unfiltered would be a broadcast
+    /// any process in the cage can subscribe to. What that would carry is small but real: whether a
     /// human dismissed a toast or let it expire (a presence-and-attention oracle, answered for
-    /// sbx's own refusal toasts as much as for anyone's), other applications' action keys, and an id
-    /// stream whose deltas count how many notifications the rest of the desktop raised. The set that
-    /// already decides `replaces_id` is the filter, and it costs the cage nothing it is entitled to:
-    /// its own click-to-focus and action buttons are precisely the ids it owns.
+    /// sbx's own refusal toasts as much as for anyone's), other applications' action keys, and an
+    /// id stream whose deltas count how many notifications the rest of the desktop raises. The set
+    /// that already decides `replaces_id` is the filter, and it costs the cage nothing it is
+    /// entitled to: its own click-to-focus and action buttons are precisely the ids it owns.
     ///
     /// The close rule is the one with an order inside it — ownership has to be read *before* the id
     /// is dropped, or the cage never learns that its own notification was dismissed.
@@ -2971,9 +2971,9 @@ mod tests {
     ///
     /// Two fields say "keep this on screen until a person clicks it": `urgency = critical` and
     /// `expire_timeout = 0`. `notify_sink` sends neither for sbx's own announcements, and writes
-    /// the reason — a toast that has to be dismissed by hand, repeated, is what makes a person
-    /// turn notifications off. Everything else in a relayed call is already bounded; these two
-    /// crossed verbatim, so a cage could pin a toast on the host's screen and repeat it.
+    /// the reason — a toast that has to be dismissed by hand, repeated, is what makes a person turn
+    /// notifications off. Crossing verbatim, either would let a cage pin a toast on the host's
+    /// screen and repeat it.
     #[test]
     fn a_relayed_notification_cannot_outrank_sbxs_own() {
         let host = FakeHost::default();
@@ -3044,10 +3044,9 @@ mod tests {
 
     /// The identity fields are bounded like every other field the cage chooses.
     ///
-    /// The daemon gives the sending application a line of its own and shows it whole, and the
-    /// summary, the body and each action label already had a ceiling. A name a cage sends is as
-    /// much its own text as a summary is. The witnesses are the shapes a real notification carries,
-    /// which must pass through unchanged.
+    /// The daemon gives the sending application a line of its own and shows it whole, and a name a
+    /// cage sends is as much its own text as a summary, a body or an action label is. The witnesses
+    /// are the shapes a real notification carries, which must pass through unchanged.
     #[test]
     fn a_cage_chosen_app_name_and_icon_are_bounded_like_the_rest() {
         let host = FakeHost::default();

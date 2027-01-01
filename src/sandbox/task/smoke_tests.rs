@@ -534,11 +534,10 @@ fn the_timeout_kills_a_hanging_task_and_the_cap_truncates_a_loud_one() {
     // Each invocation draws its id the way production does, rather than naming one. The id is
     // part of the cage name and therefore of the systemd scope (`sbx-<slug>-task<n>-<pid>.scope`),
     // and this is the only test here that runs *two* commands: with a literal id on both, they
-    // asked for one scope name twice, and systemd refused the second outright ("was already
-    // loaded or has a fragment file") because the first had just been killed by the timeout and
-    // its unit was still loaded. Production cannot reach that — [`next_invocation`] is a
-    // monotonic counter — so the collision was the test's alone. Drawing from the same counter
-    // keeps it that way for whatever runs next.
+    // would ask for one scope name twice, and systemd would refuse the second outright ("was
+    // already loaded or has a fragment file"), because the first has just been killed by the
+    // timeout and its unit is still loaded. Production cannot reach that — [`next_invocation`] is a
+    // monotonic counter — and drawing from the same counter keeps it out of reach here too.
     let killed = engine
         .run(
             "hang",
@@ -565,9 +564,8 @@ fn the_timeout_kills_a_hanging_task_and_the_cap_truncates_a_loud_one() {
             next_invocation(),
         )
         .expect("the loud task returns");
-    // The command has to have *run* for the cap to mean anything: a cage that failed to start
-    // also produces no output, which is how the scope collision above read as an untruncated
-    // stream for as long as it did.
+    // The command has to have *run* for the cap to mean anything: a cage that failed to start also
+    // produces no output, and would read as an untruncated stream.
     assert_eq!(
         cut.exit,
         0,

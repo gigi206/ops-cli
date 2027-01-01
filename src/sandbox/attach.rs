@@ -345,8 +345,9 @@ pub(super) enum CageTarget {
     /// cage's or made from it. Never empty, in the order [`descendants`] meets them.
     Agent(Vec<u32>),
     /// The cage's own `bwrap`, or the launch's process that is still to become it, with no payload
-    /// beside it — the launch is still provisioning, or the agent has exited. Still distinguished from a plugin fence, so the caller reports *this*
-    /// session rather than mistaking a fence for it.
+    /// beside it — the launch is still provisioning, or the agent has exited. Still distinguished
+    /// from a plugin fence, so the caller reports *this* session rather than mistaking a fence for
+    /// it.
     MonitorOnly(u32),
 }
 
@@ -1094,9 +1095,9 @@ unsafe fn confine_and_exec(
             // unmodified (no pty line translation). The stdio is inherited; the **session** is not.
             //
             // A controlling terminal is a property of the session and survives `fork`, so without
-            // this the joined process kept `sbx session attach`'s own ctty. `--dev /dev` gives the
-            // cage `/dev/tty`, the 5:0 device that resolves to the opener's controlling terminal
-            // whatever the mount namespace, so in-cage code could open it, read the user's
+            // this the joined process would keep `sbx session attach`'s own ctty. `--dev /dev`
+            // gives the cage `/dev/tty`, the 5:0 device that resolves to the opener's controlling
+            // terminal whatever the mount namespace, so in-cage code could open it, read the user's
             // keystrokes, write to it and drive its termios — and keep it after sbx exited. Nothing
             // in the seccomp filter closes that: it refuses `TIOCSTI`, which is a different attack
             // on the same device.
@@ -1104,9 +1105,8 @@ unsafe fn confine_and_exec(
             // Every other launch path leaves the session for this reason (`argv.rs` emits
             // `--new-session`), and its one documented exception is the private pty above, where
             // `login_tty` does the `setsid` itself. Fatal on failure, like the confinement steps
-            // below — and with their exit code, which is what "like" had always claimed and not
-            // what this reported: entering without leaving the session is entering unconfined in
-            // this respect.
+            // below — and with their exit code: entering without leaving the session is entering
+            // unconfined in this respect.
             TtyMode::Inherit => {
                 if libc::setsid() < 0 {
                     refuse(report, Step::Session);
@@ -1216,7 +1216,7 @@ mod tests {
     use super::*;
 
     /// The walk to a cage's payload passes through every process, whatever its name holds: one it
-    /// could not read hid the ones below it.
+    /// could not read would hide the ones below it.
     #[test]
     fn a_process_is_walked_whatever_bytes_its_name_holds() {
         let named = crate::testutil::Named::cut_mid_letter();
@@ -1488,13 +1488,13 @@ mod tests {
 
     /// The cage's own `bwrap` is reported as a monitor, never as something to enter.
     ///
-    /// Handing this pid back as a payload broke attaching in two ways, both of them reachable in
-    /// the window before a launch has exec'd its agent. Its `environ` is the launching one —
+    /// Handing this pid back as a payload would break attaching in two ways, both of them reachable
+    /// in the window before a launch has exec'd its agent. Its `environ` is the launching one —
     /// bubblewrap receives the cage's through the `--args` descriptor, which reaches neither its
-    /// argument list nor its `/proc/<pid>/environ` — so the attached shell held the *host's*
-    /// `HOME` while standing in the cage's filesystem, and wrote into the host's home. And it
-    /// sits in the parent's pid namespace, having made the cage's for its child alone, so the
-    /// shell outlived the session it had joined.
+    /// argument list nor its `/proc/<pid>/environ` — so the attached shell would hold the *host's*
+    /// `HOME` while standing in the cage's filesystem, and write into the host's home. And it sits
+    /// in the parent's pid namespace, having made the cage's for its child alone, so the shell
+    /// would outlive the session it joined.
     #[test]
     fn choose_reports_a_lone_bwrap_as_a_monitor_rather_than_a_payload() {
         let host = "user:[4026531837]";
@@ -1830,10 +1830,10 @@ mod tests {
     }
 
     /// Both arms of `confine_and_exec` must leave `sbx session attach`'s session. The pty arm does
-    /// it through `login_tty`; the inherited-stdio arm has to say so itself, and used to be empty.
-    /// A controlling terminal survives `fork`, and `--dev /dev` puts `/dev/tty` in the cage, so a
-    /// process that kept the ctty can read the user's keystrokes from it — an exposure seccomp does
-    /// not close, since it refuses `TIOCSTI` and this needs no ioctl at all.
+    /// it through `login_tty`; the inherited-stdio arm has to say so itself. A controlling terminal
+    /// survives `fork`, and `--dev /dev` puts `/dev/tty` in the cage, so a process that kept the
+    /// ctty can read the user's keystrokes from it — an exposure seccomp does not close, since it
+    /// refuses `TIOCSTI` and this needs no ioctl at all.
     ///
     /// Pinned against the source, where no cage is needed to see it. What a joined command finds of
     /// its session is read from inside a real one by the attach trials of `tests/run.rs`.

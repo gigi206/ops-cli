@@ -1,14 +1,19 @@
-//! A launch's own runtime directory, bound read-write into its cage.
+//! A launch's own directory on the host, bound into its cage.
 //!
 //! The port forwarder ([`super::forward`]) and the in-cage portal ([`super::portal`]) each give
 //! their launch a host directory under the data directory, keyed by the launcher pid, and bind it
-//! into the cage read-write so that sockets made on one side are reached from the other. Two
-//! things follow from that shape, and they are stated here once for both.
+//! into the cage read-write so that sockets made on one side are reached from the other. The
+//! synthetic `/etc` of a launch takes its directory from here as well, for files the cage only
+//! reads.
 //!
-//! The name carries the pid alone, so two launches of one process would name one directory:
-//! [`LiveDir`] refuses the second while the first holds it. And the directory a launch is handed
-//! may be a dead predecessor's, left by a process whose pid this one now has and whose cage could
-//! write anything into it: [`fresh_dir`] hands it back empty and `0700`.
+//! A directory is one launch's alone in one of two ways. A name that carries the pid alone would be
+//! shared by two launches of one process, so [`LiveDir`] refuses the second while the first holds
+//! it. The `/etc` directory adds a number unique in the process to its name, and takes no such
+//! hold.
+//!
+//! Either way, the directory a launch is handed may be a dead predecessor's, left by a process
+//! whose pid this one has been given and, where it is bound read-write, whose cage could write
+//! anything into it: [`fresh_dir`] hands it back empty and `0700`.
 
 use std::io;
 use std::os::unix::fs::DirBuilderExt;
@@ -62,20 +67,21 @@ impl Drop for LiveDir {
 
 /// Make `dir`, one launch's directory, empty and `0700`, whatever was at that name.
 ///
-/// The directory is bound into the cage read-write, so the cage can widen its mode, and leave a
-/// socket, a fifo or a directory at any name in it. Keyed by pid, it is the directory a later
-/// process inherits when its pid is that of a `SIGKILL`ed predecessor whose teardown never ran.
-/// Reused as found, it would keep the mode that cage left (`DirBuilder::mode` applies only to a
-/// directory it creates), and a leftover at a socket's name would make the in-cage listener that
+/// A directory bound into the cage read-write is one whose mode the cage can widen, and where it
+/// can leave a socket, a fifo or a directory at any name. Keyed by pid, it is the directory a later
+/// process inherits when its pid is that of a `SIGKILL`ed predecessor whose teardown never
+/// ran. Reused as found, it would keep the mode that cage left (`DirBuilder::mode` applies only to
+/// a directory it creates), and a leftover at a socket's name would make the in-cage listener that
 /// binds it fail.
 ///
-/// A directory already at the name is a dead predecessor's — a live launch of this process holds
-/// it in [`LIVE_DIRS`] first — so it is removed, without following any link inside it, and made
-/// again. The removal is [`super::gc::force_remove_dir_all`], which widens each directory before
-/// emptying it: the cage can leave one read-only with entries inside, which a plain
-/// `remove_dir_all` cannot empty, and the launch would then fail on its own directory. One a killed
-/// process left behind is also reaped by `sbx gc`, which reads the pid off its name and removes the
-/// entries of launches no longer running.
+/// A directory already at the name is a dead predecessor's — a live launch of this process holds it
+/// in [`LIVE_DIRS`] first, or has a number of its own in the name — so it is removed, without
+/// following any link inside it, and made again. The removal is
+/// [`super::gc::force_remove_dir_all`], which widens each directory before emptying it: the cage
+/// can leave one read-only with entries inside, which a plain `remove_dir_all` cannot empty, and
+/// the launch would then fail on its own directory. One a killed process left behind is also reaped
+/// by `sbx gc`, which reads the pid off its name and removes the entries of launches no longer
+/// running.
 pub(crate) fn fresh_dir(dir: &Path) -> io::Result<()> {
     let make = || std::fs::DirBuilder::new().mode(0o700).create(dir);
     match make() {

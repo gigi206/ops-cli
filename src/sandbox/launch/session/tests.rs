@@ -121,9 +121,9 @@ fn a_stop_run_resolves_each_id_past_the_sessions_already_named() {
 fn a_stop_that_signalled_nothing_keeps_the_session_record() {
     // The reap is what makes `sbx session ls` clean the moment a stop lands. Applied to a stop
     // that did *not* land, it would delete the only handle on a cage that is still up: the
-    // session would vanish from every listing and no second `sbx session stop <pid>` could
-    // name it. So the record survives exactly one outcome, and this test is the contrast —
-    // same call, same registry, two records that differ only in why their pid has no handle.
+    // session would vanish from every listing and no second `sbx session stop <pid>` could name it.
+    // So the record survives a stop that leaves the session running, and this test is the contrast
+    // — same call, same registry, two records that differ only in why their pid has no handle.
     let data = TmpDir::new();
     let reg = crate::session::Registry::at(data.path());
     let pal = crate::style::Palette::plain();

@@ -241,7 +241,7 @@ fn resolve_apt_deb_url(
     } = select_apt_url(packages_url, &index, allow_insecure_http).map_err(io::Error::other)?;
     // The digest travels only out of an **attested** index. On the unpinned first-pin path it is
     // worth no more than the index carrying it, and passing it would dress trust-on-first-use up as
-    // attestation — the very reading the old warning invited.
+    // attestation.
     //
     // An attested index whose winning stanza publishes no `SHA256:` is refused rather than quietly
     // demoted to that first-pin trust: the signature says the repository stands behind this index,
@@ -1529,9 +1529,9 @@ SHA256: 3333333333333333333333333333333333333333333333333333333333333333
     }
 
     /// A declaration names one architecture's index; sbx reads the sibling for the host. The
-    /// declared segment here is deliberately an architecture that exists nowhere, so this fails
-    /// the moment the URL is passed through as written — which is what it did before, and what
-    /// left an aarch64 host fetching an amd64 `.deb`.
+    /// declared segment here is deliberately an architecture that exists nowhere, so this fails the
+    /// moment the URL is passed through as written — which would leave an aarch64 host fetching an
+    /// amd64 `.deb`.
     #[test]
     fn an_apt_index_is_read_for_the_host_not_for_the_architecture_declared() {
         let declared = "https://h/repo/dists/stable/main/binary-s390x/Packages";
@@ -1572,8 +1572,7 @@ SHA256: 3333333333333333333333333333333333333333333333333333333333333333
 
     /// An index carrying several architectures is ordered on version alone unless the selection
     /// asks which machine each stanza is for. Here the FOREIGN stanza holds the higher version, so
-    /// a selection that reads only `Version:` returns it — the defect this covers, and one that
-    /// bites on x86_64 exactly as it does on aarch64.
+    /// a selection that reads only `Version:` returns it, on x86_64 exactly as on aarch64.
     #[test]
     fn a_mixed_index_yields_the_hosts_architecture_not_the_highest_version() {
         let index = format!(
@@ -1709,8 +1708,8 @@ SHA256: 3333333333333333333333333333333333333333333333333333333333333333
             "unexpected derived URL: {url}"
         );
         // It is a *current* pick: the version embedded in the resolved filename orders at or above
-        // the version this profile used to hand-pin (1.18286.2), proving newest-wins on the live
-        // index, not a stale or lexical choice.
+        // one the live index has already passed (1.18286.2), proving newest-wins on the live index,
+        // not a stale or lexical choice.
         let ver = url
             .rsplit_once("claude-desktop_")
             .and_then(|(_, tail)| tail.strip_suffix("_amd64.deb"))
@@ -2278,10 +2277,10 @@ SHA256: 3333333333333333333333333333333333333333333333333333333333333333
         }
     }
 
-    /// Only an *absent* pin means "never pinned". `.ok()` collapsed every read error to that — and
-    /// "never pinned" is the branch that runs trust-on-first-use, taking whatever key the
-    /// repository's signature names today. A pin that merely could not be read therefore re-pinned
-    /// the repository silently, which is the one outcome pinning exists to prevent.
+    /// Only an *absent* pin means "never pinned", the branch that runs trust-on-first-use, taking
+    /// whatever key the repository's signature names today. Collapsing every read error to that,
+    /// with `.ok()`, would have a pin that merely could not be read re-pin the repository silently,
+    /// which is the one outcome pinning exists to prevent.
     ///
     /// Offline: the pin is read before anything is fetched, so the refusal lands before the network
     /// is touched — which is also what this asserts by passing a `nix` that does not exist.
@@ -2660,14 +2659,14 @@ SHA256: 3333333333333333333333333333333333333333333333333333333333333333
     /// Every field of the stamp is bounded on its own, because the arithmetic that follows is
     /// unsigned and this string comes from a remote repository.
     ///
-    /// The hour, minute and second were compared as one tuple, which is a *lexicographic* test: the
-    /// hour decided it, so `23:99:99` passed and the two remaining fields were bounded only by
-    /// `u64` — enough to overflow the seconds-since-epoch sum. The year had the mirror image of the
-    /// same problem: the arithmetic subtracts, so anything before 1970 wrapped instead of parsing,
-    /// and a January date in year zero underflowed on the first line of it.
+    /// Comparing the hour, minute and second as one tuple is a *lexicographic* test: the hour
+    /// decides it, so `23:99:99` would pass and the two remaining fields would be bounded only by
+    /// `u64` — enough to overflow the seconds-since-epoch sum. The year has the mirror image of the
+    /// same problem: the arithmetic subtracts, so anything before 1970 would wrap instead of
+    /// parsing, and a January date in year zero would underflow on the first line of it.
     ///
-    /// A wrapped stamp reads as valid for half a million years, which is the direction a staleness
-    /// check must not fail in.
+    /// A wrapped stamp would read as valid for half a million years, which is the direction a
+    /// staleness check must not fail in.
     #[test]
     fn a_stamp_the_arithmetic_cannot_express_is_unreadable_rather_than_wrapped() {
         for bad in [

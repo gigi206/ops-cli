@@ -694,9 +694,9 @@ fn a_roll_line_drops_only_a_token_that_names_the_app() {
     assert!(!token_names_app("npm:agent-browser", "hermes"));
 }
 
-/// What `mise_state_cmd` prints, rebuilt from the answers mise 2026.9.18 gave in a cage: one tool
-/// installed and pinned behind, one declared with options and never installed, one whose registry
-/// refused the lookup — that refusal reaching stderr only, after the document.
+/// Text in the shape of what `mise_state_cmd` prints, without the `within` and `held` answers: one
+/// tool installed and pinned behind, one declared with options and never installed, one whose
+/// registry refused the lookup — that refusal reaching stderr only, after the document.
 fn captured_state(outdated: &str) -> String {
     format!(
         "noise a wrap printed\n{MISE_STATE_MARKER}\n{{\"ls\":{{\n\
@@ -791,8 +791,8 @@ fn a_check_follows_a_tool_declared_by_an_alias_within_it() {
     );
 }
 
-/// A tool pinned by a launch whose registry does not answer is neither current nor rolled, in a roll
-/// as in a dry run. The warnings are what mise 2026.11.6 prints in a cage whose network posture
+/// A tool pinned by a launch whose registry does not answer is neither current nor rolled, in a
+/// roll as in a dry run. The warnings have the form mise prints in a cage whose network posture
 /// refuses the registry: the pinned form first, and the bare one a roll adds.
 #[test]
 fn a_tool_whose_registry_does_not_answer_is_not_called_up_to_date() {
@@ -868,8 +868,8 @@ fn a_tool_declared_with_its_core_prefix_is_found_in_every_report() {
 }
 
 /// A roll whose equip could not install a tool exits 0 with the same verdict a current pool gets,
-/// so only the pool's listing after it tells the two apart. Both captures are what mise 2026.10.17
-/// printed in a cage, the first with the attestation host refused, the second after a roll.
+/// so only the pool's listing after it tells the two apart. Both texts have the form mise prints in
+/// a cage, the first with the attestation host refused, the second after a roll.
 #[test]
 fn a_roll_over_a_tool_the_equip_never_installed_names_it() {
     let tokens = vec!["yq".to_string()];
@@ -1042,7 +1042,7 @@ fn a_dry_run_counts_a_project_with_no_store_as_one_a_cage_would_seed() {
     ));
 }
 
-/// What the roll command prints for one tool around the upgrade, as mise 2026.10.17 answered in a
+/// What the roll command prints for one tool around the upgrade, in the form mise answers in a
 /// cage: the listing before, what `mise upgrade --bump` said, then the report after.
 fn captured_roll(before: &str, said: &str, after: &str) -> String {
     let ls = |version: &str| {
@@ -1059,8 +1059,9 @@ fn captured_roll(before: &str, said: &str, after: &str) -> String {
 }
 
 /// A tool declared by an alias (`node@lts`) is pinned back to the alias by `--bump`, so mise prints
-/// neither a move nor "up to date", whatever it did. The roll reported `upgraded` for it at every
-/// run, with no version, when nothing had moved; the listings around the upgrade say what did.
+/// neither a move nor "up to date", whatever it did. Read off what mise prints alone, the roll
+/// would report `upgraded` for it at every run, with no version, when nothing moved; the listings
+/// around the upgrade say what did.
 #[test]
 fn a_roll_mise_does_not_describe_is_read_off_the_pool_listings() {
     let said = "mise ✓ core:node@24.22.2  0ms\nmise ████ 1/1 · resolved 1 tools in 1ms";

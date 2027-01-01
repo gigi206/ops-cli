@@ -203,12 +203,11 @@ pub(in crate::sandbox::distro) const ALPINE_3_22: &str =
 
 /// A tag's oracle is the registry's own `Docker-Content-Digest`, never a digest written down here.
 ///
-/// A constant held that role until `alpine:3.22` moved under it: the index digest changed between
-/// two runs hours apart, and a check that had passed went red on nothing the client had done. The
-/// registry states the digest of the bytes it has just served, so comparing that against the digest
-/// computed from those same bytes proves everything the constant proved — the challenge was
-/// followed, the right media types were asked for, and the document was hashed the way a registry
-/// hashes it — against a second implementation that cannot drift.
+/// A constant cannot hold that role: a tag moves, and the check would then go red on nothing the
+/// client has done. The registry states the digest of the bytes it has just served, so comparing
+/// that against the digest computed from those same bytes proves everything a constant would — the
+/// challenge was followed, the right media types were asked for, and the document was hashed the
+/// way a registry hashes it — against a second implementation that cannot drift.
 ///
 /// That the host's entry ([`ARCH`]) was picked out of the index is what the layers say: an index
 /// carries none of its own, so a resolve that returns any fetched the platform manifest behind one.
@@ -415,8 +414,8 @@ fn a_challenge_from_a_redirect_hop_is_not_answered() {
 
 /// A stated layer size bounds the fetch, but never past the absolute ceiling.
 ///
-/// The size comes out of the manifest, so it is the registry's number: taken verbatim it let a
-/// registry name a terabyte and then stream until the disk filled, because the digest that would
+/// The size comes out of the manifest, so it is the registry's number: taken verbatim it would let
+/// a registry name a terabyte and then stream until the disk fills, because the digest that would
 /// declare the blob wrong is known only once every byte has landed.
 #[test]
 fn a_stated_layer_size_cannot_raise_the_write_ceiling() {

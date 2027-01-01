@@ -162,14 +162,13 @@ pub(super) fn equip_announcement(tokens: &[String]) -> String {
 /// `[packages] mise:` tools, which for a **global app** live in the app-global home pool (Lane-1
 /// `mise use -g` pins them there). The cage's ambient primary for a global app is the *per-project*
 /// pool, which does not hold them, so a plain `mise upgrade` there would find nothing and silently
-/// roll nothing — a regression of a shipped command. So for a global app the roll is pinned to the
-/// app-global pool ([`mise_pool_pin`]); other runtimes have a single pool
-/// (the home), already the ambient primary. The tokens ride `"$@"` positionally and the two
-/// interpolated values go through [`shell_quote`], and the tokens follow a `--` so none reads as an
-/// option to mise. Both values are sbx's own — the mise path it
-/// resolved and a fixed cage path — so nothing untrusted reaches the script either way; quoting them
-/// makes that a property of how the line is built rather than of what the values happen to contain,
-/// which is the form that survives a path acquiring a space.
+/// roll nothing. So for a global app the roll is pinned to the app-global pool ([`mise_pool_pin`]);
+/// other runtimes have a single pool (the home), already the ambient primary. The tokens ride
+/// `"$@"` positionally and the two interpolated values go through [`shell_quote`], and the tokens
+/// follow a `--` so none reads as an option to mise. Both values are sbx's own — the mise path it
+/// resolved and a fixed cage path — so nothing untrusted reaches the script either way; quoting
+/// them makes that a property of how the line is built rather than of what the values happen to
+/// contain, which is the form that survives a path acquiring a space.
 ///
 /// The report is what tells a tool that is current from one that was never installed. The launch's
 /// equip runs before this command and is best-effort, so a tool whose install fails there (its
@@ -184,9 +183,9 @@ pub(super) fn equip_announcement(tokens: &[String]) -> String {
 /// every tool as already up to date and move nothing, which is a shipped command going quiet.
 ///
 /// `--bump` takes the latest and rewrites the pin, so the version advances here and only here —
-/// which is the whole contract. Measured against a config still saying `latest` (every app before
-/// its first launch on this code): `--bump` behaves exactly as the plain form did, so the change
-/// carries no regression for a pool that has not been pinned yet.
+/// which is the whole contract. Against a config still saying `latest` (an app before its first
+/// launch), `--bump` behaves exactly as the plain form does, so a pool that has not been pinned yet
+/// rolls the same way.
 ///
 /// `MISE_PIN` has that rewritten pin be an exact version for every token. Without it `--bump`
 /// writes back the alias of a tool declared by one (`node@lts`), and the config then names whatever
@@ -347,9 +346,9 @@ pub(super) fn auto_equip_tokens(cfg: &crate::config::Resolved) -> Vec<String> {
 
 /// The warning for a project whose mise files are withheld for want of trust, naming the files,
 /// their `[env]` when one sets variables ([`declares_env`]) and the tools they declare that
-/// [`auto_equip_tokens`] would equip; `None` when they are honoured or there are none. It closes on the reason and its remedy (`crate::config::untrusted_reason`), the
-/// close a trust drop is recognised by. The `nix:` tools have a line of their own
-/// ([`crate::sandbox::nixhub::withheld`]).
+/// [`auto_equip_tokens`] would equip; `None` when they are honoured or there are none. It closes on
+/// the reason and its remedy (`crate::config::untrusted_reason`), the close a trust drop is
+/// recognised by. The `nix:` tools have a line of their own ([`crate::sandbox::nixhub::withheld`]).
 pub(super) fn withheld_mise(cfg: &crate::config::Resolved) -> Option<String> {
     let mise = cfg
         .mise

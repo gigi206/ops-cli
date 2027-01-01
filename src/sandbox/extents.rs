@@ -609,8 +609,8 @@ mod tests {
     }
 
     /// The refusal names the walk's root, the data directory the environment places, and writes it
-    /// out. It stays `Unsupported`, the kind the real walks below take for a filesystem without
-    /// FIEMAP.
+    /// out. It stays `Unsupported`, the kind the real walks of this module take for a filesystem
+    /// without FIEMAP.
     #[test]
     fn the_root_a_refusal_names_is_written_out() {
         const FORGED: &str = "sbx: note: forged";

@@ -328,9 +328,9 @@ fn unpack<R: io::Read>(layer: R, root: &Path, budget: &mut Budget) -> io::Result
             Some(name) => name.as_bytes(),
             // The archive's own root, `.` or `./`, which a good many images ship as their first
             // member: it names the directory the unpack is already writing into. There is nothing
-            // to create and no marker to read, so skipping it is the whole of the handling. Refusing
-            // it instead cost a `debian:12-slim` unpack its whole image, on a member every other
-            // reader treats as a no-op.
+            // to create and no marker to read, so skipping it is the whole of the
+            // handling. Refusing it instead would cost a `debian:12-slim` unpack its whole image,
+            // on a member every other reader treats as a no-op.
             None if path.components().all(|c| matches!(c, Component::CurDir)) => continue,
             // Anything else with no final component is absolute or climbs out. `safe_path` is the
             // one definition of which, so it answers rather than a second rule here.
@@ -839,8 +839,8 @@ fn write_member<R: io::Read>(
 
     // Three spellings of "this member is a file". A GNU sparse entry (`S`) is read back with its
     // holes as zeros, which [`copy_sparse`] leaves as holes, and a `7` (contiguous) is a regular
-    // file on every filesystem this runs on: both took the fallback below and were dropped without
-    // a word, so an image built by GNU tar with `--sparse` lost the file it declared.
+    // file on every filesystem this runs on. Left to the fallback below, an image built by GNU tar
+    // with `--sparse` would lose the file it declares.
     if kind.is_file() || kind.is_gnu_sparse() || kind == tar::EntryType::Continuous {
         remove(dest)?;
         let mut file = fs::File::create(dest)?;

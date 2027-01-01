@@ -366,9 +366,9 @@ fn a_provisioned_image_lands_with_its_lock_and_its_mountpoints() {
 }
 
 /// A launch reads the lock, provisions (up to an hour unpacking), then pins what it provisioned. An
-/// `sbx upgrade` that rolled the image in between has written its newer digest, and the launch put
-/// the older one back without a word, so every later launch stayed on it. A lock that no longer
-/// reads as it did is left to whoever wrote it.
+/// `sbx upgrade` that rolled the image in between has written its newer digest, and a launch that
+/// put the older one back would do it without a word, and keep every later launch on it. A lock
+/// that no longer reads as it did is left to whoever wrote it.
 #[test]
 fn a_launch_leaves_a_lock_that_moved_while_it_provisioned() {
     let tmp = crate::testutil::TmpDir::new();
@@ -767,9 +767,9 @@ fn a_lookup_that_fails_is_not_a_missing_path() {
 
 /// What an image supplies is looked up as the cage will see it: a link in the image reads an
 /// absolute target as the image's own path, never the host's. Looked up on the host, an image with
-/// no loader passed through the host's own under `/usr` (on a host that carries one, as most do),
-/// and a valid image whose loader directory names `/opt/l64` was refused on a host without that
-/// one.
+/// no loader would pass through the host's own under `/usr` (on a host that carries one, as most
+/// do), and a valid image whose loader directory names `/opt/l64` would be refused on a host
+/// without that one.
 #[test]
 fn an_images_links_are_followed_inside_the_image_not_on_the_host() {
     let tmp = crate::testutil::TmpDir::new();

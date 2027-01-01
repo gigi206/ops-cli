@@ -63,10 +63,10 @@ const PENDING_INPUT_MAX: usize = 64 * 1024;
 /// The child's exit ends the session, not the master's end. The master reads `EIO` only once every
 /// copy of the slave is closed, and a process the child left behind can hold one for as long as it
 /// runs: a job put in the background in an attached shell, which is not the pid namespace's init
-/// and so outlives the shell. Waiting for it kept `sbx session attach` on a raw terminal after the
-/// shell had exited, and sent what the operator typed next into the cage. So the child is watched
-/// through a pidfd (or, where the kernel offers none, asked every [`EXIT_POLL_MS`]), and once it
-/// has exited the relay passes on what it left in the pty and stops.
+/// and so outlives the shell. Waiting for it would keep `sbx session attach` on a raw terminal
+/// after the shell has exited, and send what the operator types next into the cage. So the child is
+/// watched through a pidfd (or, where the kernel offers none, asked every [`EXIT_POLL_MS`]), and
+/// once it has exited the relay passes on what it left in the pty and stops.
 ///
 /// The relay never waits on the child. The master is non-blocking, and input the child has not
 /// taken yet waits in a buffer of at most [`PENDING_INPUT_MAX`] bytes; while it is full the terminal
@@ -440,8 +440,8 @@ fn terminate_and_reap(child: libc::pid_t) -> io::Result<i32> {
 }
 
 /// Wait for `child` and return its exit code. A wait that fails outright leaves the child's fate
-/// unknown, and answers `1`, as [`exit_code`] does for a status it cannot read: the status word was
-/// still zero there, and read as a clean exit it reported a success no one had seen.
+/// unknown, and answers `1`, as [`exit_code`] does for a status it cannot read: the status word is
+/// still zero there, and read as a clean exit it would report a success no one has seen.
 fn reap(child: libc::pid_t) -> i32 {
     let mut status: libc::c_int = 0;
     loop {
@@ -591,9 +591,9 @@ impl GiveBack {
 /// `errno` is saved and restored around it, which the return value being ignored does not cover. A
 /// handler runs on whatever thread the signal interrupted, and the code it interrupts here reads
 /// `errno` a line after its own failing syscall — [`write_all`] and the pump's `poll` loop both
-/// call `io::Error::last_os_error()` on the step after a `-1`. A resize landing in that gap
-/// overwrote the real error with the handler's `EAGAIN`, so a genuine `EIO` on the pty was reported
-/// as a would-block, and an `EINTR` the loops retry on was lost.
+/// call `io::Error::last_os_error()` on the step after a `-1`. Left alone, a resize landing in that
+/// gap would overwrite the real error with the handler's `EAGAIN`, so a genuine `EIO` on the pty
+/// would be reported as a would-block, and an `EINTR` the loops retry on would be lost.
 extern "C" fn relay_handler(sig: libc::c_int) {
     // SAFETY: `__errno_location` returns this thread's own `errno` slot, read here and written back
     // below around every call this handler makes.
@@ -1031,7 +1031,8 @@ pub(super) unsafe fn fork_with_pty_telling(
         Err(e) => {
             // The child is running and nothing will relay its terminal: stop it as a force-quit
             // does, and reap it, rather than leave a cage on a pty no one reads. The relay goes
-            // first, so a stop that arrives meanwhile takes effect as it always did.
+            // first, so a stop that arrives meanwhile meets the disposition this process had before
+            // it.
             drop(relay);
             // SAFETY: the parent has held `master` since `open_pty_pair` and nothing reads it now;
             // this is its only close.
@@ -2243,8 +2244,8 @@ mod tests {
         assert_eq!(nudged, 1, "the handler stopped writing its nudge byte");
     }
 
-    /// A child reaped elsewhere has an exit no one can read, and it is not reported as a success.
-    /// The relay's wait failed on it and left the status word at zero, which read as a clean exit.
+    /// A child reaped elsewhere has an exit no one can read, and it is not reported as a success: a
+    /// relay whose wait fails on it and leaves the status word at zero would read as a clean exit.
     #[test]
     fn a_child_whose_status_cannot_be_read_is_not_reported_as_a_success() {
         let mut pair = [-1 as libc::c_int; 2];

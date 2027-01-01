@@ -26,11 +26,11 @@ use super::*;
 ///
 /// **The current-project sweep runs first, and the shared collection last.** The sweep provisions
 /// this project's declared tools to re-root them, and that provisioning re-materializes the pinned
-/// channel's flake source in the shared store. Collecting the shared store *before* the sweep
-/// therefore measured a state the same command went on to invalidate: the sweep put back the source
-/// the collection had just taken, so the run left an orphan behind and the next `sbx gc --all`
-/// reported the very same reclaimable bytes — it took two passes to converge. Sweeping first means
-/// the shared collection sees the final state.
+/// channel's flake source in the shared store. Collecting the shared store *before* the sweep would
+/// therefore measure a state the same command goes on to invalidate: the sweep would put back the
+/// source the collection had just taken, so the run would leave an orphan behind and the next
+/// `sbx gc --all` would report the very same reclaimable bytes — two passes to converge. Sweeping
+/// first means the shared collection sees the final state.
 ///
 /// The cross-project passes stay independent of the sandbox/nix prerequisites the sweep needs, so
 /// they run **whatever the sweep did** — `sbx gc --all` still reclaims from a directory that is not
@@ -98,12 +98,13 @@ pub(in crate::sandbox) fn session_housekeeping(
     match crate::session::Registry::at(layout.data_dir()).housekeep() {
         Ok((live, pruned)) => {
             if pruned > 0 {
-                // On **stderr**, like every other diagnostic. It used to be a `println!`, and this
-                // function runs first in `sbx projects`, `sbx projects show` and `sbx projects rm`
-                // — including their `--json` forms, where one pruned record put a line of prose
-                // ahead of the document and left `sbx projects --json | jq` with a parse error on a
-                // run that had done nothing wrong. The notice is about sbx's own bookkeeping, not
-                // the answer to the question asked, so it belongs where the other bookkeeping goes.
+                // On **stderr**, like every other diagnostic. This function runs first in
+                // `sbx projects`, `sbx projects show` and `sbx projects rm` — including their
+                // `--json` forms, where one pruned record announced on stdout would put a line of
+                // prose ahead of the document and leave `sbx projects --json | jq` with a parse
+                // error on a run that did nothing wrong. The notice is about sbx's own bookkeeping,
+                // not the answer to the question asked, so it belongs where the other bookkeeping
+                // goes.
                 crate::diag::note(&format!(
                     "pruned {pruned} stale session record(s); {} live.",
                     live.len()
@@ -405,12 +406,12 @@ fn prune_undeclared_roots(
 /// which is the keep-set `sbx gc` reconciles those roots against.
 ///
 /// Declared, **not** trusted — the same rule [`packages::project_gcroot_names`] states for the
-/// data-dir out-links, and for the same reason. This was read through
-/// [`packages::flake_inline_packages`], which filters to `TrustState::Trusted` because it decides
-/// what is actually built and bound; that made a lapse in project trust indistinguishable from a
-/// removal. One edit to `sbx.toml` turns every inline flake `Changed`, and the next `sbx gc
-/// --prune` would then drop the roots of flakes the config still declares and collect their
-/// builds. Trust decides what runs; only a package no longer declared at all is a removal.
+/// data-dir out-links, and for the same reason. [`packages::flake_inline_packages`] filters to
+/// `TrustState::Trusted`, because it decides what is actually built and bound; read through it, a
+/// lapse in project trust would be indistinguishable from a removal. One edit to `sbx.toml` turns
+/// every inline flake `Changed`, and the next `sbx gc --prune` would then drop the roots of flakes
+/// the config still declares and collect their builds. Trust decides what runs; only a package no
+/// longer declared at all is a removal.
 ///
 /// [`packages::project_gcroot_names`]: crate::sandbox::packages::project_gcroot_names
 /// [`packages::flake_inline_packages`]: crate::sandbox::packages::flake_inline_packages
@@ -425,9 +426,9 @@ fn inline_flake_gcroot_names(packages: &[crate::config::Package]) -> Vec<String>
 /// Why `sbx gc` must not collect this project's store right now, or `None` when it may.
 ///
 /// Collecting a store a running cage reads and writes could drop a path it still needs, so the
-/// registry is consulted first. The unreadable case is the point of this function: the check used
-/// to be `if let Ok(sessions) = …`, which turned "I cannot tell you what is running" into "nothing
-/// is running" and let the sweep proceed unguarded against a live cage. Not being able to read the
+/// registry is consulted first. The unreadable case is the point of this function: a check written
+/// `if let Ok(sessions) = …` would turn "I cannot tell you what is running" into "nothing is
+/// running" and let the sweep proceed unguarded against a live cage. Not being able to read the
 /// registry is not evidence that it is empty, so it refuses, as it does on a listing cut short or
 /// on a running session's record that cannot be read, which `Registry::scan` reports as an error
 /// rather than as fewer sessions. A missing `sessions/` directory is not an error there (it lists

@@ -2690,9 +2690,9 @@ mod tests {
     }
 
     /// The writer terminates a line, so a producer that formats one without a newline cannot splice
-    /// two records into one. This is not hypothetical: the task plane's `to_line` has no terminator
-    /// (its wire adds it at the serve site), and its first entry's last field swallowed the next
-    /// entry's head until this was settled at the single door.
+    /// two records into one. The task plane's `to_line` is such a producer: it has no terminator
+    /// (its wire adds it at the serve site), so without this its first entry's last field would
+    /// swallow the next entry's head.
     #[test]
     fn a_line_with_no_terminator_does_not_splice_into_the_next() {
         let dir = crate::testutil::TmpDir::new();

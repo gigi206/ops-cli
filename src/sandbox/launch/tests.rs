@@ -268,10 +268,10 @@ fn launched_under(mode: crate::proc_policy::ProcMode, scan: &[&str]) -> crate::c
 /// Every launch that takes the feed away has to say so, because a flag that prints nothing and
 /// streams nothing is indistinguishable from one that worked.
 ///
-/// The enforcing case is the one this was written for: it is not one mode but three, and a check
-/// that named `enforce` alone would leave `ask` and `confine` silently featureless. The pairing
-/// with [`observation_flags`] is asserted rather than assumed — the warning has to fire exactly
-/// when the poller that feeds the stream is off, or the two drift apart.
+/// The enforcing case is not one mode but three, and a check that named `enforce` alone would leave
+/// `ask` and `confine` silently featureless. The pairing with [`observation_flags`] is asserted
+/// rather than assumed — the warning has to fire exactly when the poller that feeds the stream is
+/// off, or the two drift apart.
 #[test]
 fn a_launch_that_cannot_show_the_observe_feed_says_so() {
     use crate::proc_policy::ProcMode;
@@ -377,16 +377,15 @@ fn a_learning_run_says_it_starts_no_feed_whatever_the_posture() {
 /// its ring and its poll thread hang off *this* process, and an `exec` replaces the process
 /// that owns them.
 ///
-/// Both guardless launch paths used to decide the shortcut from the `--observe` flag rather
-/// than from the resolved policy, so a project whose config declares `[proc] mode = "observe"`
-/// lost observation in two different ways with no error on either: the detached daemon started
-/// the observer and then exec'd straight over it, and the foreground non-tty path never started
-/// one at all. Both now ask [`may_exec_replace`], which reads the same
-/// [`observation_flags`] pair that decides whether to start the observer.
+/// Both guardless launch paths ask [`may_exec_replace`], which reads the same [`observation_flags`]
+/// pair that decides whether to start the observer. Decided from the `--observe` flag rather than
+/// from the resolved policy, the shortcut would lose the observation of a project whose config
+/// declares `[proc] mode = "observe"` in two different ways with no error on either: the detached
+/// daemon would start the observer and then exec straight over it, and the foreground non-tty path
+/// would never start one at all.
 ///
-/// What is pinned here is the predicate's own answer. That the two launch paths ask it — the
-/// half that was actually written wrong — is guarded by
-/// `the_guardless_launch_paths_ask_the_predicate_and_not_the_observe_flag`, because a call site
+/// What is pinned here is the predicate's own answer. That the two launch paths ask it is guarded
+/// by `the_guardless_launch_paths_ask_the_predicate_and_not_the_observe_flag`, because a call site
 /// can go back to reading the flag while every assertion below still holds.
 #[test]
 fn config_declared_observation_blocks_the_exec_replace_shortcut() {
@@ -394,7 +393,7 @@ fn config_declared_observation_blocks_the_exec_replace_shortcut() {
 
     let with = |mode| launched_under(mode, &[]);
 
-    // The regression: no flag, but the policy alone turns the poll exec lens on.
+    // No flag, but the policy alone turns the poll exec lens on.
     let declared = with(ProcMode::Observe);
     assert!(
         observation_flags(&declared, false).0,
@@ -482,12 +481,12 @@ fn every_path_that_runs_a_cage_reports_what_appeared_in_the_projects_git() {
     assert!(app.is_some_and(|body| body.contains("_last: run.last,")));
 }
 
-/// The predicate is half the fix; the other half is that the two guardless launch paths
-/// actually ask it. Both used to decide the `exec`-replace shortcut from the `--observe` flag
-/// alone — `None if !observe` — and that is the shape the defect takes if it returns:
-/// [`may_exec_replace`] can keep every semantic the test above pins while a call site goes on
-/// reading the raw flag, losing a config-declared `[proc] mode = "observe"` exactly as before
-/// (the detached daemon starts the observer and execs over it, the foreground path starts none).
+/// The predicate is half of the rule; the other half is that the two guardless launch paths
+/// actually ask it. Deciding the `exec`-replace shortcut from the `--observe` flag alone —
+/// `None if !observe` — is the shape a defect takes here: [`may_exec_replace`] can keep every
+/// semantic the test above pins while a call site reads the raw flag, losing a config-declared
+/// `[proc] mode = "observe"` (the detached daemon starts the observer and execs over it, the
+/// foreground path starts none).
 ///
 /// Neither `launch_foreground` nor `detached_child` is reachable from a unit test — both take a
 /// whole `Prepared`, build a real cage, and end in `exec` or `process::exit` — and nothing else
@@ -495,8 +494,8 @@ fn every_path_that_runs_a_cage_reports_what_appeared_in_the_projects_git() {
 /// way `the_wraps_nest_around_the_composed_startup_and_not_the_bare_command` guards `build`'s own
 /// ordering from beside it in `build.rs`, because the alternative is no check at all.
 ///
-/// The two sites now sit in different files — the foreground path here, the daemon in `detach.rs` —
-/// so each is read from the file it lives in.
+/// The two sites sit in different files — the foreground path in `mod.rs`, the daemon in
+/// `detach.rs` — so each is read from the file it lives in.
 #[test]
 fn the_guardless_launch_paths_ask_the_predicate_and_not_the_observe_flag() {
     // Each file is production code whole: its tests live in a sibling module and quote these very
@@ -558,19 +557,17 @@ fn the_guardless_launch_paths_ask_the_predicate_and_not_the_observe_flag() {
 /// only where a backtick already stood. That is what makes this rule cheap to hold: no message is
 /// reworded to satisfy it.
 ///
-/// **The rule this replaced could not be checked.** It read the format string and refused a
-/// literal backtick, on the reasoning that a message with no identifier renders the same either
-/// way. Thirty-six sites were left raw on that basis. The reasoning was wrong about one thing, and
-/// it is the thing that matters: an identifier does not have to be in the format string. The egress
-/// proxy's failure prints `{e}`, and the credential chain puts a resolver plugin's name in
-/// backticks inside that error, so the terminal received an unstyled identifier from a call this
-/// guard had passed. No reading of the source can settle what a value will render.
+/// **No reading of the source can settle what a value will render.** A rule that read the format
+/// string and refused a literal backtick would pass every message with no identifier in it, on the
+/// reasoning that such a message renders the same either way. But an identifier does not have to be
+/// in the format string: the egress proxy's failure prints `{e}`, and the credential chain puts a
+/// resolver plugin's name in backticks inside that error, so the terminal would receive an unstyled
+/// identifier from a call such a rule had passed.
 ///
-/// So the rule is now a shape rather than a prediction: **a raw `errln!` whose format string
-/// begins with `sbx` may not interpolate.** A line that interpolates nothing renders identically
-/// through either path and stays as it is; a line that interpolates goes through `diag::error`,
-/// where whatever it turns out to carry is styled. That is decidable by reading, which the previous
-/// rule was not.
+/// So the rule is a shape rather than a prediction: **a raw `errln!` whose format string begins
+/// with `sbx` may not interpolate.** A line that interpolates nothing renders identically through
+/// either path and stays as it is; a line that interpolates goes through `diag::error`, where
+/// whatever it turns out to carry is styled. That is decidable by reading.
 ///
 /// The window runs to the parenthesis that closes the call rather than one line, since a format
 /// string may be spelled below the macro name and an interpolation many lines below it. A call is

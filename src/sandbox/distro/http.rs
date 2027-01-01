@@ -683,9 +683,9 @@ fn body_over_cap(cap: u64) -> io::Error {
 /// something whose digest would then be reported as a mismatch.
 ///
 /// The framing is read by the pieces that decoder reads it with: the size line, the CRLF that
-/// closes a chunk, and the trailer section through its blank line. This had its own, which took a
-/// size with a sign or with Unicode blanks around it and a body that stopped after its zero chunk,
-/// so a response one path refused could pass the other. Fails closed on malformed framing, named
+/// closes a chunk, and the trailer section through its blank line. Pieces of its own could take a
+/// size with a sign or with Unicode blanks around it, or a body that stops after its zero chunk,
+/// and a response one path refuses would pass the other. Fails closed on malformed framing, named
 /// as such; an error reading the connection is passed on as it came.
 fn stream_chunked_body<R: Read + std::io::BufRead, W: Write>(
     reader: &mut R,

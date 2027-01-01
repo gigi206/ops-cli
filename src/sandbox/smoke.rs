@@ -472,9 +472,9 @@ mod tests {
     }
 
     /// The case the store binding exists for, launched: a shell from the host's nix store, run by
-    /// its own path with only `/usr` and that store bound, reaches a hardened process. Before, the
-    /// probe asked for `/bin/sh` through the cage's `/usr/bin` and read the status with `cat`, and a
-    /// host whose shell lives in a store has neither there.
+    /// its own path with only `/usr` and that store bound, reaches a hardened process. A probe that
+    /// asked for `/bin/sh` through the cage's `/usr/bin`, or read the status with `cat`, would fail
+    /// on a host whose shell lives in a store, which has neither there.
     #[test]
     fn a_shell_from_a_store_launches_a_hardened_probe() {
         let Some(bwrap) = prerequisites() else {

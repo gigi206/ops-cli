@@ -24,11 +24,10 @@ pub(crate) const ASK_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// How often the receive loop looks for a parked `execve` that has run out of time.
 ///
-/// One tick of the loop's own poll slice. The sweep used to ride on the idle branch, which meant it
-/// ran only when the cage had gone quiet — so the timeout was reliable exactly where nothing needed
-/// releasing, and absent while a busy cage held the notification fd readable. Asking on a clock
-/// instead of on idleness costs one registry lock per quarter-second at the very most, whatever the
-/// cage does.
+/// One tick of the loop's own poll slice. A sweep on the idle branch would run only when the cage
+/// has gone quiet — so the timeout would be reliable exactly where nothing needs releasing, and
+/// absent while a busy cage holds the notification fd readable. Asking on a clock instead of on
+/// idleness costs one registry lock per quarter-second at the very most, whatever the cage does.
 pub(super) const SWEEP_EVERY: Duration = Duration::from_millis(250);
 
 /// Take the questions whose caller has left its call out of `parked`, and their announcements back
@@ -51,14 +50,14 @@ pub(super) struct Parked {
     id: u64,
     /// This entry's **own** `dup` of the notification descriptor, closed when the entry is dropped.
     ///
-    /// Not the supervisor's number, which is the shape this had and which the teardown order alone
-    /// cannot save. `answer` takes an entry out of the registry and only then answers it, so a
-    /// control thread can be between those two steps at the moment [`super::close_supervision`]
-    /// drains the registry (finding it already empty) and closes the descriptor — after which the
-    /// answer is an `ioctl` on a number this process may since have reissued to something else
-    /// entirely. The `dup` is the same fix [`super::open_serve::park_open`] makes for an open
-    /// answered from its own thread, and it also keeps the kernel's listener alive for exactly as
-    /// long as something can still answer through it.
+    /// Not the supervisor's number, which the teardown order alone cannot save. `answer` takes an
+    /// entry out of the registry and only then answers it, so a control thread can be between those
+    /// two steps at the moment [`super::close_supervision`] drains the registry (finding it already
+    /// empty) and closes the descriptor — after which the answer is an `ioctl` on a number this
+    /// process may since have reissued to something else entirely. The `dup` is what
+    /// [`super::open_serve::park_open`] takes as well for an open answered from its own thread, and
+    /// it also keeps the kernel's listener alive for exactly as long as something can still answer
+    /// through it.
     ///
     /// An [`OwnedFd`](std::os::fd::OwnedFd) and not a raw number, so the close rides on the entry
     /// leaving the registry however it leaves — answered, swept, or dropped with the map — and the

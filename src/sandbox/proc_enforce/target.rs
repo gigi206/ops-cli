@@ -572,10 +572,10 @@ pub(super) fn open_args(nr: libc::c_int, args: &[u64; 6]) -> Option<(libc::c_int
 /// and they do not agree on argument order: `execve(path, argv, envp)` leads with the path, while
 /// `execveat(dirfd, path, argv, envp, flags)` leads with a descriptor. Reading the path from the
 /// wrong register does not merely scan an unrelated address here — it leaves the target unread,
-/// and an unread target is decided by [`crate::proc_policy::ProcPolicy::unmatched`], which
-/// under the shipped `enforce` denylist is `Allow`. Every `execveat` therefore used to walk past a
-/// `deny` rule that named it. The mapping is explicit and unit-tested rather than inferred at the
-/// call site.
+/// and an unread target is decided by [`crate::proc_policy::ProcPolicy::unmatched`], which under
+/// the shipped `enforce` denylist is `Allow`. Every `execveat` would therefore walk past a `deny`
+/// rule that names it. The mapping is explicit and unit-tested rather than inferred at the call
+/// site.
 ///
 /// `None` for any other syscall: the receive loop answers such a notification fail-closed rather
 /// than judging it as an exec against a register that means something else.

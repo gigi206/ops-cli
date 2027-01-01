@@ -133,8 +133,7 @@ const MAX_PAYLOAD_BYTES: usize = 1 << 20;
 ///
 /// Each connection is served on its own thread, and one serving a `RUN` holds that thread for as
 /// long as the task's timeout allows: without a ceiling, a caller opening connections in a loop
-/// spawns host threads until the process cannot make another. It was the only accept loop in the
-/// binary without one, of four.
+/// spawns host threads until the process cannot make another.
 ///
 /// The same number the broker applies, and for the same situation: a socket bound host-side,
 /// reachable from the cage, with a host resource on the other end. What crosses it is a handful of
@@ -153,10 +152,10 @@ const MAX_CONCURRENT_CONNS: usize = 32;
 /// for the rest of the session, refusing every later caller with nothing recorded anywhere —
 /// [`MAX_CONCURRENT_CONNS`] itself says a refused connection is deliberately not logged. Both
 /// brokers whose sockets cross into the cage bound their first message for exactly this
-/// (`sshagent`'s `CAGE_FIRST_MESSAGE`, `broker`'s `CAGE_FIRST_FRAME`); this was the plane that did
-/// not. It applies to the host-only socket for the same reason and one of its own: that is where
-/// `sbx task status` and `sbx task stop` are answered, so a caller unable to reach it has lost the
-/// only lever for ending a running or detached invocation.
+/// (`sshagent`'s `CAGE_FIRST_MESSAGE`, `broker`'s `CAGE_FIRST_FRAME`). It applies to the host-only
+/// socket for the same reason and one of its own: that is where `sbx task status` and
+/// `sbx task stop` are answered, so a caller unable to reach it has lost the only lever for ending
+/// a running or detached invocation.
 ///
 /// It bounds the whole request rather than only its first line. `RUN` and `DETACH` are followed by
 /// their payloads, so a budget lifted at the command line would move the wait one line down and no
@@ -342,11 +341,12 @@ impl LogEntry {
         };
         let mut fields: std::collections::BTreeMap<&str, &str> = std::collections::BTreeMap::new();
         for (key, value) in head.split_whitespace().filter_map(|f| f.split_once('=')) {
-            // The **first** occurrence of a key wins, where `collect()` kept the last. The writer
+            // The **first** occurrence of a key wins, where `collect()` keeps the last. The writer
             // emits each key once and in a fixed order, so a repeat can only be a value that
-            // escaped its own field — and preferring the later one is preferring the forgery.
-            // [`head_field`] keeps such a value off the wire in the first place; this is the
-            // reader's own half of it, so a plane older than that encoder is still read honestly.
+            // escaped its own field — and preferring the later one is preferring the
+            // forgery. [`head_field`] keeps such a value off the wire in the first place; this is
+            // the reader's own half of it, so a plane older than that encoder is still read
+            // honestly.
             fields.entry(key).or_insert(value);
         }
         // Generic over the field's own type: these are four different integers (a `u128` stamp, a
@@ -412,20 +412,20 @@ const FIELD_CHARS: usize = 64 * 1024;
 ///
 /// [`super::sanitize`] itself — the crate's one answer to a value the cage chooses. It maps control
 /// characters (a newline that would forge a second event line, an escape that would drive a
-/// terminal) to spaces **and bounds the result**, and it is the bound this module used to be missing
-/// by having a copy that only did the first half.
+/// terminal) to spaces **and bounds the result**: a copy that only did the first half would leave
+/// the bound out.
 ///
 /// The task name arrives as the tail of a `RUN <name>` request line, which `read_bounded_line`
 /// limits only to [`MAX_PAYLOAD_BYTES`] — a mebibyte. A name matching nothing becomes
-/// `TaskError::Unknown(name)`, whose `Display` embeds it again, and `serve_run` stores both the name
-/// and that reason in a `LogEntry`. So one refused request pinned about 2 MiB of caller-chosen host
-/// memory, and [`LOG_CAPACITY`] bounds the ring at 512 *entries* rather than bytes: a cage could
-/// hold roughly a gibibyte in the supervisor by asking for tasks that do not exist, in a log it
-/// cannot read and nothing else evicts.
+/// `TaskError::Unknown(name)`, whose `Display` embeds it again, and `serve_run` stores both the
+/// name and that reason in a `LogEntry`. Unbounded, one refused request would pin about 2 MiB of
+/// caller-chosen host memory, and [`LOG_CAPACITY`] bounds the ring at 512 *entries* rather than
+/// bytes: a cage could hold roughly a gibibyte in the supervisor by asking for tasks that do not
+/// exist, in a log it cannot read and nothing else evicts.
 ///
 /// Applied where an entry is **built** as well as where one is rendered. Sanitising only on the way
-/// out, which is what `to_line` did, leaves the raw bytes sitting in the ring — which is the thing
-/// being bounded.
+/// out, in `to_line`, would leave the raw bytes sitting in the ring — which is the thing being
+/// bounded.
 fn sanitize(text: &str) -> String {
     super::sanitize(text)
 }
@@ -602,11 +602,11 @@ impl TaskLog {
         let inner = locked(&self.inner);
         // What fell out of the ring **between this reader's cursor and the window it is being
         // handed** — the same question every other feed answers, and the one its reader asks: a
-        // `--follow` tick prints "earlier event(s) evicted from a ring before this poll". The
-        // lifetime counter answered a different question, so once anything had ever been evicted
-        // every later poll reported the same total again, for the rest of the session, over polls
-        // that had lost nothing. Append order is contiguous, so the gap is arithmetic on the oldest
-        // entry still held.
+        // `--follow` tick prints "earlier event(s) evicted from a ring before this poll". A
+        // lifetime counter answers a different question: after a first eviction, every later poll
+        // would report the same total again, for the rest of the session, over polls that lost
+        // nothing. Append order is contiguous, so the gap is arithmetic on the oldest entry still
+        // held.
         // `saturating_add`, because `after` is whatever the caller put on the wire. The log is
         // served on the host's socket alone, and a wrong cursor must not end the supervisor all the
         // same: `after + 1` at `u64::MAX` panics in every build, the release profile carrying
@@ -807,8 +807,8 @@ pub(crate) fn log_socket(data_dir: &Path, pid: u32) -> PathBuf {
 ///
 /// All of it happens under the sweep lock ([`sweep_lock`]). A sweep decides a directory is stale
 /// and removes it as two steps, and a session reusing the pid of one that crashed finds that
-/// directory stamped by the other incarnation: claimed between another sweep's two steps, it was
-/// removed under the session just after it was created, sockets or no.
+/// directory stamped by the other incarnation: claimed between another sweep's two steps, it would
+/// be removed under the session just after it was created, sockets or no.
 fn claim_task_dir(data_dir: &Path, pid: u32) -> io::Result<PathBuf> {
     let root = tasks_dir(data_dir);
     // Owner-only, as [`tasks_dir`] says it is, and tightened where an earlier one was left looser:
@@ -912,8 +912,9 @@ pub(crate) fn start(
             for stream in cage_listener.incoming() {
                 let stream = match stream {
                     Ok(s) => s,
-                    // `.flatten()` dropped the error and went straight round again, which kept the
-                    // plane serving but spun this thread flat out while the condition held.
+                    // Dropping the error with `.flatten()` and going straight round again would
+                    // keep the plane serving but spin this thread flat out while the condition
+                    // holds.
                     Err(e) => {
                         super::conncap::accept_backoff("task control (cage)", &e);
                         continue;
@@ -991,7 +992,7 @@ pub(crate) fn start(
 ///
 /// The write timeout is set with them and left in place. A cage that connects, sends `LIST` and
 /// then never reads stalls the reply once the socket buffer fills, which holds the same thread and
-/// the same slot the read deadline was added to protect.
+/// the same slot the read deadline protects.
 ///
 /// The budget is a parameter rather than [`CAGE_FIRST_REQUEST`] read directly, the way the
 /// ssh-agent broker takes its own: a test can then prove a silent connection is given up on without
@@ -1184,10 +1185,10 @@ fn read_payloads(reader: &mut impl io::BufRead) -> io::Result<Result<Payloads, &
 ///
 /// The declaration check has to precede [`admit_quota`] rather than fall out of the engine's own
 /// refusal further down, because of what a slot is: the quota bounds the invocations a session will
-/// ever admit, and the cage is the party asking. A name nothing declares cost a slot all the same,
-/// so `RUN <anything>` in a loop spent the session's five hundred without ever running a command,
-/// and every later invocation — including one the operator made from the host — was answered "this
-/// session's task quota is exhausted" for the rest of the session.
+/// ever admit, and the cage is the party asking. If a name nothing declares cost a slot all the
+/// same, `RUN <anything>` in a loop would spend the session's five hundred without ever running a
+/// command, and every later invocation — including one the operator makes from the host — would be
+/// answered "this session's task quota is exhausted" for the rest of the session.
 ///
 /// Refusing here also keeps what the quota is the bound *on*. An admitted request draws an
 /// invocation id, and the ids are bounded by the quota rather than by anything of their own; paying
@@ -1437,8 +1438,9 @@ fn serve_detach(
 /// the order a detached run publishes them in: it stores the result, then releases its
 /// registration. So a detached invocation seen not running already has its result stored, and a
 /// result missing after that read was evicted. Read the other way round, an invocation that
-/// finished between the two reads had no result yet and was no longer registered, and was answered
-/// as one whose result had been evicted — false, and final to a caller that asks once.
+/// finished between the two reads would have no result at the first and no registration at the
+/// second, and be answered as one whose result was evicted — false, and final to a caller that asks
+/// once.
 fn serve_result(
     writer: &mut UnixStream,
     engine: &TaskEngine,
@@ -1614,9 +1616,10 @@ fn write_outcome(writer: &mut UnixStream, id: u64, outcome: &TaskOutcome) -> io:
 ///
 /// The whole request is read under `first_request`, for the reason [`serve_cage`] gives and with
 /// the same two halves: this socket has its own [`MAX_CONCURRENT_CONNS`] ceiling and its own thread
-/// per connection, so a peer that connects and stays silent held a slot and a host thread for the
-/// life of the session — and this is the socket `sbx task status` and `sbx task stop` are answered
-/// on, so exhausting it takes away the only lever for ending a running invocation.
+/// per connection, so without it a peer that connects and stays silent would hold a slot and a host
+/// thread for the life of the session — and this is the socket `sbx task status` and
+/// `sbx task stop` are answered on, so exhausting it takes away the only lever for ending a running
+/// invocation.
 ///
 /// The budget is a parameter rather than [`CAGE_FIRST_REQUEST`] read directly, for the same reason
 /// [`serve_cage`] takes one: a test can prove a silent connection is given up on without waiting
@@ -1744,7 +1747,7 @@ fn serve_host(
 
     // `LOG` alone, or with the one cursor its client sends. A verb that merely begins `LOG` is not
     // this one, and a cursor that does not read is refused rather than taken for none at all, which
-    // answered a follow read with the whole log — the egress plane refuses the same.
+    // would answer a follow read with the whole log — the egress plane refuses the same.
     let mut words = command.split_whitespace();
     if words.next() != Some("LOG") {
         return writeln!(writer, "err unknown command");

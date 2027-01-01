@@ -413,10 +413,10 @@ fn get_authenticated_to_writer<W: io::Write>(
     cap: u64,
     by: Instant,
 ) -> io::Result<u64> {
-    // A `HEAD`: the question is whether this registry challenges, and the blob's own bytes are
-    // not part of the answer. Asking it with a `GET` meant a registry that does not challenge
-    // answered `200` with the layer, which the document cap then refused for being too large:
-    // no layer past four megabytes could be fetched from quay.io or registry.k8s.io at all.
+    // A `HEAD`: the question is whether this registry challenges, and the blob's own bytes are not
+    // part of the answer. Asked with a `GET`, a registry that does not challenge answers `200` with
+    // the layer, which the document cap would then refuse for being too large, so no layer past
+    // that cap could be fetched from quay.io or registry.k8s.io at all.
     let probe = http::head(url, &[], by)?;
     if let Some(challenge) = answerable_challenge(&probe)?
         && let Some(authorization) = authorization(&challenge, credential, by)?

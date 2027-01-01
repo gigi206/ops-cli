@@ -120,11 +120,11 @@ fn live_invocations_are_capped_whether_or_not_a_caller_is_waiting() {
 
 /// A registry that cannot be read admits nothing, attached invocations included.
 ///
-/// It used to admit them, and the reason was that a caller waiting for its invocation bounded
-/// it without any lock being consulted. `MAX_LIVE` is a bound that cannot be known without the
-/// lock, so admitting past a poisoned one would make poisoning it the way around the cap. The
-/// registry is poisoned here the way production would poison it: a thread that panics holding
-/// it (the panic message below is the test doing that, not a failure).
+/// A caller waiting for its invocation bounds it without any lock being consulted, but `MAX_LIVE`
+/// is a bound that cannot be known without the lock, so admitting past a poisoned one would make
+/// poisoning it the way around the cap. The registry is poisoned here the way production would
+/// poison it: a thread that panics holding it (the panic message below is the test doing that, not
+/// a failure).
 #[test]
 fn a_registry_that_cannot_be_read_admits_nothing() {
     let engine = TaskEngine::inventory_only(Vec::new());
@@ -221,10 +221,10 @@ fn a_taken_registration_keeps_the_invocation_visible_until_it_is_dropped() {
 ///
 /// [`crate::sandbox::locks`] settles this once for the whole program and names this very reader: a
 /// registry the run consults recovers from a poisoned lock, because what such a record is worth is
-/// precisely that it survived whatever went wrong. These two readers took `.ok()` instead, so one
-/// panic anywhere turned a running invocation into no invocation at all — not an error the caller
-/// could see, but a confident wrong answer they would act on. `output_held`, three fields away, has
-/// recovered all along.
+/// precisely that it survived whatever went wrong. With `.ok()` instead in these two readers, one
+/// panic anywhere would turn a running invocation into no invocation at all — not an error the
+/// caller could see, but a confident wrong answer they would act on. `output_held`, three fields
+/// away, recovers too.
 #[test]
 fn a_poisoned_registry_still_reports_the_invocation_it_holds() {
     let engine = TaskEngine::inventory_only(vec![task()]);
@@ -838,8 +838,9 @@ fn the_capture_cap_truncates_and_reports() {
 }
 
 /// The scan runs on the kept bytes, and it searches for **whole** needles. So a credential lying
-/// across the output ceiling was cut in half, its surviving prefix matched nothing, and the
-/// caller received it in the clear — from the one path whose whole job is that it does not.
+/// across the output ceiling must not be cut in half: its surviving prefix would match nothing, and
+/// the caller would receive it in the clear — from the one path whose whole job is that it does
+/// not.
 ///
 /// The margin is the scanner's, not the caller's: it is read so the needle is present whole when
 /// the substitution runs, and cut back off afterwards.
@@ -860,7 +861,7 @@ fn a_needle_lying_across_the_cap_is_read_whole_for_the_scan() {
         String::from_utf8_lossy(&kept)
     );
 
-    // And with no margin — what this used to do — the prefix survives and matches nothing.
+    // And with no margin the prefix survives and matches nothing.
     let mut bare = std::io::Cursor::new(text.into_bytes());
     let (kept, _) = read_capped(&mut bare, cap, 0).unwrap();
     let bare = String::from_utf8_lossy(&kept).into_owned();
@@ -1250,14 +1251,13 @@ fn a_script_whose_line_climbs_is_keyed_on_the_interpreter_it_leads_to() {
     );
 }
 
-/// The same rule, for the nodes `[exec.<program>]` declares — which skipped it.
+/// The same rule, for the nodes `[exec.<program>]` declares.
 ///
 /// `a_script_commands_node_is_keyed_on_the_interpreter_that_runs_it` holds the property for the
-/// *command*'s node. Three lines below that in `spawn_policy`, the declared nodes were keyed on
-/// the resolved script file instead, so a node for a script program governed a caller that never
-/// exists. And it failed in the direction that refuses: an unmatched caller under a
-/// `CallerGraph` takes `unmatched()`, which is `Deny` for the `confine` mode a task runs in, so
-/// the declaration read as a grant and behaved as a denial.
+/// *command*'s node. Keyed on the resolved script file instead, a declared node for a script
+/// program would govern a caller that never exists. And it would fail in the direction that
+/// refuses: an unmatched caller under a `CallerGraph` takes `unmatched()`, which is `Deny` for the
+/// `confine` mode a task runs in, so the declaration would read as a grant and behave as a denial.
 #[test]
 fn a_declared_scripts_node_is_keyed_on_its_interpreter_too() {
     use std::os::unix::fs::PermissionsExt;

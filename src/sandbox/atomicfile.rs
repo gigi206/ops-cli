@@ -342,11 +342,11 @@ mod tests {
 
     /// A symlink sitting at the temp's name is not followed, and the write says so instead.
     ///
-    /// The staging opened its temp with `create`, which follows a link and truncates whatever is on
-    /// the other end — so a file outside the directory would be written with the bytes, and given
-    /// `mode` on top. Planting the link takes a process of the same uid, which sbx already treats as
-    /// inside its trust domain; the point is that this function no longer *assumes* it, at the cost
-    /// of two open flags.
+    /// A temp opened with `create` would follow the link and truncate whatever is on the other end
+    /// — so a file outside the directory would be written with the bytes, and given `mode` on top.
+    /// Planting the link takes a process of the same uid, which sbx already treats as inside its
+    /// trust domain; the point is that this function does not *assume* it, at the cost of two open
+    /// flags.
     ///
     /// The names are planted over a span ([`crate::testutil::next_temp_names`]) longer than a
     /// staging tries ([`TEMP_ATTEMPTS`]). The refusal has to be the collision itself, which is
@@ -483,7 +483,7 @@ mod tests {
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
-    /// The published file carries its mode, and a caller that needs one no longer has to set it
+    /// The published file carries its mode, so a caller that needs one does not have to set it
     /// after the rename.
     #[test]
     fn write_atomic_mode_publishes_the_file_with_the_mode_it_was_given() {

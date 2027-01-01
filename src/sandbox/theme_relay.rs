@@ -243,9 +243,8 @@ use super::wsl::host_is_wsl;
 /// They are inverted, which is the whole reason this is a named function with a test of its own:
 /// the registry answers *are apps using the light theme*, so `1` is light, while the freedesktop
 /// portal answers *which scheme is preferred*, where `1` is [`super::portal::color_scheme_name`]'s
-/// `prefer-dark`. Mapping one number onto the other would open every cage in the opposite theme.
-/// A missing or unparseable value is `None`: the launch then seeds nothing, which is what it did
-/// before this fallback existed.
+/// `prefer-dark`. Mapping one number onto the other would open every cage in the opposite theme. A
+/// missing or unparseable value is `None`: the launch then seeds nothing.
 pub(crate) fn windows_scheme_name(reg_output: &str) -> Option<&'static str> {
     let value = reg_output
         .lines()
@@ -302,23 +301,20 @@ pub(crate) async fn color_scheme_of(settings: &HostSettingsProxy<'_>) -> Option<
 /// How long the relay waits before starting the Windows-side watcher, on WSL only.
 ///
 /// Starting it costs the launch it runs alongside, and the cost is not the spawn: a `spawn` of a
-/// Windows program returns in tens of milliseconds, but the program it starts then runs on the
-/// Windows side of the same machine. A `powershell.exe` that prints nothing takes about two
-/// seconds of wall time for no measurable CPU on the Linux side, because the work is a .NET
-/// startup happening beyond that boundary, and under WSL that boundary is inside the same host.
-/// Measured on a two-CPU virtual machine, a cage launch with `dbus = true` went from about 2.5
-/// seconds to about 4.5 when the watcher started with it, and stripping the interop entries out
-/// of `PATH` restored it exactly.
+/// Windows program returns at once, but the program it starts then runs on the Windows side of the
+/// same machine. Even a `powershell.exe` that prints nothing takes wall time for no CPU on the
+/// Linux side, because the work is a .NET startup happening beyond that boundary, and under WSL
+/// that boundary is inside the same host: on a machine with few CPUs, a cage launch with
+/// `dbus = true` slows down by as much when the watcher starts with it.
 ///
-/// The wait is the remedy because the watcher's work is **independent of the launch**. It only
-/// has to be running soon, not now: what it exists to catch is a theme switch made while an app
-/// is open, and a switch inside the first seconds of a cage's life is not worth charging every
-/// launch for. The value clears a `gui` + `dbus` launch on the machine it was sized against
-/// (setup measured at 2.5 to 4 seconds there) with room to spare; re-measure before changing it,
-/// and re-measure the launch itself, since that is what it is sized against.
+/// The wait is the remedy because the watcher's work is **independent of the launch**. It only has
+/// to be running soon, not at once: what it exists to catch is a theme switch made while an app is
+/// open, and a switch inside the first seconds of a cage's life is not worth charging every launch
+/// for. The value is sized to clear the setup of a `gui` + `dbus` launch on a small machine with
+/// room to spare; measure that launch again before changing it.
 ///
-/// It is not a configuration field: a value nobody can size without the measurement above is
-/// surface without a user.
+/// It is not a configuration field: a value nobody can size without measuring a launch is surface
+/// without a user.
 const WATCH_START_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The Windows-side watcher the relay runs under WSL: block until the theme value is written, print
@@ -762,11 +758,11 @@ impl Mirror {
 /// and this write.
 ///
 /// Two launches of one app in one project share a home, so their relays share this directory, and
-/// both answer the same host signal at the same moment. Under one fixed name each removed the
-/// other's temp on its way in: one rename then published a file still being written, and the other
-/// found nothing to rename. The pid separates two processes and the sequence two writes of one, as
-/// for a config file ([`crate::sandbox::atomicfile::unique`]). A name the cage can predict buys it
-/// nothing: [`write_keyfile_through`] refuses to follow an entry already there.
+/// both answer the same host signal at the same moment. Under one fixed name each would remove the
+/// other's temp on its way in: one rename would then publish a file still being written, and the
+/// other find nothing to rename. The pid separates two processes and the sequence two writes of
+/// one, as for a config file ([`crate::sandbox::atomicfile::unique`]). A name the cage can predict
+/// buys it nothing: [`write_keyfile_through`] refuses to follow an entry already there.
 fn tmp_name() -> String {
     format!(
         "keyfile.sbx-tmp.{}.{}",
@@ -1375,8 +1371,8 @@ mod tests {
 
     /// A write touches its own temp and no other: two launches of one app in one project share a
     /// home, and their relays answer the same host signal at once. A temp another writer holds is
-    /// left where it is; under one shared name each relay removed the other's on its way in, and a
-    /// rename then published a file still being written.
+    /// left where it is; under one shared name each relay would remove the other's on its way in,
+    /// and a rename would then publish a file still being written.
     #[test]
     fn a_write_leaves_another_writers_temp_alone() {
         let tmp = crate::testutil::TmpDir::new();
@@ -1428,10 +1424,11 @@ mod tests {
 
         let settings = home.join(".config/glib-2.0/settings");
 
-        // 1. A link at the temp name, pointing at a host file. The old path-based `fs::write` opened
-        //    it `O_CREAT|O_TRUNC` and followed it, which truncated the target. The temp name is one
-        //    this write owns, so the link is *unlinked* rather than followed, and the write then goes
-        //    on normally. Planted at the name the write is handed, since the cage could guess it.
+        // 1. A link at the temp name, pointing at a host file. A path-based `fs::write` would open
+        //    it `O_CREAT|O_TRUNC` and follow it, which truncates the target. The temp name is one
+        //    this write owns, so the link is *unlinked* rather than followed, and the write then
+        //    goes on normally. Planted at the name the write is handed, since the cage could guess
+        //    it.
         std::fs::write(&outside, untouched).unwrap();
         std::fs::create_dir_all(&settings).unwrap();
         let planted = "keyfile.sbx-tmp.1.0";
@@ -1451,9 +1448,9 @@ mod tests {
         );
 
         // 2. A link standing in for one of the directories on the way down, pointing at a host
-        //    *directory*. This is the shape `create_dir_all` used to accept — it stats through the
-        //    link, finds a directory, and reports the parents as made — after which every write
-        //    below landed in the host directory. Each component is checked separately, because one
+        //    *directory*. This is the shape `create_dir_all` accepts — it stats through the link,
+        //    finds a directory, and reports the parents as made — after which every write below
+        //    would land in the host directory. Each component is checked separately, because one
         //    `O_NOFOLLOW` missing from the walk is the whole hole.
         let elsewhere = tmp.path().join("elsewhere");
         for (case, plant) in [
@@ -1638,8 +1635,8 @@ mod tests {
     }
 
     /// The window the delay opens: a cage can end before the watcher is started, and then the
-    /// process must not be adopted. Both orders are asserted because only one of them is the one
-    /// that used to hang, and a test that covered the easy order would have passed on the defect.
+    /// process must not be adopted. Both orders are asserted because only one of them can hang, and
+    /// a test that covered the easy order alone would pass on the defect.
     #[test]
     fn a_relay_that_ended_first_refuses_the_watcher_started_after_it() {
         let slot = std::sync::Mutex::new(super::WatchSlot::default());

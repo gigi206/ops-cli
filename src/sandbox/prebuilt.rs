@@ -201,9 +201,9 @@ const XDG_DATA_SEARCH_PATH: &str =
 
 /// The most a prebuilt archive may unpack to, in the generated builder's `unpackPhase`.
 ///
-/// Nothing bounded it: `fetchurl` caps no size, and the archives these backends take are compressed,
-/// so a modest download expands by orders of magnitude — the same hole the distribution path closed
-/// with [`super::distro::layers`]'s budget, on a code path that had no equivalent.
+/// `fetchurl` caps no size, and the archives these backends take are compressed, so a modest
+/// download can expand by orders of magnitude — the same hole the distribution path closes with
+/// [`super::distro::layers`]'s budget.
 ///
 /// Eight gibibytes is a guardrail, not an estimate. The heaviest thing this population holds is a
 /// prebuilt Electron desktop app, and the two largest in the shipped catalogue unpack to 559 MiB
@@ -221,9 +221,9 @@ pub(crate) const MAX_UNPACKED_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 /// The ceiling is applied to the **decompressed** stream, which is the number that matters: a
 /// bounded download says nothing about what it expands to. The stream is counted first, through
 /// `head` so the count itself stops one byte past the ceiling, and it is unpacked only when it
-/// fits. Truncating the stream into `tar` instead is not a refusal: measured with GNU tar 1.35, a
-/// stream cut at a member boundary unpacks the members before the cut and exits 0, so the build
-/// would go on with part of the archive. The price is decompressing twice.
+/// fits. Truncating the stream into `tar` instead is not a refusal: on a stream cut at a member
+/// boundary, GNU tar unpacks the members before the cut and exits 0, so the build would go on with
+/// part of the archive. The price is decompressing twice.
 ///
 /// The producer's own status is ignored in the count — it is cut off by `head` past the ceiling,
 /// which the builder's `pipefail` would otherwise turn into an unexplained failure — and a stream
@@ -661,19 +661,19 @@ pub(crate) fn arch_label(system: &str) -> &'static str {
 /// platform it ships, so the discriminant is CPU architecture, not the OS: an asset whose name names
 /// a *foreign* arch is dropped, then the survivors are ranked in three tiers.
 ///
-/// The tiers are the whole point, and the first one is a fix rather than a nicety. An architecture
-/// token is preferred where it is **terminal** — `…_amd64.deb`, not `…_amd64-vulkan.deb` /
-/// `…_amd64-cuda.deb` — so a repo shipping GPU or feature variants beside the plain build resolves
-/// to the plain build, which is the sensible default. Without that tier the naive first-match takes
-/// the variant, because `sort()` orders `amd64-vulkan` before `amd64` (`-` sorts before `.`). The
-/// second tier accepts any asset positively naming this architecture (the token appears mid-name),
-/// and the third accepts a single unambiguous artefact with no arch token at all, for a single-arch
+/// The tiers are the whole point, and the first one above all. An architecture token is preferred
+/// where it is **terminal** — `…_amd64.deb`, not `…_amd64-vulkan.deb` / `…_amd64-cuda.deb` — so a
+/// repo shipping GPU or feature variants beside the plain build resolves to the plain build, which
+/// is the sensible default. Without that tier the naive first-match takes the variant, because
+/// `sort()` orders `amd64-vulkan` before `amd64` (`-` sorts before `.`). The second tier accepts
+/// any asset positively naming this architecture (the token appears mid-name), and the third
+/// accepts a single unambiguous artefact with no arch token at all, for a single-arch
 /// repo. `sort()` makes the choice deterministic when several candidates tie within a tier.
 ///
-/// One function and not one per backend: this ranking was fixed once for `deb:` and the `appimage:`
-/// copy did not receive the fix, so an AppImage repo publishing a same-arch feature variant selected
-/// the variant. Every backend now asks the same question, and the catalogue freshness check asks it
-/// too, so a catalogue check cannot pass a release whose asset the launch would refuse.
+/// One function and not one per backend: with a copy each, a change to the ranking for `deb:` would
+/// miss `appimage:`, and an AppImage repo publishing a same-arch feature variant would have the
+/// variant selected. Every backend asks the same question, and the catalogue freshness check asks
+/// it too, so a catalogue check cannot pass a release whose asset the launch would refuse.
 ///
 /// Pure, so selection is testable against captured release JSON.
 pub(crate) fn select_release_asset(
@@ -758,9 +758,9 @@ pub(crate) fn validate_release_asset(
 /// opting into following whatever scheme a remote API hands back, and one switch cannot honestly
 /// mean both.
 ///
-/// `appimage:` used to pass the launch's flag through, which made the same release asset https-only
-/// for one backend and plaintext-acceptable for the other. That is why the query, the selection and
-/// the barrier are one function rather than one per backend.
+/// Passing the launch's flag through for `appimage:` alone would make the same release asset
+/// https-only for one backend and plaintext-acceptable for the other. That is why the query, the
+/// selection and the barrier are one function rather than one per backend.
 ///
 /// The asset extension comes from [`Kind::name`] rather than from a parameter: `deb` and `appimage`
 /// are exactly the `.deb` / `.appimage` suffixes in use, and passing both would invite the mismatch
@@ -1227,10 +1227,11 @@ fn mint_wait_note(key: &str, held: &Path) -> String {
 /// it holds none.
 ///
 /// A missing key is minted under a lock of its own, beside the package lock and named by the key's
-/// hash, and the lock is read again once that is held: two cold launches of one project that both
-/// need the package used to mint it twice — two downloads and hashes, or two runs of a resolve
-/// command, the later write winning — and now the second waits for the first and takes its pin. Only
-/// launches minting the same key wait on each other; one with a pinned key takes no lock at all.
+/// hash, and the lock is read again once that is held: of two cold launches of one project that
+/// both need the package, the second waits for the first and takes its pin. Without that lock they
+/// would mint it twice — two downloads and hashes, or two runs of a resolve command, the later
+/// write winning. Only launches minting the same key wait on each other; one with a pinned key
+/// takes no lock at all.
 ///
 /// Written ADDITIVELY, the way `nixhub::provision` persists a freshly-resolved pin and for the same
 /// reason: minting is the slow part, so a concurrent cold provision of the same project has a wide
@@ -1819,10 +1820,10 @@ mod tests {
         assert_eq!(pins(&layout, "p1", file)["deb:demo"].hash, newer.hash);
     }
 
-    /// The offline invariant, stated by `provision_resolve`'s docstring and until now pinned by
-    /// nothing: on a warm launch the pinned `(url, hash)` is reused and the mint — the resolve
-    /// command, the release query, the prefetch — is **not run**. A regression here would put a
-    /// network call on every launch of an already-pinned package.
+    /// The offline invariant, stated by `provision_resolve`'s docstring: on a warm launch the
+    /// pinned `(url, hash)` is reused and the mint — the resolve command, the release query, the
+    /// prefetch — is **not run**. A regression here would put a network call on every launch of an
+    /// already-pinned package.
     #[test]
     fn a_warm_pin_is_reused_without_running_the_mint() {
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -2146,10 +2147,11 @@ mod tests {
 
     /// Every resolution in a roll is a network round-trip — a release query, a resolve command in a
     /// cage, a whole artefact prefetch — so a cold launch of the same project has a wide window in
-    /// which to mint a pin of its own. Writing the snapshot read before that work back over the lock
-    /// dropped the launch's pin, and the package then re-resolved and re-pinned on the next launch:
-    /// a second trust-on-first-use, and a network round-trip on a path documented as offline. What
-    /// the roll writes is what it decided, applied to the lock as it stands when it finishes.
+    /// which to mint a pin of its own. Writing the snapshot read before that work back over the
+    /// lock would drop the launch's pin, and the package would then re-resolve and re-pin on the
+    /// next launch: a second trust-on-first-use, and a network round-trip on a path documented as
+    /// offline. What the roll writes is what it decided, applied to the lock as it stands when it
+    /// finishes.
     #[test]
     fn a_roll_keeps_a_pin_recorded_while_it_was_resolving() {
         let data = TmpDir::new();
@@ -3230,7 +3232,7 @@ error: unable to download 'https://example.com/app.deb': Could not resolve hostn
         let script = format!(
             "set -e\nout=.\nmakeWrapper() {{ echo \"WRAPPED $1\"; echo wrapper > \"$2\"; }}\n{snippet}\n"
         );
-        // Under the builder's own `set -eo pipefail`, so the count's cut-off producer is covered.
+        // Run under `set -e`, so a step that fails ends the script and shows in its status.
         let out = std::process::Command::new("bash")
             .arg("-c")
             .arg(&script)
@@ -3274,7 +3276,7 @@ error: unable to download 'https://example.com/app.deb': Could not resolve hostn
             Ok(format!("WRAPPED {}/opt/demo/demo-app", electron.display()))
         );
 
-        // (b) The shape this pass was added for: a vendor `.deb` FHS tree. Nothing at the root and
+        // (b) The shape this pass exists for: a vendor `.deb` FHS tree. Nothing at the root and
         // three executables below it, so the root scan alone would refuse — the declared name picks
         // the shell, not the CLI beside it.
         let fhs = tmp.join("fhs");
@@ -3515,10 +3517,10 @@ error: unable to download 'https://example.com/app.deb': Could not resolve hostn
     #[test]
     fn the_readers_of_a_pin_derive_the_same_names_the_writers_do() {
         // The gc keep set and the config view both name a prebuilt package's lock and gcroot from
-        // their own side. They used to spell the strings out as literals that merely happened to
-        // agree with the write side; both now derive from `Kind::name`, and this asserts against
-        // what each actually returns rather than against a literal, so a rename cannot leave one
-        // side behind.
+        // their own side. Both derive from `Kind::name` rather than spelling the strings out as
+        // literals that merely happen to agree with the write side, and this asserts against what
+        // each actually returns rather than against a literal, so a rename cannot leave one side
+        // behind.
         let pkg = |name: &str, backend| crate::config::Package {
             name: name.to_string(),
             backend,
@@ -3659,7 +3661,7 @@ error: unable to download 'https://example.com/app.deb': Could not resolve hostn
     #[test]
     fn an_archive_cut_at_a_member_boundary_is_refused_not_half_unpacked() {
         // GNU tar exits 0 on a stream cut where one member ends and the next would begin, keeping
-        // the members before the cut. A ceiling enforced by truncating into `tar` passed that.
+        // the members before the cut. A ceiling enforced by truncating into `tar` would pass that.
         let tmp = crate::testutil::TmpDir::new();
         let payload = tmp.path().join("payload");
         std::fs::create_dir_all(&payload).expect("payload dir");

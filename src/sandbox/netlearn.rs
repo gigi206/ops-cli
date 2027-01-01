@@ -1356,10 +1356,11 @@ mod tests {
 
     #[test]
     fn a_cleartext_refusal_learns_a_rule_that_actually_admits_it() {
-        // The defect this pins: the scheme used to come from the port, so a cleartext refusal on any
-        // port but 80 became an `https://` rule — and cleartext is strictly opt-in, so that rule could
-        // never admit the request it was learned from. Assert the end-to-end property (the learned
-        // rule readmits the refusal on the cleartext plane), at every granularity.
+        // The scheme of a learned rule comes from the plane, not from the port: read from the port,
+        // a cleartext refusal on any port but 80 would become an `https://` rule — and cleartext is
+        // strictly opt-in, so that rule could never admit the request it is learned from. Assert
+        // the end-to-end property (the learned rule readmits the refusal on the cleartext plane),
+        // at every granularity.
         for gran in [Granularity::Domain, Granularity::Path, Granularity::Exact] {
             let got = rules(
                 &[ev_on(
@@ -2086,7 +2087,8 @@ mod tests {
     /// about — including the ones it asked about precisely because they were not allowed. A bypass
     /// *is* a refusal, but of a connection to a bare address, and an address is not something a
     /// learned rule may name on the reader's behalf: the remedy is for the client to resolve the
-    /// name. The gate is the reason, not the verdict, and this pins that it holds for both.
+    /// name. The gate asks for a learnable reason, a `deny` and an inspected plane, and this pins
+    /// that neither event passes it.
     #[test]
     fn nothing_the_capture_tap_reports_is_learned_into_the_allowlist() {
         let tap_event = |host: &str, port: u16, verdict, reason: &str, proto| LogEvent {

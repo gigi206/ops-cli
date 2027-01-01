@@ -4,15 +4,15 @@
 //!
 //! The crossing socket has to be reachable from inside — an agent that cannot reach it cannot
 //! invoke a declared operation at all. What crosses *with* it is a choice, and handing over the
-//! whole sbx binary made the cage's safety rest on a **negative** property: that no part of sbx's
-//! data directory or config is ever bound, so every subcommand but `task` has nothing to act on.
-//! Nothing enforced that. A cage already binds the project, the app homes and the tool pools; one
-//! future mount touching the data directory would have turned an inert binary into a live one with
-//! no test failing.
+//! whole sbx binary would make the cage's safety rest on a **negative** property: that no part of
+//! sbx's data directory or config is ever bound, so every subcommand but `task` has nothing to act
+//! on. Nothing would enforce that. A cage already binds the project, the app homes and the tool
+//! pools; one more mount touching the data directory would turn an inert binary into a live one
+//! with no test failing.
 //!
 //! So the cage gets a client that **cannot** express anything else: three verbs, one socket, and a
-//! default branch that refuses every other word. The property is now positive and readable in forty
-//! lines rather than asserted about a binary.
+//! default branch that refuses every other word. The property is positive and readable in one
+//! script rather than asserted about a binary.
 //!
 //! # Why a script rather than a second binary
 //!
@@ -24,7 +24,7 @@
 //!
 //! # The drift this must not have
 //!
-//! Sharing one binary bought one real property: client and server could never disagree about the
+//! Sharing one binary would buy one real property: client and server could never disagree about the
 //! wire. That is paid back here by testing the generated script against the **real** plane and the
 //! **real** response writer, so a change to either side fails a test rather than reaching a user.
 
@@ -659,9 +659,9 @@ mod tests {
     }
 
     /// The bare word `list` and `secrets` take is an **operation name**, and on the host it narrows
-    /// the listing to that one. This client read it as a session id and dropped it, so the same
-    /// command showed one operation on the host and the whole inventory in the cage, with nothing
-    /// said about the difference.
+    /// the listing to that one. A client that read it as a session id and dropped it would show the
+    /// whole inventory in the cage where the host shows one operation, for the same command, with
+    /// nothing said about the difference.
     #[test]
     fn the_client_narrows_a_listing_to_the_operation_named() {
         let reply = "task build\tparams=\tstdout=show\ntask deploy\tparams=env\tstdout=hide\nok\n";
@@ -693,9 +693,9 @@ mod tests {
         );
     }
 
-    /// `--session` takes a value the cage ignores, and a flag standing in that slot went with it:
-    /// `task run build --session --json` answered in text with its `--json` gone. Refused, as the
-    /// host refuses the same line.
+    /// `--session` takes a value the cage ignores, so a flag standing in that slot would go with
+    /// it: `task run build --session --json` would answer in text with its `--json` gone. Refused,
+    /// as the host refuses the same line.
     #[test]
     fn the_client_refuses_an_option_as_the_sessions_value() {
         let (_dir, client) = client_answering("ok\n");
@@ -751,9 +751,9 @@ mod tests {
     /// nothing ran: it says so, as the host does when its connect fails. One whose answer stopped
     /// after the plane had it — socat ending cleanly with nothing said, or failing once something
     /// had arrived — may well have run, and says that instead, as does one whose socat was killed,
-    /// which can happen after the request was sent. Measured on socat: a missing socket, a refused
-    /// connect and a plane reset before it read the request exit 1; a plane that read the request and
-    /// then closed or died exits 0; a socat sent `SIGTERM` while it waited exits 143.
+    /// which can happen after the request was sent. In socat's terms: a missing socket, a refused
+    /// connect and a plane reset before it read the request exit 1; a plane that read the request
+    /// and then closed or died exits 0; a socat sent `SIGTERM` while it waited exits 143.
     #[test]
     fn a_run_tells_a_plane_it_never_reached_from_an_answer_cut_short() {
         let shapes = [

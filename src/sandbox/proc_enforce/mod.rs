@@ -86,12 +86,12 @@
 //! - **The other exec form.** `execveat(dirfd, path, argv, envp, flags)` leads with a descriptor
 //!   where `execve(path, …)` leads with the path, so a supervisor reading the first register for
 //!   both reads an integer as an address, fails to name the target, and hands the decision to
-//!   [`ProcPolicy::unmatched`] — `Allow` under the shipped denylist. The shim has always notified on
-//!   both forms; it is the supervisor that read one of them wrong, which is why the target register
-//!   is now chosen by syscall number ([`exec_args`], the exec twin of [`open_args`]) and a call that
-//!   is neither exec nor open is refused rather than decided. `fexecve` is the same route wearing a
-//!   library name: it issues `execveat` with an empty pathname and `AT_EMPTY_PATH`, so the target is
-//!   named through the descriptor's own `/proc` link.
+//!   [`ProcPolicy::unmatched`] — `Allow` under the shipped denylist. The shim notifies on both
+//!   forms, so the target register is chosen by syscall number ([`exec_args`], the exec twin of
+//!   [`open_args`]) and a call that is neither exec nor open is refused rather than
+//!   decided. `fexecve` is the same route wearing a library name: it issues `execveat` with an
+//!   empty pathname and `AT_EMPTY_PATH`, so the target is named through the descriptor's own
+//!   `/proc` link.
 //! - **Installing its own notification filter** to capture and auto-`CONTINUE` its own `execve`s does
 //!   not work: the kernel permits only one seccomp notification listener per process, so a second
 //!   `SECCOMP_FILTER_FLAG_NEW_LISTENER` fails with `EBUSY`. The shim installs the sole listener before
@@ -108,8 +108,8 @@
 //! ([`crate::proc_policy::shebang_interpreter`]), and the interpreter is decided as well, on the
 //! stricter of the verdicts. Nor does the kernel stop at one such line: it re-enters its handler
 //! loop for the interpreter it has just loaded, so an interpreter that is itself a script hands the
-//! exec on again inside the same syscall — measured. The chain is followed to the kernel's own
-//! ceiling ([`SHEBANG_HOPS`]) and every link is decided. The interpreter's own *argument* is not:
+//! exec on again inside the same syscall. The chain is followed to the kernel's own ceiling
+//! ([`SHEBANG_HOPS`]) and every link is decided. The interpreter's own *argument* is not:
 //! `#!/usr/bin/env python3` is decided as `/usr/bin/env`, so a payload spelled there runs only
 //! under an interpreter a rule already allows. A dynamic loader is the one exception, because its
 //! argument is the program it runs inside this same call: that one is decided as well
@@ -139,20 +139,19 @@
 //!
 //! **An exec named by descriptor is read from what the caller holds.** `execveat(fd, "", …,
 //! AT_EMPTY_PATH)` on a `memfd` -- what `fexecve` issues -- and a plain
-//! `execve("/proc/self/fd/<n>")` both run a `#!` line from memory, measured, and such a descriptor
-//! links to `/memfd:<name> (deleted)`, a name that resolves nowhere. The object itself is opened,
-//! and never the name its link shows. That grants nothing: what the descriptor holds is what the
-//! caller holds already.
+//! `execve("/proc/self/fd/<n>")` both run a `#!` line from memory, and such a descriptor links to
+//! `/memfd:<name> (deleted)`, a name that resolves nowhere. The object itself is opened, and never
+//! the name its link shows. That grants nothing: what the descriptor holds is what the caller holds
+//! already.
 //!
 //! Two consequences of reading the file are written here because they are the price. A target this
 //! supervisor can reach and **not read** is refused rather than run, whatever the policy says about
-//! its path: measured, a script in mode `0111` is unreadable to a same-uid supervisor while
-//! `execve` on it succeeds and the interpreter starts — with the payload spelled in the
-//! interpreter's own argument (`#!/usr/bin/perl -esystem(…)`) the script is never needed at all, so
-//! taking the path's verdict alone there would run a denied interpreter behind a file the cage made
-//! unreadable on purpose. The cost is that an execute-only file does not run under an exec policy,
-//! and neither does one behind a path whose meaning to the caller this supervisor cannot tell
-//! ([`fn@walk`]).
+//! its path: a script in mode `0111` is unreadable to a same-uid supervisor while `execve` on it
+//! succeeds and the interpreter starts — with the payload spelled in the interpreter's own argument
+//! (`#!/usr/bin/perl -esystem(…)`) the script is never needed at all, so taking the path's verdict
+//! alone there would run a denied interpreter behind a file the cage made unreadable on purpose.
+//! The cost is that an execute-only file does not run under an exec policy, and neither does one
+//! behind a path whose meaning to the caller this supervisor cannot tell ([`fn@walk`]).
 //! And the line read is the line of that moment: a `deny` formed on it holds, while an allow is as
 //! TOCTOU-racy as every other `CONTINUE` below.
 //!
@@ -621,9 +620,9 @@ struct Notified<'a> {
 /// The kernel runs another program inside the same syscall for three reasons: a `#!` line, a
 /// `binfmt_misc` handler that claims the file, which nothing in the file names, and the interpreter
 /// an ELF file names in its header. After the first two it re-enters its handler loop for the
-/// interpreter it has just loaded, so all three are asked of every file reached and not of the first
-/// alone: an interpreter that is itself a script hands the exec on again, and so does one a handler
-/// claims, or a handler's own that is a script. Measured: a script naming a script naming `/bin/sh`
+/// interpreter it has just loaded, so all three are asked of every file reached and not of the
+/// first alone: an interpreter that is itself a script hands the exec on again, and so does one a
+/// handler claims, or a handler's own that is a script. A script naming a script naming `/bin/sh`
 /// starts the shell from one `execve`.
 ///
 /// The interpreter of an ELF file ends the chain: the kernel maps it as it is, and asks neither a
@@ -939,13 +938,13 @@ fn exec_verdict(
                 // own. Keeping that off the refusing arm is also what keeps a name lookup walking,
                 // for the reason [`refusal_errno`] gives.
                 Err(errno) if nothing_reached(errno) => {}
-                // Reached and not read, which is the one arm that must refuse. Measured: a script
-                // in mode `0111` cannot be read by a same-uid supervisor, yet `execve` on it
-                // succeeds and the interpreter runs -- with `#!/usr/bin/perl -esystem(...)` the
-                // payload rides in the interpreter's own argument and never needs the script at
-                // all. Taking the path's verdict alone there would let a denied interpreter run
-                // behind a file the cage made unreadable on purpose, or behind one whose place this
-                // supervisor cannot tell ([`walk`]).
+                // Reached and not read, which is the one arm that must refuse: a script in mode
+                // `0111` cannot be read by a same-uid supervisor, yet `execve` on it succeeds and
+                // the interpreter runs -- with `#!/usr/bin/perl -esystem(...)` the payload rides in
+                // the interpreter's own argument and never needs the script at all. Taking the
+                // path's verdict alone there would let a denied interpreter run behind a file the
+                // cage made unreadable on purpose, or behind one whose place this supervisor cannot
+                // tell ([`walk`]).
                 Err(_) => {
                     return Decided {
                         verdict: Verdict::Deny,
@@ -1122,8 +1121,7 @@ const BINFMT_DIR: &str = "/proc/sys/fs/binfmt_misc";
 /// Read here rather than per `execve` because the set changes only when something registers a
 /// handler, which needs privilege this cage does not have, while an exec-heavy build issues
 /// thousands of decisions. The cost of being one registration stale is that such an interpreter is
-/// decided by the file's own name for the remainder of a launch, which is where every launch stood
-/// before this was read at all.
+/// decided by the file's own name for the remainder of a launch.
 ///
 /// An empty vector is the ordinary answer on a host with none enrolled, and also what an unreadable
 /// or unmounted `binfmt_misc` gives -- there is nothing to fail here, only handlers this build did
@@ -1354,10 +1352,10 @@ fn supervise(listener: UnixListener, stop: &AtomicBool, cx: &Deciding<'_>) {
 /// cage's filter goes away with a decision outstanding — and each of them holds a process.
 ///
 /// The order is *not* what keeps an entry from answering through a descriptor that no longer
-/// exists, which is what this comment used to claim: [`PendingExec::answer`] takes an entry out of
-/// the registry and answers it after releasing the lock, so a control thread already past the
-/// `remove` finds nothing here to drain and is unaffected by any order this function could keep.
-/// What settles it is that the entry answers through its own `dup` ([`pending::Parked::notif_fd`]).
+/// exists: [`PendingExec::answer`] takes an entry out of the registry and answers it after
+/// releasing the lock, so a control thread already past the `remove` finds nothing here to drain
+/// and is unaffected by any order this function could keep. What settles it is that the entry
+/// answers through its own `dup` ([`pending::Parked::notif_fd`]).
 fn close_supervision(notif_fd: libc::c_int, pending: &PendingExec) {
     pending.answer_all(false);
     // SAFETY: notif_fd is our owned descriptor from recv_fd, closed exactly once here. Every parked
@@ -1505,13 +1503,13 @@ fn accept_error_is_transient(errno: Option<libc::c_int>) -> bool {
 /// `pending` for the control plane (never blocking here — the single notification fd must keep
 /// draining). Ends when the cage's filter is gone (the fd hangs up) or on stop.
 ///
-/// The expiry sweep runs on the loop itself, not on its idle branch. It sat on the idle branch,
-/// which reads as "there is nothing else to do, so tidy up" and is wrong for the one thing the sweep
-/// is for: a cage that keeps the notification fd busy never lets the poll time out, so
-/// [`pending::ASK_TIMEOUT`] never fires and the parked `execve` the timeout exists to release waits
-/// for a human indefinitely. A process tree `execve`ing in a loop is enough to hold it there, and a
-/// cage with a parked ancestor has every reason to. Paid once per [`SWEEP_EVERY`] rather than per
-/// notification, so a hot loop still costs one registry lock per tick.
+/// The expiry sweep runs on the loop itself, not on its idle branch. An idle branch reads as "there
+/// is nothing else to do, so tidy up", and that is wrong for the one thing the sweep is for: a cage
+/// that keeps the notification fd busy never lets the poll time out, so [`pending::ASK_TIMEOUT`]
+/// would never fire and the parked `execve` the timeout exists to release would wait for a human
+/// indefinitely. A process tree `execve`ing in a loop is enough to hold it there, and a cage with a
+/// parked ancestor has every reason to. Paid once per [`SWEEP_EVERY`] rather than per notification,
+/// so a hot loop still costs one registry lock per tick.
 fn recv_loop(notif_fd: libc::c_int, stop: &AtomicBool, cx: &Deciding<'_>) {
     let mut last_sweep = Instant::now();
     while !stop.load(Ordering::Relaxed) {
@@ -1521,9 +1519,9 @@ fn recv_loop(notif_fd: libc::c_int, stop: &AtomicBool, cx: &Deciding<'_>) {
         }
         // The hang-up is asked of the poll rather than inferred from a failed receive. `POLLHUP` on
         // the listener is the kernel's own statement that no task behind the filter is left, which
-        // is the condition that ends supervision; an errno is not, and reading one as a hang-up is
-        // what used to end it early. Anything readable is taken first, so a notification pending
-        // alongside the hang-up is still decided before the loop leaves.
+        // is the condition that ends supervision; an errno is not, and reading one as a hang-up
+        // would end it early. Anything readable is taken first, so a notification pending alongside
+        // the hang-up is still decided before the loop leaves.
         let events = poll_events(notif_fd, 250);
         if events & libc::POLLIN == 0 {
             // A descriptor that can no longer be polled ends the loop too: there is nothing left to
@@ -1558,11 +1556,11 @@ fn recv_loop(notif_fd: libc::c_int, stop: &AtomicBool, cx: &Deciding<'_>) {
 /// `ENOENT` is per-notification and not per-listener. `seccomp_unotify(2)` gives it when the kernel
 /// woke this thread for a request that is no longer in `SECCOMP_NOTIFY_INIT` state — the target was
 /// killed by a signal between the wake and the notification lock, so its request is gone while the
-/// listener is untouched and the next receive serves the next `execve`. Read as a hang-up, it ended
-/// the whole run's supervision on one process reaped at the wrong instant: everything parked is
-/// denied, the descriptor is closed, and from then on the cage's filter answers every notified
-/// `execve` — and, under `[fs] scan`, every notified open — with `ENOSYS`. Fail-closed, and fatal
-/// to the session.
+/// listener is untouched and the next receive serves the next `execve`. Read as a hang-up, it would
+/// end the whole run's supervision on one process reaped at the wrong instant: everything parked
+/// would be denied, the descriptor closed, and from then on the cage's filter would answer every
+/// notified `execve` — and, under `[fs] scan`, every notified open — with `ENOSYS`. Fail-closed,
+/// and fatal to the session.
 ///
 /// `EINTR` is the same story with a signal in place of the reap. What does end supervision is a
 /// descriptor that cannot be received from at all (`EBADF`, `ENOTTY`); the cage's filter going away
@@ -1769,11 +1767,9 @@ fn ordinary_path(path: &str) -> bool {
 /// so a double-fork does not turn a program into an unknown. It resolves symlinks, which is why the
 /// keys a policy is built from are resolved the same way and never guessed.
 ///
-/// Skipped entirely under a flat policy, where the caller decides nothing. Measured on a workload
-/// that does nothing but `execve`, the `readlink` costs ~3 µs: about a sixth of the ~17 µs the
-/// supervisor spends per notification, and a tenth of the ~31 µs enforcement adds to an `execve`.
-/// Small in absolute terms — but there is one receive loop for the whole cage, so per-notification
-/// work is a throughput ceiling and not merely a latency; and a syscall issued for an answer nobody
+/// Skipped entirely under a flat policy, where the caller decides nothing. The `readlink` is small
+/// in absolute terms — but there is one receive loop for the whole cage, so per-notification work
+/// is a throughput ceiling and not merely a latency; and a syscall issued for an answer nobody
 /// reads is not a small cost, it is a wrong one.
 fn caller_chain(cx: &Deciding<'_>, pid: u32) -> Vec<String> {
     if cx.policy.graph.is_none() {
@@ -1809,10 +1805,10 @@ fn caller_chain(cx: &Deciding<'_>, pid: u32) -> Vec<String> {
 /// This is not a security choice — the syscall never runs either way, and a file's absence is not a
 /// secret the caller could not learn with `stat`. It is what keeps a **name lookup behaving like a
 /// name lookup**. `execvp("git")` is not one syscall: it issues an `execve` per `PATH` entry until
-/// one succeeds, and glibc only keeps walking on the errnos of an absence and on `EACCES`. Answering
-/// `EPERM` for a candidate that was never there aborts the walk before it reaches the directory that
-/// has the program — so under an allowlist keyed to absolute paths, every allowed program not
-/// sitting in the first `PATH` entry would become unlaunchable. Measured, not assumed.
+/// one succeeds, and glibc only keeps walking on the errnos of an absence and on
+/// `EACCES`. Answering `EPERM` for a candidate that was never there aborts the walk before it
+/// reaches the directory that has the program — so under an allowlist keyed to absolute paths,
+/// every allowed program not sitting in the first `PATH` entry would become unlaunchable.
 ///
 /// Which walk is asked is one: under [`crate::proc_policy::ProcMode::Confine`], where every
 /// unmatched target is refused, the cage can ask about any path at all, and an answer about this

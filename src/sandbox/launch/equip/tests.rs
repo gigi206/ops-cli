@@ -147,12 +147,12 @@ fn auto_equip_leaves_out_the_tools_mise_disable_tools_names() {
     );
 }
 
-/// `wrap_mise_equip` already proves a hostile `.mise.toml` token cannot inject *shell*. The
-/// other end of the same token is the launching terminal, which reads escapes: the two launch
-/// messages that name these tools printed them verbatim, so a `[tools]` key of
-/// `"x\u{1b}[2K\rsbx: trusted"` — a quoted TOML key is an arbitrary string — could erase the
-/// trust warnings sbx had just printed above it and write a reassuring line of its own. The
-/// terminal is where sbx says what it dropped and why; a repo must not be able to edit that.
+/// `wrap_mise_equip` already proves a hostile `.mise.toml` token cannot inject *shell*. The other
+/// end of the same token is the launching terminal, which reads escapes: with the two launch
+/// messages that name these tools printing them verbatim, a `[tools]` key of
+/// `"x\u{1b}[2K\rsbx: trusted"` — a quoted TOML key is an arbitrary string — could erase the trust
+/// warnings sbx has just printed above it and write a reassuring line of its own. The terminal is
+/// where sbx says what it dropped and why; a repo must not be able to edit that.
 #[test]
 fn a_hostile_mise_token_cannot_rewrite_the_launching_terminal() {
     let tokens = [
@@ -951,10 +951,9 @@ fn a_launch_script_is_run_in_a_home_of_its_own() {
 
 /// What the launch says it is about to do is what it does.
 ///
-/// The announcement carried a hand-written copy of the verb, so it kept saying `mise use -g`
-/// after the equip started pinning: a reader who reproduced the printed command by hand got a
-/// floating install and no hint that the two had parted. Reading both from one constant is the
-/// fix; this holds it there.
+/// An announcement with a hand-written copy of the verb could go on saying `mise use -g` while the
+/// equip pins: a reader who reproduced the printed command by hand would get a floating install and
+/// no hint that the two had parted. Both are read from one constant, and this holds it there.
 #[test]
 fn the_equip_line_names_the_invocation_it_runs() {
     let line = equip_announcement(&[

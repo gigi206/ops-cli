@@ -47,10 +47,10 @@ const MESA: (&str, &str, &str) = ("mesa", "lib/dri", "mesa");
 /// NVIDIA's vendor library links `libEGL.so.1` — GLVND's dispatch, not mesa's `libEGL_mesa.so.0` —
 /// and resolves it through the ordinary loader search. A hermetic cage has no `ldconfig` cache and
 /// a library bound at [`CAGE_NVIDIA`] does not inherit the app's `RUNPATH`, so unless the app's own
-/// closure happens to carry GLVND there is nothing to find: measured, a cage with no graphical
-/// package has no `libEGL.so.1` at all, and NVIDIA's Vulkan driver then answers `NULL` for
-/// `vkCreateInstance` without touching the card or naming a reason. Provisioned from the same
-/// pinned nixpkgs as mesa, for the same reason mesa is: no ABI skew with the app's own dispatch.
+/// closure happens to carry GLVND there is nothing to find: a cage with no graphical package has no
+/// `libEGL.so.1` at all, and NVIDIA's Vulkan driver then answers `NULL` for `vkCreateInstance`
+/// without touching the card or naming a reason. Provisioned from the same pinned nixpkgs as mesa,
+/// for the same reason mesa is: no ABI skew with the app's own dispatch.
 const GLVND: (&str, &str, &str) = ("libglvnd", "lib/libEGL.so.1", "libglvnd");
 
 /// The device directory the DRM nodes live under. Not itself the grant: [`render_nodes`] enumerates
@@ -72,7 +72,7 @@ pub(crate) const DRI_DIR: &str = "/dev/dri";
 /// `[devices]`, where the grant is written down.
 ///
 /// Best-effort, like [`drm_sys_paths`]: a host with no readable `/dev/dri` yields nothing and the
-/// cage falls back to software rendering, as it did before any of this existed.
+/// cage falls back to software rendering.
 pub(crate) fn render_nodes() -> Vec<PathBuf> {
     render_nodes_in(Path::new(DRI_DIR))
 }
@@ -201,10 +201,10 @@ const WSL_BRIDGE_LIB: &str = "libdxcore.so";
 /// provides here rather than nixpkgs. A hermetic cage carries neither, so it falls back to
 /// software rendering.
 ///
-/// Measured, because the bind alone is not the grant: with the directory bound and nothing else,
-/// the cage's loader still answers `cannot open shared object file` for all three, since a
-/// subdirectory of `/usr/lib` is not a default search path. The caller therefore puts it on the
-/// loader path as well, and that pair is what makes the libraries resolvable.
+/// The bind alone is not the grant: with the directory bound and nothing else, the cage's loader
+/// still answers `cannot open shared object file` for all three, since a subdirectory of `/usr/lib`
+/// is not a default search path. The caller therefore puts it on the loader path as well, and that
+/// pair is what makes the libraries resolvable.
 ///
 /// It grants libraries and not a device. The WSL this was measured on publishes no DRM node at
 /// all — no `/dev/dri`, only the `dxgkrnl` character device `/dev/dxg` — so [`render_nodes`] finds
@@ -333,9 +333,9 @@ fn nvidia_lib_dirs(arch: &str) -> [String; 4] {
 /// Every path pair is `(host source, cage destination)`. The destination matters as much as the
 /// source: the loader asks for a *soname* (`libEGL_nvidia.so.0`), which on the host is a symlink
 /// to a versioned file. Binding such a path with source and destination equal resolves it to the
-/// versioned name and the soname disappears from the cage — measured, and its failure mode is
-/// silent: the vendor never registers and EGL reports an empty extension string with no error at
-/// all. So each real file is bound *under the name the loader asks for*.
+/// versioned name and the soname disappears from the cage, and the failure is silent: the vendor
+/// never registers and EGL reports an empty extension string with no error at all. So each real
+/// file is bound *under the name the loader asks for*.
 pub(crate) struct NvidiaBridge {
     /// The driver libraries, each real file destined for the name it is known by.
     pub(crate) libs: Vec<(PathBuf, PathBuf)>,
@@ -738,12 +738,6 @@ mod tests {
         );
     }
 
-    /// The WSL bridge is discovered by what it holds, and its absence leaves the hole untouched.
-    ///
-    /// The second and third arms are the ones that matter: every host that is not WSL takes them,
-    /// and a GPU hole that started binding a directory there would be granting on a guess. The
-    /// empty-directory arm is not hypothetical either — a distribution can carry `/usr/lib/wsl`
-    /// without the bridge, and a directory is not a driver.
     #[test]
     fn compute_is_granted_only_when_both_of_its_halves_are_there() {
         let root = crate::testutil::TmpDir::new();
@@ -816,9 +810,10 @@ mod tests {
     /// The compute halves are offered only beside the bridge, in the one answer both grant sites
     /// read.
     ///
-    /// The device site asked for compute on its own, so a host with the node and the store but no
-    /// bridge library had `/dev/dxg` granted with nothing in the cage to load what drives it, which
-    /// the compute doc rules out ("only consulted beside it").
+    /// The device site reads this same answer rather than asking for compute on its own: a host
+    /// with the node and the store but no bridge library would otherwise have `/dev/dxg` granted
+    /// with nothing in the cage to load what drives it, which the compute doc rules out ("only
+    /// consulted beside it").
     #[test]
     fn compute_is_offered_only_beside_the_bridge() {
         let root = crate::testutil::TmpDir::new();
@@ -852,6 +847,12 @@ mod tests {
         );
     }
 
+    /// The WSL bridge is discovered by what it holds, and its absence leaves the hole untouched.
+    ///
+    /// The two arms with no bridge are the ones that matter: every host that is not WSL takes one
+    /// of them, and a GPU hole that started binding a directory there would be granting on a guess.
+    /// The empty-directory arm is a real shape too — a distribution can carry `/usr/lib/wsl`
+    /// without the bridge, and a directory is not a driver.
     #[test]
     fn the_wsl_bridge_is_found_by_its_library_and_not_by_its_path() {
         let root = crate::testutil::TmpDir::new();
@@ -878,15 +879,6 @@ mod tests {
         );
     }
 
-    /// `gpu = true` grants the render nodes and only the render nodes.
-    ///
-    /// The grant used to be `/dev/dri` itself, which is a `--dev-bind` of the whole directory: the
-    /// `card*` primary nodes came in with the `renderD*` ones the driver actually needs. That is the
-    /// split render nodes exist to make — a primary node carries modesetting and the GEM flink
-    /// namespace, and an unprivileged opener of one that has no DRM master becomes its master — so
-    /// handing over the directory gives that up for a use case (a Wayland client rendering offscreen
-    /// and handing the buffer to the compositor) that never touches a `card*` node. Both the module
-    /// header and the shipped guide say "the render node(s)"; this is what makes that true.
     #[test]
     fn the_nvidia_bridge_binds_each_real_file_under_the_name_the_loader_asks_for() {
         let root = crate::testutil::TmpDir::new();
@@ -959,10 +951,10 @@ mod tests {
         );
     }
 
-    /// A vendor library the packaging ships as a real file under its soname carries its ABI
-    /// number, not the driver's version: read as one, `libEGL_nvidia.so.0` gave `0`, and the launch
-    /// warned of a skew against the loaded module that does not exist. The version is then unknown,
-    /// which never warns.
+    /// A vendor library the packaging ships as a real file under its soname carries its ABI number,
+    /// not the driver's version: read as one, `libEGL_nvidia.so.0` would give `0`, and the launch
+    /// would warn of a skew against the loaded module that does not exist. The version is then
+    /// unknown, which never warns.
     #[test]
     fn a_soname_shipped_as_a_real_file_names_no_driver_version() {
         let root = crate::testutil::TmpDir::new();
@@ -1141,9 +1133,9 @@ mod tests {
                 .collect()
         };
 
-        // The defect this pins: a first cut named vendor *files* built from a host path that did
-        // not exist in the cage, so mesa's declaration dropped out and the Wayland and GBM
-        // platforms went with it. Both directories, NVIDIA first, is the measured answer.
+        // A vendor *file* named from a host path that does not exist in the cage would drop mesa's
+        // declaration, and the Wayland and GBM platforms with it. Both directories are named,
+        // NVIDIA first.
         assert_eq!(
             all("__EGL_VENDOR_LIBRARY_DIRS"),
             ["/run/sbx-nvidia/egl_vendor.d:/nix/store/abc-mesa/share/glvnd/egl_vendor.d"],
@@ -1348,6 +1340,15 @@ mod tests {
         );
     }
 
+    /// `gpu = true` grants the render nodes and only the render nodes.
+    ///
+    /// Granting `/dev/dri` itself, a `--dev-bind` of the whole directory, would bring the `card*`
+    /// primary nodes in with the `renderD*` ones the driver actually needs. That is the split
+    /// render nodes exist to make — a primary node carries modesetting and the GEM flink namespace,
+    /// and an unprivileged opener of one that has no DRM master becomes its master — so handing
+    /// over the directory would give that up for a use case (a Wayland client rendering offscreen
+    /// and handing the buffer to the compositor) that never touches a `card*` node. Both the module
+    /// header and the shipped guide say "the render node(s)"; this is what makes that true.
     #[test]
     fn the_gpu_grant_enumerates_render_nodes_and_never_the_primary_nodes() {
         let dri = crate::testutil::TmpDir::new();

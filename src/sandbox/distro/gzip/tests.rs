@@ -230,9 +230,9 @@ fn member_of(payload: &[u8]) -> Vec<u8> {
 
 /// A read into an empty buffer returns nothing and costs nothing of what is already inflated.
 ///
-/// The refill replaces the inflated output rather than adding to it, and an empty buffer used to
-/// fall through to it with output still unread: that output was dropped, and the refill ran again
-/// until the member ended. The payload spans several output chunks, so there is unread output when
+/// The refill replaces the inflated output rather than adding to it, so an empty buffer that fell
+/// through to it with output still unread would drop that output, and the refill would run again
+/// until the member ends. The payload spans several output chunks, so there is unread output when
 /// the empty read arrives and more to inflate after it.
 #[test]
 fn an_empty_read_keeps_the_output_not_yet_read() {
@@ -286,9 +286,10 @@ impl BufRead for InterruptedAt<'_> {
 /// A read of the layer interrupted where one member ends is retried, and loses nothing.
 ///
 /// The reader consumes a member's end before it looks for the next member, and keeps the output of
-/// its last round only after. An interruption in between was handed back with that output lost and
-/// the stream already closed, so the caller's retry found nothing more to inflate: with zeros after
-/// the member, a clean end short of the whole output. The interruption here falls exactly there.
+/// its last round only after. An interruption in between, handed back to the caller, would lose
+/// that output with the stream already closed, so the caller's retry would find nothing more to
+/// inflate: with zeros after the member, a clean end short of the whole output. The interruption
+/// here falls exactly there.
 #[test]
 fn a_read_interrupted_where_a_member_ends_loses_nothing() {
     let payload = b"the member's contents\n".repeat(100);

@@ -605,8 +605,8 @@ fn a_trailer_section_is_bounded_at_the_count_the_buffered_path_applies() {
 }
 
 /// A blob's chunked framing is read to the grammar the buffered path reads a document's with, so a
-/// body one refuses the other refuses too. The blob path had its own reading, which took a size
-/// with a sign or with blanks around it and a body that stopped after its zero chunk.
+/// body one refuses the other refuses too. A reading of the blob path's own could take a size with
+/// a sign or with blanks around it, or a body that stops after its zero chunk.
 #[test]
 fn a_blob_and_a_document_are_read_to_one_chunked_grammar() {
     let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";

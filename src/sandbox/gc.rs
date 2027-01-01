@@ -287,8 +287,8 @@ fn prune_launch_roots(dir: &Path, current: &BTreeSet<String>, prune: bool) -> Ve
 /// [`nixhub::provision`](crate::sandbox::nixhub::provision) roots a `nix:` mise tool under
 /// `projects/<id>/nix-tools/<pkg>`, kept apart from the native `[packages]` roots so the two tool
 /// sources cannot collide on a shared name. This reads one directory per family, so a family one
-/// level down has to be listed: without it every `nix:` tool fell out of the keep-set, and
-/// `sbx gc --prune` dropped its seed root and collected the tools the project declares.
+/// level down has to be listed: without it every `nix:` tool would fall out of the keep-set, and
+/// `sbx gc --prune` would drop its seed root and collect the tools the project declares.
 ///
 /// The *reconciliation* of that directory is not here either, and looking for it here is how it
 /// comes to read as absent: `prune_tool_roots`, in [`crate::sandbox::nixhub`], drops an out-link no
@@ -297,13 +297,13 @@ fn prune_launch_roots(dir: &Path, current: &BTreeSet<String>, prune: bool) -> Ve
 /// lives until that project's next launch rather than until the next `sbx gc`, and this function's
 /// only job is to keep the live ones.
 ///
-/// The base families are keyed on **every live revision**, not on the caller's own. An installed app
-/// carries its own `<data>/apps/<name>/nixpkgs.lock` and has its userland rooted under *that*
-/// revision, so keying on one project's `base_rev` alone had an app on another channel lose its base
-/// to the sweep — and with it the store paths that app's home still points at, which is the failure a
-/// per-app lock exists to make less frequent rather than to cause. [`crate::store::live_base_revisions`]
-/// reads the whole set, and the callers pass it because they hold the [`crate::store::Layout`] it
-/// derives from and this does not.
+/// The base families are keyed on **every live revision**, not on the caller's own. An installed
+/// app carries its own `<data>/apps/<name>/nixpkgs.lock` and has its userland rooted under *that*
+/// revision, so keying on one project's `base_rev` alone would have an app on another channel lose
+/// its base to the sweep — and with it the store paths that app's home still points at, which is
+/// the failure a per-app lock exists to make less frequent rather than to
+/// cause. [`crate::store::live_base_revisions`] reads the whole set, and the callers pass it
+/// because they hold the [`crate::store::Layout`] it derives from and this does not.
 ///
 /// A family directory that does not exist roots nothing. One that cannot be read is an error, which
 /// names it: the set would lack the builds it roots, and [`prune_superseded_roots`] would drop
@@ -2874,17 +2874,15 @@ fn project_is_gone(path: &Path) -> io::Result<bool> {
 /// Below the root, the walk is [`remove_child`]'s: every directory is opened from the descriptor of
 /// the one holding it, so the tree may be one a cage can still write. The runtime sweep removes the
 /// portal's and the forwarder's directories, both bound read-write into a cage that can outlive its
-/// launcher, and a walk that re-resolved `sub/…` by path followed a `sub` swapped for a link between
-/// checking it and reading it. Above the root, nothing is checked: the components leading to `path`
-/// are resolved by path, so they must be directories no cage writes.
+/// launcher, and a walk that re-resolved `sub/…` by path would follow a `sub` swapped for a link
+/// between checking it and reading it. Above the root, nothing is checked: the components leading
+/// to `path` are resolved by path, so they must be directories no cage writes.
 ///
-/// **Including the one it is handed.** That sentence used to be true of the entries walked and
-/// false of the argument: `set_permissions` and `read_dir` both resolve the path they are given, so
-/// a symlink passed as the root sent the whole recursive removal to wherever it pointed. The
-/// callers did not close it either, and could not have closed it once: of the nine in production,
-/// one guards the root with an `lstat`, three with an `is_dir` or an `exists` that follow, three
-/// with nothing, and one is safe only because it happens to unlink first. A guarantee this function
-/// states is a guarantee it has to hold, whichever caller reaches it.
+/// **Including the one it is handed.** `set_permissions` and `read_dir` both resolve the path they
+/// are given, so a symlink passed as the root would send the whole recursive removal to wherever it
+/// points. The callers do not close that, since some guard the root with nothing, or with an
+/// `is_dir` or an `exists` that follow. A guarantee this function states is a guarantee it has to
+/// hold, whichever caller reaches it.
 ///
 /// A symlink root is therefore *unlinked*, which is what "never followed" means for an entry, and
 /// reported as done: what the caller asked to remove is gone, and nothing outside was touched.
@@ -3255,11 +3253,11 @@ fn tree_usage_beside(
 
 /// The on-disk usage of a tree with the usage of named subtrees broken out of it, in **one** walk.
 ///
-/// Every `parts` entry must be a path inside `root`. Each comes back with the figures [`tree_usage`]
-/// would report for that subtree alone, and the total is what [`tree_usage`] would report for the
-/// whole tree — so a caller that wants both a tree and a breakdown of it no longer lstats the
-/// nested part twice (a seeded nix store and a mise pool are 10^4–10^5 inodes each). The remainder
-/// a caller derives as `total - parts` is exact rather than a difference of independently
+/// Every `parts` entry must be a path inside `root`. Each comes back with the figures
+/// [`tree_usage`] would report for that subtree alone, and the total is what [`tree_usage`] would
+/// report for the whole tree — so a caller that wants both a tree and a breakdown of it does not
+/// lstat the nested part twice (a seeded nix store and a mise pool are 10^4–10^5 inodes each). The
+/// remainder a caller derives as `total - parts` is exact rather than a difference of independently
 /// deduplicated figures, because the hardlink set is shared across the whole walk.
 ///
 /// A part that does not exist reports zero. A part that cannot be examined reports itself unreadable
@@ -3974,13 +3972,12 @@ where
 /// anything else.
 ///
 /// The name carries a sequence number after the pid, so only the **first** component of the tail is
-/// the pid. Parsing the whole tail was how this stopped recognising its subject when the sequence
-/// number was added on the unpack side: `1234.7` is not a `u32`, the answer became `None`, and a
-/// staging directory then fell to the rule below for a published tree — which reclaims without
-/// asking whether anything still owns it.
+/// the pid. Parsing the whole tail would answer `None`, since `1234.7` is not a `u32`, and a
+/// staging directory would then fall to the rule below for a published tree — which reclaims
+/// without asking whether anything still owns it.
 ///
-/// A tail of the pid alone still answers, because it is what an sbx before that change wrote and a
-/// data directory outlives the version that filled it.
+/// A tail of the pid alone answers as well: a data directory outlives the version that filled it,
+/// and an sbx that writes no sequence number may have left one.
 fn partial_unpack_pid(name: &str) -> Option<u32> {
     let (head, tail) = name.rsplit_once(distro_store::PARTIAL_INFIX)?;
     if !head.starts_with("sha256-") && !head.starts_with("derived-sha256-") {
@@ -4096,7 +4093,7 @@ mod tests {
     /// matters, because `force_remove_dir_all` lstats only the root it is handed, and the roots this
     /// verb hands it (`<installs>/<tool>`) end in a component that really is a directory.
     ///
-    /// A link planted at `installs` therefore used to make `read_dir` enumerate somebody else's
+    /// A link planted at `installs` would otherwise make `read_dir` enumerate somebody else's
     /// directory as "installed tools" and delete each entry recursively.
     #[test]
     fn prune_refuses_an_app_home_whose_mise_dir_was_pointed_out_of_it() {
@@ -4686,10 +4683,10 @@ mod tests {
         );
     }
 
-    /// `sbx app prune --stale` deletes from the cage's own `$HOME`, and the cage writes both inputs:
-    /// the pool and the activation that says which versions are stale. A link planted at `installs`
-    /// used to make the sweep read another directory as the pool and delete what the activation did
-    /// not name, recursively.
+    /// `sbx app prune --stale` deletes from the cage's own `$HOME`, and the cage writes both
+    /// inputs: the pool and the activation that says which versions are stale. A link planted at
+    /// `installs` would otherwise make the sweep read another directory as the pool and delete what
+    /// the activation does not name, recursively.
     #[test]
     fn stale_prune_refuses_a_home_whose_installs_was_pointed_out_of_it() {
         let tmp = TmpDir::new();
@@ -5379,7 +5376,7 @@ mod tests {
     /// The breakdown a report asks for — a tree, and two of its subtrees — has to add up: each part
     /// reports what sizing it alone would report, the total reports what sizing the whole tree
     /// alone would report, and what is left over is the rest of the tree. Sizing the tree and then
-    /// each part separately walked the nested inodes twice.
+    /// each part separately would walk the nested inodes twice.
     #[test]
     fn tree_usage_parts_splits_a_tree_without_walking_it_twice() {
         let tmp = TmpDir::new();
@@ -6412,9 +6409,9 @@ mod tests {
     ///
     /// An installed app carries `<data>/apps/<name>/nixpkgs.lock` and has its userland rooted under
     /// that revision, which no project lock records. Keyed on the project's revision alone, the
-    /// keep-set omitted every root under the app's — so `sbx gc --prune` reclaimed the store paths
-    /// that app's home still points at, and its next launch found them gone. The whole live set is
-    /// what the callers pass now.
+    /// keep-set would omit every root under the app's — so `sbx gc --prune` would reclaim the store
+    /// paths that app's home still points at, and its next launch would find them gone. The callers
+    /// therefore pass the whole live set.
     #[test]
     fn a_base_revision_only_an_app_is_on_is_kept() {
         let dir = TmpDir::new();
@@ -7733,11 +7730,10 @@ done"#,
 
     /// A symlink handed in as the **root** is unlinked, not followed.
     ///
-    /// The existing test covers a symlink found while walking, which was always safe: `file_type`
-    /// reads the entry without dereferencing. The root was the other half of the same sentence and
-    /// was not true of it, because `set_permissions` and `read_dir` both resolve what they are
-    /// given. The target here is a directory with a file in it, since that is what the recursion
-    /// would have descended into and emptied.
+    /// A symlink found while walking has a test of its own, and is safe because `file_type` reads
+    /// the entry without dereferencing. The root is the other half of the same sentence:
+    /// `set_permissions` and `read_dir` both resolve what they are given. The target here is a
+    /// directory with a file in it, since that is what the recursion would descend into and empty.
     #[test]
     fn a_symlink_given_as_the_root_is_unlinked_rather_than_followed() {
         let base = TmpDir::new();
@@ -9761,12 +9757,12 @@ done"#,
     /// A first launch's roots survive a prune that runs while it is still provisioning.
     ///
     /// The out-links a provisioner registers under `gcroots/projects/<id>/` exist from its first
-    /// build, and this sweep reads a project as gone when `projects/<id>` is absent. The marker
-    /// that creates that directory used to be written after the seed, so for the whole of a first
-    /// launch's provisioning its roots looked exactly like a dead project's, and a concurrent
-    /// `sbx gc --prune` removed them — after which the shared-store collection has nothing holding
-    /// those builds. The launch writes the marker before it provisions now; this is the sweep's
-    /// half of the pair, with the arm before the marker as its witness.
+    /// build, and this sweep reads a project as gone when `projects/<id>` is absent. The launch
+    /// therefore writes the marker that creates that directory before it provisions. Written after
+    /// the seed, it would leave the roots of a first launch looking exactly like a dead project's
+    /// for the whole of its provisioning, and a concurrent `sbx gc --prune` would remove them —
+    /// after which the shared-store collection has nothing holding those builds. This is the
+    /// sweep's half of the pair, with the arm before the marker as its witness.
     #[test]
     fn a_project_that_has_only_written_its_marker_keeps_its_roots() {
         let tmp = crate::testutil::TmpDir::new();

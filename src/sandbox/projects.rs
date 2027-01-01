@@ -1861,10 +1861,6 @@ mod projects_list_tests {
 mod projects_show_tests {
     use super::*;
 
-    // A project's mise file names its non-`nix:` tools, and `sbx projects show` lists the ones not
-    // built yet, withheld or not. A `[tools]` key is a quoted TOML key, any string, so it reaches
-    // the view carrying whatever the project wrote; the listing writes it as text that drives
-    // nothing, as `sbx config show` writes a config's values.
     /// A view with nothing in it, for a test to fill the one field it is about.
     fn a_view() -> ProjectShowView {
         ProjectShowView {
@@ -1891,6 +1887,10 @@ mod projects_show_tests {
         }
     }
 
+    /// A project's mise file names its non-`nix:` tools, and `sbx projects show` lists the ones not
+    /// built yet, withheld or not. A `[tools]` key is a quoted TOML key, any string, so it reaches
+    /// the view carrying whatever the project wrote; the listing writes it as text that drives
+    /// nothing, as `sbx config show` writes a config's values.
     #[test]
     fn a_tool_the_project_names_is_listed_as_text_that_drives_nothing() {
         let view = ProjectShowView {

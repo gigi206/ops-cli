@@ -7736,13 +7736,13 @@ mod tests {
 
     /// A mask the cage can switch off is not a mask. `Path::exists` answers false for a path whose
     /// parent is not traversable exactly as it does for one that is absent, and the cage owns the
-    /// project tree under the user's own uid, so `chmod 000` on a directory used to turn a masked
-    /// path into "matches nothing": a warning about a seemingly stale config entry, no mount, and
-    /// the file readable again the moment the mode goes back.
+    /// project tree under the user's own uid, so reading that answer as "matches nothing" would let
+    /// a `chmod 000` on a directory switch the mask off: a warning about a seemingly stale config
+    /// entry, no mount, and the file readable again the moment the mode goes back.
     ///
     /// The launch must refuse instead. `NotFound` stays the one error that means "not there" — the
-    /// sibling test above covers it and must keep passing, or this fix would have closed the hole
-    /// by refusing every absent entry, which is a different and much louder change.
+    /// sibling test above covers it and must keep passing, since refusing every absent entry would
+    /// be a different and much louder rule.
     #[test]
     fn an_entry_hidden_behind_an_unreadable_parent_refuses_the_launch() {
         // root traverses whatever it likes, so the premise does not hold there.
@@ -8395,12 +8395,12 @@ mod tests {
 
     #[test]
     fn a_wildcard_says_so_when_a_sibling_name_is_not_valid_utf8() {
-        // A filename on Linux is arbitrary bytes; the pattern matcher compares text. A candidate the
-        // matcher cannot judge used to be dropped as "did not match", so an entry that covered two of
-        // three certificates reported exactly what a complete mask reports — and the third stayed
+        // A filename on Linux is arbitrary bytes; the pattern matcher compares text. Dropping a
+        // candidate the matcher cannot judge as "did not match" would have an entry that covers two
+        // of three certificates report exactly what a complete mask reports — with the third
         // readable in the cage. A mask that may only take access away must never claim coverage it
-        // does not have, so the gap is named at launch. The UTF-8 siblings must still be masked: the
-        // report is an addition, not a refusal of the whole entry.
+        // does not have, so the gap is named at launch. The UTF-8 siblings must still be masked:
+        // the report is an addition, not a refusal of the whole entry.
         use std::os::unix::ffi::OsStrExt;
         let tmp = TmpDir::new();
         let root = project(&tmp);
@@ -9462,9 +9462,9 @@ mod tests {
     /// A git directory the host's git does not read as a repository refuses the launch rather than
     /// reading as one with nothing configured. The cage writes `.git/HEAD`, and git asked about a
     /// directory whose `HEAD` it cannot read answers from the global files alone, with the status
-    /// of a key that is not set: taken at its word, `core.hooksPath` and every include went
-    /// unprotected for the session after, and the cage restored `HEAD` once inside it. The same
-    /// holds for a missing `objects` or `refs`, the other two things git requires there.
+    /// of a key that is not set: taken at its word, `core.hooksPath` and every include would go
+    /// unprotected for the session after, and the cage could restore `HEAD` from inside it. The
+    /// same holds for a missing `objects` or `refs`, the other two things git requires there.
     #[test]
     fn a_git_directory_git_does_not_read_refuses_rather_than_reading_as_unconfigured() {
         let tmp = TmpDir::new();
@@ -9630,8 +9630,8 @@ mod tests {
 
     /// A file included from an included file is held at every level, whether or not the condition
     /// that leads to it holds today. git lists only what it reads, so an `includeIf.onbranch:`
-    /// whose branch is not checked out hid the includes of the file it names, and the cage, which
-    /// writes `HEAD`, could switch to that branch and have git read a file it had written.
+    /// whose branch is not checked out hides the includes of the file it names, and the cage, which
+    /// writes `HEAD`, could switch to that branch and have git read a file of its own writing.
     #[test]
     fn the_includes_of_an_included_file_are_held_whatever_its_condition() {
         let tmp = TmpDir::new();
@@ -15881,7 +15881,7 @@ mod tests {
 
     /// A `readonly` entry leaks through a second link too, and worse than a `deny` one: the
     /// re-bind refuses writes on the path it covers, so the alias is a *writable* way to the same
-    /// inode. The guard used to walk `deny` only, which left that silent.
+    /// inode. A guard that walked `deny` only would leave that silent.
     #[test]
     fn a_second_hard_link_to_a_read_only_file_is_reported_as_writable() {
         let tmp = TmpDir::new();
@@ -16769,9 +16769,9 @@ mod tests {
 
     /// What a version-4 index spells costs memory in proportion to the index, not to its square.
     /// Each entry may keep the whole previous path and add a byte, so the paths of `n` entries
-    /// held `n²/2` bytes, and an index of a few MiB the cage wrote held the supervisor's memory
-    /// in GiB. A path longer than [`INDEX_PATH_MAX`], or paths together past
-    /// [`INDEX_PATH_BYTES_PER_BYTE`] times the index, read as an index this does not read in full.
+    /// could hold `n²/2` bytes, and an index of a few MiB the cage writes could hold the
+    /// supervisor's memory in GiB. A path longer than [`INDEX_PATH_MAX`], or paths together past
+    /// [`INDEX_PATH_BYTES_PER_BYTE`] times the index, reads as an index this does not read in full.
     #[test]
     fn a_version_4_index_holds_paths_in_proportion_to_its_size() {
         fn entry(path: usize, suffix: &[u8]) -> Vec<u8> {

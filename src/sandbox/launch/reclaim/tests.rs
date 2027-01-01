@@ -1,10 +1,10 @@
 use super::*;
 
-/// `sbx gc` collects a store a live cage is reading and writing, so the live-session check is
-/// the only thing standing between a running sandbox and a sweep of its own store. It used to
-/// be written `if let Ok(sessions) = …`, which silently read an unreadable registry as an empty
-/// one — the failure mode that matters is precisely the one where the answer is unknown, and it
-/// took the permissive branch. Refuse instead, and say which of the two refusals it is.
+/// `sbx gc` collects a store a live cage is reading and writing, so the live-session check is the
+/// only thing standing between a running sandbox and a sweep of its own store. Written
+/// `if let Ok(sessions) = …`, it would silently read an unreadable registry as an empty one — the
+/// failure mode that matters is precisely the one where the answer is unknown, and that one would
+/// take the permissive branch. Refuse instead, and say which of the two refusals it is.
 #[test]
 fn gc_refuses_when_the_session_registry_cannot_be_read() {
     use crate::session::{Kind, Session, SessionRuntime};
@@ -19,7 +19,7 @@ fn gc_refuses_when_the_session_registry_cannot_be_read() {
         detached: true,
     };
 
-    // The regression: an unreadable registry is not an empty one.
+    // An unreadable registry is not an empty one.
     let refusal = gc_live_session_refusal(
         Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
         &project,
@@ -47,10 +47,10 @@ fn gc_refuses_when_the_session_registry_cannot_be_read() {
 
 /// The inline-flake keep-set is read for one purpose: deciding which `sbx-flake-<name>` roots
 /// `sbx gc --prune` drops. A dropped root means the build is collected, so the question it must
-/// answer is "is this flake still declared?", never "is this project still trusted?" — reading
-/// it off the trusted-only provisioning filter meant a single edit to `sbx.toml` (which turns
-/// every package `Changed` until re-approved) presented as a wholesale removal, and the next
-/// prune threw away builds the config still asks for.
+/// answer is "is this flake still declared?", never "is this project still trusted?" — read off the
+/// trusted-only provisioning filter, a single edit to `sbx.toml` (which turns every package
+/// `Changed` until re-approved) would present as a wholesale removal, and the next prune would
+/// throw away builds the config still asks for.
 #[test]
 fn a_lapse_in_trust_does_not_look_like_a_removed_inline_flake() {
     use crate::config::{Backend, Package};

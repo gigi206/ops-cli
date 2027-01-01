@@ -221,18 +221,17 @@ pub(super) fn serve_open(
         return false;
     }
 
-    // A socket inode cannot be opened at all: measured, `open` on one returns `ENXIO` whatever the
-    // access mode. Answering it here is both the truthful reply and one less door, since no reopen
-    // has to be attempted to know it.
+    // A socket inode cannot be opened at all: `open` on one returns `ENXIO` whatever the access
+    // mode. Answering it here is both the truthful reply and one less door, since no reopen has to
+    // be attempted to know it.
     if kind.is_socket() && !o_path {
         respond_errno(notif_fd, req.id, libc::ENXIO);
         return true;
     }
 
-    // A FIFO is the one type whose open blocks by design, and the direction decides how. Measured
-    // on a pipe with no peer at all, which is what the first reading of it got wrong: a probe left
-    // waiting in one direction counts as a peer for the other, and made the write side look
-    // instantaneous.
+    // A FIFO is the one type whose open blocks by design, and the direction decides how. The cases
+    // below are those of a pipe with no peer at all: a probe left waiting in one direction counts
+    // as a peer for the other, and makes the write side look instantaneous.
     //
     // - `O_RDWR` never blocks, so it is served here like any other.
     // - `O_WRONLY` blocks for a reader — so a retry loop is *faithful* (the caller does wait for a
@@ -246,8 +245,8 @@ pub(super) fn serve_open(
     // other open: the reopen carries the flag, so the kernel gives the same immediate answer the
     // cage would have had — `ENXIO` on the write side with no reader, which
     // [`errno_describes_the_file`] reports, and success on the read side. Parking such a call
-    // instead held a non-blocking probe in `open` until a reader happened to arrive, and then
-    // handed over a description with the flag cleared.
+    // instead would hold a non-blocking probe in `open` until a reader happens to arrive, and then
+    // hand over a description with the flag cleared.
     if kind.is_fifo()
         && !o_path
         && flags & libc::O_ACCMODE != libc::O_RDWR
@@ -326,11 +325,11 @@ pub(super) enum Creation {
 /// Make, on the cage's behalf, the file its open named and the supervisor's probe could not find.
 ///
 /// The probe that examines a path opens it `O_PATH`, which creates nothing — so a name that is not
-/// there yet makes it fail, and the `ENOENT` it met is not the answer to an open carrying `O_CREAT`.
-/// Measured against a control arm, that left a cage under `[fs] scan` unable to write a single new
-/// file, which is most of what a build does.
+/// there yet makes it fail, and the `ENOENT` it met is not the answer to an open carrying
+/// `O_CREAT`. Given as the answer, it would leave a cage under `[fs] scan` unable to write a single
+/// new file, which is most of what a build does.
 ///
-/// Answering `CONTINUE` would be worse than the failure it fixes. Naming a file that is not there is
+/// Answering `CONTINUE` would be worse than that failure. Naming a file that is not there is
 /// something a cage can do whenever it likes, so that answer would be a trigger in its hands — and
 /// behind the answer sits the re-resolution a re-pointed path walks through. One open gets it all
 /// the same ([`Creation::Restricted`]): an `openat2` that asks for something only the kernel
@@ -367,8 +366,8 @@ pub(super) fn serve_creation(
         return Creation::Declined;
     };
     let flags = flags as libc::c_int;
-    // The kernel ignores `O_CREAT` under `O_PATH`: measured, such an open of a missing name fails
-    // with `ENOENT` and makes nothing. Declined, so the probe's `ENOENT` is the answer here too.
+    // The kernel ignores `O_CREAT` under `O_PATH`: such an open of a missing name fails with
+    // `ENOENT` and makes nothing. Declined, so the probe's `ENOENT` is the answer here too.
     if flags & libc::O_CREAT == 0 || flags & libc::O_PATH != 0 {
         return Creation::Declined;
     }
@@ -389,10 +388,10 @@ pub(super) fn serve_creation(
         return Creation::Declined;
     };
     // The kernel subtracts the *creating* process's umask from the mode, and the creating process
-    // here is the supervisor rather than the cage. The two part company the moment the cage sets its
-    // own — which is what a script writing a key does — so the caller's is applied here instead.
-    // Measured under `[fs] scan` before this: a cage asking for `0600` under `umask 077` received
-    // `0664`, group-readable and group-writable.
+    // here is the supervisor rather than the cage. The two part company the moment the cage sets
+    // its own — which is what a script writing a key does — so the caller's is applied here
+    // instead. Under the supervisor's alone, a script that sets `umask 077` to get a `0600` file
+    // could be handed one its group reads and writes.
     let Some(umask) = caller_umask(req.pid) else {
         return Creation::Declined;
     };
@@ -438,11 +437,11 @@ pub(super) fn serve_creation(
         Err(errno) => handover_refusal(errno),
     };
     // The file was made but could not be handed over — the kernel has no `ADDFD_SEND`, or this one
-    // notification could not take it. Leaving it there and falling into the ordinary decision was
-    // the shape this had, and it answered `EEXIST` to an `O_CREAT|O_EXCL` open: the second pass
-    // finds a file that is there, and `serve_open` reports the exclusivity failure the caller asked
-    // to be told about — for a file the supervisor itself had just created a line earlier. The cage
-    // is then told a name it holds exclusively is taken, which is the one answer it acts on.
+    // notification could not take it. Leaving it there and falling into the ordinary decision would
+    // answer `EEXIST` to an `O_CREAT|O_EXCL` open: the second pass would find a file that is there,
+    // and `serve_open` would report the exclusivity failure the caller asked to be told about — for
+    // a file the supervisor itself had just created a line earlier. The cage would then be told a
+    // name it holds exclusively is taken, which is the one answer it acts on.
     //
     // So the creation is undone, and the syscall left to run for real unless the caller has no
     // number left for a descriptor, which is then its answer. `O_EXCL` proved the file was
@@ -562,7 +561,7 @@ fn last_errno() -> libc::c_int {
 /// FIFO at that moment is released too, and its first read meets the end of the stream.
 ///
 /// A FIFO this process may not open for writing cannot be released that way, and the open is then
-/// left to block as it did before.
+/// left to block until a writer comes.
 pub(super) fn open_for_reading_while(
     probe: &std::fs::File,
     reopen: libc::c_int,

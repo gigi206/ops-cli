@@ -152,8 +152,8 @@ mod tests {
     ///
     /// The window it guards cannot be produced on demand — it is the gap between a poll that saw
     /// the child alive and a signal that arrives after it has exited — so the predicate is asked
-    /// directly, against the statuses a `wait` can carry out. Without it the ceiling was reported
-    /// from the fact that a kill had been *issued*, which is true on every one of these.
+    /// directly, against the statuses a `wait` can carry out. Without it the ceiling would be
+    /// reported from the fact that a kill is *issued*, which is true on every one of these.
     #[test]
     fn a_status_the_ceiling_did_not_produce_is_not_the_ceiling() {
         let exited = |code: i32| ExitStatus::from_raw(code << 8);

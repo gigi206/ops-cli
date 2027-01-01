@@ -92,10 +92,10 @@ fn apply_tar_within(dir: &Path, root: &Path, bytes: &[u8], budget: &mut Budget) 
     )
 }
 
-/// The fetch was bounded and `safe_path` bounded where a member lands, but nothing bounded how
-/// much arrived. gzip expands, so a blob inside the 8 GiB fetch ceiling inflates to orders of
-/// magnitude more, and a layer of a million empty files exhausts inodes without approaching either
-/// ceiling. Both ends of an image's unpack now have one, spanning the image rather than the layer.
+/// Bounding the fetch, and where a member lands (`safe_path`), says nothing of how much arrives.
+/// gzip expands, so a blob inside the 8 GiB fetch ceiling can inflate to orders of magnitude more,
+/// and a layer of a million empty files exhausts inodes without approaching either ceiling. Both
+/// ends of an image's unpack have one, spanning the image rather than the layer.
 #[test]
 fn an_image_that_unpacks_past_its_ceilings_is_refused_rather_than_filling_the_disk() {
     let tmp = crate::testutil::TmpDir::new();
@@ -169,8 +169,8 @@ fn an_image_is_held_to_the_room_its_filesystem_has() {
 }
 
 /// An entry with no length still costs room: each directory, link or empty file takes a block the
-/// length never shows, so the byte ceiling is charged [`ENTRY_BYTES`] for each. A layer of empty
-/// directories used to pass a byte ceiling of any size untouched.
+/// length never shows, so the byte ceiling is charged [`ENTRY_BYTES`] for each. A ceiling that
+/// counted lengths alone would never stop a layer of empty directories.
 #[test]
 fn entries_without_length_are_charged_against_the_byte_ceiling() {
     let tmp = crate::testutil::TmpDir::new();
@@ -192,10 +192,11 @@ fn entries_without_length_are_charged_against_the_byte_ceiling() {
 
 /// A directory the unpack makes on the way to a member is an entry of the budget, not free.
 ///
-/// `create_dir_all` made every missing parent for the price of the one member that named them, so
-/// a member whose path is a few kilobytes long created close to two thousand directories while the
-/// budget counted one. Here the three parents of `a/b/c/f` cost three entries: with four left the
-/// member applies, with three it is refused at its last parent, before that parent is made.
+/// `create_dir_all` would make every missing parent for the price of the one member that names
+/// them, so a member whose path is a few kilobytes long could create close to two thousand
+/// directories while the budget counted one. Here the three parents of `a/b/c/f` cost three
+/// entries: with four left the member applies, with three it is refused at its last parent, before
+/// that parent is made.
 #[test]
 fn a_directory_made_for_a_members_path_counts_against_the_member_ceiling() {
     let tmp = crate::testutil::TmpDir::new();
@@ -259,12 +260,12 @@ fn tar_with_pax_records_of(len: usize, count: usize) -> Vec<u8> {
 /// held in memory.
 ///
 /// The `tar` crate reads a long name, a long link or a PAX record whole, at the size its header
-/// declares, before the member it describes reaches the budget, so a small gzip layer could make
-/// this process hold a name of any size. Records that bring what precedes each of two members to
-/// exactly [`MAX_HEADER_BYTES`] still apply, the bound being per member, and one block more is
-/// refused. So is a long name past the bound, which used to fail too, but later, on its length as a
-/// path, once held. A long name of honest length applies, and so does a member whose own data is
-/// past the bound, which is the budget's to count.
+/// declares, before the member it describes reaches the budget, so without the bound a small gzip
+/// layer could make this process hold a name of any size. Records that bring what precedes each of
+/// two members to exactly [`MAX_HEADER_BYTES`] still apply, the bound being per member, and one
+/// block more is refused. So is a long name past the bound, before it is held rather than after, on
+/// its length as a path. A long name of honest length applies, and so does a member whose own data
+/// is past the bound, which is the budget's to count.
 #[test]
 fn a_long_name_or_pax_record_past_the_header_bound_is_refused_before_it_is_held() {
     let tmp = crate::testutil::TmpDir::new();
@@ -415,8 +416,8 @@ fn a_member_is_never_written_through_a_symlink_an_earlier_layer_planted() {
 }
 
 /// A member whose path is longer than the kernel resolves names nothing a layer can hold: a file
-/// there cannot be created, and a whiteout or an opaque marker there, which creates nothing, was
-/// accepted in silence, each after a walk of its whole path.
+/// there cannot be created, and a whiteout or an opaque marker there, which creates nothing, would
+/// be accepted in silence, each after a walk of its whole path.
 #[test]
 fn a_member_path_longer_than_the_kernel_resolves_is_refused() {
     let tmp = crate::testutil::TmpDir::new();
@@ -477,8 +478,8 @@ fn both_checks_of_a_members_parents_name_the_link_on_the_way() {
 }
 
 /// The look at each directory refuses what the one resolution refuses: a directory on the way that
-/// cannot be looked into is an error, not a clean path. It used to answer "no link" there, so on a
-/// kernel without `openat2` a member below such a directory was written without its parents ever
+/// cannot be looked into is an error, not a clean path. Answering "no link" there would, on a
+/// kernel without `openat2`, have a member below such a directory written without its parents ever
 /// being checked.
 #[test]
 fn the_look_at_each_directory_refuses_a_directory_it_cannot_look_into() {
@@ -771,9 +772,9 @@ fn an_opaque_marker_never_empties_through_a_symlink_an_earlier_layer_planted() {
 }
 
 /// A media type names the framing, and one this has no decoder for is refused by its name rather
-/// than read as a plain tar, which a compressed or encrypted layer is not: it used to be, and an
-/// `+lz4` layer, or any type a registry made up, reached the tar reader as whatever bytes it held.
-/// The tar spellings OCI and Docker use for an uncompressed layer are read as one.
+/// than read as a plain tar, which a compressed or encrypted layer is not: an `+lz4` layer, or any
+/// type a registry makes up, would reach the tar reader as whatever bytes it holds. The tar
+/// spellings OCI and Docker use for an uncompressed layer are read as one.
 #[test]
 fn a_layer_media_type_with_no_decoder_is_refused_by_name() {
     let tmp = crate::testutil::TmpDir::new();
@@ -981,8 +982,8 @@ fn a_member_spelled_with_a_current_directory_component_lands_where_it_names() {
 #[test]
 fn the_archives_own_root_member_is_a_no_op_not_a_refusal() {
     // `./` as the first member is what a good many images ship, `debian:12-slim` among them. It
-    // names the directory the unpack is already writing into, and refusing it cost that image its
-    // whole unpack on an entry every other reader treats as nothing.
+    // names the directory the unpack is already writing into, and refusing it would cost that image
+    // its whole unpack on an entry every other reader treats as nothing.
     let tmp = crate::testutil::TmpDir::new();
     let root = tmp.join("root");
     let mut builder = tar::Builder::new(Vec::new());
@@ -1040,8 +1041,8 @@ fn a_member_with_no_final_component_that_climbs_is_still_refused() {
 /// A member an archiver spelled as contiguous is written, not dropped.
 ///
 /// `is_file()` answers for the `0`/`\0` types only, and a `7` is a regular file on every filesystem
-/// this runs on: it fell into the branch for device nodes and was skipped without a word. The
-/// witness is the same member as a plain regular file, in the same loop.
+/// this runs on: on that answer alone it would fall into the branch for device nodes and be skipped
+/// without a word. The witness is the same member as a plain regular file, in the same loop.
 #[test]
 fn a_contiguous_member_lands_like_the_regular_file_it_is() {
     for kind in [tar::EntryType::Continuous, tar::EntryType::Regular] {
@@ -1066,8 +1067,8 @@ fn a_contiguous_member_lands_like_the_regular_file_it_is() {
 
 /// A member of a type this cannot write is refused rather than dropped.
 ///
-/// The fallback used to return `Ok(())` for everything that was not a file, a directory, a link or
-/// a hard link, which is how the two above went missing. Device nodes, fifos and sockets keep the
+/// A fallback that returned `Ok(())` for everything that is not a file, a directory, a link or a
+/// hard link would lose such a member without a word. Device nodes, fifos and sockets keep the
 /// skip: the cage mounts its own `/dev`, and unprivileged creation would fail anyway.
 #[test]
 fn a_member_of_an_unwritable_type_is_named_rather_than_skipped() {
@@ -1347,8 +1348,8 @@ fn a_directory_is_dated_only_if_it_is_still_the_one_the_layer_made() {
 /// An opaque marker at the layer's own root empties the root, as every other applier does.
 ///
 /// `safe_path` refuses a member that names the root itself, which is right for a member being
-/// written and wrong for one that names a directory to empty. A squashed layer carrying
-/// `.wh..wh..opq` at its root had the whole image refused.
+/// written and wrong for one that names a directory to empty. Held to the same refusal, a squashed
+/// layer carrying `.wh..wh..opq` at its root would have the whole image refused.
 #[test]
 fn an_opaque_marker_at_the_layer_root_empties_the_root() {
     let tmp = crate::testutil::TmpDir::new();

@@ -294,9 +294,8 @@ mod tests {
     /// the stub's.
     ///
     /// The script is what the cage executes, so the arms are exercised by `sh` rather than read as
-    /// text. That distinction is the point: an arm that matched no URI without an authority passed
-    /// a pattern-matching assertion for as long as the assertion checked the pattern instead of the
-    /// decision it makes.
+    /// text. That distinction is the point: an arm that matches no URI without an authority would
+    /// pass an assertion that checks the pattern instead of the decision it makes.
     fn opened(handlers: &BTreeMap<String, OpenHandler>, uri: &str) -> String {
         let dir = crate::testutil::TmpDir::new();
         let script = dir.join("xdg-open");
@@ -313,7 +312,7 @@ mod tests {
 
     /// The router resolves a handler named by its program on the cage's `PATH`, not on the one its
     /// caller hands it: Claude Desktop opens a link with a reduced `PATH` holding none of the
-    /// cage's package directories, and the browser named `chromium` was then not found.
+    /// cage's package directories, where a browser named `chromium` would not be found.
     #[test]
     fn a_handler_resolves_on_the_cages_path_whatever_path_the_caller_passes() {
         let cage_bin = crate::testutil::TmpDir::new();

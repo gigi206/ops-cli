@@ -348,10 +348,10 @@ fn structural_dests_lists_every_fixed_mount_assemble_emits() {
     // of the destinations `assemble` mounts. If a new structural mount is added without
     // extending the const, the warning silently goes blind to it — so pin the two together.
     //
-    // Walked over a spec with *every* conditional source supplied, which is what the finding
-    // behind this shape cost: `assembled()` leaves them all `None`, so the ssh-config mount was
-    // invisible to this test and stayed unlisted. A conditional mount is exactly the kind that
-    // gets forgotten, so the guard must see them all.
+    // Walked over a spec with *every* conditional source supplied: `assembled()` leaves them all
+    // `None`, so a conditional mount such as the ssh-config one would be invisible to this test and
+    // could stay unlisted. A conditional mount is exactly the kind that gets forgotten, so the
+    // guard must see them all.
     let spec = assembled_with_every_conditional_mount();
     let project = Path::new("/home/u/proj");
     let home = Path::new(SANDBOX_HOME);
@@ -428,8 +428,8 @@ fn a_link_of_the_host_where_sbx_mounts_drops_the_bind_that_holds_it() {
 /// Absent, a writable bind gets its mountpoint created inside it, as far as the nearest directory
 /// above lets this uid write. But under a file, or under a directory this uid may not search, the
 /// path cannot be looked at, and nothing can be created there either: read as absent, the nearest
-/// entry above it was asked for a write instead, a file or a write-only directory said yes, and
-/// the bind was kept for a launch that bwrap then refused.
+/// entry above it would be asked for a write instead, a file or a write-only directory would say
+/// yes, and the bind would be kept for a launch that bwrap then refuses.
 #[test]
 fn a_mountpoint_that_cannot_be_looked_at_drops_the_bind_that_holds_it() {
     use super::nesting::launch_unestablishable_bind_warning;
@@ -704,8 +704,8 @@ fn the_synthetic_machine_id_is_systemd_shaped_deterministic_and_per_home() {
     );
     // Never the degenerate all-cages id (sha256 of an empty string, truncated) a fingerprinting
     // app produces when the file is absent — the whole reason this exists. Computed rather than
-    // written out: the literal that stood here was 33 characters against a body asserted to be 32
-    // three lines above, so the comparison could not fail whatever the function did.
+    // written out: a literal of the wrong length could not equal a body asserted to be 32
+    // characters above, and the comparison would not fail whatever the function did.
     let degenerate: String = {
         use sha2::{Digest, Sha256};
         Sha256::digest(b"")[..16]
@@ -1491,11 +1491,11 @@ fn declared_tool_bins_are_prepended_to_the_structural_path() {
 
 #[test]
 fn the_url_router_leads_path_ahead_of_every_writable_directory() {
-    // The finding this ordering answers: the mise shims directory lives in the writable home
-    // and used to precede the synthetic `/usr/bin`, so a process in the cage could drop its own
-    // `xdg-open` there and every later caller resolved it — the read-only bind was never
-    // reached. Asserted on the emitted PATH rather than on the vector that builds it, and by
-    // *position*: the router must precede the shims directory, whatever else is declared.
+    // The mise shims directory lives in the writable home. Were it to precede the synthetic
+    // `/usr/bin`, a process in the cage could drop its own `xdg-open` there and every later caller
+    // would resolve it, the read-only bind never reached. Asserted on the emitted PATH rather than
+    // on the vector that builds it, and by *position*: the router must precede the shims directory,
+    // whatever else is declared.
     let spec = assemble_with(&[], &[], &[PathBuf::from("/nix/store/node/bin")]);
     let argv = env_strings(&spec);
     let path_i = argv.iter().position(|s| s == "PATH").unwrap();
@@ -1557,14 +1557,13 @@ fn the_router_binds_the_same_stub_read_only_under_both_names() {
 
 #[test]
 fn every_component_of_the_router_directory_is_a_mountpoint() {
-    // The finding this answers: only `/opt/sbx/open/xdg-open` was a mount, so `/opt` and
-    // `/opt/sbx` were ordinary directories on the cage's writable root. The kernel refuses to
-    // rename a mountpoint (EBUSY) but not an ancestor of one — the mounts simply travel with
-    // the directory — so in-cage code could `mv /opt /opt.bak`, recreate
-    // `/opt/sbx/open/xdg-open` as its own script, and own the `xdg-open` that leads PATH for
-    // every later caller. Every component down to the router directory must therefore be a
-    // mount of its own, and each must be established before the one below it: a child mounted
-    // first is shadowed when its parent lands on top.
+    // With `/opt/sbx/open/xdg-open` alone a mount, `/opt` and `/opt/sbx` would be ordinary
+    // directories on the cage's writable root. The kernel refuses to rename a mountpoint (EBUSY)
+    // but not an ancestor of one — the mounts simply travel with the directory — so in-cage code
+    // could `mv /opt /opt.bak`, recreate `/opt/sbx/open/xdg-open` as its own script, and own the
+    // `xdg-open` that leads PATH for every later caller. Every component down to the router
+    // directory must therefore be a mount of its own, and each must be established before the one
+    // below it: a child mounted first is shadowed when its parent lands on top.
     let spec = assembled();
     let dests: Vec<&Path> = spec.mounts.iter().map(|m| m.dest()).collect();
     let at = |p: &str| {
@@ -2209,9 +2208,9 @@ fn usr_bin_env_is_symlinked_to_coreutils_env() {
 fn usr_bin_ldd_is_symlinked_to_the_base_glibcs_ldd() {
     // A program asking which C library it runs on reads `/usr/bin/ldd` by its literal path
     // rather than searching `PATH`, so a cage without the name leaves the question unanswered
-    // instead of failing where the caller could handle it. Measured on a packaged Electron
-    // application whose bundled `detect-libc` opens exactly this path: absent, the application
-    // took `SIGILL` seconds into its run.
+    // instead of failing where the caller could handle it. The `detect-libc` a packaged Electron
+    // application bundles opens exactly this path, and without it such an application can die of
+    // `SIGILL` seconds into its run.
     //
     // Asserted as a symlink to the base glibc's own `ldd`, and not merely as "some `/usr/bin/ldd`
     // exists": what makes the answer true is that it is the libc the cage actually runs.
@@ -3062,8 +3061,7 @@ fn build_spec_registers_the_nix_plugin_under_both_pools_for_a_global_app() {
     // MISE_PLUGINS_DIR follows the primary MISE_DATA_DIR. A global app has two primaries — the
     // per-project pool (ambient, for a project `.mise.toml`/`nix:` self-equip) and the app-global
     // home (Lane-1 `mise use -g`) — so the nix: backend plugin must be registered under BOTH, or
-    // whichever mise lacks it finds no nix: backend and self-equip breaks. On the critical path
-    // of the fix, so proven not assumed.
+    // whichever mise lacks it finds no nix: backend and self-equip breaks.
     let data = TmpDir::new();
     let project = TmpDir::new();
     std::fs::write(project.path().join("README"), b"hi").unwrap();

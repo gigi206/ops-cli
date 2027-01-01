@@ -495,8 +495,8 @@ fn an_allowed_open_hands_the_cage_the_inode_that_was_scanned() {
 ///
 /// `creat(path, mode)` is `open(path, O_WRONLY|O_CREAT|O_TRUNC, mode)` with the flags fixed by the
 /// ABI, and x86-64 still carries the older number: glibc routes through `openat`, but a direct
-/// `syscall(2)` reaches it. A lens watching only the three modern forms left one spelling of a
-/// truncating write unnotified — and a truncating write of a file that currently holds a match is
+/// `syscall(2)` reaches it. A lens watching only the three modern forms would leave one spelling of
+/// a truncating write unnotified — and a truncating write of a file that currently holds a match is
 /// exactly what the scan refuses.
 ///
 /// Driven through `python3` because the payload has to issue the syscall itself; skipped, and said
@@ -582,10 +582,10 @@ fn a_creat_is_notified_like_the_open_it_is() {
 #[test]
 fn a_non_regular_first_target_no_longer_lets_the_swap_through() {
     need_host_programs!("/bin/cat", "/bin/sh");
-    // The door increment one left open, and the cheapest one to walk: the supervisor decides on
-    // the path it read, so the cage picks what that path names *first*. Naming something the
-    // supervisor could not serve from a descriptor sent the answer back to `CONTINUE`, and the
-    // kernel then walked the path again onto whatever the cage had swapped in.
+    // The cheapest way around the scan is this one: the supervisor decides on the path it read, so
+    // the cage picks what that path names *first*. Were something the supervisor cannot serve from
+    // a descriptor answered with `CONTINUE`, the kernel would walk the path again, onto whatever
+    // the cage had swapped in.
     //
     // A unix socket is the sharpest form of it. Its open fails whatever happens, so nothing here
     // depends on timing or on a peer: the only question is *which* file the failure is about.
@@ -1029,9 +1029,9 @@ fn each_open_form_keeps_its_mode_where_its_own_abi_puts_it() {
 }
 
 /// The control buffer a descriptor handoff uses is handed back by `CMSG_FIRSTHDR` as a
-/// `*mut cmsghdr`, so every field access through it is only defined if the storage is aligned
-/// for one. It was a `[u8; 32]`, which is byte-aligned: aligned in practice on the targets sbx
-/// builds for, and "in practice" is not what the rule says.
+/// `*mut cmsghdr`, so every field access through it is only defined if the storage is aligned for
+/// one. A `[u8; 32]` would be byte-aligned: aligned in practice on the targets sbx builds for, and
+/// "in practice" is not what the rule says.
 #[test]
 fn the_handoff_control_buffer_is_aligned_for_the_header_it_is_read_as() {
     use std::mem::{align_of, size_of};
@@ -1055,8 +1055,8 @@ fn the_handoff_control_buffer_is_aligned_for_the_header_it_is_read_as() {
 /// closes every one of them.
 ///
 /// `SCM_RIGHTS` installs *all* of a message's descriptors into this process before a single line of
-/// the receiver runs, and the receiver read `CMSG_DATA` for exactly one `c_int` without ever
-/// looking at `cmsg_len`. The extras stayed open for the life of the session; repeated, that is the
+/// the receiver runs. A receiver that read `CMSG_DATA` for exactly one `c_int` without ever looking
+/// at `cmsg_len` would leave the extras open for the life of the session; repeated, that is the
 /// supervisor running out of descriptors.
 ///
 /// Counted by what the descriptors name rather than by how many the process holds. Cargo runs
@@ -1284,10 +1284,11 @@ fn an_accept_that_runs_out_of_a_resource_is_retried_and_no_other_is() {
 
 /// A connection that says nothing must not park the handoff loop for the session.
 ///
-/// The socket is reachable from inside the cage, `recv_fd` has no deadline, and an accepted socket
-/// does not inherit the listener's `O_NONBLOCK` on Linux. So one cage process that connected and
-/// then held its peace left the supervisor blocked in `recvmsg` forever: `stop` was never read
-/// again, the shim's own handoff was never accepted, and exec supervision was over for the session.
+/// The socket is reachable from inside the cage, and an accepted socket does not inherit the
+/// listener's `O_NONBLOCK` on Linux. So with no deadline on the read, one cage process that
+/// connects and then holds its peace would leave the supervisor blocked in `recvmsg` forever:
+/// `stop` would never be read again, the shim's own handoff would never be accepted, and exec
+/// supervision would be over for the session.
 ///
 /// Nor does it end the wait: the shim's own handoff, queued behind it, is the one that is taken.
 ///
@@ -1531,7 +1532,7 @@ fn an_openat2_not_understood_whole_is_left_to_the_kernel() {
 
 /// The reader is only half of it: `serve_open` has to act on what it says. A restricted
 /// `openat2` must be declined *before* any answer is formed, so the kernel performs the walk the
-/// caller asked for; an unrestricted one must be served exactly as before.
+/// caller asked for; an unrestricted one must be served like any other open.
 ///
 /// The control is a socket inode, whose answer (`ENXIO`) is formed from the probe's type alone
 /// and needs no live notification descriptor — so the only difference between the two arms is
@@ -1574,12 +1575,11 @@ fn a_restricted_openat2_is_left_to_the_kernel_to_walk() {
 
 /// And an `openat2` whose `size` is below the struct's first version is left to the kernel too.
 ///
-/// Such a call is refused with `EINVAL` before the path is looked at, so there is nothing to
-/// serve it from and nothing the served descriptor could be the answer to. It used to be served
-/// anyway: the `resolve` reader answered `Some(0)` for a short `size` — "the kernel reads the
-/// missing tail as zero" — which is true of a struct the caller is *older* than and not of one
-/// shorter than any version there has ever been. The cage received a descriptor for a syscall
-/// that never ran.
+/// Such a call is refused with `EINVAL` before the path is looked at, so there is nothing to serve
+/// it from and nothing the served descriptor could be the answer to. Reading a short `size` as a
+/// `resolve` of zero — "the kernel reads the missing tail as zero" — is true of a struct the caller
+/// is *older* than and not of one shorter than any version there has ever been: the cage would
+/// receive a descriptor for a syscall that never runs.
 ///
 /// The same socket-inode probe as above, whose answer is formed from the type alone and needs no
 /// live notification descriptor — so the only difference between the arms is `size`.
@@ -1616,16 +1616,16 @@ fn a_short_openat2_is_left_to_the_kernel_to_refuse() {
 /// An `O_NOFOLLOW` open whose final component *is* a symlink is answered `ELOOP` here, because
 /// this supervisor answers the flag itself and has to answer it the way the kernel would.
 ///
-/// The guard used to ask whether an `O_PATH | O_NOFOLLOW` open **failed**, which is the one
-/// question that cannot decide this: `open(2)` gives that pair a descriptor referring to the
-/// symlink rather than an error, so the branch was dead for exactly the case it was written for
-/// and the open fell through to be served from the probe — which was taken *without*
-/// `O_NOFOLLOW` on purpose and names the link's target. A program in the cage that opened its
-/// own file with `O_NOFOLLOW`, the standard defence against having it swapped for a link, had
-/// that defence removed by being supervised.
+/// Whether an `O_PATH | O_NOFOLLOW` open **fails** is the one question that cannot decide this:
+/// `open(2)` gives that pair a descriptor referring to the symlink rather than an error. A guard
+/// that asked it would be dead for exactly the case it is there for, and the open would fall
+/// through to be served from the probe — which is taken *without* `O_NOFOLLOW` on purpose and names
+/// the link's target. A program in the cage that opens its own file with `O_NOFOLLOW`, the standard
+/// defence against having it swapped for a link, would have that defence removed by being
+/// supervised.
 ///
-/// The kernel semantics are asserted here too rather than trusted, because the whole defect was
-/// a belief about them.
+/// The kernel semantics are asserted here too rather than trusted, because the whole rule rests on
+/// them.
 #[test]
 fn an_open_that_asked_not_to_follow_a_link_is_refused_when_the_final_component_is_one() {
     let dir = TmpDir::new();
@@ -2077,8 +2077,8 @@ fn a_scan_after_one_that_panicked_builds_its_own_states() {
 /// carry a newline or an escape sequence. Both `diag::warn` sites in the open path put that name
 /// on a line that reaches the operator's terminal and the session log `sbx logs` reads, so an
 /// unsanitised one lets a cage paint whole lines of its own there — a refusal that never
-/// happened, or an escape run that hides the one that did. Same rule as the parked registry and
-/// the exec ring beside it; this producer was written apart from both.
+/// happened, or an escape run that hides the one that did. Same rule as the parked registry and the
+/// exec ring beside it; this producer is written apart from both.
 #[test]
 fn a_reported_open_path_carries_no_byte_that_could_forge_a_line_the_operator_reads() {
     let dir = TmpDir::new();
@@ -2755,8 +2755,9 @@ fn a_session_leader_serves_a_terminal() {
 /// A terminal the cage opens under a content lens stays out of the supervisor's own session.
 ///
 /// Under `--detach` the supervisor leads a session with no terminal, and the kernel gives such a
-/// process the first terminal it opens without `O_NOCTTY`. It is the cage that asked for the open and
-/// holds the other end: closing it sent the supervisor a `SIGHUP`, which ended the session.
+/// process the first terminal it opens without `O_NOCTTY`. It is the cage that asked for the open
+/// and holds the other end: closing it would send the supervisor a `SIGHUP`, which would end the
+/// session.
 #[test]
 fn a_terminal_opened_for_the_cage_never_becomes_the_supervisors() {
     let ran = crate::testutil::run_alone(concat!(
@@ -3807,11 +3808,11 @@ fn an_errno_about_this_process_is_never_reported_as_the_files() {
 ///
 /// `SECCOMP_IOCTL_NOTIF_RECV` answers `ENOENT` when the kernel woke this thread for a request
 /// that has since left `SECCOMP_NOTIFY_INIT` — its target was killed between the wake and the
-/// notification lock. The listener is untouched. Treating it as a hang-up ended the run's
+/// notification lock. The listener is untouched. Treating it as a hang-up would end the run's
 /// supervision on one process reaped at the wrong instant, and a cage can arrange that instant
-/// (`fork`; the child `execve`s, the parent kills it) as easily as a `timeout`-wrapped build
-/// step reaches it by accident. After it, every notified `execve` in the cage meets a filter
-/// with no supervisor and fails `ENOSYS` — the session dies with nothing saying why.
+/// (`fork`; the child `execve`s, the parent kills it) as easily as a `timeout`-wrapped build step
+/// reaches it by accident. After it, every notified `execve` in the cage would meet a filter with
+/// no supervisor and fail `ENOSYS` — the session would die with nothing saying why.
 ///
 /// Written against literals rather than against the function's own list, so a rule that decided
 /// nothing would not pass by agreeing with itself.
@@ -3834,11 +3835,11 @@ fn a_vanished_notification_does_not_end_supervision_for_the_rest_of_the_run() {
 
 /// The hang-up is a fact the poll reports, and the loop reads it there.
 ///
-/// With the receive's errno no longer standing in for the end of supervision, something else has
-/// to say when the cage's filter has no tasks left: `POLLHUP`, which the kernel raises on a
-/// seccomp listener once its filter's user count reaches zero. That is why the poll returns the
-/// events rather than a verdict on them — and why the loop takes `POLLIN` first, so a
-/// notification pending alongside the hang-up is still decided rather than dropped.
+/// The receive's errno does not stand for the end of supervision, so something else has to say when
+/// the cage's filter has no tasks left: `POLLHUP`, which the kernel raises on a seccomp listener
+/// once its filter's user count reaches zero. That is why the poll returns the events rather than a
+/// verdict on them — and why the loop takes `POLLIN` first, so a notification pending alongside the
+/// hang-up is still decided rather than dropped.
 ///
 /// A pipe stands in for the listener: it raises the same two events, and unlike a seccomp
 /// listener it can be brought to each of them on a host that cannot sandbox at all.
@@ -3956,8 +3957,8 @@ fn a_fifo_does_not_wedge_the_supervisor() {
 ///
 /// The target's `#!` line is read before the call is answered, on the thread every notified open
 /// and `execve` of the cage is queued behind. A FIFO nobody writes to holds a reader's open until a
-/// writer comes, so naming one, by its path or by a descriptor held on it, stopped every later
-/// decision of that cage, and the teardown that joins the thread waited with them.
+/// writer comes, so naming one, by its path or by a descriptor held on it, would stop every later
+/// decision of that cage, and the teardown that joins the thread would wait with them.
 #[test]
 fn an_execve_of_a_fifo_is_decided_not_waited_on() {
     use std::os::unix::io::AsRawFd;
@@ -4472,12 +4473,12 @@ fn a_program_run_past_the_answered_count_is_refused_not_waited_on() {
 /// A parked `execve` is released when its time runs out **while the cage keeps the loop busy**,
 /// which is the only case where it matters.
 ///
-/// The sweep used to ride on the receive loop's idle branch, so it ran when the poll timed out —
-/// that is, once the cage had gone quiet. A cage that keeps `execve`ing keeps the notification fd
-/// readable, the poll never times out, and the parked `execve` (with the process tree waiting
-/// behind it) sits there past [`ASK_TIMEOUT`] for as long as the traffic lasts. The payload is
-/// exactly that shape: one background exec that parks, and a loop that keeps the supervisor fed
-/// while the entry ages.
+/// On the receive loop's idle branch, the sweep would run when the poll times out — that is, when
+/// the cage has gone quiet. A cage that keeps `execve`ing keeps the notification fd readable, so
+/// the poll would never time out, and the parked `execve` (with the process tree waiting behind it)
+/// would sit there past [`ASK_TIMEOUT`] for as long as the traffic lasts. The payload is exactly
+/// that shape: one background exec that parks, and a loop that keeps the supervisor fed while the
+/// entry ages.
 ///
 /// The entry is backdated rather than waited out, because the real timeout is two minutes. What
 /// is under test is *when the sweep is reached*, not what it decides once it is.
@@ -4940,9 +4941,9 @@ fn a_program_stopped_and_continued_asks_anew() {
 /// [`PendingExec::answer`] takes an entry out of the registry and answers it after releasing the
 /// lock, so a control thread can be between those two steps when supervision ends — at which
 /// point the drain finds the registry already empty and the notification descriptor is closed
-/// underneath the answer. The order [`close_supervision`] keeps cannot help there, whatever its
-/// comment used to say. The `dup` can: it keeps the kernel's listener alive for exactly as long
-/// as something can still answer through it, and the number it uses is nobody else's to reissue.
+/// underneath the answer. The order [`close_supervision`] keeps cannot help there. The `dup` can:
+/// it keeps the kernel's listener alive for exactly as long as something can still answer through
+/// it, and the number it uses is nobody else's to reissue.
 ///
 /// Driven end to end, because the property is only visible in whether the payload runs: the
 /// answer is given after the supervisor's own descriptor is gone, and `/bin/true` either
@@ -5084,15 +5085,12 @@ fn a_program_that_waits_is_refused_by_a_deny_and_by_the_end_of_its_time() {
     assert_eq!(ended(2, &over), [Some(126); 2], "the supervision ended");
 }
 
-/// The load-bearing enforcement proof, host-side (no cage): a `deny` verdict reaches the syscall
-/// as `EPERM`, so the payload is **never executed** — there is no time-of-check/time-of-use
-/// window on a refusal. The shim reports that refusal as its own exit 126.
 #[test]
 fn a_denied_execve_announces_what_the_user_reads() {
     need_host_programs!("/bin/true");
-    // The refusal's own words, which nothing else asserted: they are built here and rendered by
-    // the notification path, so a wrong edit to either ships as user-visible text that every
-    // other test still passes over.
+    // The refusal's own words, which nothing else asserts: they are built here and rendered by the
+    // notification path, so a wrong edit to either ships as user-visible text that every other test
+    // still passes over.
     struct Recorder(Arc<Mutex<Vec<(String, String)>>>);
     impl crate::sandbox::notify_sink::Sink for Recorder {
         fn deliver(
@@ -5151,6 +5149,9 @@ fn a_denied_execve_announces_what_the_user_reads() {
     );
 }
 
+/// The load-bearing enforcement proof, host-side (no cage): a `deny` verdict reaches the syscall as
+/// `EPERM`, so the payload is **never executed** — there is no time-of-check/time-of-use window on
+/// a refusal. The shim reports that refusal as its own exit 126.
 #[test]
 fn a_denied_execve_returns_eperm_and_the_payload_never_runs() {
     need_host_programs!("/bin/true");
@@ -5420,9 +5421,9 @@ fn a_script_named_like_a_loader_is_still_decided_by_its_shebang() {
 ///
 /// The kernel does not stop at one substitution: it re-enters its handler loop for the interpreter
 /// it has just loaded, so `a.sh` naming `b.sh` naming `/bin/sh` starts the shell from a single
-/// `execve` -- measured, argv built exactly as `binfmt_script` builds it. A supervisor that decided
-/// the first line alone would decide two names no rule speaks about and answer `CONTINUE` for the
-/// third, which is the one the `deny` rule names.
+/// `execve`, whose argv `binfmt_script` builds. A supervisor that decided the first line alone
+/// would decide two names no rule speaks about and answer `CONTINUE` for the third, which is the
+/// one the `deny` rule names.
 ///
 /// The witness arm is what keeps this from passing for the wrong reason: the same two-link chain
 /// under a policy denying something else must run to completion and return its own exit code.
@@ -5482,8 +5483,8 @@ fn a_shebang_chain_is_followed_to_the_program_the_kernel_runs() {
 /// A `#!` chain longer than the kernel follows is refused with the kernel's own errno and reason.
 ///
 /// Past [`SHEBANG_HOPS`] interpreters the kernel answers `ELOOP`, so nothing would run either way;
-/// what the refusal owes is to say so. It was filed as a file whose first bytes could not be read,
-/// which sends the reader to look for a permission problem in a chain that was simply too long.
+/// what the refusal owes is to say so. Filed as a file whose first bytes could not be read, it
+/// would send the reader to look for a permission problem in a chain that is simply too long.
 ///
 /// The witness is the same chain one link shorter, which runs to completion under the same policy.
 #[test]
@@ -5587,8 +5588,7 @@ fn a_shebang_chain_past_the_kernels_limit_is_refused_as_too_deep() {
 ///
 /// A registered handler makes the kernel run an interpreter inside the `execve` that named the
 /// file, exactly as a `#!` line does -- except that the file says nothing about which interpreter,
-/// so no reading of its contents can find one. The handler has to be read instead, and it is the
-/// last of the three single-syscall substitutions this supervisor did not see.
+/// so no reading of its contents can find one. The handler has to be read instead.
 ///
 /// The handlers are supplied rather than registered: enrolling one needs privilege a test does not
 /// have. What is exercised is everything downstream of that -- the match against the file's magic,
@@ -6015,8 +6015,8 @@ fn the_interpreter_read_from_an_elf_header_is_the_one_the_kernel_opens() {
 /// An exec can name its target by **descriptor** rather than by a path, and the object behind it
 /// need not have a name at all: `memfd_create` + a `#!` line + `execveat(fd, "", …, AT_EMPTY_PATH)`
 /// -- which is what `fexecve` issues -- runs the interpreter with nothing on any filesystem to
-/// point at. The plain `execve("/proc/self/fd/<n>")` spelling does the same. Both were measured to
-/// work, and both would slip past a walk that resolves paths: such a descriptor links to
+/// point at. The plain `execve("/proc/self/fd/<n>")` spelling does the same. Both work, and both
+/// would slip past a walk that resolves paths: such a descriptor links to
 /// `/memfd:<name> (deleted)`, which resolves nowhere, so the head would not be read and the
 /// interpreter would not be decided.
 ///
@@ -6095,9 +6095,9 @@ fn a_shebang_run_from_a_descriptor_is_decided_too() {
 
 /// A file this supervisor can reach and not read is refused rather than run.
 ///
-/// Measured, and it is the arm that makes the read worth doing: a script in mode `0111` cannot be
-/// read by a same-uid supervisor, yet `execve` on it succeeds and the kernel runs the interpreter --
-/// it is the *interpreter* that then fails to reopen the script, after it has already started. With
+/// This is the arm that makes the read worth doing: a script in mode `0111` cannot be read by a
+/// same-uid supervisor, yet `execve` on it succeeds and the kernel runs the interpreter -- it is
+/// the *interpreter* that then fails to reopen the script, after it has already started. With
 /// `#!/usr/bin/perl -esystem(...)` the payload rides in the interpreter's own argument and the
 /// script is never needed at all. Deciding such a target on its path alone would let a denied
 /// interpreter run behind a file the cage made unreadable on purpose.
@@ -6646,8 +6646,8 @@ fn a_name_lookup_goes_on_past_a_path_entry_whose_name_is_no_text() {
 /// installs is inherited across `fork` *and* `exec`, so a program the payload runs — and one that
 /// program runs in turn — traps the same supervisor. That is what makes a rule mean "this may run
 /// in this cage" rather than "the first command may run this", and it is the property the whole
-/// enforcement posture rests on: without it, allowing one program would hand it an unwatched
-/// tree. Measured here rather than taken from the kernel's documentation.
+/// enforcement posture rests on: without it, allowing one program would hand it an unwatched tree.
+/// Exercised here rather than taken from the kernel's documentation.
 #[test]
 fn a_grandchild_execve_traps_the_same_supervisor() {
     need_host_programs!("/usr/bin/timeout", "/bin/true");
@@ -6705,7 +6705,7 @@ fn a_session_overlay_deny_returns_eperm_at_the_syscall() {
 }
 
 /// A deny whose time is over refuses nothing, and leaves a policy that governs nothing governing
-/// nothing: the program is not even resolved for it, so one that could not be read still runs.
+/// nothing.
 #[test]
 fn a_session_deny_whose_time_is_over_refuses_nothing() {
     use crate::sandbox::given::tests::{HOUR, OVER};
@@ -7023,9 +7023,10 @@ fn a_probe_whose_own_reads_did_not_answer_closes_the_file_and_says_so() {
 
 /// Locate `bwrap` on `PATH`, for the one test below that needs a second mount namespace.
 ///
-/// The cage is the fixture: what is under test is a walk from a root that is not this process's,
-/// so with no second namespace the two answers coincide and nothing is measured. `None` where the host has no `bwrap`; on a host that has one the test runs, which is
-/// the only state its assertions mean anything in.
+/// The cage is the fixture: what is under test is a walk from a root that is not this process's, so
+/// with no second namespace the two answers coincide and nothing is measured. `None` where the host
+/// has no `bwrap`; on a host that has one the test runs, which is the only state its assertions
+/// mean anything in.
 fn bwrap_on_path() -> Option<PathBuf> {
     std::env::var_os("PATH").and_then(|paths| {
         std::env::split_paths(&paths)
@@ -7238,9 +7239,9 @@ fn scanned_project() -> (TmpDir, [&'static str; 1]) {
 ///
 /// The kernel gives `/proc/<pid>/mem` and `/proc/<pid>/fd` to root for a process that is not
 /// dumpable, and a program is one by its own choice: `prctl(PR_SET_DUMPABLE)`, or a copy of itself
-/// in mode `0111`. An open whose name was not read was allowed, so either was a way around the scan.
-/// Every form is asked of a file that matches and of one that does not, since a supervisor that
-/// refused such a process everything would keep the secret and stop the program.
+/// in mode `0111`. Were an open whose name was not read allowed, either would be a way around the
+/// scan. Every form is asked of a file that matches and of one that does not, since a supervisor
+/// that refused such a process everything would keep the secret and stop the program.
 #[test]
 fn a_process_that_is_not_dumpable_is_scanned_like_any_other() {
     let (project, patterns) = scanned_project();
@@ -7362,7 +7363,7 @@ fn permitted_and_refused() -> TmpDir {
 
 /// A program that keeps this supervisor from opening its memory runs what the policy lets it, and
 /// nothing else, whether it names the program by a path, from a directory it holds, or by a
-/// descriptor. A name not read was given the mode's default, which allows under a denylist.
+/// descriptor. A name not read must not be given the mode's default, which allows under a denylist.
 #[test]
 fn a_process_that_is_not_dumpable_is_held_to_the_exec_policy() {
     let programs = permitted_and_refused();
@@ -7807,15 +7808,17 @@ fn a_relative_open_through_an_absolute_link_is_walked_from_where_the_cage_stands
 /// A denied interpreter does not run behind a link this supervisor's walk follows to its own root.
 ///
 /// A link whose target begins with `/` restarts a walk at the walker's root. The cage's own
-/// `execve` resolves it in the cage's root; this supervisor's walk, in its own, where the target is
-/// usually absent or another file. Each form below ran its `#!/bin/sh` line with `sh` refused:
+/// `execve` resolves it in the cage's root; a walk of this supervisor's, in its own, would end
+/// where the target is usually absent or another file. Decided on such a walk, each form below
+/// would run its `#!/bin/sh` line with `sh` refused:
 /// - an interpreter named by a `#!` line and reached through such a link, whose head the chain
-///   never read and whose absence nothing questioned;
+///   would never read and whose absence nothing would question;
 /// - `/dev/stdin` and `/dev/fd/<n>`, links into `/proc/self/fd`, read as this process's own
 ///   descriptor — the head of a file the exec does not run — or, in a pid namespace of the cage's
 ///   own, as an absence;
 /// - a link to `/proc/self/root/<path>`, which in that namespace no walk from here resolves;
-/// - a relative path through such a link, whose absence was believed without the cage being asked;
+/// - a relative path through such a link, whose absence is not to be believed before the cage is
+///   asked;
 /// - `./a`, a relative link to a link into `/proc/self/root`, and the same file through the `self`
 ///   of a second procfs, both an absence in a pid namespace of the cage's own;
 /// - a relative path from a directory whose name ends as the kernel marks one that is gone.
@@ -7916,7 +7919,7 @@ fn a_denied_interpreter_does_not_run_behind_a_link_this_supervisor_follows_to_it
 ///
 /// The byte may be in the link that leads into `/proc/self`, first on the path or not, or in one on
 /// the way to it, or in a link that leads to the file outright. Taken for a link that leads
-/// nowhere, the script ran with its interpreter undecided.
+/// nowhere, the script would run with its interpreter undecided.
 #[test]
 fn a_script_behind_a_link_that_is_no_text_is_decided_by_its_interpreter() {
     need_host_programs!("/bin/sh");
@@ -7960,10 +7963,10 @@ fn a_script_behind_a_link_that_is_no_text_is_decided_by_its_interpreter() {
 ///
 /// The script is held open at 5 and its name removed, so the link at `fd/5` reads as
 /// `<name> (deleted)`; a link planted under that name leads to a file with no `#!` line, held at 6.
-/// Read as text, the descriptor led the head read to 6 and the script ran with `sh` denied:
-/// through `self` in either pid namespace, as `/proc/1/fd/5` from a pid namespace of the cage's
-/// own, and relative to `/proc`. The kernel jumps to the object 5 holds, and the head read lands
-/// there too.
+/// Read as text, the descriptor would lead the head read to 6 and the script would run with `sh`
+/// denied: through `self` in either pid namespace, as `/proc/1/fd/5` from a pid namespace of the
+/// cage's own, and relative to `/proc`. The kernel jumps to the object 5 holds, and the head read
+/// lands there too.
 #[test]
 fn a_denied_interpreter_does_not_run_behind_a_descriptor_whose_name_is_gone() {
     need_host_programs!("/bin/sh");
@@ -8016,8 +8019,8 @@ fn a_denied_interpreter_does_not_run_behind_a_descriptor_whose_name_is_gone() {
 /// A program named through a `..` is learned while the host renames, as at any other moment.
 ///
 /// Whether it is there is asked of a walk confined to the caller's root, and `openat2` checks such
-/// a walk's `..` against every rename and mount the host made while it ran: it answers `EAGAIN`
-/// for the walk to be made again. Taken as the answer, a program the run really ran was missing
+/// a walk's `..` against every rename and mount the host made while it ran: it answers `EAGAIN` for
+/// the walk to be made again. Taken as the answer, a program the run really ran would be missing
 /// from what it learned whenever anything on the host was renamed at that moment. The renames here
 /// are of a file beside the walk, which nothing it reaches depends on.
 #[test]
@@ -8047,10 +8050,10 @@ fn a_program_named_through_a_dot_dot_is_learned_while_the_host_renames() {
 /// with `/proc` left as it was.
 ///
 /// The cage's `/proc` is mounted for the cage's own namespace, where `self` names the caller by its
-/// number there. The caller's innermost number, read in its place, named the cage's first process
-/// in that `/proc`, which held a file with no `#!` line at the descriptor the caller held a
-/// `#!/bin/bash` script at: the head was read from the first, and the kernel ran the second with
-/// `bash` denied.
+/// number there. The caller's innermost number, read in its place, would name the cage's first
+/// process in that `/proc`, which holds a file with no `#!` line at the descriptor the caller holds
+/// a `#!/bin/bash` script at: the head would be read from the first, and the kernel would run the
+/// second with `bash` denied.
 #[test]
 fn a_denied_interpreter_does_not_run_behind_self_from_a_nested_pid_namespace() {
     need_host_programs!("/bin/sh", "/bin/bash");
@@ -8233,9 +8236,9 @@ pub(super) const MOUNT_A_LINK: &str = "import ctypes, os, sys\n\
 /// A mount can stand on a link: the cage clones one of its own with `open_tree` and moves it onto
 /// the procfs's `self`, and its kernel then follows the link it mounted, here to a directory whose
 /// `fd/7` is a `#!/bin/bash` script, while the caller holds a file with no `#!` line at its own
-/// descriptor 7. Read as the caller's entry, the head came from that file and `bash` ran denied.
-/// Spelled from the root through `self` and through `thread-self`, relative to `/proc`, and through
-/// a bind of `/proc` elsewhere, whose `self` carries the mount.
+/// descriptor 7. Read as the caller's entry, the head would come from that file and `bash` would
+/// run denied. Spelled from the root through `self` and through `thread-self`, relative to `/proc`,
+/// and through a bind of `/proc` elsewhere, whose `self` carries the mount.
 #[test]
 fn a_denied_interpreter_does_not_run_behind_a_link_the_cage_mounted_over_self() {
     need_host_programs!("/bin/sh", "/bin/bash", "/usr/bin/cmp");
@@ -8345,13 +8348,13 @@ fn a_denied_interpreter_does_not_run_behind_a_link_the_cage_mounted_over_self() 
 ///
 /// A cage able to mount can cover its `/proc`, its own entry there, or that entry's `fd` directory,
 /// and plant links in what it put there: `self` is then a name it chose, and `fd/<n>` a link of its
-/// choosing, which its kernel walks as written. Read as the caller's entry, the path was walked by
-/// this process instead, and a link with an absolute target took that walk to its own root: the
-/// head read there was a file with no `#!` line, planted on the host under the name the cage
-/// covered, or a decoy both sides share, while the kernel ran a `#!/bin/sh` script with `sh`
-/// denied. Spelled from the cage's root, from its working directory, and through a link into
-/// `/proc/self` naming a descriptor only this test holds, which was refused already but filed as a
-/// miss.
+/// choosing, which its kernel walks as written. Read as the caller's entry, the path would be
+/// walked by this process instead, and a link with an absolute target would take that walk to its
+/// own root: the head read there would be a file with no `#!` line, planted on the host under the
+/// name the cage covered, or a decoy both sides share, while the kernel runs a `#!/bin/sh` script
+/// with `sh` denied. Spelled from the cage's root, from its working directory, and through a link
+/// into `/proc/self` naming a descriptor only this test holds, whose refusal must be recorded as
+/// one and not as a miss.
 #[test]
 fn a_denied_interpreter_does_not_run_through_a_proc_the_cage_covered() {
     need_host_programs!("/bin/sh");
@@ -8442,9 +8445,9 @@ fn a_denied_interpreter_does_not_run_through_a_proc_the_cage_covered() {
 /// A denied interpreter does not run behind a link that a `..` climbs from.
 ///
 /// The kernel follows each link before the `..` after it climbs, so `l/../payload` with `l` a link
-/// to `o/sub` runs `o/payload`. Folded as text it is the `payload` beside `l`, and the head read
-/// there found nothing, or a decoy with no `#!` line, while the kernel ran a `#!/bin/sh` script
-/// with `sh` denied: through a relative link or an absolute one, through the cage's working
+/// to `o/sub` runs `o/payload`. Folded as text it is the `payload` beside `l`, and a head read
+/// there would find nothing, or a decoy with no `#!` line, while the kernel runs a `#!/bin/sh`
+/// script with `sh` denied: through a relative link or an absolute one, through the cage's working
 /// directory or a descriptor's directory named under `/proc/self`, whether that directory's name is
 /// still there or gone with a link planted under it, and behind a `#!` line naming its interpreter
 /// that way. A miss spelled the same way still misses.
@@ -9147,8 +9150,8 @@ fn a_secret_under_a_directory_whose_name_is_no_text_is_refused_through_a_link() 
 /// `/proc` answers `self` and `thread-self` with nothing at all when this process looks them up.
 /// The spelled-out `/proc/self/…` is named outright for that reason. A path that reaches the same
 /// entry without leading with it — relative to the `/proc` root, from the working directory
-/// (`cd /proc; cat self/comm`) or from a descriptor held on it, or through a `..` — was walked as
-/// written, and the cage was told that a file it opens was not there.
+/// (`cd /proc; cat self/comm`) or from a descriptor held on it, or through a `..` — has to be found
+/// as well: walked as written, it would have the cage told that a file it opens is not there.
 ///
 /// The spelled-out form is the witness: served, or the cage holds nothing this test can ask about.
 /// The controls: a name under the caller's entry that is not there stays absent, and a `self`
@@ -9253,9 +9256,9 @@ fn a_proc_self_reached_without_spelling_it_is_found_in_the_cages_own_pid_namespa
 ///
 /// `/proc/mounts` is `self/mounts` and `/proc/net` is `self/net`, and a distribution's
 /// `/etc/mtab` is `../proc/self/mounts`: every program that lists its mounts or its sockets opens
-/// one of them. Nothing in those names says `self`, and a relative target was left to the ordinary
-/// walk — which, taken from outside the cage's pid namespace, resolves that `self` to nothing, so
-/// the cage was told the file was not there. The `mtab`-shaped link is planted here, with a target
+/// one of them. Nothing in those names says `self`. Left to the ordinary walk, taken from outside
+/// the cage's pid namespace, a relative target would resolve that `self` to nothing, and the cage
+/// would be told that the file is not there. The `mtab`-shaped link is planted here, with a target
 /// that climbs to the root and back down, so the case does not depend on the host's `/etc`.
 ///
 /// The spelled-out `/proc/self/mounts` is the witness, and a link into `self` naming an entry
@@ -9952,9 +9955,9 @@ fn a_descriptor_whose_name_is_gone_opens_as_the_object_it_holds() {
 ///
 /// `/dev/stdin` and `/dev/fd/<n>` are links to `/proc/self/fd`, which this process's walk follows
 /// at its own root, to its own descriptor. Where that descriptor is a name the cage's root holds as
-/// well — `/dev/null`, a file under a directory both sides see — the name was looked up in the
-/// cage's root and that file served: `cat /dev/stdin` read `/dev/null` while the cage's standard
-/// input was a pipe. The descriptors `/dev/null` and a file are held by this test and not by the
+/// well — `/dev/null`, a file under a directory both sides see — looking the name up in the cage's
+/// root would serve that file: `cat /dev/stdin` would read `/dev/null` while the cage's standard
+/// input is a pipe. The descriptors `/dev/null` and a file are held by this test and not by the
 /// cage, so the cage's answer for them is an absence, measured before and after.
 ///
 /// The control is that file named outright, which the cage opens as itself.
@@ -10048,10 +10051,10 @@ fn a_link_into_proc_self_opens_the_cages_own_descriptor_and_never_this_processs(
 /// The head of an exec target behind the caller's root is not read from this process either.
 ///
 /// `/dev/fd` is a link into `/proc/self`, and the caller's root in front of it does not make that
-/// `self` this process: `/proc/self/root/dev/fd/<n>` is the caller's own descriptor `n`. Here `n` is
-/// a pipe this process holds and the cage does not, so the exec finds nothing. Read from here, the
-/// pipe gave an empty head, which is no script, and the path's own verdict let through whatever the
-/// kernel ran.
+/// `self` this process: `/proc/self/root/dev/fd/<n>` is the caller's own descriptor `n`. Here `n`
+/// is a pipe this process holds and the cage does not, so the exec finds nothing. Read from here,
+/// the pipe would give an empty head, which is no script, and the path's own verdict would let
+/// through whatever the kernel runs.
 ///
 /// The control is a pipe of the caller's own: it is read, and comes back as the empty head of a
 /// file that is no script.

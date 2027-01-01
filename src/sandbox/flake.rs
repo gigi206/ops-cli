@@ -604,8 +604,8 @@ mod tests {
     }
 
     /// The flake handed to `nix flake metadata` follows a `--`, so a flake part that reads as an
-    /// option is taken as a reference. Without it, `--impure#x:y` left nix `--impure` and no
-    /// reference, and nix resolved the flake of the directory sbx ran in, a local one.
+    /// option is taken as a reference. Without it, `--impure#x:y` would leave nix `--impure` and no
+    /// reference, and nix would resolve the flake of the directory sbx runs in, a local one.
     #[test]
     fn the_flake_resolved_follows_a_double_dash() {
         let data = TmpDir::new();
@@ -1282,9 +1282,10 @@ mod tests {
         assert_eq!(pins(&layout, &id).ok(), Some(BTreeMap::from(after)));
     }
 
-    /// A lock line whose declared reference is not one field is dropped on the read, as `write_pins`
-    /// refuses it on the write: kept, a roll narrowed to one app, which prunes nothing, carried the
-    /// line it read back to the write and failed on it whenever it had something to write.
+    /// A lock line whose declared reference is not one field is dropped on the read, as
+    /// `write_pins` refuses it on the write: kept, a roll narrowed to one app, which prunes
+    /// nothing, would carry the line it read back to the write and fail on it whenever it has
+    /// something to write.
     #[test]
     fn a_line_the_writer_refuses_is_dropped_on_the_read() {
         let data = TmpDir::new();
@@ -1540,7 +1541,7 @@ mod tests {
     }
 
     /// A lock line that is not UTF-8 is dropped like any corrupt line, and the other lines keep
-    /// their pins: read whole as text, one such byte cost every pin in the file.
+    /// their pins: read whole as text, one such byte would cost every pin in the file.
     #[test]
     fn a_lock_line_that_is_not_utf8_costs_only_itself() {
         let data = TmpDir::new();
@@ -1567,8 +1568,8 @@ mod tests {
     }
 
     /// A lock that cannot be read fails the roll and is left as it was. Read as "nothing pinned",
-    /// the roll rewrote it from what it resolved alone: narrowed to one app, it dropped the
-    /// baseline's pin, which the next launch then built at its latest revision.
+    /// the roll would rewrite it from what it resolved alone: narrowed to one app, it would drop
+    /// the baseline's pin, which the next launch would then build at its latest revision.
     #[test]
     fn an_unreadable_lock_fails_the_roll_and_keeps_every_pin() {
         use std::os::unix::fs::PermissionsExt as _;

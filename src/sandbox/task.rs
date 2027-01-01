@@ -379,9 +379,9 @@ fn invocation_nonce() -> io::Result<String> {
 /// A nonce from the bytes `fill` writes, or an error when it could not write them.
 ///
 /// No randomness means no unforgeable nonce, so the invocation is refused before its command runs.
-/// It used to go on with the nonce `unseeded`, a constant: a command could print
-/// `${NAME@unseeded}` and a caller comparing it against the nonce reported for the invocation would
-/// read it as authenticated, the one thing the nonce exists to prevent.
+/// Under a constant in its place, a command could print `${NAME@<constant>}` and a caller comparing
+/// it against the nonce reported for the invocation would read it as authenticated, the one thing
+/// the nonce exists to prevent.
 fn nonce_from(fill: impl FnOnce(&mut [u8]) -> bool) -> io::Result<String> {
     let mut bytes = [0u8; 3];
     if !fill(&mut bytes) {
@@ -1678,9 +1678,8 @@ impl TaskEngine {
     /// through the validator — the tests build them directly, and so would a caller added later.
     ///
     /// The test asks the separator question rather than the `..` one, because a guard that named
-    /// only the two spellings it was written for is how this arrived here in the first place. The
-    /// empty name is the third spelling of the tree itself: `Path::join("")` answers the path it is
-    /// joined onto.
+    /// only `.` and `..` would let every other path through. The empty name is the third spelling
+    /// of the tree itself: `Path::join("")` answers the path it is joined onto.
     fn claim_output(&self, task: &TaskSpec) -> Result<OutputClaim, TaskError> {
         if task.name.is_empty() || task.name == "." || task.name == ".." || task.name.contains('/')
         {
@@ -1750,11 +1749,10 @@ impl TaskEngine {
     /// cannot both take it. The cap is checked here rather than beside the call for that reason
     /// alone — a check outside would be a read of a number that can change before it is used.
     ///
-    /// A poisoned registry refuses **both**, and the asymmetry it used to keep is gone with the
-    /// reason for it: an attached invocation was admitted because its caller waiting for it was a
-    /// limit no lock was needed to know, and [`MAX_LIVE`] is why that is no longer a limit. A cap
-    /// that cannot be evaluated must not be assumed satisfied, and one that a caller could get
-    /// around by arranging for the lock to be poisoned would not be a cap.
+    /// A poisoned registry refuses **both**, an attached invocation as well as a detached one: its
+    /// caller waiting for it bounds nothing, which is what [`MAX_LIVE`] is for. A cap that cannot
+    /// be evaluated must not be assumed satisfied, and one that a caller could get around by
+    /// arranging for the lock to be poisoned would not be a cap.
     fn enter(&self, id: u64, task: &str, detached: bool) -> Result<RunGuard, String> {
         match self.running.lock() {
             Ok(mut running) => {
@@ -2115,13 +2113,13 @@ impl TaskEngine {
     ///
     /// A **relative** spelling is resolved against the cage's working directory first, because what
     /// this returns is a caller key: the supervisor addresses a caller by `/proc/<pid>/exe`, which
-    /// is absolute, always. A node declared as `[exec."./build.sh"]` was keyed by the string
-    /// `./build.sh`, which no caller can equal, and an unmatched caller under a `CallerGraph` takes
-    /// `unmatched()` — `Deny` for the `confine` mode a task runs in. The declaration read as a grant
-    /// and behaved as a denial, and nothing said so. The working directory is the task's project
-    /// directory (what the cage's `--chdir` is set to), which is what the kernel would resolve the
-    /// name against; resolving it here is also what lets the file be read at all, since a relative
-    /// cage path has no host counterpart.
+    /// is absolute, always. Left as written, a node declared as `[exec."./build.sh"]` would be
+    /// keyed by the string `./build.sh`, which no caller can equal, and an unmatched caller under a
+    /// `CallerGraph` takes `unmatched()` — `Deny` for the `confine` mode a task runs in. The
+    /// declaration would read as a grant and behave as a denial, and nothing would say so. The
+    /// working directory is the task's project directory (what the cage's `--chdir` is set to),
+    /// which is what the kernel would resolve the name against; resolving it here is also what lets
+    /// the file be read at all, since a relative cage path has no host counterpart.
     ///
     /// Only the **caller** side is resolved. A target rule is matched against the path the process
     /// asked for, which may itself be relative, so an entry of a `spawn` list stays as written.
@@ -2257,11 +2255,11 @@ impl TaskEngine {
             // Keyed by what the program is **entered as**, exactly like the command's node above
             // and for the reason stated there: a script's process is its interpreter from its first
             // instruction, so a node keyed by the script file governs a caller that never exists.
-            // These nodes skipped that step, which made every `[exec."/opt/build.sh"]` a dead entry
-            // — and dead in the direction that refuses, since an unmatched caller under a
-            // `CallerGraph` takes `unmatched()`, which is `Deny` for the `confine` mode a task runs
-            // in. The declaration read as a grant and behaved as a denial. `entered_as` also
-            // resolves a relative spelling against the cage's working directory, for the same
+            // Without that step every `[exec."/opt/build.sh"]` would be a dead entry — and dead in
+            // the direction that refuses, since an unmatched caller under a `CallerGraph` takes
+            // `unmatched()`, which is `Deny` for the `confine` mode a task runs in. The declaration
+            // would read as a grant and behave as a denial. `entered_as` also resolves a relative
+            // spelling against the cage's working directory, for the same
             // reason and with the same consequence — see its own doc.
             //
             // `warn_if_multicall` stays on the declared program: its question is whether *that*
@@ -2324,8 +2322,8 @@ fn push_sbx_owned_env(
     // The operation's own name, so a command that runs both by hand and as a declared operation
     // can tell which it is. What actually stops a tool from prompting is the closed stdin
     // `exec` gives it (`Stdio::null`): a prompt then reads EOF and the tool fails fast rather
-    // than hanging until the timeout. This variable is a label, not the mechanism — nothing
-    // reads it for interactivity, and the comment here used to claim it did.
+    // than hanging until the timeout. This variable is a label, not the mechanism — nothing reads
+    // it for interactivity.
     env.push(("SBX_TASK".to_string(), name.to_string()));
     // The same directory by name, for a command that takes its destination from the environment
     // rather than from an argument.
@@ -2396,8 +2394,9 @@ pub(crate) fn output_root_for(
 }
 
 /// The per-invocation files `build_spec` writes — a networked task's hosts file and ssh config —
-/// removed when the invocation ends, a failed one included. They used to stay until `sbx gc` swept
-/// them after the session's end, one pair per networked invocation for as long as the session ran.
+/// removed when the invocation ends, a failed one included. Left to the `sbx gc` that follows the
+/// session's end, they would pile up, one pair per networked invocation for as long as the session
+/// runs.
 struct InvocationFiles(Vec<PathBuf>);
 
 impl Drop for InvocationFiles {
@@ -2426,10 +2425,9 @@ impl OutputClaim {
     ///
     /// Called by the invocation just before its command starts, not when the directory is claimed:
     /// the claim is taken at admission, where it refuses a concurrent invocation early, and every
-    /// step between the two can still fail — the nonce, a credential, the proxy, the spec, the cage's
-    /// composition, a stop asked for meanwhile. Emptied
-    /// at the claim, an invocation that failed there had already destroyed the previous artifact
-    /// and left nothing in its place.
+    /// step between the two can still fail — the nonce, a credential, the proxy, the spec, the
+    /// cage's composition, a stop asked for meanwhile. Emptied at the claim, an invocation that
+    /// fails there would have destroyed the previous artifact and left nothing in its place.
     fn prepare(&self) -> io::Result<()> {
         if self.dir.exists() {
             super::gc::force_remove_dir_all(&self.dir)?;
@@ -2447,9 +2445,9 @@ impl OutputClaim {
     /// invocation's claim on the directory.
     ///
     /// Walked with a list of directories still to read rather than by recursion: the tree is the
-    /// task's command's to shape, and a recursion as deep as it nests ran on the thread of the
-    /// invocation, a detached one's carrying the default 2 MiB stack, where an overflow aborts the
-    /// session's whole process.
+    /// task's command's to shape, and a recursion as deep as it nests would run on the thread of
+    /// the invocation, a detached one's carrying the default 2 MiB stack, where an overflow aborts
+    /// the session's whole process.
     fn size(&self) -> u64 {
         let mut total = 0u64;
         let mut pending = vec![self.dir.clone()];
@@ -2807,7 +2805,7 @@ type Captured = io::Result<Stream>;
 
 /// What the two stream readers read, joining both before either's error is returned.
 ///
-/// The second used to be joined only when the first read cleanly, so an error on stdout left the
+/// Joining the second only when the first read cleanly would, on an error on stdout, leave the
 /// stderr reader detached. A reader thread that panicked leaves no bytes rather than taking the
 /// invocation down: the exit status is the part a caller most needs, and losing a stream is the
 /// safe direction.
@@ -2824,13 +2822,13 @@ fn join_readers(
 /// (draining the pipe) so the command is never blocked on a full pipe — only the *kept* bytes are
 /// bounded.
 ///
-/// `margin` extra bytes are kept **for the scanner, not for the caller**. The redaction that follows
-/// searches for whole needles, so a credential lying across the cap used to be cut in half and its
-/// surviving prefix matched nothing — the caller received it in the clear, from the one path whose
-/// whole job is that it does not. A margin of one byte less than the longest needle guarantees that
-/// any needle *starting* inside the cap is present whole when the scan runs; one starting at or past
-/// the cap is entirely in the discarded tail and never reaches anyone. [`redact_capped`] takes the
-/// margin back off.
+/// `margin` extra bytes are kept **for the scanner, not for the caller**. The redaction that
+/// follows searches for whole needles, so without it a credential lying across the cap would be cut
+/// in half and its surviving prefix would match nothing — the caller would receive it in the clear,
+/// from the one path whose whole job is that it does not. A margin of one byte less than the
+/// longest needle guarantees that any needle *starting* inside the cap is present whole when the
+/// scan runs; one starting at or past the cap is entirely in the discarded tail and never reaches
+/// anyone. [`redact_capped`] takes the margin back off.
 ///
 /// `cut` reports what the **caller** loses, so it is `total > cap` — the margin is not output.
 pub(super) fn read_capped(

@@ -4614,7 +4614,7 @@ mod smoke {
             "the re-seed disturbed a path the project's own nix wrote"
         );
 
-        // the shared store's content paths are byte-identical: no path was added,
+        // the shared store's content paths have the same names and sizes: no path was added,
         // removed, or resized — the seed only ever read them
         assert_eq!(
             before,
@@ -4717,7 +4717,7 @@ mod smoke {
             "a temporary placement was left behind under concurrent seeding"
         );
 
-        // the shared store's content paths are byte-identical — every seed only read it
+        // the shared store's content paths have the same names and sizes — every seed only read it
         assert_eq!(
             before,
             fingerprint(&shared_paths),
@@ -4730,10 +4730,10 @@ mod smoke {
     /// link planted after the tree was held, the race a cage of the project running beside a
     /// launch can win, leads it nowhere on the host, absolute or climbing out by `..`.
     ///
-    /// The control arm gives the same store and link to `nix-store` on the host, as the
-    /// registration ran before it had a cage. It writes where the link points, so the link does
-    /// reach the host and the caged arm's silence is the cage's. Neither arm is given a dump: nix
-    /// opens and writes the database before it reads one, so no shared store is needed.
+    /// The control arm gives the same store and link to `nix-store` on the host, outside any cage.
+    /// It writes where the link points, so the link does reach the host and the caged arm's silence
+    /// is the cage's. Neither arm is given a dump: nix opens and writes the database before it
+    /// reads one, so no shared store is needed.
     #[test]
     fn the_registration_runs_in_its_cage_and_a_planted_link_reaches_nothing_of_the_host() {
         use std::process::{Command, Stdio};
@@ -4935,9 +4935,9 @@ mod smoke {
     /// root the stand-ins answer for: two stores built alike, one searched on the host and one in
     /// the cage, leave the same paths dead and the same `gcroots/auto` links in place.
     ///
-    /// The shapes are those nix was traced on: a `result` link to a store path, a missing one, one
-    /// reached through a linked directory, a direct root that is a link to such a link, a profile,
-    /// a link to something that is no store path, a regular file, and a relative target.
+    /// The shapes are a `result` link to a store path, a missing one, one reached through a linked
+    /// directory, a direct root that is a link to such a link, a profile, a link to something that
+    /// is no store path, a regular file, and a relative target.
     #[test]
     fn the_collection_in_its_cage_decides_as_nix_on_the_host() {
         use std::process::Stdio;

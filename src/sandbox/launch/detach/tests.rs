@@ -1,12 +1,12 @@
 use super::*;
 
 /// A detached session's trust-drop note is redacted against the launch's credential set, and
-/// that set lives behind an `RwLock` whose only other reader is the notifier's delivery thread.
-/// A panic there poisons the lock, and this reader used to take it with `read().ok()` — which
-/// mapped "poisoned" onto `None`, the branch that writes the warning **unredacted**, into a log
-/// file that outlives the session. The one event most likely to leave a half-populated needle
-/// set behind would have been the event that stopped redacting against it, so recover the set
-/// instead: what a panicking holder had already put there still names real credentials.
+/// that set lives behind an `RwLock` whose only other reader is the notifier's delivery thread. A
+/// panic there poisons the lock, and taking it with `read().ok()` would map "poisoned" onto `None`,
+/// the branch that writes the warning **unredacted**, into a log file that outlives the session.
+/// The one event most likely to leave a half-populated needle set behind would then be the event
+/// that stops redacting against it, so the set is recovered instead: what a panicking holder had
+/// already put there still names real credentials.
 #[test]
 fn a_poisoned_needle_set_still_redacts_the_trust_drop_note() {
     use crate::sandbox::proxy::SecretNeedle;
@@ -340,9 +340,9 @@ fn a_session_header_needs_its_pid_and_its_start_to_parse() {
     }
 }
 
-/// A detached session's log outlives its session, and nothing ever removed one: the directory grew
-/// by a file per launch, for as long as the host was used. The ceiling is enforced where a new log
-/// is opened, which is the only moment the directory grows.
+/// A detached session's log outlives its session, so without a ceiling the directory would grow by
+/// a file per launch, for as long as the host is used. The ceiling is enforced where a new log is
+/// opened, which is the only moment the directory grows.
 ///
 /// The log this launch is about to append to stays, and beside it the newest of the others. Each is
 /// given a time of its own, in an order that is not the order of the names.

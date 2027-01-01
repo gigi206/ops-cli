@@ -746,7 +746,7 @@ mod tests {
     ///
     /// The queue outlives the process that wrote to it, so a pid the kernel has recycled meets the
     /// notes its earlier holder left there under the same pid and the same counters, and the rename
-    /// that publishes a note published each new one over one still waiting.
+    /// that publishes a note would publish each new one over one still waiting.
     #[test]
     fn a_note_left_waiting_by_an_earlier_process_is_not_replaced() {
         let dir = TmpDir::new();

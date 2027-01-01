@@ -1431,9 +1431,9 @@ mod tests {
     /// Only the slot [`to_argv`] wrote becomes a descriptor number — a cage argument that happens
     /// to equal the marker is left alone.
     ///
-    /// The substitution used to be a value comparison over the whole vector, which also carries
-    /// every bind path and the cage's own command: `sbx run -- printf '%s\n' @sbx-env-args`
-    /// printed a descriptor number instead of the word the caller wrote.
+    /// A value comparison over the whole vector would also reach every bind path and the cage's own
+    /// command: `sbx run -- printf '%s\n' @sbx-env-args` would print a descriptor number instead of
+    /// the word the caller wrote.
     #[test]
     fn compose_resolves_the_slot_it_wrote_and_not_a_cage_argument_that_looks_like_it() {
         let mut with_env = spec(
@@ -1476,8 +1476,8 @@ mod tests {
     /// A NUL in a variable *name* and a NUL in its *value* are different refusals, and neither
     /// quotes the bytes it exists to reject.
     ///
-    /// One message served both: it said "the value of `{key}`" and then printed `key`, so a
-    /// poisoned name was both mislabelled and echoed into the terminal reading the refusal.
+    /// One message for both would say "the value of `{key}`" and then print `key`, so a poisoned
+    /// name would be both mislabelled and echoed into the terminal reading the refusal.
     #[test]
     fn a_nul_refusal_names_the_half_that_carried_it_and_quotes_no_payload() {
         let poisoned_value = spec(
@@ -1533,9 +1533,8 @@ mod tests {
     }
 
     /// Nothing a cage's environment carries may reach bubblewrap's **argument list**:
-    /// `/proc/<pid>/cmdline` is mode `444`, so every uid on the machine could read it for as long as
-    /// the cage runs, while `/proc/<pid>/environ` is `400`. The sentinel used to sit there next to
-    /// `--setenv`.
+    /// `/proc/<pid>/cmdline` is mode `444`, so every uid on the machine could read it for as long
+    /// as the cage runs, while `/proc/<pid>/environ` is `400`.
     ///
     /// This asserts on the production function, so the property holds for whatever a spec is built
     /// from rather than for one hand-written argv.
@@ -1771,18 +1770,17 @@ mod tests {
         /// Whether `text` holds a `bwrap` path in code **and** starts a process or builds a cage's
         /// command.
         ///
-        /// Not "does the token `bwrap` sit between the parentheses of a `Command::new`", which is
-        /// what this asked before and which is a question about a local variable's name:
-        /// `Command::new(bwrap)` was seen and `Command::new(prog)` was not, one rename apart, and
-        /// the four launchers that already spell it the second way were outside the population
-        /// this guard is named for. A file cannot start a cage without holding the path from
-        /// somewhere, and every source of it in this crate is spelled `bwrap` — a field, a
-        /// parameter, a lookup by that name — so the file-level mention is the durable half. Comment
-        /// lines are dropped first: a file that only *mentions* bubblewrap in prose is talking about
-        /// it, not running it.
+        /// Not "does the token `bwrap` sit between the parentheses of a `Command::new`", which is a
+        /// question about a local variable's name: `Command::new(bwrap)` would be seen and
+        /// `Command::new(prog)` would not, one rename apart, and every launcher that spells it the
+        /// second way would be outside the population this guard is named for. A file cannot start
+        /// a cage without holding the path from somewhere, and every source of it in this crate is
+        /// spelled `bwrap` — a field, a parameter, a lookup by that name — so the file-level
+        /// mention is the durable half. Comment lines are dropped first: a file that only
+        /// *mentions* bubblewrap in prose is talking about it, not running it.
         ///
         /// Building counts as well as starting because a composed command carries its descriptors
-        /// ([`CageCommand`]) and becomes a process inside this module, so most launchers no longer
+        /// ([`CageCommand`]) and becomes a process inside this module, so most launchers do not
         /// write `Command::new(` at all. What they write instead is a call to [`compose`] or to the
         /// shared launch command, which is the only way to come by a cage's command.
         ///
@@ -1823,7 +1821,7 @@ mod tests {
             // The attribute is named without its brackets on purpose: `production_half` splits on
             // the last literal occurrence of the bracketed form, so writing it here would move this
             // file's own cut past its test module and offer these fixtures to every guard that
-            // reads a production half -- which is exactly what it did.
+            // reads a production half.
             let production = crate::testutil::production_half(&text);
             let names_the_list = crate::testutil::calls_function(&production, "to_argv(");
             let spawns = holds_bwrap_and_spawns(&production);
@@ -1856,7 +1854,7 @@ mod tests {
                 composes
             } else if HANDS_THE_PATH_ON.contains(&relative.as_str()) {
                 // Nothing to check in the text: the claim is that no cage starts here, and the
-                // two calls above are what starting one looks like.
+                // calls above are what starting one looks like.
                 !composes && !launches
             } else {
                 !spawns
