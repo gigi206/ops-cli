@@ -18,9 +18,10 @@ min_version = "2024.12.0"
 # bump changes the binary and can turn `clippy -D warnings` red with no change to the code, so two
 # clones a week apart must not disagree about it; a language server bump changes neither.
 #
-# Every pinned version below is also written in a GitHub workflow, and the two have to be bumped
-# together — the same rule the pinned nixpkgs revision already lives by further down. A version that
-# drifts apart here and there does not fail: it ships a differently-built binary and says nothing.
+# The versions of `rust`, `zig`, `cargo-zigbuild`, `cargo-audit` and `node` are also written in the
+# GitHub workflows or the action they use, and the two have to be bumped together — the same rule the
+# pinned nixpkgs revision already lives by further down. A version that drifts apart here and there
+# does not fail: it ships a differently-built binary and says nothing.
 [tools]
 # `rust-toolchain.toml` is the source of truth for the compiler: rustup honours it for every entry
 # point, including a bare `cargo` that never goes through mise. This line exists so `mise install`
@@ -80,10 +81,9 @@ node                            = "26"
 # builds nothing.
 "aqua:BurntSushi/ripgrep" = "latest"
 # Call-graph navigation for agents and editors (`cargo callgraph`, MCP server
-# wired in opencode.json). Floats like rust-analyzer: it reads the
-# crate rather than building it, so no version of it can change what CI accepts.
-# First run indexes the workspace (minutes), then disk-cached. Exact, for the reason given at
-# `npm:typescript` above.
+# wired in opencode.json). Like rust-analyzer it reads the crate rather than building it, so no
+# version of it can change what CI accepts; it is an exact one for the reason given at
+# `npm:typescript` above. First run indexes the workspace (minutes), then disk-cached.
 "cargo:cargo-callgraph" = { version = "0.1.0", install_env = { RUSTUP_TOOLCHAIN = "1.100.1" } }
 
 # ============================================================================

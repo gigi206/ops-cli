@@ -491,19 +491,16 @@ fn the_change_driven_selection_plays_what_a_change_reaches() {
         in_repo(&["add", "-A"]);
         in_repo(&["commit", "-q", "-m", "x"]);
     };
-    // The arguments of each `cargo` the script runs, without what it skips, when `before` is the
-    // commit pushed before this one and `gh` answers for the last green run.
-    let played = |gh: &str, before: &str| -> Vec<String> {
-        let value = |expression: &str| match expression {
-            "github.event_name" => "push".to_string(),
-            "github.event.before" => before.to_string(),
-            "github.repository" => "owner/name".to_string(),
-            "github.ref_name" => "branch".to_string(),
-            "github.base_ref" => String::new(),
-            other => panic!("the script reads `{other}`, which this test gives no value"),
+    // The arguments of each `cargo` the script runs, without what it skips, when `gh` answers for
+    // the last green run.
+    let played = |gh: &str| -> Vec<String> {
+        let value = |expression: &str| -> String {
+            panic!("the script reads `{expression}`, which this test gives no value")
         };
         let script = step(&ci, "Select and run tests for the changed files", value);
-        write_script(&bin.join("gh"), gh);
+        // The runs asked for are those of this branch, whatever characters its name holds.
+        let asked = "case \"$*\" in *' -f branch=a&b#c '*) ;; *) exit 1 ;; esac";
+        write_script(&bin.join("gh"), &format!("{asked}\n{gh}"));
         let calls = tmp.join("calls");
         let _ = std::fs::remove_file(&calls);
         let out = pin_host_git(&mut std::process::Command::new("bash"))
@@ -511,6 +508,10 @@ fn the_change_driven_selection_plays_what_a_change_reaches() {
             .current_dir(&repo)
             .env("PATH", &path)
             .env("CALLS", &calls)
+            .env("GITHUB_EVENT_NAME", "push")
+            .env("GITHUB_REPOSITORY", "owner/name")
+            .env("GITHUB_REF_NAME", "a&b#c")
+            .env("GITHUB_BASE_REF", "")
             .env("SBX_SKIP_LOG", tmp.join("skips"))
             .env("GITHUB_STEP_SUMMARY", tmp.join("summary"))
             .output()
@@ -563,13 +564,13 @@ fn the_change_driven_selection_plays_what_a_change_reaches() {
     ] {
         std::fs::write(repo.join(file), "after\n").unwrap();
         commit();
-        assert_eq!(played(&green, ""), wanted, "{file}");
+        assert_eq!(played(&green), wanted, "{file}");
         in_repo(&["revert", "--no-edit", "HEAD"]);
     }
     std::fs::remove_file(repo.join("tests/gone.rs")).unwrap();
     commit();
     assert_eq!(
-        played(&green, ""),
+        played(&green),
         units(&[]),
         "a suite that is gone is not run"
     );
@@ -578,12 +579,11 @@ fn the_change_driven_selection_plays_what_a_change_reaches() {
     // here. The one before the last changed the sources, which the last alone does not show.
     std::fs::write(repo.join("src/main.rs"), "after\n").unwrap();
     commit();
-    let unmeasured = in_repo(&["rev-parse", "HEAD"]);
     std::fs::write(repo.join("README.md"), "after\n").unwrap();
     commit();
     let absent = format!("echo {}", "01".repeat(20));
     for gh in ["echo", "echo null", "exit 1", &absent] {
-        assert_eq!(played(gh, &unmeasured), whole, "{gh}");
+        assert_eq!(played(gh), whole, "{gh}");
     }
 }
 
@@ -702,10 +702,100 @@ fn a_step_that_judges_a_failure_says_what_failed() {
     }
 }
 
-/// No workflow gives its token a right to write for every job: the job that writes asks for it, and
-/// one that builds runs what its dependencies bring with a token that only reads.
+/// Each workflow, and the action they share, by its path in the repository, with its text.
+fn workflows_and_action() -> Vec<(String, String)> {
+    let found: Vec<_> = files_under(&root().join(".github"), &["yml", "yaml"])
+        .into_iter()
+        .filter_map(|path| {
+            let text = read_listed(&path)?;
+            let name = path.strip_prefix(root()).expect("a file of the repository");
+            Some((name.display().to_string(), text))
+        })
+        .filter(|(_, text)| text.lines().any(|l| l.trim() == "steps:"))
+        .collect();
+    assert!(found.len() > 9, "{} workflows read", found.len());
+    found
+}
+
+/// The lines of `text` a step gives to a shell, each with its number: those of every `run:`.
+fn script_lines(text: &str) -> Vec<(usize, &str)> {
+    let mut inside = None;
+    let mut found = Vec::new();
+    for (at, line) in text.lines().enumerate() {
+        let (key, indent) = {
+            let bare = line.trim_start();
+            let item = bare.strip_prefix("- ").unwrap_or(bare);
+            (item, line.len() - item.len())
+        };
+        if inside.is_some_and(|run| {
+            !line.trim().is_empty() && line.len() - line.trim_start().len() <= run
+        }) {
+            inside = None;
+        }
+        if inside.is_some() {
+            found.push((at + 1, line));
+        } else if let Some(script) = key.strip_prefix("run:") {
+            inside = Some(indent);
+            found.push((at + 1, script));
+        }
+    }
+    found
+}
+
+/// No script is written with a value of the run that started it: the runner gives each as a
+/// variable, which the shell expands without reading it as part of the script. Whoever opens a pull
+/// request or pushes a branch names it.
 #[test]
-fn no_workflow_gives_every_job_a_right_to_write() {
+fn no_script_holds_a_value_of_the_run_that_started_it() {
+    let example = "steps:\n  - run: echo ${{ github.sha }}\n    env:\n      A: ${{ github.ref }}\n  \
+                   - name: b\n    run: |\n      echo ${{ github.actor }}\n\n      echo\n    shell: sh\n";
+    let told = |text: &str| -> Vec<usize> {
+        let lines = script_lines(text).into_iter();
+        let held =
+            lines.filter(|(_, line)| line.contains("${{ github.") || line.contains("${{github."));
+        held.map(|(at, _)| at).collect()
+    };
+    assert_eq!(told(example), [2, 7]);
+    let mut scripts = 0;
+    for (name, text) in workflows_and_action() {
+        scripts += script_lines(&text).len();
+        assert_eq!(
+            told(&text),
+            [0; 0],
+            "{name}: a script holds a value at these lines"
+        );
+    }
+    assert!(scripts > 500, "{scripts} lines of script read");
+}
+
+/// Every job names the image it runs on by its version: GitHub moves the `-latest` label of an
+/// image to the next one, and a job would change host with no commit that says so.
+#[test]
+fn no_job_runs_on_a_label_that_moves() {
+    // `ubuntu-latest`, and not the option `--latest`.
+    let moves = |line: &str| {
+        line.match_indices("-latest")
+            .any(|(at, _)| line[..at].ends_with(|c: char| c.is_ascii_alphanumeric()))
+    };
+    let mut jobs = 0;
+    for (name, text) in workflows_and_action() {
+        for (at, line) in text.lines().enumerate() {
+            let line = line.trim_start();
+            jobs += usize::from(line.starts_with("runs-on:"));
+            assert!(
+                line.starts_with('#') || !moves(line),
+                "{name}:{}: {line}",
+                at + 1
+            );
+        }
+    }
+    assert!(jobs > 15, "{jobs} jobs read");
+}
+
+/// What every job of a workflow may do is to read the repository. A job that writes, or reads
+/// anything else, asks for it: one that builds runs what its dependencies bring.
+#[test]
+fn no_workflow_gives_every_job_more_than_the_repository_to_read() {
     let dir = root().join(".github/workflows");
     let mut read = 0;
     for entry in std::fs::read_dir(&dir).expect("the workflows are readable") {
@@ -719,14 +809,7 @@ fn no_workflow_gives_every_job_a_right_to_write() {
             .take_while(|(i, l)| *i == 0 || l.starts_with(' '))
             .map(|(_, l)| l)
             .collect();
-        assert!(
-            !shared.is_empty(),
-            "{name} does not say what its token may do"
-        );
-        assert!(
-            !shared.iter().any(|l| l.contains("write")),
-            "{name} lets every job write: {shared:?}"
-        );
+        assert_eq!(shared, ["permissions:", "  contents: read"], "{name}");
         read += 1;
     }
     assert!(read > 5, "{read} workflows read");
