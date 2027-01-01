@@ -6239,6 +6239,15 @@ fn an_enable_condition_that_compares_nothing_is_dropped_alone() {
                     }),
                 ),
                 (
+                    "unnameable".to_string(),
+                    entry(schema::RawEnableCond {
+                        env: Some("A=B".into()),
+                        is: None,
+                        not: Some(schema::RawValues::One("0".into())),
+                        rest: BTreeMap::new(),
+                    }),
+                ),
+                (
                     "good".to_string(),
                     entry(schema::RawEnableCond {
                         env: Some("C".into()),
@@ -6252,7 +6261,14 @@ fn an_enable_condition_that_compares_nothing_is_dropped_alone() {
         },
         None,
     );
-    for name in ["both", "neither", "nameless"] {
+    assert!(
+        r.warnings
+            .iter()
+            .any(|w| w.contains("a condition names `A=B`, which no variable can be called")),
+        "{:?}",
+        r.warnings
+    );
+    for name in ["both", "neither", "nameless", "unnameable"] {
         let svc = r.service.get(name).expect("the service itself survives");
         assert!(svc.enable.is_empty(), "`{name}` loses only its condition");
         assert!(
@@ -7799,6 +7815,68 @@ fn a_binary_backend_takes_a_url_to_the_program_itself() {
     // to its `[binary.<name>]` table by `apply_tools` rather than parsed as a locator.
     assert!(parse_backend("binary:not-a-url", false).is_err());
     assert!(parse_backend("binary:resolve", false).is_err());
+}
+
+/// A locator names a file on a host, whatever its backend: one with no host, or with a host that
+/// ends in the archive's suffix and no path, is refused, over `http://` as well. An apt index names
+/// its host alike.
+#[test]
+fn a_locator_without_a_host_or_a_path_is_refused() {
+    for (backend, suffix) in [
+        ("deb:", ".deb"),
+        ("appimage:", ".AppImage"),
+        ("tarball:", ".tar.gz"),
+        ("tarball:", ".tgz"),
+        ("binary:", ""),
+    ] {
+        let taken = |url: &str| parse_backend(&format!("{backend}{url}{suffix}"), true).is_ok();
+        for scheme in ["https", "http"] {
+            assert!(taken(&format!("{scheme}://e/x")), "{backend}{suffix}");
+            assert!(taken(&format!("{scheme}://e:8443/x")), "{backend}{suffix}");
+            for bare in ["/x", ":8443/x", "/", "e"] {
+                let url = format!("{scheme}://{bare}");
+                assert!(!taken(&url), "{backend}{url}{suffix}");
+            }
+        }
+    }
+    let index = |url: &str| parse_backend(&format!("deb:apt:{url}"), false).is_ok();
+    assert!(index("https://e/Packages"));
+    for bare in ["https://", "https:///Packages", "https://:8443/Packages"] {
+        assert!(!index(bare), "{bare}");
+    }
+}
+
+/// A package name nix could not build a store path for is refused by every table keyed by one, and
+/// told apart from a name of the wrong characters: nix holds a store name to 211 characters, and
+/// the unpacked tree of an AppImage is `<name>-0-extracted.drv`.
+#[test]
+fn a_package_name_too_long_for_the_store_is_refused() {
+    let said_of = |raw: RawConfig| resolve_no_plugins(raw, None).warnings;
+    let long = "a".repeat(195);
+    assert_eq!(format!("{long}-0-extracted.drv").len(), 211);
+    let over = format!("{long}a");
+    let raw = |text: String| schema::parse(text.as_bytes()).unwrap();
+    let package = |name: &str| raw(format!("[packages]\n{name} = \"nix:hello\"\n"));
+    let flake = |name: &str| raw(format!("[flakes.{name}]\nflake = \"{{ }}\"\n"));
+    let resolver = |name: &str| {
+        raw(format!(
+            "[packages]\n{name} = \"deb:resolve\"\n[deb.{name}]\nresolve = [\"x\"]\n"
+        ))
+    };
+    for (what, of) in [
+        ("package", &package as &dyn Fn(&str) -> RawConfig),
+        ("flake", &flake),
+        ("deb", &resolver),
+    ] {
+        let refused = format!("ignoring {what} name `{over}` — it is longer than 195 characters");
+        let (taken, left) = (said_of(of(&long)), said_of(of(&over)));
+        assert!(
+            !taken.iter().any(|w| w.contains("longer than")),
+            "{taken:?}"
+        );
+        assert!(left.iter().any(|w| w.contains(&refused)), "{left:?}");
+    }
+    assert!(!is_valid_package_name(&over));
 }
 
 /// A `RawConfig` declaring one `tarball:resolve` package: the `[packages]` sentinel plus its
@@ -9506,6 +9584,19 @@ fn validate_device_path_accepts_devs_and_rejects_the_rest() {
         "/dev/dri/../..", // escapes via ..
     ] {
         assert!(validate_device_path(bad).is_err(), "{bad} must be rejected");
+    }
+}
+
+/// An empty device entry is named as any other that grants nothing, and leaves the others alone.
+#[test]
+fn an_empty_device_entry_is_named() {
+    for empty in ["", "  "] {
+        let r = resolve_no_plugins(raw_devices(&[empty, "/dev/kvm"]), None);
+        assert_eq!(r.devices, [PathBuf::from("/dev/kvm")]);
+        assert_eq!(
+            r.warnings,
+            ["sbx.toml: ignoring `[devices] allow` entry `` (must be an absolute path)"]
+        );
     }
 }
 

@@ -1864,6 +1864,14 @@ fn service_enable(
                     let Some(var) = c.env.as_deref().filter(|v| !v.is_empty()) else {
                         return Some("a condition names no variable".to_string());
                     };
+                    // No variable of the launch can carry it, so the comparison has one answer
+                    // whatever is exported.
+                    if !is_valid_env_key(var) {
+                        return Some(format!(
+                            "a condition names `{}`, which no variable can be called",
+                            crate::diag::visible(var)
+                        ));
+                    }
                     match (&c.is, &c.not) {
                         (Some(_), Some(_)) => Some(format!(
                             "the condition on `{var}` sets both `is` and `not`, which cannot \

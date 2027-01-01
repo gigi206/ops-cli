@@ -132,8 +132,8 @@ enable = [
 If one member cannot be read, the whole condition is dropped rather than the one member: dropping a
 single term of an `and` would quietly loosen what the profile asked for, and a service running under
 half a condition is worse than one running under none. An `enable` that is `[]`, that names
-no `env`, that carries both `is` and `not`, neither, or an empty list of values, is dropped the same
-way: the service then starts unconditionally.
+no `env` or one that no variable can have (`A=B`), that carries both `is` and `not`, neither, or an
+empty list of values, is dropped the same way: the service then starts unconditionally.
 
 A list of conditions is always an `and`, and there is no way to write an `or` **across different
 variables**, nor to negate a list as a whole. That is where the field stops: a service that would

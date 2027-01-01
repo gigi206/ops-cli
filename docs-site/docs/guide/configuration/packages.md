@@ -30,7 +30,8 @@ go. It names them before anything is built: rename one.
 [`sbx config check`](../cli/config#sbx-config-check) says the same without a launch.
 
 The load drops, with a warning, an entry whose name holds anything but letters, digits, `_`,
-`-` and `.`, or whose value no backend reads. `sbx config set` refuses to write either.
+`-` and `.`, or is longer than 195 characters, past which nix has no room for the store paths it
+names, or whose value no backend reads. `sbx config set` refuses to write any of them.
 
 See also: [Provisioning](../concepts/provisioning) · [`[tools]` (mise)](tools) · [`sbx search`](../cli/search) · [`sbx upgrade`](../housekeeping/upgrade).
 

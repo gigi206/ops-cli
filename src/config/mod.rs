@@ -3788,9 +3788,6 @@ fn apply_devices(
     };
     for entry in &raw.allow {
         let path = entry.trim();
-        if path.is_empty() {
-            continue;
-        }
         match validate_device_path(path) {
             Ok(p) => devices.push(p),
             Err(reason) => warnings.push(format!(

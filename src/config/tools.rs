@@ -146,9 +146,7 @@ pub(super) fn apply_packages(
         let origin = folded.label(source, load::Folded::Package, &name);
         let source: &str = &origin;
         if !is_valid_package_name(&name) {
-            warnings.push(format!(
-                "{source}: ignoring malformed package name `{name}`"
-            ));
+            warnings.push(format!("{source}: {}", unusable_name("package", &name)));
             continue;
         }
         if out.overrides_trusted(&name, state) {
@@ -721,9 +719,7 @@ pub(super) fn apply_resolvers(
             continue;
         }
         if !is_valid_package_name(&name) {
-            warnings.push(format!(
-                "{source}: ignoring malformed {label} name `{name}`"
-            ));
+            warnings.push(format!("{source}: {}", unusable_name(label, &name)));
             continue;
         }
         if out.overrides_trusted(&name, state) {
@@ -783,7 +779,7 @@ pub(super) fn apply_flakes(
         let origin = folded.label(source, load::Folded::Flake, &name);
         let source: &str = &origin;
         if !is_valid_package_name(&name) {
-            warnings.push(format!("{source}: ignoring malformed flake name `{name}`"));
+            warnings.push(format!("{source}: {}", unusable_name("flake", &name)));
             continue;
         }
         if out.overrides_trusted(&name, state) {
@@ -1007,18 +1003,27 @@ fn is_injection_free_url(url: &str) -> bool {
 }
 
 /// The transport a fetched package source may carry, returning the URL past its scheme so a caller
-/// keeps checking the rest exactly as it did. `https://` is always admissible; `http://` only when
-/// the resolved config opted in with [`Resolved::allow_insecure_http`].
+/// keeps checking the rest. `https://` is always admissible; `http://` only when the resolved
+/// config opted in with [`Resolved::allow_insecure_http`]. A URL that names no host after it is
+/// refused, as nothing can be fetched from it.
 ///
 /// One definition for every validator that takes a plain URL, so the opt-in means the same thing
 /// wherever it is honored. A `flake:` reference spells its transport inside a scheme of its own and
 /// is judged by [`plaintext_transport`].
 fn strip_fetch_scheme(url: &str, allow_insecure_http: bool) -> Option<&str> {
-    url.strip_prefix("https://").or_else(|| {
+    let rest = url.strip_prefix("https://").or_else(|| {
         allow_insecure_http
             .then(|| url.strip_prefix("http://"))
             .flatten()
-    })
+    })?;
+    (!rest.starts_with(['/', ':']) && !rest.is_empty()).then_some(rest)
+}
+
+/// Whether `rest`, a URL past its scheme, names a file on its host: a path, and neither the root
+/// nor a directory. An archive's suffix does not tell, as a host may end in it
+/// (`https://vendor.deb`).
+fn names_a_file(rest: &str) -> bool {
+    rest.contains('/') && !rest.ends_with('/')
 }
 
 /// A `deb:` URL: an `https://` URL to a prebuilt `.deb`. Required to be HTTPS (the fetch is not
@@ -1037,7 +1042,9 @@ fn strip_fetch_scheme(url: &str, allow_insecure_http: bool) -> Option<&str> {
 /// module is private to `sandbox`, so the path does not resolve from this one.)
 pub(crate) fn is_valid_deb_url(url: &str, allow_insecure_http: bool) -> bool {
     strip_fetch_scheme(url, allow_insecure_http).is_some_and(|rest| {
-        !rest.is_empty() && url.to_ascii_lowercase().ends_with(".deb") && is_injection_free_url(url)
+        names_a_file(rest)
+            && url.to_ascii_lowercase().ends_with(".deb")
+            && is_injection_free_url(url)
     })
 }
 
@@ -1049,7 +1056,7 @@ pub(crate) fn is_valid_deb_url(url: &str, allow_insecure_http: bool) -> bool {
 /// interpolated into a generated nix expression and a `nix store prefetch-file` argument.
 pub(crate) fn is_valid_appimage_url(url: &str, allow_insecure_http: bool) -> bool {
     strip_fetch_scheme(url, allow_insecure_http).is_some_and(|rest| {
-        !rest.is_empty()
+        names_a_file(rest)
             && url.to_ascii_lowercase().ends_with(".appimage")
             && is_injection_free_url(url)
     })
@@ -1069,12 +1076,8 @@ pub(crate) fn is_valid_appimage_url(url: &str, allow_insecure_http: bool) -> boo
 /// value is interpolated into a generated nix expression and a `nix store prefetch-file` argument.
 /// A URL that is only a host is refused: the program is a path on it, never the root.
 pub(crate) fn is_valid_binary_url(url: &str, allow_insecure_http: bool) -> bool {
-    strip_fetch_scheme(url, allow_insecure_http).is_some_and(|rest| {
-        rest.split('/').next().is_some_and(|host| !host.is_empty())
-            && rest.contains('/')
-            && !rest.ends_with('/')
-            && is_injection_free_url(url)
-    })
+    strip_fetch_scheme(url, allow_insecure_http)
+        .is_some_and(|rest| names_a_file(rest) && is_injection_free_url(url))
 }
 
 /// A `tarball:` URL: an `https://` URL to a prebuilt application `.tar.gz`/`.tgz`. The sibling of
@@ -1087,7 +1090,7 @@ pub(crate) fn is_valid_binary_url(url: &str, allow_insecure_http: bool) -> bool 
 pub(crate) fn is_valid_tarball_url(url: &str, allow_insecure_http: bool) -> bool {
     strip_fetch_scheme(url, allow_insecure_http).is_some_and(|rest| {
         let lower = url.to_ascii_lowercase();
-        !rest.is_empty()
+        names_a_file(rest)
             && (lower.ends_with(".tar.gz") || lower.ends_with(".tgz"))
             && is_injection_free_url(url)
     })
@@ -1135,8 +1138,7 @@ pub(crate) fn is_valid_deb_apt_locator(s: &str, allow_insecure_http: bool) -> bo
     let Some(url) = s.strip_prefix("apt:") else {
         return false;
     };
-    strip_fetch_scheme(url, allow_insecure_http)
-        .is_some_and(|rest| !rest.is_empty() && is_injection_free_url(url))
+    strip_fetch_scheme(url, allow_insecure_http).is_some() && is_injection_free_url(url)
 }
 
 /// What [`Folding::upsert`] installs on the package beside its declaration: the two fields a
@@ -1154,17 +1156,33 @@ pub(super) struct Decoration {
     pub(super) main: String,
 }
 
+/// The longest package name accepted, which is the longest nix can build. A store path's name holds
+/// at most 211 characters, and the longest one made of a package's is the derivation of an
+/// AppImage's unpacked tree, `<name>-0-extracted.drv`.
+const PACKAGE_NAME_MAX: usize = 211 - "-0-extracted.drv".len();
+
 /// A package label usable as a single path component (it names a garbage-collection
-/// root) and a stable merge key: non-empty, neither `.` nor `..`, and built only
-/// from portable filename characters — so it can never carry a path separator,
-/// escape its directory, or collide with a traversal element.
+/// root) and a stable merge key: non-empty, no longer than [`PACKAGE_NAME_MAX`], neither
+/// `.` nor `..`, and built only from portable filename characters — so it can never carry
+/// a path separator, escape its directory, or collide with a traversal element.
 pub(super) fn is_valid_package_name(name: &str) -> bool {
     !name.is_empty()
+        && name.len() <= PACKAGE_NAME_MAX
         && name != "."
         && name != ".."
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
+/// The load's words for the name of a `what` that [`is_valid_package_name`] refuses.
+fn unusable_name(what: &str, name: &str) -> String {
+    if name.chars().count() > PACKAGE_NAME_MAX {
+        return format!(
+            "ignoring {what} name `{name}` — it is longer than {PACKAGE_NAME_MAX} characters"
+        );
+    }
+    format!("ignoring malformed {what} name `{name}`")
 }
 
 /// A nixpkgs attribute path: a dotted chain of attribute names (e.g.
