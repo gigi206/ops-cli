@@ -2278,6 +2278,39 @@ fn serve_task_socket(data: &Path, pid: u32, socket: &str, answer: fn(&str) -> St
     });
 }
 
+/// From inside a cage, a verb that watches or collects invocations is refused for the side it
+/// belongs to, without a word to the plane the cage reaches: that one offers it nothing of the
+/// kind.
+#[test]
+fn a_task_verb_of_the_host_is_refused_in_a_cage_by_its_side() {
+    let dir = TmpDir::new("l");
+    let plane = dir.path().join("control.sock");
+    let listener = UnixListener::bind(&plane).expect("bind a socket");
+    listener
+        .set_nonblocking(true)
+        .expect("a listener that answers at once");
+    for args in [
+        &["logs"][..],
+        &["status"],
+        &["show", "x"],
+        &["stop", "1"],
+        &["result", "1"],
+    ] {
+        let out = run_view(
+            common::isolated_sbx("")
+                .arg("task")
+                .args(args)
+                .env("XDG_DATA_HOME", dir.path())
+                .env("SBX_TASK_SOCKET", &plane),
+        );
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {err}");
+        let said = format!("sbx: task {}: this is host-side only", args[0]);
+        assert!(err.contains(&said), "{args:?}: {err}");
+        assert!(listener.accept().is_err(), "{args:?} asked the plane");
+    }
+}
+
 /// Across several sessions, `task show` of a name none of them knows passes over one that has ended
 /// since, names each that could not be read, and exits 1 only for those; where none was heard at
 /// all, the ones that ended are what it names. An unknown name is answered with the operations

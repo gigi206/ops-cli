@@ -1231,9 +1231,9 @@ mod tests {
         assert_eq!(last_header_at(&plain, 222).unwrap(), (None, 0));
     }
 
-    /// A header line for `pid`, built through the same writer/parser format the launch uses.
+    /// The header line a launch writes for `pid`.
     fn header_line(pid: u32, started: u64) -> String {
-        format!("=== sbx session {pid} started={started} ===\n")
+        sandbox::session_header(pid, started, None) + "\n"
     }
 
     #[test]

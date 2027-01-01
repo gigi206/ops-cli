@@ -4072,13 +4072,11 @@ mod tests {
 
         std::fs::write(&config, "[fs]\nmisspelled = [\"x\"]\n").unwrap();
         let refused = load(root.path());
-        assert!(!refused.refusals.is_empty(), "the entry stops a launch");
+        assert!(!refused.refusals.is_empty(), "the change stops a launch");
         trust::trust(&store, &config).unwrap();
-        assert_eq!(
-            load(root.path()).set_aside(),
-            aside(false, false),
-            "an entry refused"
-        );
+        let refused = load(root.path());
+        assert!(!refused.refusals.is_empty(), "the entry stops a launch");
+        assert_eq!(refused.set_aside(), aside(false, false), "an entry refused");
         let global = root.join("config/sbx/sbx.toml");
         std::fs::create_dir_all(global.parent().unwrap()).unwrap();
         std::fs::write(&global, "[packages\n").unwrap();
@@ -5908,9 +5906,10 @@ mod tests {
             .iter()
             .find(|l| l.starts_with("allow_insecure_http: true"))
             .unwrap_or_else(|| panic!("the switch is stated: {:?}", preview.summary));
-        assert!(
-            line.contains("package") && !line.contains("rules allow"),
-            "the switch reaches package sources, not the hosts a rule allows: {line}"
+        assert_eq!(
+            line,
+            "allow_insecure_http: true — this app's packages may be fetched over plain HTTP, \
+             unencrypted, from a source written `http://`"
         );
     }
 

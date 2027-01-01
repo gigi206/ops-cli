@@ -2192,10 +2192,10 @@ mod tests {
         };
         let (forgot, session) = serve("forgot.sock", b"err nothing here is called `42`\n");
         assert_eq!(invocation_operation(&forgot, "42"), None);
-        assert_eq!(session.join().unwrap(), "INFO 42\n");
+        assert_eq!(crate::testutil::joined(session), "INFO 42\n");
         let (knows, session) = serve("knows.sock", b"field operation\tdump\nok\n");
         assert_eq!(invocation_operation(&knows, "42").as_deref(), Some("dump"));
-        session.join().unwrap();
+        crate::testutil::joined(session);
 
         let result = client::RunResult::default();
         let doc = serde_json::to_value(run_view(None, &result)).expect("encode");
@@ -2237,7 +2237,7 @@ mod tests {
             plane(unaskable, 4444),
         ];
         let (counts, unread) = running_now(&planes.iter().collect::<Vec<_>>());
-        server.join().expect("the refusing server");
+        crate::testutil::joined(server);
         assert!(counts.is_empty());
         let unread: Vec<_> = unread
             .iter()
@@ -2374,10 +2374,7 @@ mod tests {
         let data = TmpDir::new();
         let _data = EnvVar::set("SBX_DATA_DIR", data.path());
         let _cage = EnvVar::unset(TASK_SOCKET_ENV);
-        let mut session = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .expect("a live process for the session");
+        let mut session = crate::testutil::waiting_with(&[]);
         let pid = session.id();
         std::fs::create_dir_all(sandbox::task_control::task_dir(data.path(), pid))
             .expect("the session's plane directory");
@@ -2406,14 +2403,14 @@ mod tests {
             ExitCode::FAILURE,
             "a session that closed without answering said nothing"
         );
-        plane.join().expect("the stand-in plane");
+        crate::testutil::joined(plane);
         let plane = answered(b"err nothing here is called `x`\n");
         assert_eq!(
             show(),
             ExitCode::from(2),
             "a session that answered that nothing is called `x` is a name that names nothing"
         );
-        plane.join().expect("the stand-in plane");
+        crate::testutil::joined(plane);
         let _ = session.kill();
         let _ = session.wait();
     }

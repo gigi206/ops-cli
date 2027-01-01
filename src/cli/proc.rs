@@ -1163,10 +1163,7 @@ mod tests {
         let data = TmpDir::new();
         let _data_var = EnvVar::set("SBX_DATA_DIR", data.path());
         // Two live sessions: this process, and a child that outlives the load.
-        let mut child = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .expect("start a second live process");
+        let mut child = crate::testutil::waiting_with(&[]);
         let me = Session::current(PathBuf::from("/test"), Kind::Run, SessionRuntime::Project)
             .expect("read this process's session identity");
         let other = Session {

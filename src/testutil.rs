@@ -638,6 +638,16 @@ pub(crate) fn returns_within<T: Send + 'static>(
         .unwrap_or_else(|_| panic!("{what} did not return within {limit:?}"))
 }
 
+/// What the thread of a stand-in gave back, failing the test when it still waits long after it was
+/// asked for: a connection the code under test never made would hold the whole run.
+pub(crate) fn joined<T: Send + 'static>(stand_in: std::thread::JoinHandle<T>) -> T {
+    let limit = std::time::Duration::from_secs(20);
+    match returns_within(limit, "the stand-in", || stand_in.join()) {
+        Ok(gave) => gave,
+        Err(panicked) => std::panic::resume_unwind(panicked),
+    }
+}
+
 /// What `work` gives back, and the processor time this thread spent on it: what a bound on a cost
 /// is held to, since the tests beside it take none of that.
 pub(crate) fn time_of_this_thread<T>(work: impl FnOnce() -> T) -> (T, std::time::Duration) {
