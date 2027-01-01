@@ -47,7 +47,7 @@ The common case: a CLI or TUI that runs in the terminal you launched it from.
 | `aider` | `mise:pipx:aider-chat` (+ `nix:uv`, `nix:python312`, `nix:gcc.cc`) | provider-dependent (BYOK: OpenAI / Anthropic / Gemini / any OpenAI-compatible) |
 | `amp` | `nix:nodejs` (+ `mise:npm:@ampcode/cli`) | `ampcode.com` (account / `AMP_API_KEY`) |
 | `ante` | `mise:github:AntigmaLabs/ante-preview` | provider-dependent (BYOK) or local (`/offline-mode` llama.cpp) |
-| `atomic-agent` | `tarball:resolve` (the tag behind GitHub's `releases/latest` redirect) (+ `nix:chromium`) | local first: a `llama.cpp` server on the host loopback (off until you uncomment its rule), or weights the agent manages in-cage; BYOK cloud optional |
+| `atomic-agent` | `tarball:resolve` (the newest `v*` release, past the vendor's desktop track) (+ `nix:chromium`) | local first: a `llama.cpp` server on the host loopback (off until you uncomment its rule), or weights the agent manages in-cage; BYOK cloud optional |
 | `auggie` | `nix:nodejs` (+ `mise:npm:@augmentcode/auggie`) | `*.api.augmentcode.com` (`AUGMENT_API_TOKEN`) |
 | `autohand` | `nix:nodejs` (+ `mise:npm:autohand-cli`) | `api.autohand.ai` + `code.autohand.ai` (Autohand account) |
 | `claude-code` | `mise:aqua:anthropics/claude-code` | `api.anthropic.com` (BYOK) |

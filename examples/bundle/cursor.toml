@@ -124,8 +124,9 @@ NODE_USE_ENV_PROXY = "1"
 # The `deb:resolve` command for the `cursor` package above. sbx runs it in a hermetic sandbox (base
 # tools only, shared network to reach the vendor API) and pins the `.deb` URL it prints. Cursor's
 # `.deb` URL embeds a version and build hash with no `…/latest/…` alias, so a direct `deb:<url>`
-# would freeze; this queries the download API for the CURRENT `debUrl` instead. `curl -fsSL` fails
-# closed on an HTTP error; the printed URL is re-validated as a `.deb` URL before it is fetched.
+# would freeze; this queries the download API for the CURRENT `debUrl` instead. On an HTTP error
+# `curl -fsSL` prints nothing, so no URL comes out and the launch stops; the one that does is
+# re-validated as a `.deb` URL before it is fetched.
 #
 # ARCHITECTURE: the API takes a platform slug in the vendor's own spelling (`linux-x64`/
 # `linux-arm64`), so the resolver maps `uname -m` onto it and refuses anything else by name.

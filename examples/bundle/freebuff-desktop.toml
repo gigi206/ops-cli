@@ -127,7 +127,11 @@ chromium = "nix:chromium"
 # `.deb`. `-w '%{redirect_url}'` takes the FIRST hop only — the clean release URL, not the
 # time-limited storage URL a full `-L` follow would end at. `-fsS` fails closed on an HTTP error,
 # and the printed URL is re-validated as an `.AppImage` URL before it is fetched.
+#
+# ARCHITECTURE: the resolver branches on `uname -m` and asks for the endpoint the vendor keeps for
+# each (`linux-appimage`/`linux-arm64-appimage`). Any other machine is refused by name.
 [appimage.freebuff]
 resolve = ["sh", "-c", '''
-curl -fsS -o /dev/null -w '%{redirect_url}' "https://freebuff.com/api/desktop/download/linux-appimage"
+case "$(uname -m)" in x86_64) f=linux-appimage ;; aarch64) f=linux-arm64-appimage ;; *) echo "freebuff: the vendor publishes no $(uname -m) build" >&2; exit 1 ;; esac
+curl -fsS -o /dev/null -w '%{redirect_url}' "https://freebuff.com/api/desktop/download/$f"
 ''']

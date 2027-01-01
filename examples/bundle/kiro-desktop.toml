@@ -126,8 +126,9 @@ NODE_USE_ENV_PROXY = "1"
 # The `tarball:resolve` command for the `kiro` package above. sbx runs it in a hermetic sandbox
 # (base tools only; shared network to reach the vendor API) and pins the URL it prints. Kiro's
 # release metadata JSON lists the signed `.tar.gz` under `releases[].url`, and the command extracts
-# that URL directly rather than reconstructing a path. `curl -fsSL` fails closed on an HTTP error,
-# `head -1` keeps a single URL, and sbx re-validates that it is an https `.tar.gz` before fetching.
+# that URL directly rather than reconstructing a path. On an HTTP error `curl -fsSL` prints nothing,
+# so no URL comes out and the launch stops; `head -1` keeps a single URL, and sbx re-validates that
+# it is an https `.tar.gz` before fetching.
 #
 # ARCHITECTURE: x64 only. The vendor serves no `metadata-linux-arm64-stable.json` (it answers 403),
 # so there is nothing to branch onto — the resolver says so rather than handing an aarch64 host an

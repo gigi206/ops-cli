@@ -90,16 +90,27 @@ ATOMIC_AGENT_BROWSER_NO_SANDBOX = "1"
 # URL it prints, validates it is an https `.tar.gz`, and pins it with its content hash. A warm
 # launch reuses the pin offline and never re-runs this.
 #
-# It reads the current tag out of the redirect GitHub answers for `/releases/latest`, then composes
-# the versioned asset path. The vendor also publishes a stable
-# `/releases/latest/download/<asset>` alias, and that is the shape NOT taken, for the reason
-# `examples/README.md` gives: a pin is a content hash, so a URL whose bytes move under it breaks the
-# next launch with a hash mismatch the moment upstream releases. Resolving the tag names an
-# immutable asset instead, and it also keeps the upgrade cheap: an unchanged URL lets `sbx upgrade`
-# skip re-fetching the artifact, which a constant alias never can.
+# It reads the newest release of the AGENT out of the repository's list and prints that release's
+# own asset. The repository publishes two tracks, the agent under `v<version>` and the vendor's
+# desktop app under `desktop-v<version>`, each release of the second a little before the matching
+# one of the first, so GitHub's single `latest` can be the desktop's, which carries no archive of
+# the agent.
+#
+# The vendor also publishes a stable `/releases/latest/download/<asset>` alias, and that is the
+# shape NOT taken, for the reason `examples/README.md` gives: a pin is a content hash, so a URL
+# whose bytes move under it breaks the next launch with a hash mismatch the moment upstream
+# releases. The asset of one release is immutable instead, and it also keeps the upgrade cheap: an
+# unchanged URL lets `sbx upgrade` skip re-fetching the artifact, which a constant alias never can.
 [tarball.atomic-agent]
 resolve = [
     "sh",
     "-c",
-    "case \"$(uname -m)\" in x86_64) a=x64 ;; aarch64) a=arm64 ;; *) echo \"atomic-agent: the vendor publishes no $(uname -m) build\" >&2; exit 1 ;; esac; tag=$(curl -fsS -o /dev/null -w '%{url_effective}' -L https://github.com/AtomicBot-ai/atomic-agent/releases/latest); printf 'https://github.com/AtomicBot-ai/atomic-agent/releases/download/%s/atomic-agent-linux-%s.tar.gz' \"${tag##*/}\" \"$a\"",
+    '''
+case "$(uname -m)" in x86_64) a=x64 ;; aarch64) a=arm64 ;; *) echo "atomic-agent: the vendor publishes no $(uname -m) build" >&2; exit 1 ;; esac
+curl -fsSL "https://api.github.com/repos/AtomicBot-ai/atomic-agent/releases?per_page=100" \
+  | jq -r --arg a "$a" '[.[] | select(.draft == false and .prerelease == false and (.tag_name | test("^v[0-9]")))]
+      | sort_by(.published_at) | reverse | .[0].assets
+      | [.[] | select(.name == "atomic-agent-linux-\($a).tar.gz") | .browser_download_url]
+      | if length == 1 then .[0] else empty end'
+''',
 ]

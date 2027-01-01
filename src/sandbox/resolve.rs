@@ -219,7 +219,7 @@ fn resolve_cage_spec(
 }
 
 /// Run a `resolve` command in its hermetic cage and return the validated download URL it prints. Fails
-/// closed: a non-zero exit reports the command's **stderr** as one line ([`command_failed`]) and
+/// closed: a non-zero exit reports the command's **stderr** as one line ([`explained`]) and
 /// never its stdout; empty output, non-UTF-8 output, or output that `validate` rejects is a hard
 /// error. `validate` is the backend's URL check (so an arbitrary command still cannot point sbx at
 /// a non-`https` or shell/nix-injecting source) and `kind` names the expected shape (e.g.
@@ -268,24 +268,26 @@ pub(crate) fn resolve_url(
         }
     };
     if !out.status.success() {
-        return Err(command_failed(name, &out.stderr));
+        let failed = format!("the `{name}` resolve command failed");
+        return Err(explained(&failed, &out.stderr));
     }
+    // A command that ends on a pipeline succeeds as its last program does, so a `curl` that got no
+    // answer leaves an exit status of zero, no address, and its reason on stderr.
     validate_download_url(name, out.stdout, validate, allow_insecure_http, kind)
+        .map_err(|refused| explained(&refused.to_string(), &out.stderr))
 }
 
-/// The error for a `resolve` command that exited non-zero. Its stderr is a profile's command
-/// talking about a vendor's answer, so it goes through [`super::resolver::one_line`]: whole, on
-/// the one line a terminal shows as written. Pure, so it is testable without bubblewrap.
-fn command_failed(name: &str, stderr: &[u8]) -> io::Error {
+/// The error saying that `what` happened to a `resolve` command, with what the command gave as the
+/// reason. Its stderr is a profile's command talking about a vendor's answer, so it goes through
+/// [`super::resolver::one_line`]: whole, on the one line a terminal shows as written. Pure, so it
+/// is testable without bubblewrap.
+fn explained(what: &str, stderr: &[u8]) -> io::Error {
     let detail = super::resolver::one_line(stderr);
-    io::Error::other(format!(
-        "the `{name}` resolve command failed{}",
-        if detail.is_empty() {
-            String::new()
-        } else {
-            format!(": {detail}")
-        }
-    ))
+    io::Error::other(if detail.is_empty() {
+        what.to_string()
+    } else {
+        format!("{what}: {detail}")
+    })
 }
 
 /// Validate a resolve command's captured stdout as a download URL: valid UTF-8, non-empty after
@@ -335,11 +337,11 @@ mod tests {
     fn a_failed_resolve_command_is_reported_as_one_line_that_drives_nothing() {
         use crate::testutil::{HOSTILE_STDERR, HOSTILE_STDERR_SHOWN};
         assert_eq!(
-            command_failed("tool", HOSTILE_STDERR).to_string(),
+            explained("the `tool` resolve command failed", HOSTILE_STDERR).to_string(),
             format!("the `tool` resolve command failed: {HOSTILE_STDERR_SHOWN}")
         );
         assert_eq!(
-            command_failed("tool", b" \n\x1b\n").to_string(),
+            explained("the `tool` resolve command failed", b" \n\x1b\n").to_string(),
             "the `tool` resolve command failed"
         );
     }
@@ -360,6 +362,15 @@ mod tests {
     /// What the resolve command `probe` gives when `bwrap`, a stand-in, answers in the place of its
     /// cage.
     fn resolved_under(bwrap: &Path, limits: &crate::sandbox::cgroup::Limits) -> io::Result<String> {
+        resolved_as(bwrap, limits, |_, _| true)
+    }
+
+    /// [`resolved_under`], for a backend that takes the addresses `validate` does.
+    fn resolved_as(
+        bwrap: &Path,
+        limits: &crate::sandbox::cgroup::Limits,
+        validate: fn(&str, bool) -> bool,
+    ) -> io::Result<String> {
         let cage = ResolveCage {
             bwrap,
             store_src: PathBuf::from("/data/store/nix"),
@@ -370,7 +381,7 @@ mod tests {
             slug: "demo-app",
         };
         let command = vec!["sh".to_string(), "-c".to_string(), "true".to_string()];
-        resolve_url(&cage, "probe", &command, |_, _| true, false, "`.tar.gz`")
+        resolve_url(&cage, "probe", &command, validate, false, "`.tar.gz`")
     }
 
     /// The default ceilings, which is what a configuration declaring no `[limits]` resolves to.
@@ -564,6 +575,31 @@ mod tests {
         assert_eq!(
             why.to_string(),
             "the `probe` resolve command failed: no release"
+        );
+    }
+
+    /// A command that succeeds and gives no address to take is refused with the reason it gave: a
+    /// pipeline ends as its last program does, so a `curl` that got no answer is heard on stderr
+    /// alone.
+    #[test]
+    fn a_command_that_gives_no_address_is_refused_with_the_reason_it_gave() {
+        let tmp = crate::testutil::TmpDir::new();
+        let fake = tmp.join("fake-bwrap");
+        let refusal = |printed: &str| {
+            let body = format!("{printed}\necho 'curl: (22) error: 403' >&2\n");
+            crate::testutil::write_script(&fake, &body);
+            resolved_as(&fake, &INERT_LIMITS, |url, _| url.ends_with(".tar.gz"))
+                .expect_err("no address was given")
+                .to_string()
+        };
+        assert_eq!(
+            refusal(""),
+            "the `probe` resolve command printed no download URL: curl: (22) error: 403"
+        );
+        assert_eq!(
+            refusal("echo https://example.com/x.zip"),
+            "the `probe` resolve command printed a URL that is not a valid `.tar.gz` source: \
+             https://example.com/x.zip: curl: (22) error: 403"
         );
     }
 

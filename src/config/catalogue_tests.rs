@@ -1557,6 +1557,252 @@ fn the_rovo_command_hands_its_input_to_the_sign_in_it_is_asked_for() {
     assert_eq!(out.stdout, "rovodev auth login --token\nthe-token");
 }
 
+/// Every `resolve` command the catalogue ships, each with the file and the package it is for.
+fn shipped_resolvers() -> Vec<(String, Vec<String>)> {
+    let bundles = shipped_files("examples/bundle").into_iter().map(|path| {
+        let raw = shipped_bundle(&path);
+        (path, [raw.tarball, raw.deb, raw.appimage, raw.binary])
+    });
+    let apps = shipped_files("examples/app").into_iter().map(|path| {
+        let bytes = std::fs::read(&path).expect("read the profile");
+        let raw = schema::parse_app(&bytes).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        (path, [raw.tarball, raw.deb, raw.appimage, raw.binary])
+    });
+    let mut found = Vec::new();
+    for (path, tables) in bundles.chain(apps) {
+        let file = path.file_name().unwrap().to_string_lossy();
+        for (package, table) in tables.into_iter().flatten() {
+            // A table may hold what goes with an artifact, and no command.
+            if !table.resolve.is_empty() {
+                found.push((format!("{package} of {file}"), table.resolve));
+            }
+        }
+    }
+    assert!(found.len() >= 18, "only {} resolve commands", found.len());
+    found
+}
+
+/// The far end a shipped `resolve` command asks: a `curl` and a `uname` in place of the host's.
+struct Vendor {
+    tmp: TmpDir,
+}
+
+impl Vendor {
+    /// One that answers every request with `body`, or refuses every one with a 503.
+    fn answering(body: Option<&str>) -> Self {
+        let tmp = TmpDir::new();
+        let told = crate::testutil::sh_word(&tmp.path().join("asked"));
+        let curl = match body {
+            Some(text) => {
+                let page = tmp.path().join("page");
+                std::fs::write(&page, text).unwrap();
+                format!("exec cat {}", crate::testutil::sh_word(&page))
+            }
+            // What `-w` asks for is written whatever came of the request.
+            None => "for a; do [ \"$w\" = -w ] && form=$a; w=$a\n\
+                     case $a in https://*) url=$a ;; esac; done\n\
+                     case $form in *url_effective*) printf %s \"$url\" ;; esac\n\
+                     echo 'curl: (22) The requested URL returned error: 503' >&2; exit 22"
+                .to_string(),
+        };
+        std::fs::create_dir(tmp.path().join("programs")).unwrap();
+        for (name, body) in [
+            ("curl", curl),
+            (
+                "uname",
+                format!("echo \"uname $*\" >> {told}; echo \"$MACHINE\""),
+            ),
+        ] {
+            crate::testutil::write_script(&tmp.path().join("programs").join(name), &body);
+        }
+        Self { tmp }
+    }
+
+    /// What `command` prints and says on `machine`, and whether it asked which one it is on.
+    fn asked_by(&self, command: &[String], machine: &str) -> (crate::testutil::Ran, bool) {
+        let asked = self.tmp.path().join("asked");
+        std::fs::write(&asked, "").unwrap();
+        let mut run = std::process::Command::new(program_on_path(&command[0]));
+        run.args(&command[1..])
+            .env_clear()
+            .env("PATH", before_host_path(&self.tmp.path().join("programs")))
+            .env("MACHINE", machine)
+            .stdin(std::process::Stdio::null());
+        let ran = crate::testutil::run_within(&mut run, "the shipped resolve command");
+        let asked = std::fs::read_to_string(&asked).unwrap();
+        (ran, asked.lines().any(|line| line == "uname -m"))
+    }
+}
+
+/// A vendor that does not answer is said to have given no address: a shipped command never composes
+/// one around a version it did not read, which the launch would report as a file that is not there
+/// and `sbx upgrade --dry-run` as a move.
+#[test]
+fn every_shipped_resolver_gives_no_address_when_its_vendor_does_not_answer() {
+    let vendor = Vendor::answering(None);
+    let mut wrong = Vec::new();
+    for (package, command) in shipped_resolvers() {
+        for machine in ["x86_64", "aarch64"] {
+            let (ran, _) = vendor.asked_by(&command, machine);
+            let gave = ran.status.success() && !ran.stdout.trim().is_empty();
+            if gave || ran.stderr.trim().is_empty() {
+                wrong.push(format!("{package}, {machine}: `{}`", ran.stdout.trim()));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The build a shipped command names is one for the machine that runs it, which it has to ask: some
+/// do before they ask their vendor, and some once it has answered with a version.
+#[test]
+fn every_shipped_resolver_asks_which_machine_it_is_on() {
+    let vendors = [None, Some("1.2.3")].map(Vendor::answering);
+    let mut wrong = Vec::new();
+    for (package, command) in shipped_resolvers() {
+        let asks = |vendor: &Vendor| vendor.asked_by(&command, "aarch64").1;
+        if !vendors.iter().any(asks) {
+            wrong.push(package);
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The commands whose vendor answers alike on every machine name the build of theirs, out of the
+/// track that carries it, and refuse a machine the vendor builds for nothing.
+#[test]
+fn a_shipped_resolver_names_the_build_of_its_machine() {
+    if crate::pathfind::find_on_path("jq").is_none() {
+        skip_incapable!("skipping: no `jq` on PATH to run the shipped resolve commands with");
+        return;
+    }
+    let assets = |names: &[&str]| -> serde_json::Value {
+        let asset = |name: &&str| {
+            let url = format!("https://vendor.test/{name}");
+            serde_json::json!({"name": name, "browser_download_url": url})
+        };
+        names.iter().map(asset).collect()
+    };
+    let openwork = serde_json::json!({"assets": assets(&[
+        "openwork-cloud-linux-arm64-0.9.1.AppImage",
+        "openwork-cloud-linux-x86_64-0.9.1.AppImage",
+        "openwork-linux-arm64-0.9.1.AppImage",
+        "openwork-linux-x86_64-0.9.1.AppImage",
+        "openwork-linux-x86_64-0.9.1.AppImage.sig",
+    ])});
+    let release = |tag: &str, day: u32, names: &[&str]| {
+        serde_json::json!({
+            "draft": false,
+            "prerelease": false,
+            "tag_name": tag,
+            "published_at": format!("2000-01-{day:02}T00:00:00Z"),
+            "assets": assets(names),
+        })
+    };
+    // Each track is released beside the other, and either may be the newest of the repository.
+    let traycer = serde_json::json!([
+        release("v9.0.0", 9, &["traycer-linux-amd64.tar.gz"]),
+        release(
+            "desktop-v2.0.1",
+            8,
+            &[
+                "traycer-desktop-linux-amd64.deb",
+                "traycer-desktop-linux-arm64.deb",
+                "traycer-desktop-linux-arm64.AppImage",
+            ],
+        ),
+    ]);
+    let archives = [
+        "atomic-agent-linux-arm64.tar.gz",
+        "atomic-agent-linux-arm64.tar.gz.sha256",
+        "atomic-agent-linux-x64.tar.gz",
+    ];
+    let mut early = release("v0.13.0", 9, &["early/atomic-agent-linux-x64.tar.gz"]);
+    early["prerelease"] = true.into();
+    let atomic = serde_json::json!([
+        release("desktop-v0.0.14", 8, &["stable-linux.yml"]),
+        early,
+        release("v0.11.1", 2, &["old/atomic-agent-linux-x64.tar.gz"]),
+        release("v0.12.0", 7, &archives),
+    ]);
+
+    for (package, page, builds) in [
+        (
+            "openwork of openwork.toml",
+            openwork,
+            [
+                "openwork-linux-x86_64-0.9.1.AppImage",
+                "openwork-linux-arm64-0.9.1.AppImage",
+            ],
+        ),
+        (
+            "traycer-desktop of traycer-desktop.toml",
+            traycer,
+            [
+                "traycer-desktop-linux-amd64.deb",
+                "traycer-desktop-linux-arm64.deb",
+            ],
+        ),
+        (
+            "atomic-agent of atomic-agent.toml",
+            atomic,
+            [
+                "atomic-agent-linux-x64.tar.gz",
+                "atomic-agent-linux-arm64.tar.gz",
+            ],
+        ),
+    ] {
+        let command = shipped_resolver(package);
+        let vendor = Vendor::answering(Some(&page.to_string()));
+        for (machine, build) in ["x86_64", "aarch64"].iter().zip(builds) {
+            let (ran, _) = vendor.asked_by(&command, machine);
+            assert_eq!(
+                ran.stdout.trim(),
+                format!("https://vendor.test/{build}"),
+                "{package}, {machine}: {}",
+                ran.stderr
+            );
+        }
+        refuses_another_machine(&vendor, &command, package);
+    }
+
+    // This one asks the vendor for a build by name, and prints where that sends it.
+    let package = "freebuff of freebuff-desktop.toml";
+    let command = shipped_resolver(package);
+    let vendor = Vendor::answering(None);
+    let programs = vendor.tmp.path().join("programs");
+    crate::testutil::write_script(&programs.join("curl"), "for a; do :; done; echo \"$a\"");
+    for (machine, build) in [
+        ("x86_64", "linux-appimage"),
+        ("aarch64", "linux-arm64-appimage"),
+    ] {
+        let (ran, _) = vendor.asked_by(&command, machine);
+        let asked = format!("https://freebuff.com/api/desktop/download/{build}");
+        assert_eq!(ran.stdout.trim(), asked, "{machine}");
+    }
+    refuses_another_machine(&vendor, &command, package);
+}
+
+/// The shipped `resolve` command of `package`, as [`shipped_resolvers`] names it.
+fn shipped_resolver(package: &str) -> Vec<String> {
+    let mut all = shipped_resolvers().into_iter();
+    let found = all.find(|(name, _)| name == package);
+    found.unwrap_or_else(|| panic!("no `{package}`")).1
+}
+
+/// `command` stops on a machine its vendor builds for nothing, naming it.
+#[track_caller]
+fn refuses_another_machine(vendor: &Vendor, command: &[String], package: &str) {
+    let (ran, _) = vendor.asked_by(command, "riscv64");
+    assert!(!ran.status.success(), "{package} gave `{}`", ran.stdout);
+    assert_eq!(ran.stdout, "", "{package}");
+    assert!(
+        ran.stderr.contains("the vendor publishes no riscv64 build"),
+        "{package}: {}",
+        ran.stderr
+    );
+}
+
 /// The shipped `provision` of `<bundle>`, as the script a shell would run.
 fn shipped_install_step(name: &str) -> String {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

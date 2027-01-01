@@ -90,7 +90,7 @@ mute = [
 NODE_USE_SYSTEM_CA = "1"
 
 [packages]
-# The desktop's own linux-amd64 `.deb`, resolved from the `desktop-v*` track — see the header for
+# The desktop's own linux `.deb`, resolved from the `desktop-v*` track — see the header for
 # why the `deb:github:` shorthand cannot serve a repository that publishes three tracks.
 traycer-desktop = "deb:resolve"
 # An in-cage Chromium for the device-login approval page, which the shell opens with
@@ -103,15 +103,19 @@ chromium = "nix:chromium"
 #
 # This runs host-side in sbx's hermetic resolve cage, not in the app's cage, so it uses the host
 # network rather than the `allow` list above — that list governs the app's own egress at runtime.
+#
+# ARCHITECTURE: the resolver branches on `uname -m` and follows the vendor's own naming
+# (`amd64`/`arm64`). Any other machine is refused by name.
 [deb.traycer-desktop]
 resolve = [
     "sh",
     "-c",
     '''
+case "$(uname -m)" in x86_64) a=amd64 ;; aarch64) a=arm64 ;; *) echo "traycer-desktop: the vendor publishes no $(uname -m) build" >&2; exit 1 ;; esac
 curl -fsSL "https://api.github.com/repos/traycerai/traycer/releases?per_page=100" \
-  | jq -r '[.[] | select(.draft == false and .prerelease == false and (.tag_name | startswith("desktop-v")))]
+  | jq -r --arg a "$a" '[.[] | select(.draft == false and .prerelease == false and (.tag_name | startswith("desktop-v")))]
       | sort_by(.published_at) | reverse | .[0].assets
-      | [.[] | select(.name == "traycer-desktop-linux-amd64.deb") | .browser_download_url]
+      | [.[] | select(.name == "traycer-desktop-linux-\($a).deb") | .browser_download_url]
       | if length == 1 then .[0] else empty end'
 ''',
 ]

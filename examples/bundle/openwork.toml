@@ -38,12 +38,13 @@
 # `sbx upgrade` re-runs it and rolls the pin forward when upstream publishes; a warm launch
 # reuses the pin WITHOUT re-running it (offline). No manual version bump, no third party.
 #
-# The pattern is anchored at both ends (`^openwork-linux-x86_64-<version>.AppImage$`), so a future
-# flavor cannot match it, and the command prints nothing rather than a guess when the release carries
-# no such asset or more than one — a resolver that emits no URL fails the launch instead of pinning
-# the wrong artifact. It selects an x86_64 asset explicitly, like the `kiro-desktop` and
-# `reasonix-desktop` resolvers: on aarch64 it resolves nothing, and upstream does publish an arm64
-# AppImage if you edit the pattern.
+# The pattern is anchored at both ends (`^openwork-linux-<machine>-<version>.AppImage$`), so a
+# future flavor cannot match it, and the command prints nothing rather than a guess when the release
+# carries no such asset or more than one — a resolver that emits no URL fails the launch instead of
+# pinning the wrong artifact.
+#
+# ARCHITECTURE: the resolver branches on `uname -m` and follows the vendor's own naming
+# (`x86_64`/`arm64`). Any other machine is refused by name.
 #
 # The AppImage is EXTRACTED at BUILD time, never self-mounted at runtime: `appimage-run`/`wrapType2`/
 # the raw AppImage all need a runtime FUSE/namespace mount the cage's seccomp denylist blocks, so sbx
@@ -111,12 +112,14 @@ mute = [
 openwork = "appimage:resolve"
 
 # The `appimage:resolve` command for the `openwork` package above (see "THE `appimage:resolve`
-# BACKEND" in the header for why the `github:` locator is not usable here). `-fsSL` fails closed on
-# an HTTP error; the jq filter keeps only the PUBLIC linux x86_64 asset and prints a URL only when
-# exactly one matches, so an ambiguous release resolves to nothing rather than to a guess. The
-# printed URL is re-validated as an `.AppImage` URL before sbx fetches it.
+# BACKEND" in the header for why the `github:` locator is not usable here). On an HTTP error
+# `curl -fsSL` prints nothing, so no URL comes out and the launch stops; the jq filter keeps only
+# the PUBLIC linux asset for this machine and prints a URL only when exactly one matches, so an
+# ambiguous release resolves to nothing rather than to a guess. The printed URL is re-validated as
+# an `.AppImage` URL before sbx fetches it.
 [appimage.openwork]
 resolve = ["sh", "-c", '''
+case "$(uname -m)" in x86_64) a=x86_64 ;; aarch64) a=arm64 ;; *) echo "openwork: the vendor publishes no $(uname -m) build" >&2; exit 1 ;; esac
 curl -fsSL "https://api.github.com/repos/different-ai/openwork/releases/latest" \
-  | jq -r '[.assets[] | select(.name | test("^openwork-linux-x86_64-[0-9][0-9.]*\\.AppImage$")) | .browser_download_url] | if length == 1 then .[0] else empty end'
+  | jq -r --arg a "$a" '[.assets[] | select(.name | test("^openwork-linux-\($a)-[0-9][0-9.]*\\.AppImage$")) | .browser_download_url] | if length == 1 then .[0] else empty end'
 ''']

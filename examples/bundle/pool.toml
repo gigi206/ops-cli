@@ -49,5 +49,5 @@ pool = "tarball:resolve"
 resolve = [
     "sh",
     "-c",
-    "case \"$(uname -m)\" in x86_64) a=amd64 ;; aarch64) a=arm64 ;; *) echo \"pool: the vendor publishes no $(uname -m) build\" >&2; exit 1 ;; esac; v=$(curl -fsS https://downloads.poolside.ai/pool/pool-latest-version.txt | tr -d '[:space:]'); printf 'https://downloads.poolside.ai/pool/%s/pool-linux-%s.tar.gz' \"$v\" \"$a\"",
+    "case \"$(uname -m)\" in x86_64) a=amd64 ;; aarch64) a=arm64 ;; *) echo \"pool: the vendor publishes no $(uname -m) build\" >&2; exit 1 ;; esac; v=$(curl -fsS https://downloads.poolside.ai/pool/pool-latest-version.txt | tr -d '[:space:]'); [ -n \"$v\" ] || { echo \"pool: the vendor named no version\" >&2; exit 1; }; printf 'https://downloads.poolside.ai/pool/%s/pool-linux-%s.tar.gz' \"$v\" \"$a\"",
 ]
