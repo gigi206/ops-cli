@@ -44,7 +44,7 @@ Files licensed under Apache-2.0 (see LICENSE) -- from jbadeau/mise-nix:
   lib/tempdir.lua                  (modified by Ghislain LE MEUR, mktemp-based, Lua 5.1)
   lib/version.lua                  (modified by Ghislain LE MEUR, newest first, builds by system)
   lib/vscode.lua                   (modified by Ghislain LE MEUR, plugin_matcher, unused helper removed)
-  lib/vsix.lua                     (modified by Ghislain LE MEUR, version field, build of this system)
+  lib/vsix.lua                     (modified by Ghislain LE MEUR, version field, build of this system, revision checked)
 
 Files authored by Ghislain LE MEUR (Apache-2.0):
   lib/plugin_matcher.lua           (shared plugin-detection helpers)

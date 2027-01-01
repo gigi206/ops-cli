@@ -42,16 +42,17 @@ local version, platform = require("version"), require("platform")
 
 -- A package as the index describes it: the newest release first, each with its own order of
 -- systems.
-local function build(system, commit)
-  return { system = system, commit_hash = commit, attribute_path = "tool" }
+local function build(system, commit, attribute)
+  return { system = system, commit_hash = commit, attribute_path = attribute or "tool" }
 end
+local pc, arm = ("a1"):rep(20), ("b2"):rep(20)
 local releases = {
   { version = "3.0.0-rc1", platforms_summary = "Linux and macOS",
     platforms = { build("aarch64-darwin", "mac3"), build("x86_64-linux", "pc3") } },
   { version = "2.1.0", platforms_summary = "Linux and macOS",
     platforms = { build("x86_64-darwin", "mac21"), build("x86_64-linux", "pc21") } },
   { version = "2.0.0", platforms_summary = "Linux and macOS",
-    platforms = { build("x86_64-linux", "pc2"), build("aarch64-linux", "arm2") } },
+    platforms = { build("x86_64-linux", pc), build("aarch64-linux", arm) } },
   { version = "1.0.0", platforms_summary = "Linux",
     platforms = { build("aarch64-linux", "arm1"), build("x86_64-linux", "pc1") } },
 }
@@ -86,12 +87,43 @@ end
 function cases.the_build_is_the_one_of_the_machine()
   answers["nix build"] = "/nix/store/x-tool\n"
   for system, commit in pairs({
-    ["x86_64-linux"] = "pc2", ["aarch64-linux"] = "arm2",
+    ["x86_64-linux"] = pc, ["aarch64-linux"] = arm,
   }) do
     local built = require("vsix").from_nixhub("tool", "2.0.0", system)
     same(built.flake_ref, "github:NixOS/nixpkgs/" .. commit .. "#tool", system)
     same(asked[#asked]:find(commit .. "#tool", 1, true) ~= nil, true, asked[#asked])
   end
+end
+
+function cases.a_build_the_index_describes_badly_reaches_no_command()
+  answers["nix build"] = "/nix/store/x-tool\n"
+  local system, listed = "x86_64-linux", releases[3].platforms
+  local function given(described)
+    releases[3].platforms = { described }
+    local before = #asked
+    local ok, why = pcall(require("vsix").from_nixhub, "tool", "2.0.0", system)
+    releases[3].platforms = listed
+    return ok, tostring(why), #asked - before
+  end
+  for what, described in pairs({
+    ["no revision"] = { system = system, attribute_path = "tool" },
+    ["a number"] = build(system, 12),
+    ["a short one"] = build(system, pc:sub(2)),
+    ["a long one"] = build(system, pc .. "a"),
+    ["a branch of that length"] = build(system, ("x"):rep(40)),
+    ["capitals"] = build(system, pc:upper()),
+    ["no attribute"] = { system = system, commit_hash = pc },
+    ["an empty attribute"] = build(system, pc, ""),
+    ["an attribute with a space"] = build(system, pc, "tool --impure"),
+    ["an attribute with a mark"] = build(system, pc, "tool^out"),
+    ["an attribute on two lines"] = build(system, pc, "tool\n"),
+  }) do
+    local ok, why, commands = given(described)
+    same(ok, false, what)
+    same(why:find("no usable build of tool@2.0.0", 1, true) ~= nil, true, why)
+    same(commands, 0, what .. ": the commands run")
+  end
+  same(given(build(system, pc, "python3Packages.tool_2-x+y")), true, "an attribute path")
 end
 
 function cases.mise_lists_the_versions_built_for_the_machine_the_newest_last()

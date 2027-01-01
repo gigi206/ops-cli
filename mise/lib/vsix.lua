@@ -11,6 +11,15 @@ local logger = require("logger")
 
 local M = {}
 
+-- Whether a build the index describes can go into a flake reference: a whole revision, and an
+-- attribute of the characters one is written with. The index is a third party, and sbx holds what
+-- it reads there to the same on the host (`release_pin`, `src/sandbox/nixhub.rs`).
+local function is_usable(build)
+  local commit, attribute = build.commit_hash, build.attribute_path
+  return type(commit) == "string" and #commit == 40 and not commit:find("[^0-9a-f]")
+    and type(attribute) == "string" and attribute:find("^[A-Za-z0-9_.+-]+$") ~= nil
+end
+
 -- Build a package from nixhub metadata, for the nix system `system`
 function M.from_nixhub(tool, requested_version, system)
   local start_time = os.time()
@@ -23,6 +32,10 @@ function M.from_nixhub(tool, requested_version, system)
   -- A release is built from another revision on another system: resolving the
   -- version kept only those with a build for this one.
   local platform_build = version.build_for(release, system)
+  if not is_usable(platform_build) then
+    error(string.format("The index gives no usable build of %s@%s: its revision or its attribute is malformed",
+      tool, release.version))
+  end
 
   -- Build Nix flake reference
   local repo_url = platform.get_nixpkgs_repo_url()

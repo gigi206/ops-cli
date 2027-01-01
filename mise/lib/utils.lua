@@ -173,11 +173,11 @@ end
 local function save_to_cache(cache_file, env)
   local ok, payload = pcall(json.encode, env)
   if not ok or type(payload) ~= "string" then return end
-  -- Tmp filename includes time + 7-digit random so two parallel writers
-  -- never collide on the staging path. mktemp(1) would be safer (atomic
-  -- O_EXCL) but cmd.exec's stdout-only contract makes it awkward to read
-  -- the path back; the predictable name is fine for a best-effort cache
-  -- inside a directory the plugin owns (`.mise-nix/`).
+  -- The staging name holds the time and a random number. `math.random` is not
+  -- seeded, so two writers in the same second can share the name: they write the
+  -- same bytes, and a reader that meets a file cut short takes it for a miss. The
+  -- predictable name is fine for a best-effort cache inside a directory the
+  -- plugin owns (`.mise-nix/`).
   local tmp = cache_file .. ".tmp." .. tostring(os.time()) ..
               "." .. tostring(math.random(1000000, 9999999))
   local fout = io.open(tmp, "w")
@@ -196,10 +196,9 @@ end
 ---"Failed to load environment" error downstream.
 ---
 ---Two subtleties worth calling out:
----  1. `cd %q && ...; echo <marker>` pattern -- mise's native cmd.exec
----     swallows non-zero exit codes and always returns stdout, so we
----     cannot rely on pcall() to signal git failures. Parse the marker
----     instead.
+---  1. The command prints `tracked` or `untracked` and exits 0 either way:
+---     mise's native cmd.exec raises on a non-zero exit, and the error would
+---     not say whether git answered no or could not run.
 ---  2. `git` in the container PATH may be a mise shim
 ---     (`/opt/mise/data/shims/git`) that re-invokes mise, which in turn
 ---     re-runs every [env] hook -- including this one -- causing an
