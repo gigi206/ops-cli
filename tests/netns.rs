@@ -304,12 +304,7 @@ exec {bwrap} --info-fd 9 --block-fd "$block" "$@" 9>{report} {{info}}>&-
         unread = common::sh(&dir.join("unread")),
         done = common::sh(&dir.join("done")),
     );
-    std::fs::write(&slow, script).expect("write the stand-in");
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o755))
-            .expect("make the stand-in executable");
-    }
+    common::write_executable(&slow, &script);
     slow
 }
 
@@ -877,12 +872,7 @@ echo ran
 "#,
         unread = common::sh(&unread),
     );
-    std::fs::write(&stand_in, script).expect("write the stand-in");
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&stand_in, std::fs::Permissions::from_mode(0o755))
-            .expect("make the stand-in executable");
-    }
+    common::write_executable(&stand_in, &script);
     let out = holder_output(
         Command::new(env!("CARGO_BIN_EXE_sbx"))
             .args(["__netns-holder", "--"])

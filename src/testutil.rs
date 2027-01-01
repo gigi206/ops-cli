@@ -2107,17 +2107,6 @@ mod fixture_root_tests {
                 "both name the binary and start nothing: it is put first on the `PATH` of the \
                  shells the suite drives, which `common::isolate` holds",
             ),
-            (
-                "fs.rs",
-                3,
-                "each sets the config, holds the host's git and runs where no project config is",
-            ),
-            (
-                "help.rs",
-                1,
-                "launched without `HOME` or a data directory, where the launch stops before any \
-                 config is read",
-            ),
             ("install.rs", 1, NEITHER),
             ("net.rs", 1, SET_BY_SITE),
             ("netns.rs", 8, NEITHER),

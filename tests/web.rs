@@ -65,14 +65,48 @@ fn page_of(link: &str) -> std::io::Result<String> {
     Ok(text.lines().next().unwrap_or_default().to_string())
 }
 
+/// A process that is no child of the test, killed however the test ends. It is held by a pidfd, so
+/// one that ended, and whose pid another process has since, is signalled nothing.
+struct KilledJob(std::os::fd::OwnedFd);
+
+impl KilledJob {
+    fn of(pid: libc::pid_t) -> Self {
+        use std::os::fd::FromRawFd as _;
+        // SAFETY: `pidfd_open` only reads `pid`; it returns a new descriptor, or -1.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        assert!(fd >= 0, "pid {pid}: {}", std::io::Error::last_os_error());
+        // SAFETY: the descriptor was just opened, and nothing else owns it.
+        KilledJob(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as libc::c_int) })
+    }
+}
+
+impl Drop for KilledJob {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd as _;
+        // SAFETY: `pidfd_send_signal` with a null `siginfo` sends the signal as `kill` would, to
+        // the process the pidfd pins. A refusal means that process has exited.
+        unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                self.0.as_raw_fd(),
+                libc::SIGKILL,
+                std::ptr::null::<libc::siginfo_t>(),
+                0,
+            );
+        }
+    }
+}
+
 /// A job in the background that reads its terminal is stopped by the kernel. The console reads it to
 /// give another link on Enter, and has pages to answer all the same.
 #[test]
 fn a_console_in_the_background_answers_and_reads_the_terminal_once_it_is_back() {
     let home = TmpDir::new("w");
     let mut pty = Pty::open(None);
-    // The shell keeps the terminal until it has read a line, then gives it to the console.
-    let script = "set -m; \"$SBX\" web --no-open & read -r line; fg";
+    // The shell keeps the terminal until it has read a line, then gives it to the console. It tells
+    // the console's pid first: a job is in a group of its own, which the shell's end leaves
+    // running.
+    let script = "set -m; \"$SBX\" web --no-open & echo \"job=$!\"; read -r line; fg";
     let mut command = in_terminal("bash", home.path(), &pty);
     command
         .args(["--norc", "-c", script])
@@ -89,6 +123,13 @@ fn a_console_in_the_background_answers_and_reads_the_terminal_once_it_is_back() 
         "no console: {}",
         String::from_utf8_lossy(&out)
     );
+    let said = String::from_utf8_lossy(&out).into_owned();
+    let job = said
+        .split_whitespace()
+        .find_map(|word| word.strip_prefix("job="))
+        .and_then(|pid| pid.parse().ok())
+        .expect("the console's pid");
+    let _console = KilledJob::of(job);
     let link = links(&out).pop().expect("a link");
     // Past the time its thread takes to read the terminal.
     std::thread::sleep(Duration::from_millis(500));
@@ -212,7 +253,11 @@ fn a_click_on_a_notification_opens_the_page_of_what_waits() {
             .read_line(&mut link)
             .expect("a link");
         // It answers once it has done all it does at its start.
-        assert!(page_of(link.trim()).is_ok(), "{link}");
+        let page = page_of(link.trim());
+        assert!(
+            page.as_ref().is_ok_and(|said| said.contains("200")),
+            "{link}: {page:?}"
+        );
         let name = format!("sbx/web/control-{}.sock", console.0.id());
         let socket = home.path().join(name);
         assert_eq!(socket.exists(), listens, "{wayland} {x11} {remote:?}");

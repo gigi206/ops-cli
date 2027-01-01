@@ -728,27 +728,78 @@ fn proc_ls_shows_a_real_cage_process_tree() {
     );
 }
 
+/// The script of a launch observed by [`observed_until_asleep`]: a `sleep <secs>` that lasts until
+/// the input of the shell ends. `secs` is a fingerprint ([`common::procs`]).
+fn asleep_until_told(secs: &str) -> String {
+    format!("sleep {secs} & read -r line; kill $!")
+}
+
+/// What `cmd` wrote on its standard error, and how it ended, once its feed has shown the `sleep` of
+/// its [`asleep_until_told`] script: the script is told to end then, and not after a time a loaded
+/// machine could spend between two ticks of the feed. One whose feed never shows it is told after
+/// thirty seconds, and the caller's assertion fails on what it wrote.
+fn observed_until_asleep(cmd: &mut Command) -> (String, std::process::ExitStatus) {
+    use std::io::BufRead as _;
+    let mut child = common::pty::Reaped(
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn an observed launch"),
+    );
+    let mut told = child.0.stdin.take();
+    let stderr = child.0.stderr.take().expect("its standard error");
+    let (lines, read) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stderr).split(b'\n') {
+            let _ = lines.send(line.expect("read the feed"));
+        }
+    });
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut said = String::new();
+    loop {
+        let left = match told {
+            Some(_) => deadline.saturating_duration_since(Instant::now()),
+            // What is left to write once it is told ends with the launch.
+            None => Duration::from_secs(60),
+        };
+        match read.recv_timeout(left) {
+            Ok(line) => said.push_str(&format!("{}\n", String::from_utf8_lossy(&line))),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) if told.is_some() => told = None,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                panic!("the launch outlived its input:\n{said}")
+            }
+        }
+        if feed_records_exec_of(&said, "sleep") {
+            told = None;
+        }
+    }
+    reader.join().expect("the feed's reader");
+    (said, child.0.wait().expect("wait for the launch"))
+}
+
 #[test]
 fn run_observe_streams_exec_events() {
     // `sbx run --observe` forces the supervised path and streams a `[sbx:exec]` line to stderr for
-    // each process the command spawns. Teeth: the same run WITHOUT `--observe` (the exec-replace
-    // path, no observer) emits no feed. Non-interactive (stdin null) so it takes the foreground
-    // path, not the pty one. Skipped, not failed, where the host cannot sandbox.
+    // each process the command spawns. Teeth: a run WITHOUT `--observe` (the exec-replace path, no
+    // observer) emits no feed. Its input is no terminal, so it takes the foreground path, not the
+    // pty one. Skipped, not failed, where the host cannot sandbox.
     let (project, data) = (TmpDir::new("p"), TmpDir::new("p"));
     probe_or_skip!(
         "run --observe e2e",
         sandbox_probe(project.path(), data.path())
     );
 
-    // A command that spawns a recognizable child living well past the ~300ms poll tick.
-    let observed = sbx_isolated()
-        .args(["run", "--observe", "--", "sh", "-c", "sleep 1"])
-        .current_dir(project.path())
-        .env("XDG_DATA_HOME", data.path())
-        .stdin(Stdio::null())
-        .output()
-        .expect("run --observe");
-    let err = String::from_utf8_lossy(&observed.stderr);
+    let _sweep = common::procs::FingerprintCleanup(vec!["120.365"]);
+    let (err, status) = observed_until_asleep(
+        sbx_isolated()
+            .args(["run", "--observe", "--", "sh", "-c"])
+            .arg(asleep_until_told("120.365"))
+            .current_dir(project.path())
+            .env("XDG_DATA_HOME", data.path()),
+    );
+    assert!(status.success(), "the observed run failed:\n{err}");
     assert!(
         err.contains("[sbx:exec]"),
         "the observe feed is missing from stderr:\n{err}"
@@ -758,7 +809,7 @@ fn run_observe_streams_exec_events() {
         "the spawned `sleep` should appear in the feed:\n{err}"
     );
 
-    // Teeth: no `--observe`, no feed.
+    // Teeth: no `--observe`, no feed, for a child that lives past the ~300ms poll tick.
     let plain = sbx_isolated()
         .args(["run", "--", "sh", "-c", "sleep 1"])
         .current_dir(project.path())
@@ -784,8 +835,11 @@ fn run_observe_streams_exec_events() {
 #[test]
 fn enforce_decides_the_interpreter_a_shebang_names_in_a_real_cage() {
     let script = "#!/bin/sh\necho SHEBANG-RAN\n";
+    // One data directory for the probe and both launches: what a cage is built from is fetched
+    // once, by the launch whose failure is a skip.
+    let data = TmpDir::new("p");
     let run_with = |deny: &str| {
-        let (project, data) = (TmpDir::new("p"), TmpDir::new("p"));
+        let project = TmpDir::new("p");
         std::fs::write(
             project.path().join(".sbx.toml"),
             format!("[proc]\nmode = \"enforce\"\ndeny = [\"{deny}\"]\n"),
@@ -825,7 +879,7 @@ fn enforce_decides_the_interpreter_a_shebang_names_in_a_real_cage() {
     };
 
     {
-        let (project, data) = (TmpDir::new("p"), TmpDir::new("p"));
+        let project = TmpDir::new("p");
         probe_or_skip!(
             "proc shebang e2e",
             sandbox_probe(project.path(), data.path())
@@ -1160,13 +1214,17 @@ fn a_typed_proc_off_override_disables_a_trusted_projects_enforcement() {
 #[test]
 fn app_run_observe_streams_exec_events() {
     // The feed reaches the primary target — agents launched via `sbx app run`. `--observe` threads
-    // through the app path the same way, forcing supervision and streaming `[sbx:exec]`. Teeth: the
-    // same app run without `--observe` emits no feed. Skipped, not failed, where the host cannot
+    // through the app path the same way, forcing supervision and streaming `[sbx:exec]`. Teeth: an
+    // app run without `--observe` emits no feed. Skipped, not failed, where the host cannot
     // sandbox.
     let (project, data) = (TmpDir::new("p"), TmpDir::new("p"));
     std::fs::write(
         project.path().join(".sbx.toml"),
-        "[app.probe]\ncmd = [\"sh\", \"-c\", \"sleep 1\"]\n",
+        format!(
+            "[app.probe]\ncmd = [\"sh\", \"-c\", \"{}\"]\n\
+             [app.plain]\ncmd = [\"sh\", \"-c\", \"sleep 1\"]\n",
+            asleep_until_told("120.366")
+        ),
     )
     .unwrap();
     probe_or_skip!(
@@ -1174,22 +1232,22 @@ fn app_run_observe_streams_exec_events() {
         sandbox_probe(project.path(), data.path())
     );
 
-    let observed = sbx_isolated()
-        .args(["app", "run", "--observe", "probe"])
-        .current_dir(project.path())
-        .env("XDG_DATA_HOME", data.path())
-        .stdin(Stdio::null())
-        .output()
-        .expect("app run --observe");
-    let err = String::from_utf8_lossy(&observed.stderr);
+    let _sweep = common::procs::FingerprintCleanup(vec!["120.366"]);
+    let (err, status) = observed_until_asleep(
+        sbx_isolated()
+            .args(["app", "run", "--observe", "probe"])
+            .current_dir(project.path())
+            .env("XDG_DATA_HOME", data.path()),
+    );
+    assert!(status.success(), "the observed app run failed:\n{err}");
     assert!(
         feed_records_exec_of(&err, "sleep"),
         "the app's spawned `sleep` should appear in the feed:\n{err}"
     );
 
-    // Teeth: no `--observe`, no feed.
+    // Teeth: no `--observe`, no feed, for a child that lives past the ~300ms poll tick.
     let plain = sbx_isolated()
-        .args(["app", "run", "probe"])
+        .args(["app", "run", "plain"])
         .current_dir(project.path())
         .env("XDG_DATA_HOME", data.path())
         .stdin(Stdio::null())

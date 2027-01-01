@@ -2286,6 +2286,15 @@ struct StandIn {
     server: std::thread::JoinHandle<()>,
 }
 
+/// Wait until nothing takes a connection on `socket`, whose listener has been dropped.
+fn no_longer_served(socket: &std::path::Path) {
+    let gone = common::procs::wait_until(
+        std::time::Instant::now() + std::time::Duration::from_secs(30),
+        || std::os::unix::net::UnixStream::connect(socket).is_err(),
+    );
+    assert!(gone, "{} is still served", socket.display());
+}
+
 impl StandIn {
     fn serve(fx: &Project, pid: u32, replies: &[&str]) -> StandIn {
         let replies: Vec<Reply> = replies.iter().map(|r| Reply::Bytes(r.as_bytes())).collect();
@@ -2352,14 +2361,18 @@ impl StandIn {
 
     /// The command line of each connection, once the sbx run that was to make them has exited. A
     /// reply never asked for fails the test here.
+    ///
+    /// A session with no reply to give is one whose socket nobody serves, and it is handed back
+    /// once that is so: a child a neighbouring test forked may hold a copy of the listener until it
+    /// execs, and takes a connection for as long as it does.
     #[track_caller]
     fn asked(self) -> Vec<String> {
         let StandIn {
             pid,
+            socket,
             replies,
             asked,
             server,
-            ..
         } = self;
         join_within(server, || {
             format!(
@@ -2367,6 +2380,9 @@ impl StandIn {
                 asked.lock().unwrap()
             )
         });
+        if replies == 0 {
+            no_longer_served(&socket);
+        }
         asked.lock().unwrap().clone()
     }
 }
@@ -5346,7 +5362,7 @@ fn follow_against(
     stand_ins: Vec<FollowStandIn>,
 ) -> (String, String, Vec<Vec<String>>) {
     use std::io::{BufRead, BufReader, Read, Write};
-    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::os::unix::net::UnixListener;
     use std::process::Stdio;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
@@ -5360,12 +5376,7 @@ fn follow_against(
         let asked = Arc::new(Mutex::new(Vec::<String>::new()));
         if s.replies.is_empty() {
             drop(listener);
-            // A child a neighbouring test forked may hold a copy until it execs, which takes a
-            // connect for as long as it does.
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while UnixStream::connect(&socket).is_ok() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(10));
-            }
+            no_longer_served(&socket);
             return (std::thread::spawn(|| {}), asked);
         }
         let seen = Arc::clone(&asked);
@@ -6686,7 +6697,7 @@ fn a_deny_that_reaches_few_launches_is_noted_on_one_line() {
     std::fs::write(&edited_to, edited).unwrap();
     let edit = fx
         .cmd(&["config", "edit", "-g"])
-        .env("VISUAL", format!("cp {}", edited_to.display()))
+        .env("VISUAL", format!("cp {}", common::sh(&edited_to)))
         .output()
         .expect("spawn sbx");
     for (out, code, rules, command) in [

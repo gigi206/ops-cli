@@ -748,6 +748,11 @@ fn an_upgrade_goes_on_without_a_store_that_was_removed() {
     std::fs::write(&cached, kept).unwrap();
 
     run(&["plugins", "store", "rm", "mine"], home.path());
+    let listed = run(&["plugins", "list"], home.path());
+    assert!(
+        listed.contains("kp://"),
+        "what the store installed stays: {listed}"
+    );
     ends(gone, 0);
     let verified = run(&["plugins", "verify"], home.path());
     assert!(verified.contains("unchanged since install"), "{verified}");
@@ -1257,8 +1262,10 @@ fn a_publish_flag_without_a_usable_value_is_refused_and_writes_no_key() {
             ));
         }
     }
-    if home.path().join("--rev").exists() {
-        slipped.push("a signing key was written under an option's name, `--rev`".to_string());
+    for key in ["--rev", "k"] {
+        if home.path().join(key).exists() {
+            slipped.push(format!("a signing key was written at `{key}`"));
+        }
     }
     if repo.path().join("catalogue.toml").exists() {
         slipped.push("the tree was published".to_string());
@@ -2286,7 +2293,8 @@ fn a_plugin_directory_whose_name_is_not_utf8_is_said_and_not_loaded() {
     // A file of that kind was never a plugin, and no install name can collide with it.
     std::fs::write(plugins.join(std::ffi::OsStr::from_bytes(b"note\xe9")), b"").unwrap();
 
-    let (_code, out, err) = run_both(&["plugins", "list"], home.path());
+    let (code, out, err) = run_both(&["plugins", "list"], home.path());
+    assert_eq!(code, 0, "{err}");
     assert!(
         !out.contains("hm://") && err.contains(r#""latin\xE9""#) && err.contains("not UTF-8"),
         "the plugin is named and not loaded:\nstdout:\n{out}stderr:\n{err}"
@@ -2315,11 +2323,12 @@ fn a_grant_entry_dropped_for_an_unset_variable_is_written_out() {
          \"$XDG_RUNTIME_DIR/x\\nsbx: note: forged\"]\n",
     )
     .unwrap();
-    let (_code, out, err) = both(
+    let (code, out, err) = both(
         sbx(&["plugins", "list"], home.path())
             .env_remove("HOME")
             .env_remove("XDG_RUNTIME_DIR"),
     );
+    assert_eq!(code, 0, "{err}");
     assert!(
         err.contains("$HOME is not set")
             && err.contains("$XDG_RUNTIME_DIR is not set")
@@ -2439,7 +2448,8 @@ fn an_unreadable_current_directory_is_said_rather_than_read_as_no_config() {
         code == 0 && err.contains("cannot read the current directory") && err.contains("programs"),
         "the install says what it did not read:\nstdout:\n{out}stderr:\n{err}"
     );
-    let (_code, out, err) = run_from_a_removed_cwd(&["plugins", "info", "hm"], home.path());
+    let (code, out, err) = run_from_a_removed_cwd(&["plugins", "info", "hm"], home.path());
+    assert_eq!(code, 0, "{err}");
     assert!(
         err.contains("cannot read the current directory"),
         "the page says what it did not read:\nstdout:\n{out}stderr:\n{err}"
@@ -2517,7 +2527,8 @@ fn an_escape_in_a_refusal_or_an_environment_value_is_written_as_text() {
     for args in [&["plugins", "list"][..], &["plugins", "info", "hm"]] {
         let mut cmd = sbx(args, home.path());
         cmd.env("HM_PATH", "/x\u{1b}[2J");
-        let (_code, out, err) = both(&mut cmd);
+        let (code, out, err) = both(&mut cmd);
+        assert_eq!(code, 0, "{args:?}: {err}");
         assert!(
             out.contains("not runnable") && !out.contains('\u{1b}') && !err.contains('\u{1b}'),
             "`sbx {}` writes what it does not vouch for as text:\nstdout:\n{out}stderr:\n{err}",
@@ -3044,7 +3055,8 @@ fn the_json_store_listing_says_a_store_it_cannot_read() {
         &["plugins", "store", "list"][..],
         &["plugins", "store", "list", "--json"],
     ] {
-        let (_code, out, err) = run_both(args, home.path());
+        let (code, out, err) = run_both(args, home.path());
+        assert_eq!(code, 0, "{args:?}: {err}");
         assert!(
             err.contains("store 'mine'") && err.contains("malformed"),
             "`sbx {}` says the store it cannot read:\nstdout:\n{out}stderr:\n{err}",

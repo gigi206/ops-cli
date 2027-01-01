@@ -970,10 +970,12 @@ fn an_unresolvable_store_is_a_hard_failure() {
     // A relative XDG_STATE_HOME must be ignored (never resolved against the cwd);
     // with HOME also cleared there is no absolute base, so trust must fail loudly
     // rather than write a marker somewhere unexpected.
+    let cwd = TmpDir::new("trust");
     let out = sbx()
         .arg("trust")
         .arg("--yes")
         .arg(&cfg)
+        .current_dir(cwd.path())
         .env("XDG_STATE_HOME", "relative/state")
         .env_remove("HOME")
         .output()
@@ -981,9 +983,14 @@ fn an_unresolvable_store_is_a_hard_failure() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "{stderr}");
     assert!(stderr.contains("cannot locate the trust store"), "{stderr}");
+    assert!(
+        !cwd.path().join("relative").exists(),
+        "nothing is written under the relative path"
+    );
 }
 
-/// A rule write that changes nothing leaves the project trusted, whatever its line endings.
+/// A rule write that changes nothing leaves the project trusted, whatever its line endings, and
+/// with a byte-order mark as without.
 ///
 /// `Written` carries the document text on a no-op as well, and that text is `toml_edit`'s rendering
 /// rather than the bytes on disk: it normalises CRLF to LF and drops a byte-order mark. Attesting
@@ -1001,6 +1008,10 @@ fn a_rule_write_that_changes_nothing_leaves_the_project_trusted() {
         (
             "LF",
             b"[network]\nmode = \"deny\"\nallow = [\"a.example.test\"]\n".to_vec(),
+        ),
+        (
+            "byte-order mark",
+            b"\xef\xbb\xbf[network]\nmode = \"deny\"\nallow = [\"a.example.test\"]\n".to_vec(),
         ),
     ] {
         let state = TmpDir::new("trust");
@@ -1027,6 +1038,7 @@ fn a_rule_write_that_changes_nothing_leaves_the_project_trusted() {
             .expect("spawn sbx net allow");
         let said = String::from_utf8_lossy(&again.stdout).into_owned()
             + &String::from_utf8_lossy(&again.stderr);
+        assert!(again.status.success(), "{label}: {said}");
         assert!(
             said.contains("no change"),
             "{label}: the rule is already there, so the write is a no-op: {said}"

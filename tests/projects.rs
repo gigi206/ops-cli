@@ -201,15 +201,18 @@ fn list_classifies_and_sizes_each_tree() {
         text(&out)
     );
     let s = String::from_utf8_lossy(&out.stdout);
-    for id in ["aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb", "cccccccccccccccc"] {
-        assert!(s.contains(id), "listing is missing tree {id}:\n{s}");
+    // Each on the row of its tree: the sentence that ends the listing names a state too.
+    for (id, state) in [
+        ("aaaaaaaaaaaaaaaa", "idle"),
+        ("bbbbbbbbbbbbbbbb", "dead"),
+        ("cccccccccccccccc", "markerless"),
+    ] {
+        let row = s.lines().find(|line| line.contains(id));
+        assert!(
+            row.is_some_and(|row| row.split_whitespace().any(|word| word == state)),
+            "tree {id} is listed as {state}:\n{s}"
+        );
     }
-    assert!(s.contains("idle"), "missing the idle state:\n{s}");
-    assert!(s.contains("dead"), "missing the dead state:\n{s}");
-    assert!(
-        s.contains("markerless"),
-        "missing the markerless state:\n{s}"
-    );
     // The size column: 4 KiB of content per tree renders a KiB figure, not 0.
     assert!(
         s.contains("KiB"),
@@ -1031,10 +1034,11 @@ fn a_listing_reports_liveness_as_unknown_when_the_registry_cannot_be_read() {
     );
 }
 
-/// The third branch of the same rule, and the one carrying no gate of its own: `sbx gc --all
-/// --prune` drops the gcroot of every holder it does not find live, then removes the unpacked
-/// distribution nothing holds any more. An empty live set is not a no-op here — it is the whole
-/// sweep, run against a cage that may still be reading the tree.
+/// The third branch of the same rule: `sbx gc --all --prune` drops the gcroot of every holder it
+/// does not find live, then removes the unpacked distribution nothing holds any more. An empty live
+/// set is not a no-op here — it is the whole sweep, run against a cage that may still be reading
+/// the tree. Two reads of the registry stand in front of it, and either one stops the sweep: the
+/// command's, before it starts, and the sweep's own, before it drops a root.
 #[test]
 fn gc_all_leaves_a_distribution_tree_alone_when_the_registry_cannot_be_read() {
     let fx = Project::new("projects");

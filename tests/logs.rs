@@ -2039,8 +2039,8 @@ fn the_merged_view_names_a_record_it_cannot_read_rather_than_calling_it_absent()
             FORGED,
         ));
     }
-    // A record this account cannot open, beside the same readable feed. An account that opens it
-    // all the same has nothing to show here.
+    // A record this account cannot open, beside the same readable feed. Root opens it whatever its
+    // mode, so this case is played under an ordinary account alone.
     record(
         "fs",
         b"event seq=1 at=1700000000100 kind=write path=readable.rs\n",
@@ -2132,7 +2132,8 @@ fn a_single_feed_view_names_a_record_it_cannot_read_when_another_places_the_sess
             Some("not opened") => {
                 std::fs::write(&fs, &whole).unwrap();
                 std::fs::set_permissions(&fs, std::fs::Permissions::from_mode(0o000)).unwrap();
-                // An account that opens it all the same has nothing to show here.
+                // Root opens it whatever its mode, so this shape is played under an ordinary
+                // account alone.
                 if std::fs::File::open(&fs).is_ok() {
                     continue;
                 }
