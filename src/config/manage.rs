@@ -6143,7 +6143,8 @@ fn entry_named(path: &Path) -> String {
 /// other place sbx writes a config file it composed: `sbx bundle export --out`, `sbx net groups
 /// export --out` and `sbx app export --out`. A fragment written straight through leaves a truncated
 /// file at a destination whose whole purpose is to be imported back, which is the half-write this
-/// function exists to prevent for the config itself.
+/// function exists to prevent for the config itself. It is taken as bytes, since a profile is
+/// exported as its file holds it, in whatever encoding.
 ///
 /// `fresh_mode` is what a new file is given; a regular file already at `path` keeps its own mode
 /// and its group either way, or loses what the mode gives the group where this user may not put the
@@ -6162,7 +6163,7 @@ fn entry_named(path: &Path) -> String {
 /// leaves the umask to decide, which is what makes those two spellings produce the same file.
 pub(crate) fn write_text(
     path: &Path,
-    text: &str,
+    text: impl AsRef<[u8]>,
     fresh_mode: Option<u32>,
 ) -> Result<(), ManageError> {
     use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
@@ -6205,7 +6206,7 @@ pub(crate) fn write_text(
         std::process::id(),
         crate::sandbox::atomicfile::unique()
     ));
-    if let Err(e) = write_restricted(&tmp, text, mode, group) {
+    if let Err(e) = write_restricted(&tmp, text.as_ref(), mode, group) {
         let _ = std::fs::remove_file(&tmp);
         return Err(err(e));
     }
@@ -6287,14 +6288,14 @@ pub(crate) fn blank_for_editor(path: &Path) -> Option<Blank> {
 /// user's own group instead.
 fn write_restricted(
     path: &Path,
-    text: &str,
+    text: &[u8],
     mode: Option<u32>,
     group: Option<u32>,
 ) -> std::io::Result<()> {
     use std::io::Write as _;
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
     let mut file = create_restricted(path, mode)?;
-    file.write_all(text.as_bytes())?;
+    file.write_all(text)?;
     if let Some(mut mode) = mode {
         if let Some(group) = group
             && file.metadata()?.gid() != group
@@ -6860,9 +6861,9 @@ mod tests {
 
         // The root group, which no user of a test is in.
         let foreign = dir.join("foreign.toml");
-        write_restricted(&foreign, "x", Some(0o664), Some(0)).unwrap();
+        write_restricted(&foreign, b"x", Some(0o664), Some(0)).unwrap();
         assert_eq!(at(&foreign), (own, 0o604));
-        write_restricted(&foreign, "x", Some(0o664), Some(own)).unwrap();
+        write_restricted(&foreign, b"x", Some(0o664), Some(own)).unwrap();
         assert_eq!(at(&foreign), (own, 0o664));
 
         let status = std::fs::read_to_string("/proc/self/status").unwrap();

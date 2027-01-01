@@ -4774,6 +4774,23 @@ fn app_export_does_not_write_through_a_symlink_at_its_destination() {
     assert!(written.contains("cmd = \"demo\""), "{written}");
 }
 
+/// `--out` writes the profile as its file holds it, as standard output does: one saved in an
+/// encoding sbx does not read is handed on as it is, and not repaired into another profile.
+#[test]
+fn app_export_writes_the_bytes_of_the_profile_at_its_destination() {
+    let fx = Project::new("app");
+    fx.write_profile("demo-app", "");
+    let held = b"# caf\xe9\ncmd = \"demo\"\n";
+    std::fs::write(fx.profile_path("demo-app"), held).unwrap();
+
+    let printed = common::output_ok(&mut fx.cmd(&["app", "export", "demo-app"]));
+    assert_eq!(printed.stdout, held);
+    let to = fx.proj.path().join("export.toml");
+    let out = fx.run_with_path(&["app", "export", "demo-app", "--out"], &to, &[]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(std::fs::read(&to).unwrap(), held, "{}", text(&out));
+}
+
 /// The destination an export is given is typed, so a line break in it started a line of its own
 /// when the write was refused, and the refusal named it twice: once as typed, once inside the
 /// writer's own error. That error names it written out, and `sbx net groups export` prints it
