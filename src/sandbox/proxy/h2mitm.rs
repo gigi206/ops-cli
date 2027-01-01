@@ -4572,11 +4572,19 @@ mod tests {
             &ctx,
             "grpc.test",
             addr.port(),
-            grpc_request(&[("authorization", "Bearer client-own")]),
+            grpc_request(&[("authorization", "Bearer client-own-placeholder")]),
             None,
             &trace,
         );
         assert_eq!(answer.status, StatusCode::OK, "the stream was relayed");
+        // What did not leave is no credential the cage was given elsewhere.
+        let set = ctx.credentials.snapshot();
+        assert!(
+            set.needles
+                .iter()
+                .all(|n| n.as_bytes() != b"client-own-placeholder"),
+            "a value that did not leave was learned"
+        );
 
         let seen = trace.seen_one();
         let authorizations: Vec<&(String, String)> = seen
@@ -6306,6 +6314,18 @@ mod tests {
         method: Method,
         uri: &str,
     ) -> (StatusCode, String, Vec<crate::sandbox::control::LogEvent>) {
+        let request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/grpc");
+        answered_to(rule, request.body(()).unwrap())
+    }
+
+    /// [`answered_under`], for the stream `request` opens.
+    fn answered_to(
+        rule: &str,
+        request: Request<()>,
+    ) -> (StatusCode, String, Vec<crate::sandbox::control::LogEvent>) {
         use crate::allowlist::classify;
         use crate::sandbox::control::{LOG_RING_CAP, LogRing};
 
@@ -6321,12 +6341,6 @@ mod tests {
         // the cloud-metadata address: refused by the address guard whatever the rule says
         .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([169, 254, 169, 254])])));
 
-        let request = Request::builder()
-            .method(method)
-            .uri(uri)
-            .header("content-type", "application/grpc")
-            .body(())
-            .unwrap();
         let (status, reason) = one_stream(&ctx, request);
         (status, reason, log.snapshot(None, None, false).events)
     }
@@ -6413,6 +6427,28 @@ mod tests {
             (StatusCode::FORBIDDEN, "ssrf-blocked".to_string()),
             "the tunnel's own authority must still pass the gate and reach the address guard"
         );
+    }
+
+    /// A stream that names no authority is refused like one that names another, whatever its `host`
+    /// field says: the field is not what the check reads, nor what the request sent on is built
+    /// from. Such a stream is what a client relaying an HTTP/1.1 request opens.
+    #[test]
+    fn a_stream_that_names_no_authority_is_refused_as_host_mismatch() {
+        for named in [None, Some("grpc.test")] {
+            let mut request = Request::builder()
+                .version(http::Version::HTTP_11)
+                .method(Method::POST)
+                .uri("/pkg.Svc/Method");
+            if let Some(host) = named {
+                request = request.header("host", host);
+            }
+            let (status, reason, _) = answered_to("grpc.test:*", request.body(()).unwrap());
+            assert_eq!(
+                (status, &*reason),
+                (StatusCode::MISDIRECTED_REQUEST, "host-mismatch"),
+                "{named:?}"
+            );
+        }
     }
 
     /// Opens a tunnel to `grpc.test:port` through [`handle`], its entry, under the server name `sni`,

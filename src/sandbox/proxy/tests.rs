@@ -478,8 +478,17 @@ impl Way {
         port: u16,
         request: &[u8],
     ) -> String {
+        let request = self.form(host, port, request);
+        match self {
+            Way::Tunnel => through_proxy(ctx, proxy_ca, host, host, port, &request).unwrap(),
+            Way::Absolute | Way::Clear => through_cleartext(ctx, &request).unwrap(),
+        }
+    }
+
+    /// `request`, written in origin form, as this way writes it to `host:port`.
+    fn form(self, host: &str, port: u16, request: &[u8]) -> Vec<u8> {
         let scheme = match self {
-            Way::Tunnel => return through_proxy(ctx, proxy_ca, host, host, port, request).unwrap(),
+            Way::Tunnel => return request.to_vec(),
             Way::Absolute => "https",
             Way::Clear => "http",
         };
@@ -487,7 +496,7 @@ impl Way {
         let mut absolute = request[..target].to_vec();
         absolute.extend(format!("{scheme}://{host}:{port}").bytes());
         absolute.extend(&request[target..]);
-        through_cleartext(ctx, &absolute).unwrap()
+        absolute
     }
 }
 
@@ -5676,6 +5685,88 @@ fn a_pipelined_second_request_is_judged_rather_than_carried() {
     assert_eq!(upstream.heads().len(), 1, "and never egressed");
 }
 
+/// A request whose connection died before its answer is sent again by sbx for the methods the guide
+/// names, and for no other: a server may have acted on the first one before it died.
+#[test]
+fn the_methods_sent_again_are_those_the_guide_names() {
+    let again = ["GET", "HEAD", "PUT", "DELETE", "OPTIONS", "TRACE"];
+    for method in again {
+        assert!(idempotent_method(method), "{method}");
+    }
+    for method in ["POST", "PATCH", "CONNECT", "get", "Put", "PURGE", ""] {
+        assert!(!idempotent_method(method), "{method:?}");
+    }
+    let page = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("docs-site/docs/guide/configuration/network.md");
+    let page = std::fs::read_to_string(page).unwrap();
+    let page = page.split_whitespace().collect::<Vec<_>>().join(" ");
+    let named = again.map(|method| format!("`{method}`")).join(", ");
+    assert!(page.contains(&format!("Idempotent methods ({named}) are replayed.")));
+}
+
+/// A client that announced `Expect: 100-continue` sends its body once it is told to, which each
+/// plane does for each of the ways it takes a body: held, de-chunked, or copied as it comes. The
+/// body arrives whole, and the upstream is not asked to do as much.
+#[test]
+fn a_client_that_waits_to_be_told_sends_its_body_on_every_plane() {
+    let plain = ("Content-Length: 8", "payload8");
+    let chunked = ("Transfer-Encoding: chunked", "8\r\npayload8\r\n0\r\n\r\n");
+    for (way, holds, (framing, body)) in [
+        (Way::Tunnel, true, plain),
+        (Way::Tunnel, false, chunked),
+        (Way::Tunnel, false, plain),
+        (Way::Absolute, true, plain),
+        (Way::Absolute, false, chunked),
+        (Way::Absolute, false, plain),
+        (Way::Clear, false, plain),
+    ] {
+        let case = format!("{way:?}, held: {holds}, {framing}");
+        let (addr, upstream_ca, sent) = spawn_recording_upstream(
+            way != Way::Clear,
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+        );
+        let port = addr.port();
+        let allowed = ["host.test:*", &format!("http://host.test:{port}")];
+        let (ctx, proxy_ca) = reuse_ctx_allowing(upstream_ca, holds, vec![], &allowed);
+        let _settle = super::events::Settle(ctx.events.clone());
+        let (_dir, path) = serving(ctx);
+        let head = format!(
+            "POST / HTTP/1.1\r\nHost: host.test\r\nExpect: 100-continue\r\n{framing}\r\n\r\n"
+        );
+        let head = way.form("host.test", port, head.as_bytes());
+        let (told, answer) = if way == Way::Tunnel {
+            let tunnel = open_tunnel(&path, proxy_ca, "host.test", "host.test", port).unwrap();
+            waits_to_be_told(tunnel, &head, body)
+        } else {
+            waits_to_be_told(connect_to(&path), &head, body)
+        };
+        assert_eq!(told, "HTTP/1.1 100 Continue\r\n\r\n", "{case}");
+        // One invitation, which is the whole of what comes before the answer.
+        assert!(answer.starts_with("HTTP/1.1 200 OK"), "{case}: {answer:?}");
+        assert!(answer.ends_with("hello"), "{case}: {answer:?}");
+
+        let sent = sent.recv_timeout(UPSTREAM_WAIT).expect("a connection");
+        let sent = String::from_utf8(sent).unwrap();
+        let (head, body) = sent.split_once("\r\n\r\n").unwrap();
+        assert_eq!(body, "payload8", "{case}");
+        let head = head.to_ascii_lowercase();
+        assert!(!head.contains("\r\nexpect:"), "{case}: {head}");
+    }
+}
+
+/// What a client is told after the `head` of its request, and its answer once it has sent the
+/// `body` it was holding back until then.
+fn waits_to_be_told(stream: impl Read + Write, head: &[u8], body: &str) -> (String, String) {
+    let mut br = BufReader::new(stream);
+    br.get_mut().write_all(head).unwrap();
+    br.get_mut().flush().unwrap();
+    let (told, _) = read_response_head(&mut br, HEAD_MAX);
+    br.get_mut().write_all(body.as_bytes()).unwrap();
+    br.get_mut().flush().unwrap();
+    let answer = read_one_response(&mut br, head).unwrap().text;
+    (String::from_utf8(told).unwrap(), answer)
+}
+
 /// A body too long to be held is copied as it comes, and the copy ends where the body does: what
 /// the client wrote behind it is another request, which no check has seen. Each plane copies for
 /// itself.
@@ -5837,6 +5928,39 @@ fn a_configured_idle_bound_is_the_one_the_tunnel_announces() {
         "the launch's own bound is what the client is told: {:?}",
         got[0]
     );
+}
+
+/// A tunnel nothing more is asked through ends once the bound has passed, cleanly: one left open
+/// holds a thread and a place under `max_connections` for as long as the cage likes.
+#[test]
+fn an_idle_tunnel_ends_at_the_configured_bound() {
+    let (addr, upstream_ca, _upstream) =
+        spawn_keepalive_upstream(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello");
+    let proxy_ca = Arc::new(Ca::ephemeral().unwrap());
+    let proxy_ca_der = proxy_ca.ca_cert_der();
+    let mut roots = RootCertStore::empty();
+    roots.add(upstream_ca).unwrap();
+    let idle = Some(Duration::from_millis(200));
+    let policy = policy(&["upstream.test:*"]).with_idle_timeout(idle);
+    let ctx = ProxyCtx::new(proxy_ca, policy)
+        .unwrap()
+        .with_upstream(Arc::new(client_tls(roots)))
+        .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([127, 0, 0, 1])])))
+        // Past what the client waits for the end below, so this bound cannot be what gives it.
+        .with_timeout(UPSTREAM_WAIT);
+    let (_dir, path) = serving(Arc::new(ctx));
+    let (host, port) = ("upstream.test", addr.port());
+    let mut tunnel = open_tunnel(&path, proxy_ca_der, host, host, port).unwrap();
+    let request = b"GET / HTTP/1.1\r\nHost: upstream.test\r\n\r\n";
+    tunnel.write_all(request).unwrap();
+    let limit = Some(UPSTREAM_WAIT / 4);
+    tunnel.sock.set_read_timeout(limit).unwrap();
+    let mut br = BufReader::new(tunnel);
+    let first = read_one_response(&mut br, request).unwrap();
+    assert!(first.persistent, "the tunnel is offered: {:?}", first.text);
+    let mut rest = Vec::new();
+    let end = br.read_to_end(&mut rest);
+    assert!(matches!(end, Ok(0)), "{end:?}, {rest:?}");
 }
 
 /// The third consumer of the same bound, and the one that had drifted: what the tunnel is actually
@@ -7253,6 +7377,68 @@ fn a_head_dripped_inside_one_line_is_bounded_by_its_deadline() {
         err.to_string().contains(READ_DEADLINE_PASSED),
         "the budget must be what ends the read: {err}"
     );
+}
+
+/// A client that sends its head a byte at a time and never ends it is let go at the deadline of the
+/// launch, at the entrance and inside a tunnel: each of its reads ends well within the time one
+/// read has, so the deadline alone ends the whole.
+///
+/// The same time bounds the handshake and the wait for the first byte, which a machine that holds
+/// the process back spends too, so it is well past what such a wait lasts.
+#[test]
+fn a_head_that_never_ends_is_refused_at_the_deadline_of_the_launch() {
+    let answered = |inside: bool| {
+        let proxy_ca = Arc::new(Ca::ephemeral().unwrap());
+        let proxy_ca_der = proxy_ca.ca_cert_der();
+        let ctx = ProxyCtx::new(proxy_ca, policy(&["host.test:*"]))
+            .unwrap()
+            .with_timeout(Duration::from_secs(5));
+        let (_dir, path) = serving(Arc::new(ctx));
+        let between = Some(Duration::from_millis(50));
+        if inside {
+            let tunnel = open_tunnel(&path, proxy_ca_der, "host.test", "host.test", 443).unwrap();
+            tunnel.sock.set_read_timeout(between).unwrap();
+            drips(tunnel)
+        } else {
+            let sock = connect_to(&path);
+            sock.set_read_timeout(between).unwrap();
+            drips(sock)
+        }
+    };
+    let (outside, inside) = thread::scope(|s| {
+        let inside = s.spawn(|| answered(true));
+        (answered(false), inside.join().unwrap())
+    });
+    for (answer, at) in [(outside, "the entrance"), (inside, "inside a tunnel")] {
+        assert!(
+            answer.contains(" 400 ") && answer.contains(UNREADABLE_HEAD),
+            "{at}: {answer:?}"
+        );
+    }
+}
+
+/// What a client that sends a byte at every read of `stream` that ends with nothing is answered.
+fn drips(mut stream: impl Read + Write) -> String {
+    let mut answer = Vec::new();
+    let give_up = Instant::now() + UPSTREAM_WAIT / 2;
+    while Instant::now() < give_up {
+        // A write is refused once the proxy has closed, and what it said before is still to read.
+        let _ = stream.write_all(b"x").and_then(|()| stream.flush());
+        let mut said = [0; 1024];
+        match stream.read(&mut said) {
+            Ok(0) => break,
+            Ok(n) => answer.extend(&said[..n]),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) => {}
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&answer).into_owned()
 }
 
 /// Every spelling of the blank line that ends a head ends one on the byte-wise reader the entrance
@@ -10246,14 +10432,15 @@ fn a_tunnel_reaches_the_policy_only_when_its_server_name_is_the_connect_host() {
 /// The decrypted `Host` is bound to the CONNECT by the port it writes as well as by its host,
 /// through the check the HTTP/2 plane uses (`authority_bound_to`): a port the tunnel was not
 /// opened to, one too large to be a port, and a name written inside brackets are refused before
-/// any verdict or connect.
+/// any verdict or connect. So is a request that names no host, which a server of several sites
+/// would answer for whichever it likes.
 ///
 /// Teeth: the resolver answers the cloud-metadata address, which the SSRF guard always refuses, so
 /// a `Host` that passes the gate comes back `403 ssrf-blocked` rather than `421 host-mismatch`,
 /// and the last two cases prove the tunnel's own authority, with or without its port, still does.
 #[test]
 fn a_tunneled_host_naming_another_port_or_a_bracketed_name_is_refused() {
-    let answer = |host: &str| {
+    let answer = |named: &str| {
         let proxy_ca = Arc::new(Ca::ephemeral().unwrap());
         let proxy_ca_der = proxy_ca.ca_cert_der();
         let ctx = Arc::new(
@@ -10261,7 +10448,7 @@ fn a_tunneled_host_naming_another_port_or_a_bracketed_name_is_refused() {
                 .unwrap()
                 .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([169, 254, 169, 254])]))),
         );
-        let request = format!("GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+        let request = format!("GET / HTTP/1.1\r\n{named}Connection: close\r\n\r\n");
         through_proxy(
             ctx,
             proxy_ca_der,
@@ -10272,32 +10459,33 @@ fn a_tunneled_host_naming_another_port_or_a_bracketed_name_is_refused() {
         )
         .unwrap()
     };
-    for host in [
-        "allowed.test:443",
-        "allowed.test:65979",
-        "[allowed.test]",
-        "[allowed.test]evil.test",
+    for named in [
+        "Host: allowed.test:443\r\n",
+        "Host: allowed.test:65979\r\n",
+        "Host: [allowed.test]\r\n",
+        "Host: [allowed.test]evil.test\r\n",
+        "",
     ] {
-        let resp = answer(host);
+        let resp = answer(named);
         assert!(
             resp.contains("421") && resp.contains("host-mismatch"),
-            "`Host: {host}` does not name allowed.test:8443: {resp:?}"
+            "{named:?} does not name allowed.test:8443: {resp:?}"
         );
     }
-    for host in ["allowed.test", "allowed.test:8443"] {
-        let resp = answer(host);
+    for named in ["Host: allowed.test\r\n", "Host: allowed.test:8443\r\n"] {
+        let resp = answer(named);
         assert!(
             resp.contains("403") && resp.contains("ssrf-blocked"),
-            "`Host: {host}` names the tunnel and must pass the gate: {resp:?}"
+            "{named:?} names the tunnel and must pass the gate: {resp:?}"
         );
     }
 }
 
-/// The same binding on an absolute-form request: the `Host` must name the URL's host, and its port
-/// when it writes one.
+/// The same binding on an absolute-form request: there must be a `Host`, it must name the URL's
+/// host, and its port when it writes one.
 #[test]
 fn an_absolute_form_host_naming_another_port_is_refused() {
-    let answer = |host: &str| {
+    let answer = |named: &str| {
         let ctx = Arc::new(
             ProxyCtx::new(
                 Arc::new(Ca::ephemeral().unwrap()),
@@ -10306,23 +10494,26 @@ fn an_absolute_form_host_naming_another_port_is_refused() {
             .unwrap()
             .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([169, 254, 169, 254])]))),
         );
-        let request = format!(
-            "GET http://allowed.test/x HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
-        );
+        let request =
+            format!("GET http://allowed.test/x HTTP/1.1\r\n{named}Connection: close\r\n\r\n");
         through_cleartext(ctx, request.as_bytes()).unwrap()
     };
-    for host in ["allowed.test:8080", "[allowed.test]:80"] {
-        let resp = answer(host);
+    for named in [
+        "Host: allowed.test:8080\r\n",
+        "Host: [allowed.test]:80\r\n",
+        "",
+    ] {
+        let resp = answer(named);
         assert!(
             resp.contains("421") && resp.contains("host-mismatch"),
-            "`Host: {host}` does not name allowed.test:80: {resp:?}"
+            "{named:?} does not name allowed.test:80: {resp:?}"
         );
     }
-    for host in ["allowed.test", "allowed.test:80"] {
-        let resp = answer(host);
+    for named in ["Host: allowed.test\r\n", "Host: allowed.test:80\r\n"] {
+        let resp = answer(named);
         assert!(
             resp.contains("403") && resp.contains("ssrf-blocked"),
-            "`Host: {host}` names the URL and must pass the gate: {resp:?}"
+            "{named:?} names the URL and must pass the gate: {resp:?}"
         );
     }
 }
@@ -11814,63 +12005,80 @@ fn a_reflected_injected_secret_is_masked_on_the_cleartext_plane() {
     );
 }
 
-/// A **refused** cleartext request teaches nothing, which is the bound the guide states as "only an
-/// allowed request is observed". It exists so an agent cannot seed the scan set with a value it
+/// A refused request teaches nothing, on each plane, which is the bound the guide states as "only
+/// an allowed request is observed". It exists so an agent cannot seed the scan set with a value it
 /// chose by aiming a header it controls at a host it knows is refused: such a needle would refuse
 /// the cage's own later traffic and mutate the responses it reads.
 ///
-/// Two refusals stand between the verdict and the wire on this plane, and they test different
-/// things. A **verdict** refusal returns long before the observation point, so it would pass
-/// wherever the call sat. An **SSRF** refusal happens *after* the policy said yes, so it passes only
-/// if the call is placed after the guard: that case pins the insertion point, not just the rule.
+/// Two refusals stand between the head and the wire, and they test different things: the verdict,
+/// and the address guard, which answers after the policy said yes. The second holds the place where
+/// the credential is observed, and not only that a refusal comes first.
 ///
 /// The assertion is on the needle set itself rather than on a later request being blocked, so a pass
 /// cannot be explained by anything downstream of the observation.
 #[test]
-fn a_refused_cleartext_request_teaches_no_credential() {
-    for (case, rules, target, expected) in [
-        (
-            "verdict",
-            "http://allowed.test",
-            "http://refused.test/p",
-            "denied-default",
-        ),
-        (
-            "ssrf",
-            "http://*.corp.test",
-            "http://internal.corp.test/p",
-            "ssrf-blocked",
-        ),
-    ] {
-        let ctx = Arc::new(
-            ProxyCtx::new(Arc::new(Ca::ephemeral().unwrap()), policy(&[rules]))
+fn a_refused_request_teaches_no_credential() {
+    for way in [Way::Tunnel, Way::Absolute, Way::Clear] {
+        for (path, expected) in [("/refused", "denied-default"), ("/allowed", "ssrf-blocked")] {
+            let proxy_ca = Arc::new(Ca::ephemeral().unwrap());
+            let proxy_ca_der = proxy_ca.ca_cert_der();
+            let allowed = ["host.test:8443/allowed", "http://host.test:8443/allowed"];
+            let ctx = ProxyCtx::new(proxy_ca, policy(&allowed))
                 .unwrap()
-                // Every name resolves to loopback, which is what makes the `ssrf` case private.
-                .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([127, 0, 0, 1])]))),
+                // An address the guard refuses whatever the rule says.
+                .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([169, 254, 169, 254])])));
+            let credentials = ctx.credentials.clone();
+            let request = format!(
+                "GET {path} HTTP/1.1\r\nHost: host.test\r\n\
+                 Authorization: Bearer chosen-by-the-agent\r\nConnection: close\r\n\r\n"
+            );
+            let resp = way.asks(
+                Arc::new(ctx),
+                proxy_ca_der,
+                "host.test",
+                8443,
+                request.as_bytes(),
+            );
+            assert!(resp.contains(expected), "{way:?}, {path}: {resp:?}");
+            let set = credentials.snapshot();
+            assert!(
+                set.needles
+                    .iter()
+                    .all(|n| n.as_bytes() != b"chosen-by-the-agent"),
+                "{way:?}, {path}: the refusal must teach nothing"
+            );
+        }
+    }
+}
+
+/// The value a program sends in the place of a credential sbx holds is not one it was given: the
+/// header is replaced, so it never leaves, and learning it would refuse every later request that
+/// carries it.
+#[test]
+fn a_header_sbx_replaces_teaches_no_credential() {
+    for way in [Way::Tunnel, Way::Absolute] {
+        let (addr, upstream_ca, head, _body) = spawn_upstream_capturing_request(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
         );
+        let held = injection(
+            "upstream.test:*",
+            "Authorization",
+            "Bearer sbx-secret-value",
+        );
+        let (ctx, proxy_ca) = reuse_ctx(upstream_ca, false, vec![held]);
         let credentials = ctx.credentials.clone();
-        let host = target
-            .trim_start_matches("http://")
-            .split('/')
-            .next()
-            .unwrap();
-        let request = format!(
-            "POST {target} HTTP/1.1\r\nHost: {host}\r\n\
-             Authorization: Bearer chosen-by-the-agent\r\nContent-Length: 0\r\n\
-             Connection: close\r\n\r\n"
-        );
-        let resp = through_cleartext(ctx, request.as_bytes()).unwrap();
+        let request = b"GET / HTTP/1.1\r\nHost: upstream.test\r\n\
+            Authorization: Bearer placeholder-of-the-program\r\n\r\n";
+        let resp = way.asks(ctx, proxy_ca, "upstream.test", addr.port(), request);
+        assert!(resp.contains("200 OK"), "{way:?}: {resp:?}");
+        let head = head.recv_timeout(UPSTREAM_WAIT).expect("a request");
+        assert!(head.contains("Bearer sbx-secret-value"), "{way:?}: {head}");
+        let set = credentials.snapshot();
         assert!(
-            resp.contains(expected),
-            "the `{case}` case must refuse with `{expected}`: {resp:?}"
-        );
-        assert!(
-            credentials
-                .snapshot()
-                .needles
+            set.needles
                 .iter()
-                .all(|n| n.as_bytes() != b"chosen-by-the-agent"),
-            "the `{case}` refusal must teach nothing"
+                .all(|n| n.as_bytes() != b"placeholder-of-the-program"),
+            "{way:?}: a value that did not leave was learned"
         );
     }
 }
@@ -13171,18 +13379,8 @@ fn spawn_raw_echo() -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     thread::spawn(move || {
-        if let Some(mut sock) = accept_one(&listener) {
-            let mut buf = [0u8; 4096];
-            loop {
-                match sock.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if sock.write_all(&buf[..n]).is_err() {
-                            break;
-                        }
-                    }
-                }
-            }
+        if let Some(sock) = accept_one(&listener) {
+            let _ = io::copy(&mut &sock, &mut &sock);
         }
     });
     addr
@@ -13242,6 +13440,30 @@ fn a_tcp_rule_splices_a_raw_stream_end_to_end() {
         resp, b"PING-OVER-RAW-L4",
         "the raw payload must round-trip through the splice uninspected"
     );
+}
+
+/// A raw tunnel nothing crosses for longer than the launch gives one read stays open: an
+/// interactive session or a database connection is idle most of the time.
+#[test]
+fn a_raw_tunnel_left_idle_stays_open() {
+    let echo = spawn_raw_echo();
+    let rule = format!("tcp://splice.test:{}", echo.port());
+    // It bounds the opening of the tunnel too, which a machine that holds the process back delays.
+    let given = Duration::from_secs(5);
+    let ctx = ProxyCtx::new(Arc::new(Ca::ephemeral().unwrap()), policy(&[&rule]))
+        .unwrap()
+        .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([127, 0, 0, 1])])))
+        .with_timeout(given);
+    let (_dir, path) = serving(Arc::new(ctx));
+    let mut sock = open_raw_tunnel(&path, "splice.test", echo.port()).unwrap();
+    let mut echoes = |said: &[u8; 4]| {
+        sock.write_all(said)?;
+        let mut heard = [0; 4];
+        sock.read_exact(&mut heard).map(|()| heard)
+    };
+    assert_eq!(echoes(b"ping").unwrap(), *b"ping");
+    thread::sleep(given + Duration::from_secs(1));
+    assert_eq!(echoes(b"pong").unwrap(), *b"pong");
 }
 
 #[test]
