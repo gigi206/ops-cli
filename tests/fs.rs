@@ -2576,6 +2576,64 @@ fn test_fs_names_the_builtin_protection_of_the_project_config() {
     assert!(!body.contains("entry `.sbx.toml`"), "{body}");
 }
 
+/// A project that is in one of sbx's own directories is mounted read-only, and every path in it is
+/// answered so, one that is not there yet included. What an entry closes is still the entry's.
+#[test]
+fn test_fs_answers_read_only_where_sbx_keeps_its_own_files() {
+    let fx = Project::new("fs");
+    fx.write_global("[fs]\ndeny = [\"secret\", \"*.key\"]\n");
+    let own = fx.config_home.path().join("sbx");
+    std::fs::write(own.join("secret"), "x").unwrap();
+    std::fs::write(fx.proj.path().join("note.txt"), "x").unwrap();
+    let data = fx.data_home.path().join("sbx");
+    std::fs::create_dir_all(&data).unwrap();
+    for (place, path, word, by) in [
+        (
+            &*own,
+            "sbx.toml",
+            "READ-ONLY",
+            "is in its own control plane",
+        ),
+        (&own, "note.txt", "READ-ONLY", "is in its own control plane"),
+        (&own, "new.key", "READ-ONLY", "is in its own control plane"),
+        (&own, "secret", "DENIED", "by `[fs] deny` entry `secret`"),
+        (
+            &data,
+            "note.txt",
+            "READ-ONLY",
+            "is in its own control plane",
+        ),
+        (fx.proj.path(), "note.txt", "OPEN", "no `[fs]` entry names"),
+    ] {
+        let out = fx.run_in(place, &["test", "fs", path]);
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{path}: {out:?}");
+        assert!(
+            said.contains(&format!("  {word}  ")) && said.contains(by),
+            "{path} in {}: {said}",
+            place.display()
+        );
+    }
+
+    // A read-write bind stays one. The cage mounts its own `/tmp` after the binds, so the row is
+    // for a fixture that is not under it.
+    let shared = fx.scratch().canonicalize().unwrap().join("shared");
+    if shared.starts_with("/tmp") {
+        skip_incapable!("the fixture root is under /tmp, which a bind cannot reach in the cage");
+        return;
+    }
+    std::fs::create_dir_all(&shared).unwrap();
+    let path = common::toml_str(&shared);
+    fx.write_global(&format!("binds = [{{ path = {path}, mode = \"rw\" }}]\n"));
+    let note = shared.join("note.txt");
+    let out = fx.run_in(&own, &["test", "fs", note.to_str().unwrap()]);
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        said.contains("  OPEN  ") && said.contains("read-write bind"),
+        "{out:?}"
+    );
+}
+
 #[test]
 fn test_fs_masks_apply_from_an_untrusted_project_like_a_launch_would() {
     // `[fs]` is the security table that is NOT trust-gated, and the tester has to match that or it

@@ -3114,8 +3114,9 @@ pub(super) const PAGES: &[Page] = &[
             `scan_max_kb`, which raises how much of a file the content lens reads past, and\n\
             `git_writable`, which lifts the read-only default on what git reads in the project\n\
             (`.git/hooks/`, `.git/config`, a `.git` file, `.git/modules/`). Those defaults, and the\n\
-            project config and its mise files, are reported as protected by sbx itself. No launch,\n\
-            no nix.",
+            project config and its mise files, are reported as protected by sbx itself. So is every\n\
+            path of a project that is in one of sbx's own directories, its configuration's or its\n\
+            data's: a launch mounts it read-only. No launch, no nix.",
     },
     Page {
         path: &["test", "proc"],

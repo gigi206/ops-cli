@@ -117,7 +117,8 @@ and `readonly` apply from an untrusted project too. The two gated keys are `scan
 raises how much of a file the content lens reads past, and `git_writable`, which lifts the
 read-only default on what git reads in the project (`.git/hooks/`, `.git/config`, a `.git`
 file, `.git/modules/`). Those defaults, and the project config and its mise files, are reported as protected by
-sbx itself.
+sbx itself. So is every path of a project that is in one of sbx's own directories, its
+configuration's or its data's: a launch mounts it read-only.
 
 ## `sbx test proc`
 

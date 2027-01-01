@@ -1371,11 +1371,16 @@ fn fs_test(args: &[OsString]) -> ExitCode {
         return ExitCode::from(2);
     }
 
+    // The launch mounts such a project read-only, whatever the masks say of a path in it.
+    let own_root = (!in_bind)
+        .then(|| config::control_plane_root_of(&root))
+        .flatten();
     let (word, hue, why) = match expanded.covering(&path) {
         Some(crate::sandbox::fsmask::Cover::Denied(m)) => ("DENIED", pal.err, Some(("deny", m))),
         Some(crate::sandbox::fsmask::Cover::ReadOnly(m)) => {
             ("READ-ONLY", pal.warn, Some(("readonly", m)))
         }
+        None if own_root.is_some() => ("READ-ONLY", pal.warn, None),
         None => ("OPEN", pal.ok, None),
     };
     outln!("  {hue}{word}{r}  {}", shown(&path));
@@ -1418,8 +1423,15 @@ fn fs_test(args: &[OsString]) -> ExitCode {
             dim = pal.dim
         ),
         None => {
-            let why = once_it_is_there(&root, policy, &path);
-            let why = why.as_deref().unwrap_or("no `[fs]` entry names it");
+            let why = match &own_root {
+                Some(own) => format!(
+                    "by sbx itself: the project is in its own control plane `{}`, where a launch \
+                     mounts it read-only",
+                    shown(own)
+                ),
+                None => once_it_is_there(&root, policy, &path)
+                    .unwrap_or_else(|| "no `[fs]` entry names it".to_string()),
+            };
             outln!("  {dim}{why}{r}", dim = pal.dim);
         }
     }
