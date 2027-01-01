@@ -1811,6 +1811,27 @@ mod tests {
         candidates(&words).into_iter().map(|(n, _)| n).collect()
     }
 
+    /// The file a `config` verb is pointed at completes to a path after either spelling of the
+    /// flag, and both are offered.
+    #[test]
+    fn the_config_verbs_complete_the_file_they_are_given() {
+        for verb in ["get", "set", "add", "rm", "unset", "path", "edit"] {
+            let path = ["config", verb];
+            for flag in ["-c", "--config"] {
+                assert_eq!(
+                    names_at(&["config", verb, flag], ""),
+                    [FILES],
+                    "{verb} {flag}"
+                );
+                let offered = names_at(&path, flag);
+                assert!(
+                    offered.iter().any(|name| name == flag),
+                    "{verb}: {offered:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn flag_names_reads_every_row_shape_the_table_uses() {
         // A short/long pair, the shape most option rows use.

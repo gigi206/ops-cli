@@ -1755,7 +1755,7 @@ pub(super) const PAGES: &[Page] = &[
             ("<key>", "a dotted key, e.g. env.FOO or nixpkgs"),
             ("-l, --local", "the project .sbx.toml (the default)"),
             ("-g, --global", "the global sbx.toml"),
-            ("-c <file>", "an explicit config file"),
+            ("-c, --config <file>", "an explicit config file"),
             (
                 "-a, --app <name>",
                 "address the key under that app (app.<name>.<key> inline, or -g reads its profile)",
@@ -1786,7 +1786,7 @@ pub(super) const PAGES: &[Page] = &[
             ),
             ("-l, --local", "the project .sbx.toml (the default)"),
             ("-g, --global", "the global sbx.toml"),
-            ("-c <file>", "an explicit config file"),
+            ("-c, --config <file>", "an explicit config file"),
             (
                 "-a, --app <name>",
                 "address the key under that app (app.<name>.<key> inline, or -g writes its profile)",
@@ -1840,7 +1840,7 @@ pub(super) const PAGES: &[Page] = &[
             ("<entry>", "the entry to add; already present is a no-op"),
             ("-l, --local", "the project .sbx.toml (the default)"),
             ("-g, --global", "the global sbx.toml"),
-            ("-c <file>", "an explicit config file"),
+            ("-c, --config <file>", "an explicit config file"),
             (
                 "-a, --app <name>",
                 "address the key under that app (app.<name>.<key> inline, or -g writes its profile)",
@@ -1886,7 +1886,7 @@ pub(super) const PAGES: &[Page] = &[
             ("<entry>", "the entry to remove; not present is a no-op"),
             ("-l, --local", "the project .sbx.toml (the default)"),
             ("-g, --global", "the global sbx.toml"),
-            ("-c <file>", "an explicit config file"),
+            ("-c, --config <file>", "an explicit config file"),
             (
                 "-a, --app <name>",
                 "address the key under that app (app.<name>.<key> inline, or -g edits its profile)",
@@ -1922,7 +1922,7 @@ pub(super) const PAGES: &[Page] = &[
             ("<key>", "a dotted key to remove, e.g. env.FOO"),
             ("-l, --local", "the project .sbx.toml (the default)"),
             ("-g, --global", "the global sbx.toml"),
-            ("-c <file>", "an explicit config file"),
+            ("-c, --config <file>", "an explicit config file"),
             (
                 "-a, --app <name>",
                 "address the key under that app (app.<name>.<key> inline, or -g edits its profile)",
@@ -1953,7 +1953,10 @@ pub(super) const PAGES: &[Page] = &[
             ),
             ("-l, --local", "print only the project .sbx.toml path"),
             ("-g, --global", "print only the global sbx.toml path"),
-            ("-c <file>", "print only this explicit config file path"),
+            (
+                "-c, --config <file>",
+                "print only this explicit config file path",
+            ),
         ],
         details: "With no scope flag, lists the config files a launch resolves — the global sbx.toml\n\
             (the base) then the project .sbx.toml (which overlays it) — and whether each exists,\n\
@@ -1968,7 +1971,7 @@ pub(super) const PAGES: &[Page] = &[
         options: &[
             ("-l, --local", "the project .sbx.toml (the default)"),
             ("-g, --global", "the global sbx.toml"),
-            ("-c <file>", "an explicit config file"),
+            ("-c, --config <file>", "an explicit config file"),
             (
                 "--trust",
                 "after editing, show what the file grants and re-trust it once confirmed",

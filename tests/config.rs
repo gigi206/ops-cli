@@ -7386,6 +7386,55 @@ fn config_edit_yes_answers_only_the_trust_review() {
     assert!(stderr.contains("unknown flag `--yes`"), "{stderr}");
 }
 
+/// Every verb that takes a file by `-c` takes it by `--config`, the spelling its help gives too.
+#[test]
+fn the_config_verbs_take_a_file_by_either_spelling_of_the_flag() {
+    let fx = Project::new("cfg");
+    let file = fx.proj.path().join("other.toml");
+    let named = file.to_str().unwrap();
+    for flag in ["-c", "--config"] {
+        std::fs::write(
+            &file,
+            "timezone = \"UTC\"\ngpu = true\n[fs]\ndeny = [\"a\"]\n",
+        )
+        .unwrap();
+        for (verb, rest, left) in [
+            (
+                "set",
+                &["timezone", "Europe/Paris"][..],
+                "timezone = \"Europe/Paris\"",
+            ),
+            ("add", &["fs.deny", "b"], "deny = [\"a\", \"b\"]"),
+            ("rm", &["fs.deny", "a"], "deny = [\"b\"]"),
+            ("unset", &["gpu"], "[fs]"),
+        ] {
+            fx.run_ok(&[&["config", verb], rest, &[flag, named]].concat());
+            let text = std::fs::read_to_string(&file).unwrap();
+            assert!(text.contains(left), "{verb} {flag}:\n{text}");
+        }
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(!text.contains("gpu"), "{flag}:\n{text}");
+        let out = fx.run_ok(&["config", "get", "timezone", flag, named]);
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(said.contains("Europe/Paris"), "{flag}: {said}");
+        let out = fx.run_ok(&["config", "path", flag, named]);
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim_end(),
+            named,
+            "{flag}"
+        );
+        let editor = fx.stage_editor("#!/bin/sh\necho '# edited' >> \"$1\"\n");
+        let mut edit = fx.cmd(&["config", "edit", flag, named]);
+        common::output_ok(edit.env_remove("VISUAL").env("EDITOR", editor));
+        assert!(
+            std::fs::read_to_string(&file)
+                .unwrap()
+                .ends_with("# edited\n"),
+            "{flag}"
+        );
+    }
+}
+
 /// The file `config edit` opens is an argument of the editor and never the command, whatever the
 /// editor variables hold. A cloned repository can ship its `.sbx.toml` executable, since git keeps
 /// the mode, and a command line that contributed no word made that file the command: it ran on the
