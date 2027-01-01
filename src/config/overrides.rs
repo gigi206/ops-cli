@@ -1462,18 +1462,22 @@ impl CutRule {
             let port = before
                 .rsplit_once(':')
                 .is_some_and(|(_, port)| is_port(port));
-            if port && is_port(next.split('/').next().unwrap_or(next)) {
-                return Some(Self::Ports);
-            }
-            let broken = |entry: &str| {
+            let ports = port && is_port(next.split('/').next().unwrap_or(next));
+            fn pattern_of(entry: &str) -> Option<&str> {
                 let rule = match entry.strip_prefix('{').and_then(|set| set.split_once('}')) {
                     Some((_, rule)) => rule.trim_start(),
                     None => entry,
                 };
-                let pattern = rule.strip_prefix("re:");
-                pattern.is_some_and(|p| crate::allowlist::compile_pattern(p).is_err())
+                rule.strip_prefix("re:")
+            }
+            // A pattern has no port list: a number after one is the rest of the pattern.
+            if ports && pattern_of(before).is_none() {
+                return Some(Self::Ports);
+            }
+            let broken = |entry: &str| {
+                pattern_of(entry).is_some_and(|p| crate::allowlist::compile_pattern(p).is_err())
             };
-            (broken(before) || broken(next)).then_some(Self::Pattern)
+            (ports || broken(before) || broken(next)).then_some(Self::Pattern)
         })
     }
 
@@ -3922,6 +3926,8 @@ mod tests {
             ("a.test:8000 - 8100, 443", Some(Ports)),
             ("re:a{1,2}", Some(Pattern)),
             ("b.test, re:a{1,2}", Some(Pattern)),
+            ("re:^https://a:443,8443", Some(Pattern)),
+            ("{GET} re:^https://a:443,8443", Some(Pattern)),
             ("{GET} re:a{1,2}", Some(Pattern)),
             ("b.test,{GET}re:a{1", Some(Pattern)),
             ("a.test,b.test", None),
