@@ -285,6 +285,10 @@ The `allow=`/`deny=` **list shorthands** build the common one-shot egress shapes
   rule can carve back out.
 - `deny=host1,host2` → a default-**allow** denylist (everything except `host1,host2`).
 
+The list is split on commas, so a rule that holds one of its own (several verbs, several ports, a
+regex with a `{n,m}` quantifier) is refused, and
+[goes through `--config`](../networking/modes#opening-the-network-wide) instead.
+
 The bare word and the list form of the same word therefore mean the **opposite** of
 each other: `--net allow` opens by default, `--net allow=host1` restricts egress to `host1` and the
 built-in set. This is the config's own collision (`mode = "allow"` versus `allow = […]` in a

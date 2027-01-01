@@ -1427,32 +1427,95 @@ fn parse_net(value: &str, label: &str) -> Result<NetworkField, String> {
     Ok(NetworkField::Posture(value.to_string()))
 }
 
+/// What a rule holds that the comma of a list cuts in two: the verbs of its `{GET,HEAD}` prefix,
+/// its several ports, or a comma of its `re:` pattern.
+///
+/// Nothing tells a separator from a rule's own comma, since `re:a,b` is genuinely both readings.
+/// What *is* decidable is the damage: a fragment no rule can be. A prefix that does not close, a
+/// bare port or range of ports after an entry that ends in one, and a pattern that no longer
+/// compiles are each one. A rule with no comma is left alone — `--net 'allow=re:.*'` is a perfectly
+/// good one-shot catch-all — and so is a list that sets whole rules apart
+/// (`allow=github.com,re:^https://a`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CutRule {
+    Methods,
+    Ports,
+    Pattern,
+}
+
+impl CutRule {
+    /// The first rule that the commas of `hosts` cut in two.
+    fn in_list(hosts: &str) -> Option<Self> {
+        let fragments: Vec<&str> = hosts.split(',').map(str::trim).collect();
+        // A port, or a `lo-hi` range of them.
+        let is_port = |text: &str| {
+            let is_number =
+                |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+            text.splitn(2, '-').all(|end| is_number(end.trim()))
+        };
+        fragments.iter().enumerate().skip(1).find_map(|(at, next)| {
+            let before = fragments[at - 1];
+            let closed = before.strip_prefix('{').map(|set| set.split_once('}'));
+            if let Some(None) = closed {
+                return Some(Self::Methods);
+            }
+            let port = before
+                .rsplit_once(':')
+                .is_some_and(|(_, port)| is_port(port));
+            if port && is_port(next.split('/').next().unwrap_or(next)) {
+                return Some(Self::Ports);
+            }
+            let broken = |entry: &str| {
+                let rule = match entry.strip_prefix('{').and_then(|set| set.split_once('}')) {
+                    Some((_, rule)) => rule.trim_start(),
+                    None => entry,
+                };
+                let pattern = rule.strip_prefix("re:");
+                pattern.is_some_and(|p| crate::allowlist::compile_pattern(p).is_err())
+            };
+            (broken(before) || broken(next)).then_some(Self::Pattern)
+        })
+    }
+
+    /// What the refusal calls the rule, the form `--config` takes it in, and what `{kind}=` does
+    /// take.
+    fn words(self, kind: &str) -> (&'static str, &'static str, String) {
+        match self {
+            Self::Methods => (
+                "a rule for several verbs",
+                "{GET,HEAD} …",
+                format!("one verb to a rule is fine here, e.g. `{kind}={{GET}} …,{{HEAD}} …`"),
+            ),
+            Self::Ports => (
+                "a rule for several ports",
+                "…:80,443",
+                format!("one port to a rule is fine here, e.g. `{kind}=…:80,…:443`"),
+            ),
+            Self::Pattern => (
+                "a `re:` pattern containing a comma",
+                "re:…",
+                format!("a comma-free regex is fine here, e.g. `{kind}=re:.*`"),
+            ),
+        }
+    }
+}
+
 /// Split a comma-separated host list, trimming each and rejecting an empty result (a `--net allow=`
 /// with no hosts is a structural error, not a silent all-deny).
 ///
-/// The comma is the separator, which a `re:` pattern may legitimately contain (a `{n,m}` quantifier,
-/// an alternation list) — and nothing here can tell a separator from a pattern's own comma, since
-/// `re:a,b` is genuinely both readings. What *is* decidable is the damage: a split that leaves a
-/// `re:` fragment which no longer compiles was a pattern cut in half. Rather than pass the halves on
-/// as two unrelated malformed entries (`re:a{1` and `2}`, reported as a bad regex and a bad
-/// hostname), the value is refused whole, pointing at the form that can carry it and names the
-/// `mode` the shorthand stands for: a `[network]` table without one adds to the configured posture
-/// instead of replacing it. A comma-free regex
-/// is unaffected — `--net 'allow=re:.*'` is a perfectly good one-shot catch-all — and so is a list
-/// mixing hosts with an intact pattern (`allow=github.com,re:^https://api\.`).
+/// The comma is the separator, and a rule may hold one of its own ([`CutRule`]). A value a comma
+/// cut a rule of in two is refused whole, rather than its halves passed on as two unrelated
+/// malformed entries (`re:a{1` and `2}`, reported as a bad regex and a bad hostname). The refusal
+/// points at the form that can carry the rule and names the `mode` the shorthand stands for: a
+/// `[network]` table without one adds to the configured posture instead of replacing it.
 fn split_hosts(hosts: &str, label: &str, kind: &str) -> Result<Vec<String>, String> {
-    if hosts.contains(',')
-        && hosts.split(',').map(str::trim).any(|p| {
-            p.strip_prefix("re:")
-                .is_some_and(|pattern| crate::allowlist::compile_pattern(pattern).is_err())
-        })
-    {
+    if let Some(cut) = CutRule::in_list(hosts) {
         let mode = if kind == "allow" { "deny" } else { "allow" };
+        let (rule, form, here) = cut.words(kind);
         return Err(format!(
-            "{label}: a `re:` pattern containing a comma cannot go through `{kind}=` — the value is \
-             split on commas, which cut `{}` into fragments that are no longer a valid \
-             pattern. Pass it as config instead: `--config 'network = {{ mode = \"{mode}\", {kind} \
-             = [\"re:…\"] }}'` (a comma-free regex is fine here, e.g. `{kind}=re:.*`)",
+            "{label}: {rule} cannot go through `{kind}=` — the value is split on commas, which cut \
+             `{}` into fragments that are no longer the rule it holds. Pass it as config instead: \
+             `--config 'network = {{ mode = \"{mode}\", {kind} = [\"{form}\"] }}'` ({here})",
             crate::diag::visible(hosts)
         ));
     }
@@ -3841,35 +3904,143 @@ mod tests {
         );
     }
 
-    /// The config a refused comma-bearing pattern is sent to is the one the flag would have built:
-    /// the same mode as well as the same list, since a table without a mode adds to the posture the
-    /// config sets.
+    /// A rule the commas of a list cut in two is refused with what it is, wherever the cut falls in
+    /// the list; the halves say nothing of each other, and one of them may be a rule of its own
+    /// (`h:443` of `h:443,8443`). A list that sets whole rules apart is taken, a number that
+    /// follows no port and a list of one entry included: those are the rule parser's to judge.
     #[test]
-    fn the_config_a_comma_bearing_regex_is_sent_to_is_what_the_flag_means() {
+    fn a_rule_a_comma_cuts_in_two_is_told_from_two_rules() {
+        use CutRule::{Methods, Pattern, Ports};
+        for (list, cut) in [
+            ("{GET,HEAD} https://a.test", Some(Methods)),
+            ("b.test, {GET, HEAD} a.test", Some(Methods)),
+            ("{GET,HEAD} re:a{1,2}", Some(Methods)),
+            ("a.test:80,443", Some(Ports)),
+            ("b.test, a.test:443, 8443/v1", Some(Ports)),
+            ("tcp://a.test:5432,5433", Some(Ports)),
+            ("a.test:443,8000-8100", Some(Ports)),
+            ("a.test:8000 - 8100, 443", Some(Ports)),
+            ("re:a{1,2}", Some(Pattern)),
+            ("b.test, re:a{1,2}", Some(Pattern)),
+            ("{GET} re:a{1,2}", Some(Pattern)),
+            ("b.test,{GET}re:a{1", Some(Pattern)),
+            ("a.test,b.test", None),
+            ("{GET} a.test,{HEAD} a.test", None),
+            ("{GET} re:^https://a,b.test:443", None),
+            ("a.test:80,a.test:443", None),
+            ("a.test,443", None),
+            ("a.test:443,b-c", None),
+            ("a.test:443,8000-", None),
+            ("a.test:80,", None),
+            ("{GET", None),
+            ("re:a{1", None),
+        ] {
+            assert_eq!(CutRule::in_list(list), cut, "{list}");
+        }
+    }
+
+    /// The config a refused comma-bearing rule is sent to is the one the flag would have built: the
+    /// same mode as well as the same list, since a table without a mode adds to the posture the
+    /// config sets. What the refusal says the flag does take, it takes.
+    #[test]
+    fn the_config_a_comma_bearing_rule_is_sent_to_is_what_the_flag_means() {
+        let net = |value: &str| {
+            collect_cli(Cli {
+                net: &[value],
+                ..Default::default()
+            })
+        };
         for kind in ["allow", "deny"] {
-            let refused = collect_cli(Cli {
-                net: &[&format!("{kind}=re:a{{1,2}}")],
-                ..Default::default()
-            })
-            .unwrap_err();
-            let named = refused
-                .split_once("--config '")
-                .and_then(|(_, s)| s.split_once("'`"));
-            let blob = named
-                .expect("a `--config` to paste")
-                .0
-                .replace("re:…", "re:ab");
-            let sent = collect_cli(Cli {
-                config: &[&blob],
-                ..Default::default()
-            })
-            .unwrap();
-            let meant = collect_cli(Cli {
-                net: &[&format!("{kind}=re:ab")],
-                ..Default::default()
-            })
-            .unwrap();
-            assert_eq!(sent.raw.network, meant.raw.network, "{blob}");
+            for (rule, form, whole) in [
+                ("re:a{1,2}", "re:…", "re:ab"),
+                ("{GET,HEAD} a.test", "{GET,HEAD} …", "{GET} a.test"),
+                ("a.test:80,443", "…:80,443", "a.test:80"),
+            ] {
+                let refused = net(&format!("{kind}={rule}")).unwrap_err();
+                let named = refused
+                    .split_once("--config '")
+                    .and_then(|(_, s)| s.split_once("'`"));
+                let (blob, rest) = named.expect("a `--config` to paste");
+                assert!(blob.contains(form), "{refused}");
+                let sent = collect_cli(Cli {
+                    config: &[&blob.replace(form, whole)],
+                    ..Default::default()
+                })
+                .unwrap();
+                let meant = net(&format!("{kind}={whole}")).unwrap();
+                assert_eq!(sent.raw.network, meant.raw.network, "{blob}");
+                let here = rest
+                    .split_once(", e.g. `")
+                    .and_then(|(_, s)| s.split_once('`'));
+                let here = here.expect("what the flag takes").0.replace('…', "a.test");
+                net(&here).unwrap_or_else(|e| panic!("{here}: {e}"));
+            }
+        }
+    }
+
+    /// The `--config` form a refused rule is sent to carries it whole: the rule is read without a
+    /// warning, and decides for each of its verbs and each of its ports.
+    #[test]
+    fn the_config_a_comma_bearing_rule_is_sent_to_carries_the_rule() {
+        use crate::{allowlist::Decision, config::NetworkPolicy};
+        for kind in ["allow", "deny"] {
+            for (rule, form, asked) in [
+                (
+                    "{GET,HEAD} a.test",
+                    "{GET,HEAD} …",
+                    [("GET", "a.test", 443), ("HEAD", "a.test", 443)],
+                ),
+                (
+                    "a.test:80,443",
+                    "…:80,443",
+                    [("GET", "a.test", 80), ("GET", "a.test", 443)],
+                ),
+                (
+                    "a.test:443,8000-8100",
+                    "…:80,443",
+                    [("GET", "a.test", 443), ("GET", "a.test", 8050)],
+                ),
+                (
+                    "re:^https://a{1,2}[.]test/",
+                    "re:…",
+                    [("GET", "a.test", 443), ("GET", "aa.test", 443)],
+                ),
+            ] {
+                let refused = collect_cli(Cli {
+                    net: &[&format!("{kind}={rule}")],
+                    ..Default::default()
+                })
+                .unwrap_err();
+                let named = refused.split_once("--config '");
+                let named = named.and_then(|(_, s)| s.split_once("'`"));
+                let blob = named.expect("a `--config` to paste").0.replace(form, rule);
+                let sent = collect_cli(Cli {
+                    config: &[&blob],
+                    ..Default::default()
+                })
+                .unwrap();
+                let (mut warnings, mut refusals) = (Vec::new(), Vec::new());
+                let policy = crate::config::validate::validate_network(
+                    &mut warnings,
+                    &mut refusals,
+                    "t",
+                    sent.raw.network.expect("a network"),
+                    &Default::default(),
+                    &NetworkPolicy::default(),
+                );
+                assert_eq!((warnings, refusals), (Vec::new(), Vec::new()), "{blob}");
+                let Some(NetworkPolicy::Allowlist(policy)) = policy else {
+                    panic!("{blob}: {policy:?}");
+                };
+                for (method, host, port) in asked {
+                    let decided = policy.explain(host, port, "/", method);
+                    let by_the_rule = match kind {
+                        "allow" => matches!(decided, Decision::AllowedBy(_)),
+                        _ => matches!(decided, Decision::DeniedBy(_)),
+                    };
+                    assert!(by_the_rule, "{blob}: {method} {host}:{port} {decided:?}");
+                }
+            }
         }
     }
 

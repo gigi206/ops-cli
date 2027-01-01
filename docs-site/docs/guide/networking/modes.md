@@ -275,14 +275,15 @@ it is.
 
 Two practical notes on the catch-all form:
 
-- `--net allow=…` splits its value on **commas**, so a regex containing one (a
-  `{n,m}` quantifier, an alternation list) must go through
+- `--net allow=…` splits its value on **commas**, so a rule that holds one of its own, a regex
+  with a `{n,m}` quantifier or an alternation list, several verbs (`{GET,HEAD} …`) or several
+  ports (`host:80,443`), must go through
   `--config 'network = { mode = "deny", allow = ["re:…"] }'` instead. Name the `mode`: a
   table without one adds to the configured policy rather than replacing it. You do not have
-  to remember it:
-  a value whose split would break a `re:` pattern is refused whole, naming the cure.
-  A comma-free regex (`--net 'allow=re:.*'`) and a list mixing hosts with an intact
-  pattern (`--net 'allow=github.com,re:^https://api\.'`) are unaffected.
+  to remember it: a value whose split cuts such a rule in two is refused whole, with exit
+  code 2, naming the cure. A comma-free regex (`--net 'allow=re:.*'`), a list mixing hosts
+  with an intact pattern (`--net 'allow=github.com,re:^https://api\.'`) and a rule for each
+  verb or port (`--net 'allow=host:80,host:443'`) are unaffected.
 - In an **app profile**, a bare `allow = ["re:.*"]` inherits the app
   [read-by-default posture](#default_methods-apps-only) and resolves to
   `{GET,HEAD} re:.*`, so a POST is still refused. Write `allow = ["{*} re:.*"]` (or
