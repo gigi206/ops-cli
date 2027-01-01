@@ -321,6 +321,30 @@ fn a_payload_that_does_not_end_at_its_declared_length_is_refused() {
     );
 }
 
+/// A request that is not framed as one is refused by what is wrong with it, before what it names is
+/// held, and a field of exactly the longest there may be is taken.
+#[test]
+fn a_request_that_is_not_framed_as_one_is_refused_by_name() {
+    let asked = |request: String| {
+        let read = read_payloads_of(request.into_bytes()).expect("the request is read");
+        read.map(|(params, env)| (params.len(), env.len()))
+    };
+    let past = MAX_PAYLOAD_BYTES + 1;
+    for (request, refused) in [
+        (format!("param sql {past}\n"), "payload too large"),
+        ("param sql ten\n".into(), "malformed payload length"),
+        ("param sql -1\n".into(), "malformed payload length"),
+        ("param\n".into(), "malformed request line"),
+        ("param sql\n".into(), "malformed request line"),
+        ("value sql 1\nx\nrun\n".into(), "unknown request field"),
+    ] {
+        assert_eq!(asked(request.clone()), Err(refused), "{request:?}");
+    }
+    let longest = "x".repeat(MAX_PAYLOAD_BYTES);
+    let request = format!("env PAGER {MAX_PAYLOAD_BYTES}\n{longest}\nrun\n");
+    assert_eq!(asked(request), Ok((0, 1)));
+}
+
 /// The negative control: an ordinary request is not caught by any of it.
 #[test]
 fn an_ordinary_request_passes_every_bound() {
@@ -400,6 +424,10 @@ fn a_connection_past_the_ceiling_is_refused_rather_than_served() {
         false
     });
     assert!(refused, "the ceiling never refused a connection");
+    // The host's socket has a ceiling of its own: what fills the crossing one does not take from
+    // the user the means to see an invocation and to stop it.
+    let status = read_status(&plane.log_socket).expect("the host is answered");
+    assert!(status.is_empty(), "{status:?}");
 
     // The negative control, on the same socket: a slot given back is a caller served.
     held.pop();
@@ -419,10 +447,20 @@ fn a_connection_past_the_ceiling_is_refused_rather_than_served() {
 /// [`plane_and_client`] would do this through a real listener, but the budget is what is under
 /// test here and the listener passes the real thirty seconds. Same server function either way.
 fn cage_conn(budget: Duration) -> (UnixStream, std::sync::mpsc::Receiver<io::Result<()>>) {
-    let (server, client) = UnixStream::pair().expect("socketpair");
+    cage_conn_of(probe_task(), "", budget)
+}
+
+/// [`cage_conn`] to a session that declares `task`, with `asked` written before it is served.
+fn cage_conn_of(
+    task: TaskSpec,
+    asked: &str,
+    budget: Duration,
+) -> (UnixStream, std::sync::mpsc::Receiver<io::Result<()>>) {
+    let (server, mut client) = UnixStream::pair().expect("socketpair");
+    client.write_all(asked.as_bytes()).expect("the request");
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let engine = super::super::task::TaskEngine::inventory_only(vec![probe_task()]);
+        let engine = super::super::task::TaskEngine::inventory_only(vec![task]);
         let log = TaskLog::new();
         let quota = AtomicU64::new(DEFAULT_CALL_QUOTA);
         let _ = tx.send(serve_cage(server, &engine, &log, &quota, budget));
@@ -524,18 +562,54 @@ fn a_request_trickled_a_byte_at_a_time_cannot_outlast_the_budget() {
 /// The sibling of [`cage_conn`], and for the same reason: the budget is what is under test, and a
 /// real listener passes the production thirty seconds.
 fn host_conn(budget: Duration) -> (UnixStream, std::sync::mpsc::Receiver<io::Result<()>>) {
-    let (server, client) = UnixStream::pair().expect("socketpair");
+    host_conn_of(probe_task(), "", budget)
+}
+
+/// [`host_conn`] to a session that declares `task`, with `asked` written before it is served.
+fn host_conn_of(
+    task: TaskSpec,
+    asked: &str,
+    budget: Duration,
+) -> (UnixStream, std::sync::mpsc::Receiver<io::Result<()>>) {
+    let (server, mut client) = UnixStream::pair().expect("socketpair");
+    client.write_all(asked.as_bytes()).expect("the request");
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let engine = Arc::new(super::super::task::TaskEngine::inventory_only(vec![
-            probe_task(),
-        ]));
+        let engine = Arc::new(super::super::task::TaskEngine::inventory_only(vec![task]));
         let log = Arc::new(TaskLog::new());
         let results = Arc::new(TaskResults::default());
         let quota = AtomicU64::new(DEFAULT_CALL_QUOTA);
         let _ = tx.send(serve_host(server, &engine, &log, &results, &quota, budget));
     });
     (client, rx)
+}
+
+/// A caller that asks and never reads the answer is given up on as one that says nothing is, on
+/// both sockets: the write that waits for it holds the same thread and the same slot.
+#[test]
+fn a_caller_that_never_reads_its_answer_is_given_up_on() {
+    // Far past what a socket holds, so the answer can be written only as it is read.
+    let mut task = probe_task();
+    let params = (0..20_000).map(|n| TaskParam {
+        name: format!("{}{n}", "p".repeat(100)),
+        bound: ParamBound::Choices(Vec::new()),
+        default: None,
+    });
+    task.params = params.collect();
+    let budget = Duration::from_millis(200);
+    for (socket, (client, served)) in [
+        ("the cage's", cage_conn_of(task.clone(), "LIST\n", budget)),
+        ("the host's", host_conn_of(task, "TAKES probe\n", budget)),
+    ] {
+        let served = served.recv_timeout(Duration::from_secs(60));
+        let served = served.unwrap_or_else(|_| panic!("{socket} socket waits for its caller"));
+        let ended = served.expect_err("the answer is not written whole").kind();
+        assert!(
+            matches!(ended, io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut),
+            "{socket}: {ended:?}"
+        );
+        drop(client);
+    }
 }
 
 /// A host-side reader gives up on a plane that never answers rather than waiting with it.
@@ -1778,6 +1852,37 @@ fn the_crossing_socket_does_not_know_how_to_detach() {
     assert_eq!(refused.id, 0, "and must not have admitted anything");
 }
 
+/// What reads or ends the invocation of another caller is asked on the host's socket alone: the
+/// crossing one does not know the words. The host's own answers each of them with something else,
+/// so the list below is of words it serves.
+#[test]
+fn the_crossing_socket_knows_none_of_the_words_of_the_hosts() {
+    let answered = |mut client: UnixStream, asked: &str| {
+        writeln!(client, "{asked}").expect("the request");
+        // Nothing follows the line, so what reads on for more finds the end of the request.
+        client.shutdown(std::net::Shutdown::Write).expect("its end");
+        let mut answer = String::new();
+        client.read_to_string(&mut answer).expect("the answer");
+        answer
+    };
+    for asked in [
+        "LOG",
+        "STATUS",
+        "STOP 1",
+        "DETACH probe",
+        "RESULT 1",
+        "INFO probe",
+        "TAKES probe",
+    ] {
+        let (cage, _served) = cage_conn(FOR_ONE_THAT_SPEAKS);
+        assert_eq!(answered(cage, asked), "err unknown command\n", "{asked}");
+        let (host, _served) = host_conn(FOR_ONE_THAT_SPEAKS);
+        let answer = answered(host, asked);
+        assert!(!answer.is_empty(), "{asked}");
+        assert!(!answer.contains("unknown command"), "{asked}: {answer}");
+    }
+}
+
 /// What an operation takes crosses the host-only socket whole, whatever its declaration holds, and
 /// the crossing one does not tell it.
 #[test]
@@ -2251,8 +2356,8 @@ fn a_result_tells_running_from_foreground_from_unknown() {
     );
 }
 
-/// The result ring is bounded, and what falls out of it is answerable as *dropped* rather than as
-/// *never existed* — the log entry is what survives to say so.
+/// The result ring is bounded, and what falls out of it is answered as *dropped* rather than as
+/// *never existed*: the log entry is what survives to say so.
 #[test]
 fn the_result_ring_evicts_its_oldest() {
     let results = TaskResults::default();
@@ -2271,6 +2376,29 @@ fn the_result_ring_evicts_its_oldest() {
         results.get(RESULT_CAPACITY as u64 + 1).is_some(),
         "as must the newest"
     );
+
+    let engine = super::super::task::TaskEngine::inventory_only(vec![probe_task()]);
+    let log = TaskLog::new();
+    for id in [1, 2] {
+        log.push(LogEntry {
+            detached: true,
+            ..entry(id, "probe", 0)
+        });
+    }
+    let answered = |id| {
+        let (mut server, mut client) = UnixStream::pair().expect("socketpair");
+        serve_result(&mut server, &engine, &log, &results, id).expect("an answer");
+        drop(server);
+        let mut answer = String::new();
+        client.read_to_string(&mut answer).expect("the answer");
+        answer
+    };
+    assert!(
+        answered(1).starts_with("err invocation 1 has finished, but its result is no longer held"),
+        "{}",
+        answered(1)
+    );
+    assert_eq!(answered(2), "id 2\nerr result 2\n");
 }
 
 /// A running invocation is visible, stoppable by the id it is visible under, and the result says
@@ -3764,6 +3892,37 @@ fn a_request_naming_no_declared_task_costs_neither_a_slot_nor_a_log_line_each() 
         "the one line must say what the class of refusal was: {:?}",
         entries[0].refused
     );
+}
+
+/// A session that spent its quota refuses every invocation asked of it, and keeps one line of that
+/// however many were asked: a line each would drive out of the log the invocations a reader is
+/// looking for. No number is drawn for what is refused.
+#[test]
+fn an_exhausted_quota_refuses_each_request_and_is_logged_once() {
+    let engine = super::super::task::TaskEngine::inventory_only(vec![probe_task()]);
+    let log = TaskLog::new();
+    let quota = AtomicU64::new(1);
+    let answers = [(); 3].map(|()| {
+        let (mut server, mut client) = UnixStream::pair().expect("socketpair");
+        // No parameter, which the one invocation admitted is refused for.
+        let mut request = std::io::Cursor::new(b"run\n".to_vec());
+        serve_run(&mut request, &mut server, "probe", &engine, &log, &quota).expect("an answer");
+        drop(server);
+        let mut answer = String::new();
+        client.read_to_string(&mut answer).expect("the answer");
+        answer
+    });
+    let exhausted = "this session's task quota is exhausted";
+    assert!(!answers[0].contains(exhausted), "{answers:?}");
+    assert_eq!(answers[1], format!("err {exhausted}\n"));
+    assert_eq!(answers[1], answers[2]);
+    assert_eq!(quota.load(Ordering::SeqCst), 0);
+
+    let (entries, _, _) = log.since(0);
+    let refused = entries.iter().map(|e| (e.seq, e.refused.as_deref()));
+    let refused: Vec<_> = refused.filter(|(_, why)| *why == Some(exhausted)).collect();
+    assert_eq!(refused, [(0, Some(exhausted))]);
+    assert_eq!(entries.len(), 2, "{entries:?}");
 }
 
 /// A session that answers `STATUS` with an error is reported, not counted as running nothing.
