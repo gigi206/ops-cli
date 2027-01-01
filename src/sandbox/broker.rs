@@ -362,11 +362,13 @@ fn yes() -> bool {
 /// Parse one answer line against the frame it should be answering.
 ///
 /// `max_frame` bounds the bytes a plugin may hand back, for the reason it bounds what sbx reads
-/// off the socket: the value ends up on a wire the plugin does not own.
+/// off the socket: the value ends up on a wire the plugin does not own. It must also be one message
+/// of that wire's `framing` ([`not_one_message`]), whichever side the verdict puts it on.
 pub(crate) fn parse_answer(
     line: &str,
     expect_seq: u64,
     max_frame: usize,
+    framing: Framing,
 ) -> Result<Answer, String> {
     let raw: RawAnswer =
         serde_json::from_str(line.trim_end()).map_err(|e| format!("unreadable answer: {e}"))?;
@@ -403,6 +405,9 @@ pub(crate) fn parse_answer(
                 // one is what a reader treats as a protocol error. Refused here so it cannot be
                 // written toward either side.
                 return Err("`data` is empty".to_string());
+            }
+            if let Some(why) = not_one_message(framing, &bytes) {
+                return Err(format!("`data` cannot be sent: {why}"));
             }
             Some(bytes)
         }
@@ -560,6 +565,14 @@ pub(crate) fn read_frame(
     }
 }
 
+/// Why `body` is not one message under `framing`, or `None` when it is. A newline ends a
+/// line-framed message, so a body holding one would be read back as two: it is refused rather than
+/// written. The framings that carry a length carry any byte.
+fn not_one_message(framing: Framing, body: &[u8]) -> Option<&'static str> {
+    (framing == Framing::Line && body.contains(&b'\n'))
+        .then_some("a line-framed message cannot contain a newline")
+}
+
 /// Write one frame, framed as the manifest declared.
 pub(crate) fn write_frame(
     w: &mut impl Write,
@@ -604,13 +617,8 @@ pub(crate) fn write_frame(
             w.flush()
         }
         Framing::Line => {
-            // A frame carrying a newline would be read back as two, so it is refused rather than
-            // written: one message in, one message out, or an error saying why not.
-            if body.contains(&b'\n') {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "a line-framed message cannot contain a newline",
-                ));
+            if let Some(why) = not_one_message(framing, body) {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, why));
             }
             w.write_all(body)?;
             w.write_all(b"\n")?;
@@ -987,6 +995,11 @@ pub(crate) fn relay_one<H: Read + Write>(
                     .as_deref()
                     .or(rewritten.as_deref())
                     .unwrap_or(frame);
+                // A credential put in the marker's place can hold what the framing cannot carry,
+                // which no answer of the plugin's does.
+                if let Some(why) = not_one_message(spec.framing, out) {
+                    return Err(format!("nothing was sent to the host resource: {why}"));
+                }
                 // From here every way this exchange ends leaves the host resource with the request.
                 progress.sent = true;
                 progress.secret_placed = substituted.is_some();
@@ -1152,6 +1165,8 @@ pub(crate) struct PluginProcess {
     /// cage sends. Those bytes go straight to the host resource or to the cage, so the side that
     /// does not own the wire does not get to set their size.
     max_frame: usize,
+    /// The protocol's framing, which what the plugin hands back must be one message of.
+    framing: Framing,
     /// Our end of the pair. The plugin has the other as both its stdin and its stdout.
     reader: io::BufReader<std::os::unix::net::UnixStream>,
     writer: std::os::unix::net::UnixStream,
@@ -1199,6 +1214,7 @@ impl PluginProcess {
         let mut me = Self {
             child,
             max_frame: plugin.broker.max_frame,
+            framing: plugin.broker.framing,
             reader: io::BufReader::new(reader_side),
             writer,
             budget: PLUGIN_DEADLINE,
@@ -1256,7 +1272,7 @@ impl Decider for PluginProcess {
         let line = self
             .read_line()
             .map_err(|e| format!("no verdict from the plugin: {e}"))?;
-        parse_answer(&line, ask.seq, self.max_frame)
+        parse_answer(&line, ask.seq, self.max_frame, self.framing)
     }
 }
 
@@ -2533,6 +2549,11 @@ mod tests {
         }
     }
 
+    /// [`super::parse_answer`] under a framing that carries any byte.
+    fn parse_answer(line: &str, expect_seq: u64, max_frame: usize) -> Result<Answer, String> {
+        super::parse_answer(line, expect_seq, max_frame, Framing::LengthU32Be)
+    }
+
     fn spec(deny_frame: Option<Vec<u8>>) -> BrokerSpec {
         BrokerSpec {
             at_host_path: false,
@@ -3029,36 +3050,46 @@ sleep 30"#,
         );
     }
 
-    /// The bound applies to what the plugin *hands back*, not only to what the cage sends. Driven
-    /// through the real process, because that is where the parameter was once passed as
-    /// `usize::MAX` while a test against the fake decider proved the bound worked.
+    /// The bound and the framing apply to what the plugin *hands back*, not only to what the cage
+    /// sends. Driven through the real process, which is what gives the parser both.
     #[test]
-    fn a_plugins_own_answer_is_bounded_by_its_declared_max_frame() {
+    fn a_plugins_own_answer_is_held_to_its_declared_frames() {
         let Some(bwrap) = crate::pathfind::find_on_path("bwrap")
             .filter(|_| matches!(crate::probe_userns(), crate::Userns::Ok))
         else {
             skip_incapable!("skipping broker plugin run: no bwrap or no capability-bearing userns");
             return;
         };
-        // Answers with 8 bytes of `data`, under a manifest that declares a 4-byte protocol.
+        // Answers with 8 bytes of `data`, the last of them a newline, under a manifest that
+        // declares a 4-byte protocol, then a line-framed one.
         let (_root, mut plugin) = staged_broker(
             r#"read -r hello
 printf '{"ok":true}\n'
 while read -r line; do
   seq=$(printf '%s' "$line" | sed 's/.*"seq":\([0-9]*\).*/\1/')
-  printf '{"seq":%s,"verdict":"reply","data":"0102030405060708"}\n' "$seq"
+  printf '{"seq":%s,"verdict":"reply","data":"010203040506070a"}\n' "$seq"
 done"#,
         );
-        plugin.broker.max_frame = 4;
-        let mut proc = PluginProcess::start(&bwrap, &plugin, &[], None).expect("the plugin starts");
-        let err = proc
-            .ask(&Ask {
+        for (max_frame, framing, refused) in [
+            (4, Framing::LengthU32Be, Some("max_frame")),
+            (8, Framing::Line, Some("cannot contain a newline")),
+            (8, Framing::LengthU32Be, None),
+        ] {
+            plugin.broker.max_frame = max_frame;
+            plugin.broker.framing = framing;
+            let mut proc =
+                PluginProcess::start(&bwrap, &plugin, &[], None).expect("the plugin starts");
+            let answer = proc.ask(&Ask {
                 seq: 1,
                 dir: Direction::Up,
                 data: &[0x0b],
-            })
-            .expect_err("an oversized answer must be refused");
-        assert!(err.contains("max_frame"), "{err}");
+            });
+            match (refused, answer) {
+                (Some(why), Err(err)) => assert!(err.contains(why), "{err}"),
+                (None, Ok(_)) => {}
+                (_, answer) => panic!("{max_frame} {framing:?}: {answer:?}"),
+            }
+        }
     }
 
     /// A plugin that will not broker says so at the one moment nothing is at stake, and sbx never
@@ -3124,6 +3155,48 @@ printf '{"ok":false,"error":"this build brokers nothing"}\n'"#,
                 .any(|w| w == token.as_bytes()),
             "and not the marker"
         );
+    }
+
+    /// A credential holding a line break is no part of a line-framed message: nothing is sent, and
+    /// the exchange is not recorded as one the host resource had.
+    #[test]
+    fn a_secret_a_line_cannot_carry_is_not_recorded_as_sent() {
+        let marker = marker_for("hunter2\nhunter3");
+        let line = BrokerSpec {
+            framing: Framing::Line,
+            ..spec(None)
+        };
+        let mut host = FakeHost::with(vec![b"R".to_vec()]);
+        let mut plugin = ScriptedPlugin::new(vec![Answer {
+            verdict: Verdict::Forward(Some(format!("PASS {}", marker.token()).into_bytes())),
+            expect_reply: true,
+            more: false,
+            label: None,
+        }]);
+        let (out, progress) = relay_tracked(b"p", &mut plugin, &mut host, &line, Some(&marker));
+        let why = out.expect_err("nothing can be sent");
+        assert!(
+            why.contains("nothing was sent to the host resource"),
+            "{why}"
+        );
+        assert!(!progress.sent && !progress.secret_placed, "{progress:?}");
+        assert!(host.seen.is_empty(), "{:?}", host.seen);
+    }
+
+    /// Whatever its verdict, `data` a plugin hands back is one message of the protocol's framing: a
+    /// newline ends a line-framed one, and is a byte like any other under a length.
+    #[test]
+    fn data_holding_a_newline_is_refused_where_a_newline_ends_a_message() {
+        for verdict in ["forward", "reply", "deny", "query"] {
+            let line = answer(verdict, ",\"data\":\"610a62\"");
+            let why = super::parse_answer(&line, 7, 64, Framing::Line).expect_err(verdict);
+            assert!(why.contains("cannot contain a newline"), "{verdict}: {why}");
+            for framing in [Framing::LengthU32Be, Framing::PgWire] {
+                super::parse_answer(&line, 7, 64, framing).expect(verdict);
+            }
+            let whole = answer(verdict, ",\"data\":\"6162\"");
+            super::parse_answer(&whole, 7, 64, Framing::Line).expect(verdict);
+        }
     }
 
     /// A frame carrying a credential is not the same event as one merely rewritten, and a session
@@ -4066,6 +4139,7 @@ printf '{"ok":false,"error":"this build brokers nothing"}\n'"#,
         let mut plugin = PluginProcess {
             child,
             max_frame: 64,
+            framing: Framing::Line,
             reader: io::BufReader::new(ours.try_clone().expect("a second handle")),
             writer: ours,
             budget: std::time::Duration::from_millis(300),
@@ -4118,6 +4192,7 @@ printf '{"ok":false,"error":"this build brokers nothing"}\n'"#,
         let mut plugin = PluginProcess {
             child,
             max_frame: 1 << 20,
+            framing: Framing::Line,
             reader: io::BufReader::new(ours.try_clone().expect("a second handle")),
             writer: ours,
             budget: std::time::Duration::from_millis(300),

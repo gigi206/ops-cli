@@ -701,9 +701,31 @@ fn session_bind_host_key(payload: &[u8]) -> Option<String> {
     Some(fingerprint(blob))
 }
 
+/// Connect to the user's own agent, waiting at most `budget` for it to take the connection: one
+/// that stopped accepting never does, and would hold the cage's client and its slot for good.
+///
+/// The budget is the connection's alone. What follows on the stream waits as long as it takes, both
+/// ways, since an agent may put a request to its user (`ssh-add -c`) before it answers.
+fn reach_host(host_sock: &Path, budget: std::time::Duration) -> io::Result<UnixStream> {
+    let host =
+        super::broker::connect_unix_within(host_sock, budget).map_err(|e| match e.kind() {
+            io::ErrorKind::WouldBlock => io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "it did not take the connection within {} s",
+                    budget.as_secs()
+                ),
+            ),
+            _ => e,
+        })?;
+    host.set_write_timeout(None)?;
+    Ok(host)
+}
+
 /// Serve one cage connection: the first request under `first_message`, then a fresh connection to
-/// the host agent and request/response until the client hangs up. Errors end the connection and
-/// nothing else — one client's malformed frame must not take down the broker.
+/// the host agent, which has as long to take it, and request/response until the client hangs up.
+/// Errors end the connection and nothing else — one client's malformed frame must not take down the
+/// broker.
 ///
 /// The deadline is a parameter rather than [`CAGE_FIRST_MESSAGE`] read directly so a test can prove
 /// a silent connection is given up on without waiting out the real budget.
@@ -774,7 +796,7 @@ fn serve_conn(
         );
         let _ = write_message(cage, &[FAILURE]);
     };
-    let mut host = match UnixStream::connect(host_sock) {
+    let mut host = match reach_host(host_sock, first_message) {
         Ok(host) => host,
         Err(e) => {
             host_failed(&mut cage, e);
@@ -2194,10 +2216,21 @@ mod tests {
         assert_eq!(got, Err("it did not list its keys within 1 s".to_string()));
     }
 
-    /// A host agent that cannot be reached, or stops answering, is recorded and answered.
-    ///
-    /// The error used to end the connection with nothing said: the caller drops it, so the cage read
-    /// a bare hang-up and `sbx ssh-agent logs` held no line about a channel that had stopped working.
+    /// The time an agent has to take the connection is not the time it has to answer: the stream it
+    /// gives is under no deadline, either way.
+    #[test]
+    fn a_connection_to_the_host_agent_carries_no_deadline() {
+        let dir = crate::testutil::TmpDir::new();
+        let sock = dir.join("agent.sock");
+        let _listener = UnixListener::bind(&sock).expect("bind the agent");
+        let host = reach_host(&sock, std::time::Duration::from_secs(5)).expect("it is taken");
+        assert_eq!(host.write_timeout().expect("read the timeout"), None);
+        assert_eq!(host.read_timeout().expect("read the timeout"), None);
+    }
+
+    /// A host agent that cannot be reached, stopped accepting, or stops answering is recorded and
+    /// answered: the caller drops the error, so the cage would otherwise read a bare hang-up, and
+    /// `sbx ssh-agent logs` would hold no line about a channel that had stopped working.
     #[test]
     fn a_host_agent_that_fails_is_recorded_and_the_cage_is_answered() {
         let dir = crate::testutil::TmpDir::new();
@@ -2209,18 +2242,21 @@ mod tests {
                 drop(conn);
             }
         });
-        for (host, case) in [(dir.join("absent.sock"), "unreachable"), (mute, "silent")] {
+        let full = dir.join("full.sock");
+        let _full = crate::testutil::stopped_accepting(&full);
+        for (host, case, why) in [
+            (dir.join("absent.sock"), "unreachable", "No such file"),
+            (full, "full", "it did not take the connection within 5 s"),
+            (mute, "silent", ""),
+        ] {
             let (cage, mut held) = UnixStream::pair().expect("a socket pair");
             write_message(&mut held, &[REQUEST_IDENTITIES]).expect("ask for the identities");
-            let ring = AgentRing::new(16);
-            serve_conn(
-                cage,
-                &host,
-                &Filter::default(),
-                &ring,
-                None,
-                std::time::Duration::from_secs(5),
-            )
+            let ring = Arc::new(AgentRing::new(16));
+            let recorded = Arc::clone(&ring);
+            crate::testutil::returns_within(std::time::Duration::from_secs(60), case, move || {
+                let budget = std::time::Duration::from_secs(5);
+                serve_conn(cage, &host, &Filter::default(), &recorded, None, budget)
+            })
             .expect("a failed host ends the connection cleanly");
             assert_eq!(
                 read_message(&mut held).expect("the cage is answered"),
@@ -2233,7 +2269,8 @@ mod tests {
                     && events[0].kind == AgentKind::Refuse
                     && events[0]
                         .detail
-                        .contains("your own agent could not be asked"),
+                        .contains("your own agent could not be asked")
+                    && events[0].detail.contains(why),
                 "{case}: the record says the agent failed: {events:?}"
             );
         }
