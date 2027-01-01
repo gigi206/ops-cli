@@ -814,6 +814,7 @@ fn a_value_refused_for_its_form_is_written_out() {
         (&["session", "logs", word], "invalid session id"),
         (&["net", "logs", "--verdict", word], "invalid verdict"),
         (&["net", "logs", "-n", word], "net logs: invalid count"),
+        (&["logs", "-n", word], "logs: -n takes a count"),
         (&["net", "pending", "allow", word], "invalid pending id"),
         (&["plugins", "store", "update", word], "cannot update store"),
         (&["test", "net", word], "URL `"),

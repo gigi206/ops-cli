@@ -1038,6 +1038,68 @@ fn a_feed_that_answers_without_a_cursor_is_still_a_recording_session() {
     }
 }
 
+/// `-n` keeps the latest of what every feed holds, whichever each came from, in the order they
+/// happened; `--json` gives each the fields the guide shows, and nothing else.
+#[test]
+fn the_merged_view_keeps_its_latest_rows_and_names_each_field() {
+    let data = TmpDir::new("l");
+    let child = Standin::new();
+    common::write_session_record(data.path(), child.pid(), "project", data.path());
+    let (pid, number) = (child.pid(), child.pid().to_string());
+    serve_lens(
+        data.path(),
+        "fs",
+        pid,
+        &[
+            "event seq=1 at=1700000000100 kind=write path=first.rs",
+            "event seq=2 at=1700000000300 kind=create path=third.rs",
+        ],
+    );
+    serve_lens(
+        data.path(),
+        "proc",
+        pid,
+        &[
+            "event seq=1 at=1700000000200 pid=4242 verdict=observe cmd=second",
+            "event seq=2 at=1700000000400 pid=4243 verdict=deny by=/bin/bash cmd=fourth",
+        ],
+    );
+    let view = |more: &[&str]| {
+        let args = [&["logs", &number, "--feed", "fs,proc"][..], more].concat();
+        read_feed(data.path(), &args)
+    };
+    let all = view(&["--json"]);
+    let rows: Vec<serde_json::Value> = (all.lines())
+        .map(|line| serde_json::from_str(line).expect("one object per line"))
+        .collect();
+    let row = |at: u64, feed: &str, token: &str, subject: &str| {
+        serde_json::json!({
+            "session_pid": pid, "at_epoch_ms": at, "feed": feed, "token": token,
+            "subject": subject,
+        })
+    };
+    let wanted = [
+        row(1700000000100, "fs", "write", "first.rs"),
+        row(1700000000200, "proc", "observe", "second"),
+        row(1700000000300, "fs", "create", "third.rs"),
+        row(1700000000400, "proc", "deny", "fourth"),
+    ];
+    assert_eq!(rows, wanted);
+
+    let latest = all.lines().skip(2).collect::<Vec<_>>();
+    for flag in ["-n", "--lines"] {
+        let kept = view(&["--json", flag, "2"]);
+        assert_eq!(kept.lines().collect::<Vec<_>>(), latest, "{flag}");
+    }
+    let text = view(&["-n", "2"]);
+    let at = |word: &str| text.find(word);
+    assert!(
+        at("third.rs") < at("fourth") && at("third.rs").is_some(),
+        "{text}"
+    );
+    assert!(at("first.rs").is_none() && at("second").is_none(), "{text}");
+}
+
 /// What makes a finished session's rows read as more than they are is said on standard error under
 /// `--json`, which writes no header: a record that stopped before its session, a pid that names two
 /// recorded sessions, and a feed `--feed` asked for that recorded nothing. The other feeds that
