@@ -232,6 +232,7 @@ install_agents() {
         return 0
     fi
     domain="gui/$(id -u)"
+    loaded=""
     for agent in "$AGENT_THEME" "$AGENT_NOTIFY"; do
         case "$agent" in
             "$AGENT_THEME")
@@ -250,10 +251,13 @@ install_agents() {
         plist="$HOME/Library/LaunchAgents/$agent.plist"
         agent_plist "$agent" "$share/sbx-bridge" "$mode" "$keys" > "$plist"
         launchctl bootout "$domain/$agent" </dev/null >/dev/null 2>&1 || true
-        launchctl bootstrap "$domain" "$plist" </dev/null \
-            || say "launchd did not load $plist; the $mode channel stays off"
+        if launchctl bootstrap "$domain" "$plist" </dev/null; then
+            loaded="$loaded${loaded:+ and }$agent"
+        else
+            say "launchd did not load $plist; the $mode channel stays off"
+        fi
     done
-    say "installed the launchd agents $AGENT_THEME and $AGENT_NOTIFY"
+    [ -z "$loaded" ] || say "launchd runs $loaded"
 }
 
 # Compile the notifier from the AppleScript `$1` and the icon `$2` into `$3`, an application with
@@ -318,7 +322,8 @@ install_macos() {
     # Spliced into the guest's mount, so it must name a directory under the home and nothing else.
     case "/$projects/" in
         *//* | */../* | */./* | *[!A-Za-z0-9._/-]*)
-            die "SBX_LIMA_PROJECTS must be a directory relative to your home, not '$projects'" ;;
+            die "SBX_LIMA_PROJECTS must be a directory relative to your home, written with \
+letters, digits, '.', '_', '-' and '/' alone, not '$projects'" ;;
     esac
     command -v limactl >/dev/null 2>&1 || die "sbx runs on macOS inside a Linux guest that \
 Lima provides, and limactl is not on PATH. Install Lima (brew install lima), then run this \
@@ -338,12 +343,16 @@ the release $version may predate the macOS support"
     bridge_dir="$HOME/.local/state/sbx/lima"
     mkdir -p "$bridge_dir/theme" "$bridge_dir/notify/staging" "$bridge_dir/notify/queue"
 
+    # A guest kept from an earlier install may share another directory than the one asked for now,
+    # which only its creator knows: none is named for it.
     if limactl list --quiet </dev/null 2>/dev/null | grep -qx "$LIMA_INSTANCE"; then
+        shared=""
         say "the Lima instance '$LIMA_INSTANCE' exists and is kept as it is, with the release \
 and the projects directory it was created with; to recreate it, run limactl delete \
 $LIMA_INSTANCE and this script again"
     else
-        mkdir -p "$HOME/$projects"
+        shared="$HOME/$projects"
+        mkdir -p "$shared"
         say "creating the Lima instance '$LIMA_INSTANCE', which sees ~/$projects and nothing \
 else of the Mac; the first start downloads an image and provisions the guest, which takes \
 a few minutes"
@@ -357,15 +366,15 @@ a few minutes"
 
     stage "$tmp/sbx"
     settle
-    say "installed the sbx wrapper at $dir/sbx; run sbx from a directory under ~/$projects"
+    say "installed the sbx wrapper at $dir/sbx; run sbx from a directory \
+${shared:+under ~/$projects, which }the guest shares"
     install_agents "$tmp/sbx-bridge" "$bridge_dir"
     install_notifier
     path_hint
     # The wrapper refuses a directory the guest does not share, so the preflight is run from the
-    # subtree. A guest kept from an earlier install may share another one, which only its creator
-    # knows.
-    if [ -d "$HOME/$projects" ]; then
-        (cd "$HOME/$projects" && run_doctor)
+    # subtree.
+    if [ -n "$shared" ]; then
+        (cd "$shared" && run_doctor)
     else
         say "run sbx doctor from a directory the guest shares to check it"
     fi
@@ -387,6 +396,10 @@ main() {
         /*) ;;
         *) die "SBX_INSTALL_DIR must be an absolute path, not '$dir'" ;;
     esac
+    # PATH names a directory without the slash it may be written with here.
+    while [ "${dir%/}" != "$dir" ] && [ "$dir" != / ]; do
+        dir=${dir%/}
+    done
     # A file renamed over a directory goes into it.
     [ ! -d "$dir/sbx" ] || die "$dir/sbx is a directory; move it away, or set SBX_INSTALL_DIR to \
 another directory"

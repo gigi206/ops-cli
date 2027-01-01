@@ -222,7 +222,10 @@ impl Release {
     /// A directory holding a `launchctl` that appends each call to [`Release::launchctl_calls`].
     fn fake_launchctl(&self) -> PathBuf {
         let bin = self.root.join("launchbin");
-        let body = format!("#!/bin/sh\necho \"$*\" >> \"$(dirname \"$0\")/{CALLS}\"\n");
+        let body = format!(
+            "#!/bin/sh\necho \"$*\" >> \"$(dirname \"$0\")/{CALLS}\"\n\
+             case \"$*\" in \"bootstrap \"*\"${{FAKE_LAUNCHD_REFUSES:-nothing}}\"*) exit 5 ;; esac\n"
+        );
         put_executable(&bin.join("launchctl"), &body);
         bin
     }
@@ -653,11 +656,22 @@ fn a_directory_already_on_path_gets_no_hint() {
     fx.publish("v2.0.0", "sbx-linux-x86_64", FAKE_SBX, None);
     let bin = fx.home().join(".local/bin");
     std::fs::create_dir_all(&bin).unwrap();
-    let run = fx.run(&script(), &[], &[&bin, &fx.fake_uname("Linux", "x86_64")]);
-
-    assert_eq!(run.code, Some(0), "{}", run.text);
-    assert!(!run.text.contains("is not on PATH"), "{}", run.text);
-    assert!(!run.text.contains("another sbx"), "{}", run.text);
+    // Written with a slash at its end as well, which PATH does without.
+    for written in ["", "$HOME/.local/bin/", "$HOME/.local/bin//"] {
+        let asked = format!("SBX_INSTALL_DIR=\"{written}\"; export SBX_INSTALL_DIR\n");
+        let script = asked + &String::from_utf8(script()).expect("the script is text");
+        let run = fx.run(
+            script.as_bytes(),
+            &[],
+            &[&bin, &fx.fake_uname("Linux", "x86_64")],
+        );
+        assert_eq!(run.code, Some(0), "{written}: {}", run.text);
+        assert!(
+            !run.text.contains("is not on PATH") && !run.text.contains("another sbx"),
+            "{written}: {}",
+            run.text
+        );
+    }
 }
 
 #[test]
@@ -1050,6 +1064,8 @@ fn on_macos_a_guest_that_cannot_be_made_or_started_ends_the_install() {
 fn on_macos_an_existing_guest_is_kept() {
     let fx = Release::new();
     fx.publish_macos("latest");
+    // The directory a new guest would share, which this one may not.
+    std::fs::create_dir_all(fx.home().join("Projects")).unwrap();
     let run = fx.run(
         &script(),
         &[("SBX_VERSION", "latest"), ("FAKE_LIMA_EXISTS", "1")],
@@ -1065,6 +1081,17 @@ fn on_macos_an_existing_guest_is_kept() {
         "an existing guest is neither recreated nor deleted: {calls:?}"
     );
     assert!(run.text.contains("is kept as it is"), "{}", run.text);
+    assert!(
+        run.text
+            .contains("run sbx from a directory the guest shares\n")
+            && run
+                .text
+                .contains("run sbx doctor from a directory the guest shares")
+            && !run.text.contains("~/Projects")
+            && !run.text.contains("doctor ran"),
+        "{}",
+        run.text
+    );
     assert_eq!(std::fs::read_to_string(fx.installed()).unwrap(), FAKE_SBX);
 }
 
@@ -1093,7 +1120,10 @@ fn on_macos_without_lima_or_with_a_bad_projects_directory_nothing_is_installed()
         );
         assert_ne!(run.code, Some(0), "{bad:?}: {}", run.text);
         assert!(
-            run.text.contains("SBX_LIMA_PROJECTS must be"),
+            run.text.contains("SBX_LIMA_PROJECTS must be")
+                && run
+                    .text
+                    .contains("letters, digits, '.', '_', '-' and '/' alone"),
             "{bad:?}: {}",
             run.text
         );
@@ -1101,6 +1131,44 @@ fn on_macos_without_lima_or_with_a_bad_projects_directory_nothing_is_installed()
         // Asked at each value: the log only grows, so the first value that reached `limactl` is
         // the one named.
         assert!(fx.lima_calls().is_empty(), "{bad:?}: {:?}", fx.lima_calls());
+    }
+}
+
+/// An agent launchd does not load is told as one that is off, and never as one that runs.
+#[test]
+fn on_macos_only_the_agents_launchd_loads_are_told_to_run() {
+    let (theme, notify) = ("org.sbx.lima.theme", "org.sbx.lima.notify");
+    for (refused, runs) in [
+        ("nothing", Some(format!("{theme} and {notify}"))),
+        (theme, Some(notify.to_string())),
+        (notify, Some(theme.to_string())),
+        ("org.sbx.lima", None),
+    ] {
+        let fx = Release::new();
+        fx.publish_macos("latest");
+        let run = fx.run(
+            &script(),
+            &[("SBX_VERSION", "latest"), ("FAKE_LAUNCHD_REFUSES", refused)],
+            &[
+                &fx.fake_mac_tools(&[]),
+                &fx.fake_launchctl(),
+                &fx.fake_limactl(),
+                &fx.fake_uname("Darwin", "arm64"),
+            ],
+        );
+        assert_eq!(run.code, Some(0), "{refused}: {}", run.text);
+        let told = run.text.lines().find_map(|l| l.split_once("launchd runs "));
+        assert_eq!(
+            told.map(|(_, a)| a),
+            runs.as_deref(),
+            "{refused}: {}",
+            run.text
+        );
+        for (agent, channel) in [(theme, "theme"), (notify, "notify")] {
+            let off = format!("{agent}.plist; the {channel} channel stays off");
+            let refused = agent.contains(refused);
+            assert_eq!(run.text.contains(&off), refused, "{agent}: {}", run.text);
+        }
     }
 }
 

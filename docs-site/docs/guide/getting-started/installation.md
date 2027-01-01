@@ -45,7 +45,7 @@ it would reach `curl` and not the script.
 | `SBX_DOWNLOAD_BASE` | where the assets are fetched from (default: that repository's releases) |
 | `SBX_RELEASES_API` | where the newest stable release is looked up (default: that repository's API) |
 | `SBX_SOURCE_BASE` | macOS only: where the Lima template, the wrapper, `sbx-bridge` and `sbx-notify.applescript` are read from, as `<base>/<tag>/dist/macos/`, and the notifier's icon, `sbx.png`, as `<base>/<tag>/assets/` (default: that repository's files at the release's tag) |
-| `SBX_LIMA_PROJECTS` | macOS only: the subtree of your home the guest can see, relative to it (default: `Projects`) |
+| `SBX_LIMA_PROJECTS` | macOS only: the subtree of your home the guest can see, relative to it, written with letters, digits, `.`, `_`, `-` and `/` alone (default: `Projects`) |
 
 No stable release is published yet, so for now the default stops and names the way out,
 which is the pre-release:
@@ -294,7 +294,9 @@ and provisions the guest, including its compositor and sound server, which takes
 minutes. An instance named `sbx` that already exists is kept as it is: running the script
 again reinstalls what sits on the Mac (the wrapper, the bridge, its two agents and
 `sbx.app`), and an instance keeps the template it was created from, so a newer template
-reaches it only by `limactl delete sbx` and running the script again. The template and the
+reaches it only by `limactl delete sbx` and running the script again. It also keeps the
+directory it was created with, so the script does not run `sbx doctor` for it and says to run
+it from a directory the guest shares. The template and the
 wrapper carry no checksum; they come from the same origin as the script itself.
 
 `SBX_LIMA_PROJECTS` names the subtree of your home the guest can see, relative to it, and
