@@ -14342,6 +14342,102 @@ fn the_contract_names_the_services_a_cage_reaches_through_sbx() {
     assert!(stderr.contains("nosuch"), "{stderr}");
 }
 
+/// The contract says what the launch applies: each plane of a configuration is told of as the cage
+/// meets it, a credential that did not resolve and a reopened system call included.
+#[test]
+fn the_contract_tells_what_the_launch_applies() {
+    let project = TmpDir::prefixed("r", "told");
+    let data = TmpDir::prefixed("r", "toldd");
+    let config = TmpDir::prefixed("r", "toldc");
+    probe_or_skip!(
+        "contract facts e2e",
+        run_in(project.path(), data.path(), &["true"])
+    );
+    std::fs::write(project.path().join("closed.txt"), "x").unwrap();
+    std::fs::create_dir_all(config.path().join("sbx")).unwrap();
+    std::fs::write(
+        config.path().join("sbx/sbx.toml"),
+        r#"
+[network]
+mode = "deny"
+allow = ["https://api.demo.test/", "https://lost.demo.test/"]
+[secret."api.demo.test"]
+from = "env://SBX_TEST_TOLD"
+header = "X-Demo"
+type = "raw"
+[secret."lost.demo.test"]
+from = "env://SBX_TEST_UNTOLD"
+header = "X-Demo"
+type = "raw"
+optional = true
+[fs]
+deny = ["closed.txt"]
+[proc]
+mode = "enforce"
+deny = ["nosuchprogram"]
+[limits]
+tasks_max = 777
+[seccomp]
+allow = ["keyctl"]
+[task.show]
+cmd = ["cat", "{file}"]
+description = "Print a file"
+[task.show.params.file]
+match = "[a-z]+"
+"#,
+    )
+    .unwrap();
+    let out = sbx()
+        .args(["run", "--", "sh", "-c", "cat \"$SBX_CONTRACT\""])
+        .current_dir(project.path())
+        .env("XDG_CONFIG_HOME", config.path())
+        .env("XDG_DATA_HOME", data.path())
+        .env("SBX_TEST_TOLD", "0123456789abcdef0123")
+        .env_remove("SBX_TEST_UNTOLD")
+        .output()
+        .expect("spawn sbx run");
+    let contract = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    let section = |title: &str| {
+        let after = contract.split_once(title).map(|(_, after)| after);
+        after.map(|after| after.split("\n## ").next().unwrap_or_default())
+    };
+    let closed = project.path().canonicalize().unwrap().join("closed.txt");
+    let closed = format!("- `{}` (file: ", closed.display());
+    for (title, told) in [
+        ("Reachable hosts (HTTPS):\n", "- https://api.demo.test/\n"),
+        ("Refused for this run", "\n- https://lost.demo.test\n"),
+        (
+            "## Destinations you are already authenticated to\n",
+            "each of these on the way out:\n\n- `https://api.demo.test`\n\n",
+        ),
+        ("## Paths this cage cannot read", &closed),
+        ("## Programs this cage runs\n", "Execution is **mediated**"),
+        (
+            "## System calls this cage refuses\n",
+            "\n- the calls `add_key` and `request_key`\n",
+        ),
+        ("## Declared operations\n", "\n- `show` — Print a file\n"),
+    ] {
+        let found = section(title).unwrap_or_else(|| panic!("no {title:?}:\n{contract}"));
+        assert!(found.contains(told), "{title:?} without {told:?}:\n{found}");
+    }
+    // Asked of the host rather than read off a contract that holds no such section, which is also
+    // what one that forgot its limits looks like.
+    if !scope_properties(project.path(), data.path())
+        .is_some_and(|given| given.contains("TasksMax="))
+    {
+        skip_incapable!(
+            "skipping the limits a contract names: a launch is given no task cap on this host"
+        );
+        return;
+    }
+    let limits =
+        section("## Resource limits\n").unwrap_or_else(|| panic!("no limits:\n{contract}"));
+    assert!(limits.contains("\n- `TasksMax=777`"), "{limits}");
+}
+
 /// `unable to download` is nix's wrapper around every fetch failure, so as a signature it would
 /// match a `404` as readily as a reset connection, and a build that failed because this code
 /// fabricated a URL would skip green. These e2es exist to catch exactly that. A definite client
