@@ -725,6 +725,20 @@ fn same(
     }
 }
 
+/// What the kernel answers of a path, and not that something moved on the host while it walked it
+/// (`EAGAIN`): that says nothing of the path, and one that follows dozens of links is answered so
+/// nearly every time while another test renames without end. Asked a number of times rather than
+/// for a time, which this process may spend waiting for a processor.
+fn settled<T>(mut asked: impl FnMut() -> Result<T, libc::c_int>) -> Result<T, libc::c_int> {
+    for _ in 0..100_000 {
+        match asked() {
+            Err(libc::EAGAIN) => std::thread::sleep(std::time::Duration::from_micros(50)),
+            answer => return answer,
+        }
+    }
+    panic!("the host never stood still for one walk");
+}
+
 /// The walk ends where the kernel's does, on the same file or with the same errno, for paths drawn
 /// over a tree of directories, files and links that lead anywhere in it: to absent names, to
 /// themselves, above their root, through a directory that is closed.
@@ -774,7 +788,7 @@ fn a_walk_ends_where_the_kernels_ends() {
                         false => format!("./{from}/{path}"),
                     };
                     let asked = std::ffi::CString::new(asked).expect("no NUL");
-                    let kernels = crate::sandbox::attach::again_while_the_host_moves(|| {
+                    let kernels = settled(|| {
                         openat2(
                             root.as_fd(),
                             &asked,
