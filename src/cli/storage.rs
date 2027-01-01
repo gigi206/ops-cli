@@ -732,7 +732,16 @@ fn migrate(args: Vec<OsString>) -> ExitCode {
         return fail(why);
     }
 
-    switch_over(&dir, &image, &mount_point)
+    match switch_over(&dir, &image, &mount_point) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(why) => {
+            // As above: nothing follows the volume, which then stays up only if it was.
+            if !was_mounted {
+                let _ = storage::down(&image);
+            }
+            fail(why)
+        }
+    }
 }
 
 /// What a migration neither copies nor sets aside: the pointer, which it writes at the end.
@@ -740,16 +749,21 @@ const STAYS_BEHIND: &[&str] = &[storage::POINTER];
 
 /// Have sbx use the volume of `image`, mounted at `mount_point`, in the place of the data directory
 /// `dir`, which was copied into it: the end of a migration. The pointer is written first and the
-/// original set aside after, so a switch that cannot be recorded leaves everything where it was.
-fn switch_over(dir: &Path, image: &Path, mount_point: &Path) -> ExitCode {
+/// original set aside after, so a switch that cannot be recorded leaves everything where it was,
+/// the copy included: making it again is the long part, so what is said is how to take it up as it
+/// is.
+fn switch_over(dir: &Path, image: &Path, mount_point: &Path) -> Result<(), String> {
     let pal = style::Palette::for_stream(std::io::stdout().is_terminal());
     // The switch. A single atomic write: before it the old directory is authoritative, after
     // it the volume is, and there is no moment in between.
     if let Err(e) = storage::write_pointer(dir, image) {
-        return fail(format!(
-            "cannot record the volume: {e}\n       the copy is in place but unused; \
-             {} is still authoritative",
-            diag::visible_path(dir)
+        return Err(format!(
+            "cannot record the volume: {e}\n       {} is untouched and still in use; the copy is in \
+             the volume, whole and unused\n       with that put right, `{}` takes the copy up, if no \
+             sandbox has run since; if one has, clear the volume and run `{}` again",
+            diag::visible_path(dir),
+            command_on("use --force", image),
+            command_on("migrate", image)
         ));
     }
 
@@ -786,7 +800,7 @@ fn switch_over(dir: &Path, image: &Path, mount_point: &Path) -> ExitCode {
     }
     // After the set-aside, which takes everything but the pointer with it, the record included.
     decided_by_hand(dir);
-    ExitCode::SUCCESS
+    Ok(())
 }
 
 /// Why `migrate` refuses while sbx follows the volume of the image `followed`. The data sbx reads
@@ -3612,8 +3626,7 @@ mod tests {
             }
             // Nothing is switched by the copy.
             assert_eq!(storage::read_pointer(&dir).unwrap(), Some(stale));
-            let code = switch_over(&dir, &image, &volume);
-            assert_eq!(format!("{code:?}"), format!("{:?}", ExitCode::SUCCESS));
+            switch_over(&dir, &image, &volume).expect("switched");
 
             assert_eq!(storage::read_pointer(&dir).unwrap(), Some(image));
             assert_eq!(std::fs::read(volume.join("projects/p/file"))?, b"kept");
@@ -3634,7 +3647,7 @@ mod tests {
     }
 
     /// A switch that cannot be recorded sets nothing aside: the data directory is still the one sbx
-    /// reads.
+    /// reads, and what takes the copy up without making it again is named.
     #[test]
     fn a_switch_that_cannot_be_recorded_leaves_the_data_where_it_is() {
         let base = crate::testutil::TmpDir::new();
@@ -3643,8 +3656,11 @@ mod tests {
         // A directory in the pointer's place, which no rename of a file replaces.
         std::fs::create_dir(dir.join(storage::POINTER)).unwrap();
         let image = base.join("v.btrfs");
-        let code = switch_over(&dir, &image, &volume);
-        assert_eq!(format!("{code:?}"), format!("{:?}", ExitCode::FAILURE));
+        let why = switch_over(&dir, &image, &volume).expect_err("nothing is recorded");
+        for named in ["use --force", "migrate"] {
+            let command = format!("`sbx storage {named} --image {}`", image.display());
+            assert!(why.contains(&command), "{named}: {why}");
+        }
         assert!(dir.join("store").is_dir());
         assert_eq!(std::fs::read_dir(base.path()).unwrap().count(), 1);
     }

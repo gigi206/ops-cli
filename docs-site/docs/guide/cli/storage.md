@@ -548,6 +548,12 @@ started from it while the copy ran, or when it could not be cleared. A disk that
 filesystem that takes no more writes: the volume is then released, and the message says to remove
 its image and create it again.
 
+Should the switch itself not be recorded, once the copy is verified, the original stays in use and
+the copy stays in the volume. With what prevented it put right, and if no sandbox has run since,
+`sbx storage use --force` takes that copy up; if one has, what it wrote is not in it: clear the
+volume and migrate again. Taken up this way, the old data stays where it is, unused, for you to
+remove.
+
 Migrating into a volume that already holds a data directory (`store`, `projects`, `apps`) is refused,
 unless `--force` overrides it. Even then, the
 copy merges into what is there, a file replacing the one of its name, but never through a symbolic

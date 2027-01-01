@@ -1636,7 +1636,12 @@ pub(crate) fn copy_tree(src: &Path, dst: &Path, skip: &[&str]) -> io::Result<Cen
                     linked.insert(key, d.clone());
                 }
                 make_way(&d)?;
-                let written = std::fs::copy(&s, &d).map_err(reading)?;
+                // One call reads the one and writes the other, and its error does not say which
+                // of the two failed: both are named, since they are on two disks.
+                let written = std::fs::copy(&s, &d).map_err(|e| {
+                    let to = crate::diag::visible_path(&d);
+                    reading(io::Error::new(e.kind(), format!("copying it to {to}: {e}")))
+                })?;
                 set_mtime(&d, Times::of(&meta)).map_err(writing)?;
                 c.files += 1;
                 c.inodes += 1;
@@ -4959,6 +4964,44 @@ this line has no separator at all
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// A file the destination does not take is named there as well as where it was read: the disk
+    /// that is full is the one the copy is written to.
+    #[test]
+    fn a_write_the_destination_refuses_names_it() {
+        let entry = "copied_past_the_limit_of_a_file";
+        let ran = crate::testutil::run_alone(&format!("{}::{entry}", module_path!()));
+        assert!(ran.ended_well(), "{ran:?}");
+    }
+
+    /// The body [`a_write_the_destination_refuses_names_it`] runs alone, with a limit of its own on
+    /// the size of a file; anywhere else it does nothing.
+    #[test]
+    #[ignore = "run alone, in a process that may write no file past a size"]
+    fn copied_past_the_limit_of_a_file() {
+        crate::testutil::when_run_alone(|base| {
+            let base = Path::new(base);
+            let (src, dst) = (base.join("src"), base.join("dst"));
+            std::fs::create_dir(&src)?;
+            std::fs::write(src.join("large"), [b'x'; 8192])?;
+            let limit = libc::rlimit {
+                rlim_cur: 1024,
+                rlim_max: 1024,
+            };
+            // SAFETY: a plain signal disposition and a limit read from a live value, in a process
+            // that runs nothing else.
+            unsafe {
+                libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+                assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &limit), 0);
+            }
+            let said = copy_tree(&src, &dst, &[]).expect_err("past the limit");
+            assert_eq!(said.kind(), io::ErrorKind::FileTooLarge, "{said}");
+            let (from, to) = (src.join("large"), dst.join("large"));
+            let named = format!("{}: copying it to {}: ", from.display(), to.display());
+            assert!(said.to_string().starts_with(&named), "{said}");
+            Ok(())
+        });
     }
 
     /// A copy is vouched for once it was written, flushed and counted, in that order, and a step that
