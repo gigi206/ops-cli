@@ -23,9 +23,9 @@ pub(crate) fn ssh_agent_cmd(args: &[OsString]) -> ExitCode {
 
 /// `sbx ssh-agent logs [<id>] [-f|--follow] [--json]`: the signature feed of a running session —
 /// every key offered, every signature produced, and everything the broker turned away. A session
-/// whose config grants no key has no broker at all, and is reported as such (distinct from an empty
-/// feed). See [`crate::cli::logs::run`] for the flags and the follow loop it shares with its sibling
-/// lenses.
+/// without a broker is reported as such (distinct from an empty feed): its config grants no key, or
+/// its launch could stand none up and said why. See [`crate::cli::logs::run`] for the flags and the
+/// follow loop it shares with its sibling lenses.
 fn agent_logs(args: &[OsString]) -> ExitCode {
     logs::run(
         args,
@@ -39,9 +39,9 @@ fn agent_logs(args: &[OsString]) -> ExitCode {
             read: sandbox::sshagent_control::read_agent_log,
             absent: |pid| {
                 format!(
-                    "sbx: ssh-agent logs: session {pid} has no ssh-agent broker — nothing in its \
-                     config grants a key (`[ssh_agent] allow`), or no key the host agent holds \
-                     matched."
+                    "sbx: ssh-agent logs: session {pid} has no ssh-agent broker — its config \
+                     grants no key (`[ssh_agent] allow`), or its launch stood none up and said why \
+                     when it started."
                 )
             },
             write_event: write_agent_event,

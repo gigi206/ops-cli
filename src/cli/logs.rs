@@ -1181,7 +1181,7 @@ pub(crate) fn feeds_for(data_dir: &Path, pid: u32) -> Vec<Feed> {
         Feed {
             name: "ssh",
             socket: crate::sandbox::sshagent_control::agent_control_socket(data_dir, pid),
-            absent: "no ssh-agent broker — this config has no `[ssh_agent] allow`",
+            absent: "no ssh-agent broker — this config has no `[ssh_agent] allow`, or its launch said why none stands",
             read: |socket, after, within| lens_rows(socket, after, within, ssh_row),
             no_record: "no record — that config granted no key (`[ssh_agent] allow`), or the launch had no `[observe] record`",
             record: Some((

@@ -1669,8 +1669,32 @@ fn the_merged_view_orders_every_feed_by_when_it_happened() {
         "the live feeds are named: {out}"
     );
     assert!(
-        out.contains("ssh: no ssh-agent broker"),
+        out.contains(
+            "ssh: no ssh-agent broker — this config has no `[ssh_agent] allow`, or its launch said \
+             why none stands"
+        ),
         "and so is the one that is not, with the reason: {out}"
+    );
+}
+
+/// A session with no ssh-agent broker is told so, without its configuration being named as the
+/// cause: the launch has others, and it names the one it met when it starts.
+#[test]
+fn a_session_without_an_ssh_agent_broker_is_not_blamed_on_its_config() {
+    let data = TmpDir::new("l");
+    let session = Standin::new();
+    common::write_session_record(data.path(), session.pid(), "project", Path::new("/tmp"));
+    let out = run_view(
+        common::isolated_sbx("")
+            .args(["ssh-agent", "logs", &session.pid().to_string()])
+            .env("XDG_DATA_HOME", data.path()),
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    assert!(
+        err.contains("has no ssh-agent broker — its config grants no key")
+            && err.contains("or its launch stood none up and said why when it started"),
+        "{err}"
     );
 }
 

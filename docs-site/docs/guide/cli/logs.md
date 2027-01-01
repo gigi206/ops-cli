@@ -36,7 +36,7 @@ that has ended.
 $ sbx logs
 feeds — session 4019373 [demo-app] ~/dev/demo-app
   recording: proc, net, fs
-  ssh: no ssh-agent broker — this config has no `[ssh_agent] allow`
+  ssh: no ssh-agent broker — this config has no `[ssh_agent] allow`, or its launch said why none stands
   broker: no broker plugin — this config has no `[broker.<name>]`
   signer: no signer plugin — no credential in this config declares `sign`
   task: no declared operations — this config has no `[task]`
