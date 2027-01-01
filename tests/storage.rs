@@ -931,8 +931,10 @@ fn a_storage_verb_without_an_image_takes_the_volume_sbx_follows() {
     let (code, out, err) = run(&["down"]);
     assert_eq!(code, Some(0), "`down`: {err}");
     assert!(
-        out.contains(&format!("unmounted and detached {shown}\n")),
-        "`down` names the volume it released: {out}"
+        out.starts_with(&format!(
+            "{shown} is not mounted: there is nothing to release\n"
+        )),
+        "`down` names the volume it read: {out}"
     );
     let (code, _, err) = run(&["init"]);
     assert_eq!(code, Some(1), "{err}");

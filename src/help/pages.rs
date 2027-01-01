@@ -2572,8 +2572,9 @@ pub(super) const PAGES: &[Page] = &[
             "the image file (default: the volume sbx uses, else beside the data directory)",
         )],
         details: "Refuses while a sandbox is still running from the volume, and when the session\n\
-            registry cannot be read to tell. A volume sbx is set to use is mounted again by the\n\
-            next command that needs it; `sbx storage unuse` stops that.",
+            registry cannot be read to tell. A volume that is not mounted is said to be so, and\n\
+            that is no failure. A volume sbx is set to use is mounted again by the next command\n\
+            that needs it; `sbx storage unuse` stops that.",
     },
     Page {
         path: &["storage", "unuse"],

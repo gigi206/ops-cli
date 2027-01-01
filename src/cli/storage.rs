@@ -480,10 +480,10 @@ fn down(args: Vec<OsString>) -> ExitCode {
     {
         return fail(refusal);
     }
-    if let Err(e) = storage::down(&image) {
-        return fail(e);
+    match storage::down(&image) {
+        Ok(was_up) => outln!("{}", released(&image, was_up)),
+        Err(e) => return fail(e),
     }
-    outln!("unmounted and detached {}", shown_path(&image));
 
     // Unmounting a volume sbx is set to follow is temporary by design: the next command
     // mounts it again. Saying so beats leaving the user to wonder why it came back.
@@ -498,6 +498,16 @@ fn down(args: Vec<OsString>) -> ExitCode {
         );
     }
     ExitCode::SUCCESS
+}
+
+/// What `down` says of `image` once no device carries it: a volume that `was_up` is released, and
+/// one that was not had nothing to release, which a mistyped `--image` would otherwise hide.
+fn released(image: &Path, was_up: bool) -> String {
+    let image = shown_path(image);
+    match was_up {
+        true => format!("unmounted and detached {image}"),
+        false => format!("{image} is not mounted: there is nothing to release"),
+    }
 }
 
 /// What `down` adds of a volume the pointer still names, `overridden` being the directory
@@ -726,7 +736,10 @@ fn migrate(args: Vec<OsString>) -> ExitCode {
             }
             // Released whoever mounted it, and here: `sbx storage down` first reads the volume for
             // the sandboxes that run from it, which one in this state may no longer allow.
-            Volume::Spent => why.push_str(&spent_volume(&image, storage::down(&image))),
+            Volume::Spent => {
+                let released = storage::down(&image).map(|_| ());
+                why.push_str(&spent_volume(&image, released));
+            }
             Volume::Clear | Volume::HoldsCopy => {}
         }
         return fail(why);
@@ -3105,6 +3118,23 @@ mod tests {
             assert!(!note.contains("next command"), "{note}");
         }
         assert!(still_set_note(None).contains("the next command will mount it again"));
+    }
+
+    /// `down` claims a release only of a volume that was up, and names the image either way.
+    #[test]
+    fn a_release_is_claimed_only_of_a_volume_that_was_up() {
+        let image = Path::new("/d/vol\n.btrfs");
+        let shown = shown_path(image);
+        assert!(!shown.contains('\n'), "{shown}");
+        for (was_up, said) in [
+            (true, format!("unmounted and detached {shown}")),
+            (
+                false,
+                format!("{shown} is not mounted: there is nothing to release"),
+            ),
+        ] {
+            assert_eq!(released(image, was_up), said);
+        }
     }
 
     /// A volume that takes no write is still taken down, which is the way to bring it back: whether

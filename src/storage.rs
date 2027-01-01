@@ -2519,8 +2519,8 @@ fn bring_up(
     Ok(up)
 }
 
-/// Unmount the volume and release its loop device.
-pub(crate) fn down(image: &Path) -> Result<(), String> {
+/// Unmount the volume and release its loop device: whether there was anything to release.
+pub(crate) fn down(image: &Path) -> Result<bool, String> {
     let _lock = lock_image(image)
         .map_err(|e| format!("cannot lock {}: {e}", crate::diag::visible_path(image)))?;
     let udisks = tool("udisksctl", "udisks2")?;
@@ -2619,12 +2619,15 @@ fn take_down(
     mut delete: impl FnMut(&str) -> Result<(), String>,
     checks: u32,
     pause: std::time::Duration,
-) -> Result<(), Standing> {
+) -> Result<bool, Standing> {
     let mut deleted: Option<Result<(), String>> = None;
     let mut left = checks;
+    let mut was_up = false;
     loop {
-        let holds = match now() {
-            Ok(State::Detached) => return Ok(()),
+        let found = now();
+        was_up |= matches!(found, Ok(State::Mounted { .. } | State::Attached { .. }));
+        let holds = match found {
+            Ok(State::Detached) => return Ok(was_up),
             Ok(State::Absent) => return Err(Standing::NoImage),
             Ok(State::Mounted { loop_dev, .. }) if left > 0 => {
                 left -= 1;
@@ -4235,18 +4238,18 @@ this line has no separator at all
             Result<(), &'static str>,
             Result<(), &'static str>,
             &'static str,
-            Result<(), &'static str>,
+            Result<bool, &'static str>,
         );
         // The last state of each list is the one every later read gives.
         let cases: [Case; 12] = [
-            ("not attached", &[detached], Ok(()), Ok(()), "", Ok(())),
+            ("not attached", &[detached], Ok(()), Ok(()), "", Ok(false)),
             (
                 "mounted",
                 &[mounted, attached, detached],
                 Ok(()),
                 Ok(()),
                 "ud",
-                Ok(()),
+                Ok(true),
             ),
             (
                 "gone with its mount",
@@ -4254,7 +4257,7 @@ this line has no separator at all
                 Ok(()),
                 Ok(()),
                 "u",
-                Ok(()),
+                Ok(true),
             ),
             (
                 "mounted again before the release",
@@ -4262,7 +4265,7 @@ this line has no separator at all
                 Ok(()),
                 Ok(()),
                 "udu",
-                Ok(()),
+                Ok(true),
             ),
             (
                 "mounted again each time",
@@ -4286,7 +4289,7 @@ this line has no separator at all
                 Ok(()),
                 Err("No such device"),
                 "d",
-                Ok(()),
+                Ok(true),
             ),
             (
                 "not released",
@@ -4347,7 +4350,7 @@ this line has no separator at all
                 std::time::Duration::ZERO,
             );
             let met = match (&got, wanted) {
-                (Ok(()), Ok(())) => true,
+                (Ok(was_up), Ok(wanted)) => *was_up == wanted,
                 (Err(Standing::Because(why)), Err(wanted)) => why.contains(wanted),
                 _ => false,
             };

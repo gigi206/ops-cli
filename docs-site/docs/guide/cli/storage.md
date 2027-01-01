@@ -444,6 +444,9 @@ the registry cannot be read, because the volume's disk failed or filled up, the 
 `udisksctl` commands that take it down without reading it. While the volume is adopted, `down` is
 temporary, the next sbx command mounts it again. Use `sbx storage unuse` to stop using it for good.
 
+A volume that is not mounted has nothing to release: `down` says so, naming the image it read, and
+exits 0.
+
 Freed space does not leave the image the instant a file is deleted, so the `on host` figure sits
 above what the data now occupies, after a large [`sbx gc`](gc), well above. It is not lost, and
 [**reclaimable**](#status) says exactly how much of it is in that state.
