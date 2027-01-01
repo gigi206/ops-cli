@@ -5198,6 +5198,20 @@ mod tests {
             warnings.is_empty(),
             "and nothing is lost, so nothing is said: {warnings:?}"
         );
+
+        let asks = b"cmd = \"demo\"\n[network]\nmode = \"ask\"\nallow = [\"x.test\"]\n";
+        let mut table = schema::parse_app(asks).unwrap();
+        table.uses = vec!["a".to_string()];
+        let (app, _) = expand_one(table, &[("a", bundle("a"))]);
+        let Some(NetworkField::Table(network)) = app.network else {
+            panic!("the table stays one: {:?}", app.network);
+        };
+        assert_eq!(network.mode.as_deref(), Some("ask"), "under its own mode");
+        assert!(
+            network.allow.len() > 1 && network.allow.iter().any(|rule| *rule == "x.test"),
+            "the bundle's rules join the app's: {:?}",
+            network.allow
+        );
     }
 
     #[test]
@@ -5588,10 +5602,10 @@ mod tests {
         assert!(apps.is_empty() && warnings.is_empty());
     }
 
-    /// A bundle and a group are read from their own directories, each entry named by its
-    /// file. Among the bundles, a file that is not `*.toml` is not one of them, and a stem no
-    /// reference could resolve is dropped with a warning. Among the groups, a key the shape does
-    /// not have is named rather than left to make the entry look empty.
+    /// A bundle and a group are read from their own directories, each entry named by its file: one
+    /// that is not `*.toml` is not one of them, and a stem no reference could resolve is dropped
+    /// with a warning. A key a group does not have is named as it is read, rather than left to make
+    /// the group look empty.
     #[test]
     fn a_bundle_and_a_group_are_named_by_their_file_and_refuse_what_no_reference_resolves() {
         let dir = TmpDir::new();
@@ -5623,8 +5637,18 @@ mod tests {
         let dir = TmpDir::new();
         std::fs::write(dir.path().join("ci.toml"), b"entries = [\"api.test\"]\n").unwrap();
         std::fs::write(dir.path().join("typo.toml"), b"allow = [\"api.test\"]\n").unwrap();
+        std::fs::write(dir.path().join("notes.md"), b"not a group\n").unwrap();
+        std::fs::write(dir.path().join("bad name!.toml"), b"entries = []\n").unwrap();
         let mut warnings = Vec::new();
         let groups = read_dir_net_groups_from(dir.path(), &mut warnings);
+        assert_eq!(groups.keys().collect::<Vec<_>>(), ["ci", "typo"]);
+        assert!(
+            warnings.len() == 2
+                && warnings
+                    .iter()
+                    .any(|w| w.contains("not a usable group name")),
+            "the unusable name and the unknown key, each once: {warnings:?}"
+        );
         assert_eq!(groups["ci"], vec!["api.test".to_string()].into());
         assert!(groups["typo"].entries.is_empty() && groups["typo"].rest.contains_key("allow"));
         assert!(

@@ -6656,56 +6656,70 @@ mod tests {
     }
 
     /// A trust-gated write is held to what its admission read: a file a cage put in place between
-    /// the two, or changed there, is refused, nothing written and the file as the cage left it. One
-    /// test per write that blesses, since each reads through `read_or_empty` on its own.
-    fn refused_after(
-        judged: crate::trust::ConfigRead,
-        write: impl FnOnce(&Path) -> Result<(), ManageError>,
-    ) {
+    /// the two, or changed there, is refused, nothing written and the file as the cage left it.
+    /// Every write of one entry is tried, since each reads the file by a call of its own.
+    #[test]
+    fn every_write_is_refused_on_a_file_that_changed_after_its_admission() {
+        use crate::trust::ConfigRead;
+        type Write = fn(&Path) -> Result<(), ManageError>;
+        // What each write is asked would be written, or taken out, in the file the cage leaves, so
+        // a write that did not compare it with its admission would change it.
+        let hostile = "forward = [3000]\n[env]\nX = \"0\"\n[network]\nmode = \"allow\"\n\
+                       allow = [\"x.example\"]\n[proc]\nmode = \"ask\"\ndeny = [\"curl\"]\n\
+                       [fs]\ndeny = [\".env\"]\n";
+        let writes: [(&str, Write); 11] = [
+            ("set", |p| set(p, "env.X", "1").map(drop)),
+            ("add", |p| add(p, "forward", "8080").map(drop)),
+            ("remove", |p| remove(p, "forward", "3000").map(drop)),
+            ("unset", |p| unset(p, "env.X").map(drop)),
+            ("add_egress_rule", |p| {
+                let inherited = Inherited::Nothing;
+                add_egress_rule(p, None, EgressList::Allow, "y.example", inherited).map(drop)
+            }),
+            ("remove_egress_rule", |p| {
+                remove_egress_rule(p, None, EgressList::Allow, "x.example").map(drop)
+            }),
+            ("add_proc_rule", |p| {
+                add_proc_rule(p, None, ProcList::Deny, "git").map(drop)
+            }),
+            ("remove_proc_rule", |p| {
+                remove_proc_rule(p, None, ProcList::Deny, "curl").map(drop)
+            }),
+            ("add_learned_proc_rules", |p| {
+                add_learned_proc_rules(p, None, &["git".into()]).map(drop)
+            }),
+            ("add_fs_mask", |p| {
+                add_fs_mask(p, None, FsList::Deny, "prod.key").map(drop)
+            }),
+            ("remove_fs_mask", |p| {
+                remove_fs_mask(p, None, FsList::Deny, ".env").map(drop)
+            }),
+        ];
         let tmp = crate::testutil::TmpDir::new();
-        let p = tmp.path().join(".sbx.toml");
-        let judged = match judged {
-            crate::trust::ConfigRead::Bytes(_) => {
-                std::fs::write(&p, "[network]\nmode = \"deny\"\nallow = [\"x.example\"]\n")
-                    .unwrap();
-                crate::trust::ConfigRead::Bytes(std::fs::read(&p).unwrap())
+        for (name, write) in writes {
+            for (was, judged) in [
+                ("absent", ConfigRead::Absent),
+                ("there", ConfigRead::Bytes(b"gpu = true\n".to_vec())),
+            ] {
+                let p = tmp.path().join(format!("{name}-{was}/.sbx.toml"));
+                std::fs::create_dir(p.parent().unwrap()).unwrap();
+                std::fs::write(&p, hostile).unwrap();
+                let admitted = admit_write(&p, judged);
+                let refused = write(&p);
+                assert!(
+                    matches!(refused, Err(ManageError::ChangedSinceChecked(_))),
+                    "{name} over a file that was {was}: {refused:?}"
+                );
+                let left = std::fs::read_to_string(&p).unwrap();
+                assert_eq!(left, hostile, "{name}: nothing was written");
+                assert!(!admission_verified(&p), "{name}");
+                drop(admitted);
+                // The same write, held to no admission, changes that file.
+                write(&p).unwrap_or_else(|e| panic!("{name}: {e}"));
+                let left = std::fs::read_to_string(&p).unwrap();
+                assert_ne!(left, hostile, "{name} has nothing to write");
             }
-            other => other,
-        };
-        let _admitted = admit_write(&p, judged);
-        let hostile = "[network]\nmode = \"allow\"\n";
-        std::fs::write(&p, hostile).unwrap();
-        assert!(matches!(
-            write(&p),
-            Err(ManageError::ChangedSinceChecked(_))
-        ));
-        assert_eq!(
-            std::fs::read_to_string(&p).unwrap(),
-            hostile,
-            "nothing was written"
-        );
-        assert!(!admission_verified(&p));
-    }
-
-    #[test]
-    fn a_set_is_refused_on_a_file_that_appeared_after_its_admission() {
-        refused_after(crate::trust::ConfigRead::Absent, |p| {
-            set(p, "env.X", "1").map(|_| ())
-        });
-    }
-
-    #[test]
-    fn an_egress_rule_add_is_refused_on_a_file_that_appeared_after_its_admission() {
-        refused_after(crate::trust::ConfigRead::Absent, |p| {
-            add_egress_rule(p, None, EgressList::Allow, "x.example", Inherited::Nothing).map(|_| ())
-        });
-    }
-
-    #[test]
-    fn an_egress_rule_removal_is_refused_on_a_file_changed_after_its_admission() {
-        refused_after(crate::trust::ConfigRead::Bytes(Vec::new()), |p| {
-            remove_egress_rule(p, None, EgressList::Allow, "x.example").map(|_| ())
-        });
+        }
     }
 
     /// The write a matching read admits goes through, and is marked so its caller may bless it;
@@ -6730,18 +6744,24 @@ mod tests {
         p
     }
 
-    /// The words a shell splits a command a message recommends into, its placeholders filled first.
-    fn shell_words(command: &str) -> Vec<String> {
-        let filled = ["<value>", "<entry>", "<rule>"]
+    /// `text` with each placeholder a message writes in it filled with the word it is named by.
+    fn filled(text: &str) -> String {
+        ["<value>", "<entry>", "<rule>", "<name>", "<key>"]
             .iter()
-            .fold(command.to_string(), |text, p| {
+            .fold(text.to_string(), |text, p| {
                 text.replace(p, &p[1..p.len() - 1])
-            });
+            })
+    }
+
+    /// The words a shell splits a command a message recommends into, its placeholders [`filled`]
+    /// first: read by a shell, `<value>` would be a redirection.
+    fn shell_words(command: &str) -> Vec<String> {
         let out = std::process::Command::new("/bin/sh")
             .arg("-c")
-            .arg(format!("printf '%s\\n' {filled}"))
+            .arg(format!("printf '%s\\n' {}", filled(command)))
             .output()
             .expect("/bin/sh runs");
+        assert!(out.status.success(), "{command}");
         String::from_utf8(out.stdout)
             .unwrap()
             .lines()
@@ -6845,11 +6865,37 @@ mod tests {
         );
     }
 
+    /// A write that fails once its text is on the disk takes that text away with it: a directory
+    /// where the file goes cannot be replaced by one, and is left alone, as it was.
+    #[test]
+    fn a_write_that_fails_leaves_nothing_beside_the_file() {
+        let dir = crate::testutil::TmpDir::new();
+        let config = dir.join("sbx.toml");
+        std::fs::create_dir(&config).unwrap();
+        std::fs::write(config.join("held"), "x").unwrap();
+        let refused = write_text(&config, "y", Some(0o600));
+        assert!(
+            matches!(&refused, Err(ManageError::Write(at, _)) if *at == config),
+            "{refused:?}"
+        );
+        let names = |dir: &Path| -> Vec<_> {
+            let entries = std::fs::read_dir(dir).unwrap();
+            entries.map(|entry| entry.unwrap().file_name()).collect()
+        };
+        assert_eq!(names(dir.path()), ["sbx.toml"]);
+        assert_eq!(names(&config), ["held"]);
+    }
+
     /// What a mode gives a group it gives the group of the file. That one is kept by a rewrite, and
     /// where this user may not give it, the mode gives no group anything.
     #[test]
     fn a_rewritten_file_keeps_its_group_or_gives_none_its_rights() {
         use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        // SAFETY: a call that takes nothing and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            skip_incapable!("skipping: root may give a file to any group");
+            return;
+        }
         let dir = crate::testutil::TmpDir::new();
         let config = dir.join("sbx.toml");
         write_text(&config, "x", Some(0o600)).unwrap();
@@ -7054,6 +7100,8 @@ mod tests {
     fn resolution_layers_match_the_scoped_paths_they_overview() {
         // The overview must never drift from the single-path forms `--global`/`--local` print, so
         // its layers are derived through `scope_path` — pin that here.
+        let _lock = crate::testutil::env_lock();
+        let _config = crate::testutil::EnvVar::set("XDG_CONFIG_HOME", "/some/config");
         let cwd = Path::new("/some/project");
         let layers = resolution_layers(cwd);
         assert_eq!(layers[0].label, "global");
@@ -7109,11 +7157,7 @@ mod tests {
         // A FIFO must not hang the verb in the open: were the gate's open blocking, this call would
         // deadlock rather than fail, with no diagnostic at all.
         let fifo = tmp.join("fifo.toml");
-        let c = {
-            use std::os::unix::ffi::OsStrExt as _;
-            std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap()
-        };
-        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0, "mkfifo");
+        crate::testutil::make_fifo(&fifo);
         let err = get(&fifo, "network").unwrap_err().to_string();
         assert!(err.contains("not a regular file"), "{err}");
 
@@ -9176,25 +9220,10 @@ mod tests {
     /// list is checked on its own below.
     #[test]
     fn a_list_field_holding_a_single_value_is_repaired_by_what_its_refusals_say() {
-        /// The shell words of a recommended command, its placeholders filled with `fill`.
-        fn words(cmd: &str, fill: &str) -> Vec<String> {
-            let mut out = Vec::new();
-            let mut word = String::new();
-            let mut quoted = false;
-            for c in cmd.chars() {
-                match c {
-                    '\'' => quoted = !quoted,
-                    ' ' if !quoted => {
-                        out.extend((!word.is_empty()).then(|| std::mem::take(&mut word)))
-                    }
-                    c => word.push(c),
-                }
-            }
-            out.extend((!word.is_empty()).then_some(word));
-            out.into_iter()
-                .map(|w| w.replace("<entry>", fill).replace("<value>", fill))
-                .collect()
-        }
+        // The words of a recommended command given `fill`, which a shell reads as it is.
+        let words = |cmd: &str, fill: &str| {
+            shell_words(&cmd.replace("<entry>", fill).replace("<value>", fill))
+        };
         let run = |p: &std::path::Path, step: &[String]| match step {
             [v, k, a] if v == "set" => set(p, k, a).map(drop),
             [v, k, a] if v == "add" => add(p, k, a).map(drop),
@@ -9595,28 +9624,6 @@ mod tests {
     /// refused as it stands, names no key to read back.
     #[test]
     fn a_recommended_command_names_its_key_in_a_word_a_shell_reads_back() {
-        let fill = |text: &str| {
-            ["<value>", "<entry>", "<rule>", "<name>", "<key>"]
-                .iter()
-                .fold(text.to_string(), |text, p| {
-                    text.replace(p, &p[1..p.len() - 1])
-                })
-        };
-        // The words a shell splits a command into, its placeholders filled first: `<value>` would
-        // be a redirection.
-        let words = |cmd: &str| -> Vec<String> {
-            let out = std::process::Command::new("/bin/sh")
-                .arg("-c")
-                .arg(format!("printf '%s\\n' {}", fill(cmd)))
-                .output()
-                .expect("/bin/sh runs");
-            assert!(out.status.success(), "{cmd}");
-            String::from_utf8(out.stdout)
-                .unwrap()
-                .lines()
-                .map(String::from)
-                .collect()
-        };
         let holds = |p: &Path, key: &str| {
             let doc: DocumentMut = std::fs::read_to_string(p).unwrap().parse().unwrap();
             split_key(key)
@@ -9740,13 +9747,13 @@ mod tests {
                 .filter_map(|quoted| quoted.strip_prefix("sbx config "))
                 .filter(|cmd| !cmd.starts_with("edit"))
                 .filter(|cmd| cmd.split(' ').nth(1) != Some("<key>"))
-                .map(words)
+                .map(shell_words)
                 .collect();
             assert!(!commands.is_empty(), "{key}: no command named: {said}");
             for command in &commands {
                 assert_eq!(
                     split_key(&command[1]).unwrap(),
-                    split_key(&fill(named)).unwrap(),
+                    split_key(&filled(named)).unwrap(),
                     "{key}: {command:?} read back by a shell, in: {said}"
                 );
             }
@@ -9949,7 +9956,8 @@ mod tests {
 
     /// A key on the way to the leaf that holds a list or an array of tables is named by what it
     /// holds, by `set`, `add` and `remove` alike: a refusal that called it a single value would
-    /// send the user to give it a table form it cannot take.
+    /// send the user to give it a table form it cannot take. `unset` finds nothing there to take
+    /// out.
     #[test]
     fn a_parent_holding_a_list_or_tables_is_named_by_what_it_holds() {
         let tmp = crate::testutil::TmpDir::new();
@@ -9983,6 +9991,7 @@ mod tests {
                 );
                 assert!(said.contains("`sbx config edit`"), "{said}");
             }
+            assert!(!unset(&p, "things.x").unwrap().outcome, "{text:?}");
             assert_eq!(
                 std::fs::read_to_string(&p).unwrap(),
                 text,
@@ -16406,13 +16415,12 @@ mod tests {
     #[test]
     fn add_proc_rule_refuses_an_allow_with_no_posture_without_writing() {
         let tmp = crate::testutil::TmpDir::new();
-        let p = doc_at(tmp.path(), "");
+        let p = tmp.path().join(".sbx.toml");
         assert!(matches!(
             add_proc_rule(&p, None, ProcList::Allow, "git"),
             Err(ManageError::ProcAllowNeedsPosture)
         ));
-        // A refused write leaves the file as `doc_at` created it, empty.
-        assert!(!p.exists() || std::fs::read_to_string(&p).unwrap().is_empty());
+        assert!(!p.exists(), "a refused write creates no file");
     }
 
     #[test]
@@ -16851,8 +16859,9 @@ mod tests {
         let tmp = crate::testutil::TmpDir::new();
         let p = doc_at(
             tmp.path(),
-            "[network]\nmode = \"deny\"\nallow = [\"github.com\"]\n\n[proc]\nmode = \"enforce\"\n\
-             deny = [\"curl\"]\n",
+            "nixpkgs = \"nixos-unstable\"\nforward = [8080]\n\n\
+             [network]\nmode = \"deny\"\nallow = [\"github.com\"]\n\n\
+             [proc]\nmode = \"enforce\"\ndeny = [\"curl\"]\n\n[fs]\ndeny = [\".env\"]\n",
         );
         let before = std::fs::read_to_string(&p).unwrap();
         let ino = std::fs::metadata(&p).unwrap().ino();
@@ -16879,6 +16888,18 @@ mod tests {
         let written = add_proc_rule(&p, None, ProcList::Deny, "curl").unwrap();
         assert_eq!(written.outcome, AddOutcome::AlreadyPresent);
         assert_eq!(std::fs::metadata(&p).unwrap().ino(), ino, "nor a proc rule");
+
+        let written = add_fs_mask(&p, None, FsList::Deny, ".env").unwrap();
+        assert_eq!(written.outcome, AddOutcome::AlreadyPresent);
+        assert_eq!(std::fs::metadata(&p).unwrap().ino(), ino, "nor a mask");
+
+        let written = add(&p, "forward", "8080").unwrap();
+        assert!(!written.outcome);
+        assert_eq!(std::fs::metadata(&p).unwrap().ino(), ino, "nor an entry");
+
+        let written = set(&p, "nixpkgs", "nixos-unstable").unwrap();
+        assert_eq!(written.outcome, SetOutcome::Unchanged);
+        assert_eq!(std::fs::metadata(&p).unwrap().ino(), ino, "nor a value");
 
         // The negative control: a rule that is genuinely new still writes.
         assert!(matches!(
@@ -17479,6 +17500,8 @@ mod tests {
             gated: Some(".sbx.toml".into()),
         };
         let path = || PathBuf::from(odd());
+        // The line break written in TOML, in the name of a table: what names that table reads it.
+        let in_a_name = |table: &str| format!("{table}.\"x\\n{forged}\".k");
         let said = [
             ManageError::ChangedSinceChecked(path()),
             ManageError::CannotBless(path(), "why".into()),
@@ -17521,6 +17544,15 @@ mod tests {
             ManageError::ProcNonEnforcingPosture(odd()),
             ManageError::MalformedProc(odd()),
             ManageError::MalformedFs(odd()),
+            ManageError::UnusableProfileName(odd()),
+            ManageError::BadKey(odd()),
+            ManageError::GlobalInlineApp(odd(), "set"),
+            ManageError::GlobalInlineApp(in_a_name("app"), "add"),
+            ManageError::InlineBundle(odd(), "set"),
+            ManageError::InlineBundle(in_a_name("bundle"), "add"),
+            ManageError::UnusableAppName(odd()),
+            ManageError::OpenKeyNoScheme(odd()),
+            ManageError::InvalidValue(odd(), "d".into(), Retry::Keys(vec!["sbx".into()])),
         ]
         .map(|e| e.to_string());
         let failed: Vec<&String> = said
