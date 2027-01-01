@@ -230,6 +230,20 @@ fn the_checks_of_a_page_see_what_is_wrong_with_one() {
             "{breaks}: {wrong:?}"
         );
     }
+    // A page that could not be drawn says so in its own place, and is whole in every other way.
+    stage.browser.tells(
+        "(() => { globalThis.fetch = () => Promise.reject(new Error('broken')); \
+         dispatchEvent(new Event('hashchange')); })()",
+    );
+    stage
+        .browser
+        .until("sbx.text('.page h2') === 'This page could not be read'");
+    let wrong = stage.browser.tells("sbx.wrong()");
+    let told = "in the place of the page: This page could not be read";
+    assert!(
+        lines(&wrong).iter().any(|line| line.starts_with(told)),
+        "{wrong:?}"
+    );
 }
 
 /// Every page the page links to, from the first on: as it is, in the dark, and on a small screen.
@@ -1826,6 +1840,48 @@ fn a_request_is_answered_and_its_rule_kept_from_the_page() {
     assert_eq!(stage.browser.wrong(), Vec::<String>::new());
 }
 
+/// A press meant for something else may fall on what just came under the pointer: it answers
+/// nothing, and the same button answers once it has stood there.
+#[test]
+fn what_just_came_is_not_answered_by_a_press_meant_for_something_else() {
+    let mut machine = None;
+    let Some(mut stage) = Stage::on(|desk| {
+        desk.approved("[proc]\nmode = \"ask\"\n");
+        machine
+            .insert(Machine::on(&desk.project()))
+            .data
+            .path()
+            .into()
+    }) else {
+        return;
+    };
+    let machine = machine.unwrap();
+    stage.browser.goes("#/requests");
+    // The clock stands still from before the request comes until its button was pressed, however
+    // long the machine takes in between.
+    stage.browser.tells(
+        "(() => { const at = performance.now(); performance.now = () => at; \
+         new MutationObserver((_, watch) => { \
+         const card = document.querySelector('.parked'); \
+         const allow = card && sbx.named('Allow', card); \
+         if (!allow) return; \
+         watch.disconnect(); allow.click(); delete performance.now; globalThis.pressed = true; \
+         }).observe(document.body, { childList: true, subtree: true }); })()",
+    );
+    machine.program(1, "/usr/bin/git");
+    stage.browser.until("globalThis.pressed");
+    stage.browser.settles();
+    assert_eq!(machine.waiting(), [1]);
+
+    stage
+        .browser
+        .tells("new Promise((then) => setTimeout(then, 700))");
+    let allow = "sbx.named('Allow', document.querySelector('.parked'))";
+    stage.browser.clicks(allow);
+    stage.browser.until("!document.querySelector('.parked')");
+    assert_eq!(machine.waiting(), Vec::<u64>::new());
+}
+
 /// A line that says something was refused says why, and leads to what lets it through: at once in its
 /// session, and in the later ones once the rule was read.
 #[test]
@@ -3002,6 +3058,36 @@ fn nothing_is_given_to_what_took_the_place_of_the_console() {
             (vec!["nonce"], 64)
         );
     }
+}
+
+/// Each proof the page asks for is of a number it never used: the console proves itself to whoever
+/// asks, so the answer to a number used before is one another program may have heard.
+#[test]
+fn each_proof_is_asked_for_a_number_of_its_own() {
+    let mut asked = std::collections::BTreeSet::new();
+    for page in 1..=2 {
+        let Some(mut stage) = Stage::open(|_| ()) else {
+            return;
+        };
+        stage.browser.tells(
+            "(() => { globalThis.nonces = []; const real = fetch; \
+             globalThis.fetch = (address, ...rest) => { \
+             if (address.endsWith('/proof')) nonces.push(JSON.parse(rest[0].body).nonce); \
+             return real(address, ...rest); }; })()",
+        );
+        for doubt in 1..=2 {
+            stage.browser.tells("dispatchEvent(new Event('focus'))");
+            stage.browser.until(&format!("nonces.length >= {doubt}"));
+            stage.browser.settles();
+        }
+        let nonces = stage.browser.tells("nonces");
+        for nonce in lines(&nonces) {
+            let drawn = nonce.len() == 64 && nonce.bytes().all(|b| b.is_ascii_hexdigit());
+            assert!(drawn, "{nonce}");
+            assert!(asked.insert(nonce.to_string()), "{nonce}, page {page}");
+        }
+    }
+    assert!(asked.len() >= 4, "{asked:?}");
 }
 
 /// A browser that cannot check a proof is told as what it is, and not as another program.

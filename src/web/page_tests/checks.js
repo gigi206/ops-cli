@@ -89,6 +89,9 @@ function wide() {
   ].filter(Boolean);
 }
 
+/** What the page says in its own place when it was not read, or its script failed to draw it. */
+const instead = () => [...document.querySelectorAll(".page > .notice > h2")].filter((el) => el.textContent === "This page could not be read").map((el) => `in the place of the page: ${el.parentElement.textContent}`);
+
 /** The calls the page waits for, but for the ones the server holds until something happens. */
 const calls = new Set();
 /** For how long an answer is held back, in milliseconds. */
@@ -156,7 +159,7 @@ globalThis.sbx = {
     rows: document.querySelectorAll(".sheet > div").length,
   }),
   /** What is wrong with the page as it is now. */
-  wrong: () => [...wrong.splice(0), ...unread(), ...faint(), ...ring(), ...wide()],
+  wrong: () => [...wrong.splice(0), ...unread(), ...faint(), ...ring(), ...wide(), ...instead()],
   /** The button, link or tab that reads `name`, in the dialog when there is one. */
   named: (name, within = document.querySelector("dialog[open]") ?? document) => [...within.querySelectorAll("button, a, summary")].find((el) => shown(el) && nameOf(el) === name),
   /** The field labelled `name`. */
