@@ -686,13 +686,14 @@ mod tests {
                 let _ = released.recv();
             });
             let credentials = nothing_to_inject();
-            let handed = hand_over(
-                &down,
-                bare_start(&dir, &credentials),
-                Duration::from_millis(300),
-            );
+            // Short only where no answer is to come, which is what ends the wait then.
+            let wait = match kind {
+                Some(io::ErrorKind::TimedOut) => Duration::from_millis(300),
+                _ => Duration::from_secs(30),
+            };
+            let handed = hand_over(&down, bare_start(&dir, &credentials), wait);
             drop(release);
-            peer.join().unwrap();
+            crate::testutil::joined(peer);
             assert_eq!(
                 handed.as_ref().err().map(io::Error::kind),
                 kind,

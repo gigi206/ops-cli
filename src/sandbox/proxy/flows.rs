@@ -261,27 +261,30 @@ mod tests {
     /// the queue nothing on the tick. Built without the reporting thread, so only this test reports.
     #[test]
     fn a_flow_that_did_not_move_is_not_reported_again() {
-        let flows = Arc::new(LiveFlows {
-            events: events::spawn(events::Sinks::default()).unwrap(),
-            inner: Mutex::new(Inner {
-                next_id: 1,
-                open: BTreeMap::new(),
-            }),
+        let sent = events::sent_by(|events| {
+            let flows = Arc::new(LiveFlows {
+                events,
+                inner: Mutex::new(Inner {
+                    next_id: 1,
+                    open: BTreeMap::new(),
+                }),
+            });
+            let moved = flows.open("api.test", 443, Proto::Https);
+            let _idle = flows.open("db.test", 5432, Proto::Tcp);
+            moved.up.fetch_add(1, Ordering::Relaxed);
+            flows.report();
+            flows.report();
+            moved.down.fetch_add(2, Ordering::Relaxed);
+            flows.report();
         });
-        let unreported = |flows: &LiveFlows| {
-            locked(&flows.inner)
-                .open
-                .values()
-                .filter(|f| {
-                    (f.up.load(Ordering::Relaxed), f.down.load(Ordering::Relaxed)) != f.reported
-                })
-                .count()
-        };
-        let g = flows.open("api.test", 443, Proto::Https);
-        g.up.fetch_add(1, Ordering::Relaxed);
-        assert_eq!(unreported(&flows), 1);
-        flows.report();
-        assert_eq!(unreported(&flows), 0, "reported, and nothing moved since");
+        let counts: Vec<_> = sent
+            .into_iter()
+            .filter_map(|event| match event {
+                ProxyEvent::FlowCounts(counts) => Some(counts),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(counts, [[(1, 1, 0)], [(1, 1, 2)]]);
     }
 
     /// The counts of more flows than one report carries all reach the view: the proxy sends them in
@@ -329,7 +332,7 @@ mod tests {
         });
         let flows = LiveFlows::start(emitter).unwrap();
         drop(flows);
-        applier.join().unwrap();
+        crate::testutil::joined(applier);
     }
 
     /// A reporting thread the host refuses is an error the proxy's start returns, not a panic: the
@@ -340,13 +343,5 @@ mod tests {
         let emitter = events::spawn(events::Sinks::default()).unwrap();
         let refused = std::thread::Builder::new().stack_size(usize::MAX / 8);
         assert!(LiveFlows::start_with(refused, emitter).is_err());
-    }
-
-    #[test]
-    fn a_detached_guard_counts_but_opens_nothing() {
-        let g = FlowGuard::detached();
-        g.up.fetch_add(10, Ordering::Relaxed);
-        assert_eq!(g.up.load(Ordering::Relaxed), 10);
-        drop(g);
     }
 }

@@ -777,7 +777,7 @@ mod tests {
             "GET https://ws-host.test:9/socket HTTP/1.1\r\nHost: ws-host.test:9\r\n\r\n",
         );
         assert!(
-            !transcript.contains("denied-method"),
+            transcript.contains("upstream-unreachable"),
             "a plain GET the rule names is not a WebSocket: {transcript:?}"
         );
 
@@ -789,7 +789,7 @@ mod tests {
             &upgrade_to("ws-host.test"),
         );
         assert!(
-            !transcript.contains("denied-method"),
+            transcript.contains("upstream-unreachable"),
             "a `{{WS}}` rule is what admits an upgrade: {transcript:?}"
         );
     }
@@ -822,7 +822,7 @@ mod tests {
         // connection (port 9, discard, with nothing listening).
         let transcript = served(&["10.1.2.3:9"], vec![], &request("10.1.2.3"));
         assert!(
-            !transcript.contains("403"),
+            transcript.contains("upstream-unreachable"),
             "a rule naming the address admits it here: {transcript:?}"
         );
     }

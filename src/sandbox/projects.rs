@@ -2185,7 +2185,16 @@ mod projects_show_tests {
         .unwrap();
         let projects = layout.data_dir().join("projects");
         std::fs::create_dir_all(&projects).unwrap();
-        std::os::unix::fs::symlink(&target, projects.join("0123456789abcdef")).unwrap();
+        let link = projects.join("0123456789abcdef");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        // The witness, a tree in its own right.
+        let tree = projects.join("fedcba9876543210");
+        std::fs::create_dir(&tree).unwrap();
+        let listed = super::collect_project_trees(&layout).unwrap();
+        let listed: Vec<_> = listed.into_iter().map(|row| row.id).collect();
+        assert_eq!(listed, ["fedcba9876543210"]);
+        assert!(super::is_runtime_tree(&tree).unwrap());
+        assert!(!super::is_runtime_tree(&link).unwrap());
         assert_eq!(
             projects_show("0123456789abcdef", true, &crate::style::Palette::plain()),
             ExitCode::from(2)

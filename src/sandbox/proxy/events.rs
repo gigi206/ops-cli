@@ -1061,6 +1061,29 @@ pub(crate) fn for_capture(log: Arc<LogRing>, store: Arc<CaptureRing>) -> Emitter
     .unwrap()
 }
 
+/// What `reporting` sent through the reporter of a proxy whose launch keeps the live flows alone,
+/// read back off the channel: for a test of what is reported, where the applying side shows only
+/// what it makes of it.
+#[cfg(test)]
+pub(crate) fn sent_by(reporting: impl FnOnce(Emitter)) -> Vec<ProxyEvent> {
+    let (proxy, mut supervisor) = UnixStream::pair().unwrap();
+    let keeps = Keeps::of(&Sinks {
+        flows: Some(Arc::new(FlowRegistry::new())),
+        ..Sinks::default()
+    });
+    reporting(emitter(proxy, keeps).unwrap());
+    let wait = std::time::Duration::from_secs(30);
+    supervisor.set_read_timeout(Some(wait)).unwrap();
+    let mut sent = Vec::new();
+    while let Some(frame) = wire::read(&mut supervisor).expect("the channel ends with its reporter")
+    {
+        if let wire::Frame::Event(event) = frame {
+            sent.push(event);
+        }
+    }
+    sent
+}
+
 /// Waits, when dropped, for every event the held reporter queued to be applied — for a test helper
 /// that drives a request through a proxy it hands away, so the caller reads settled counts.
 #[cfg(test)]
@@ -1082,7 +1105,7 @@ mod tests {
         Amended, CAPTURE_PARTS, Capture, CaptureBytes, CaptureLevel, Kept, LOG_RING_CAP,
     };
     use crate::sandbox::signer_control::SIGNER_RING_CAP;
-    use crate::testutil::{TmpDir, Trickle};
+    use crate::testutil::{TmpDir, Trickle, joined};
     use proptest::prelude::{Just, Strategy, any, prop_oneof};
     use proptest::sample::{Index, select};
 
@@ -1224,7 +1247,7 @@ mod tests {
         let applier = applying(Sinks::default(), supervisor).unwrap();
         // A frame claiming more pieces than any event carries: the applying side stops at it.
         unreadable.write_all(&[0, 0, 0, 0, 0xff, 0, 0, 0]).unwrap();
-        applier.join().unwrap();
+        joined(applier);
         let (done, returned) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             events.send(ProxyEvent::Stat {
@@ -1742,7 +1765,7 @@ mod tests {
         // Every reporter gone, the applying side ends and lets go of the notifier, whose drop
         // delivers what it holds.
         drop(events);
-        applier.join().unwrap();
+        joined(applier);
         drop(
             Arc::try_unwrap(notifier)
                 .map_err(|_| "the notifier is still shared")
@@ -2038,9 +2061,9 @@ mod tests {
         finished
             .recv_timeout(std::time::Duration::from_secs(30))
             .expect("the waiting sender goes on once the first event is written");
-        waiting.join().unwrap();
+        joined(waiting);
         drop(emitter);
-        applier.join().unwrap();
+        joined(applier);
     }
 
     /// Every part of a capture carrying something the others do not: bytes that are no UTF-8, a
@@ -2287,8 +2310,8 @@ mod tests {
             let writer = std::thread::spawn(move || {
                 let _ = proxy.write_all(&after);
             });
-            applier.join().unwrap();
-            writer.join().unwrap();
+            joined(applier);
+            joined(writer);
             assert!(counts.snapshot().is_empty(), "{what}: applied past it");
         }
     }

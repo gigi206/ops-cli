@@ -352,6 +352,7 @@ mod tests {
     #[test]
     fn an_expired_entry_makes_room_rather_than_holding_the_ceiling() {
         use std::sync::atomic::Ordering;
+        use std::time::Instant;
         let ttl = Duration::from_millis(50);
         let (r, calls) = counting_resolver(ttl);
         for i in 0..DNS_CACHE_CAP {
@@ -359,15 +360,25 @@ mod tests {
         }
         std::thread::sleep(ttl * 3);
 
-        // The first insert past the ceiling sweeps what expired, so this one is remembered...
-        r("later.example.com").unwrap();
-        let after_insert = calls.load(Ordering::SeqCst);
-        r("later.example.com").unwrap();
-        assert_eq!(
-            calls.load(Ordering::SeqCst),
-            after_insert,
-            "a cache full of expired entries must take a new one"
-        );
+        // The first insert past the ceiling sweeps what expired, so this one is remembered. Asked
+        // twice within its ttl, or the second answer would say nothing of it: a pair a busy host
+        // spread over more than that is asked again.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let asked = Instant::now();
+            r("later.example.com").unwrap();
+            let after_insert = calls.load(Ordering::SeqCst);
+            r("later.example.com").unwrap();
+            if asked.elapsed() < ttl {
+                assert_eq!(
+                    calls.load(Ordering::SeqCst),
+                    after_insert,
+                    "a cache full of expired entries must take a new one"
+                );
+                break;
+            }
+            assert!(asked < deadline, "two lookups never ran within {ttl:?}");
+        }
     }
 
     /// A name kept past its ttl is asked again, and the answer of that time is the one given: a

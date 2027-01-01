@@ -1385,11 +1385,17 @@ mod tests {
         );
         assert!(overlay.snapshot().is_empty());
 
-        // A malformed REMEMBER (no verdict word) is a bad request.
-        assert_eq!(
-            dispatch_enforced("REMEMBER curl", &ring, &pending, &overlay, ProcMode::Ask),
-            "err bad-request\n"
-        );
+        // A malformed REMEMBER is a bad request: one with no verdict word, and one whose rule the
+        // grammar refuses.
+        let long = format!("REMEMBER DENY {}", "x".repeat(257));
+        for malformed in ["REMEMBER curl", "REMEMBER DENY a\u{7}b", &long] {
+            assert_eq!(
+                dispatch_enforced(malformed, &ring, &pending, &overlay, ProcMode::Ask),
+                "err bad-request\n",
+                "{malformed:?}"
+            );
+        }
+        assert!(overlay.snapshot().is_empty());
 
         // A deny is always live under enforce.
         assert_eq!(

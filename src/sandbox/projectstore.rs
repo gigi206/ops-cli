@@ -4491,6 +4491,26 @@ mod smoke {
         store_dir.join("nix").join("store").join(name).exists()
     }
 
+    /// Each package of `wanted`, an attribute and a file its build holds, built from the global
+    /// channel into `layout`'s shared store; `None` once the skip is recorded, when the binary
+    /// cache is out of reach.
+    fn realised<const N: usize>(
+        nix: &Path,
+        layout: &Layout,
+        wanted: [(&str, &str); N],
+    ) -> Option<[PathBuf; N]> {
+        crate::testutil::provisioned("the packages to seed", || {
+            let nixpkgs = LockTarget::global(layout, None).resolve(nix, layout)?;
+            let build = |(attr, marker): (&str, &str)| {
+                let root = layout.data_dir().join("roots").join(attr);
+                store::provision(nix, layout, &root, &nixpkgs, attr, marker)
+            };
+            let built = wanted.into_iter().map(build);
+            let built = built.collect::<std::io::Result<Vec<_>>>()?;
+            Ok(built.try_into().expect("a build of each"))
+        })
+    }
+
     #[test]
     fn seed_is_closure_scoped_consistent_isolated_and_tops_up() {
         let Some((nix, nix_store, bwrap)) = prerequisites() else {
@@ -4501,22 +4521,10 @@ mod smoke {
         // a throwaway shared store with two unrelated real packages realised into it
         let data = TmpDir::new();
         let layout = Layout::under(data.path());
-        let nixpkgs = LockTarget::global(&layout, None)
-            .resolve(&nix, &layout)
-            .expect("resolve nixpkgs");
-        let realise = |attr: &str, marker: &str, name: &str| {
-            store::provision(
-                &nix,
-                &layout,
-                &data.path().join("roots").join(name),
-                &nixpkgs,
-                attr,
-                marker,
-            )
-            .unwrap_or_else(|e| panic!("provision {attr}: {e}"))
+        let wanted = [("hello", "bin/hello"), ("jq", "bin/jq")];
+        let Some([hello, jq]) = realised(&nix, &layout, wanted) else {
+            return;
         };
-        let hello = realise("hello", "bin/hello", "hello");
-        let jq = realise("jq", "bin/jq", "jq");
 
         let shared_store = layout.store_dir();
         // The immutability that matters is the *content paths*: a base path another
@@ -4636,18 +4644,9 @@ mod smoke {
         // a throwaway shared store with one real package realised into it
         let data = TmpDir::new();
         let layout = Layout::under(data.path());
-        let nixpkgs = LockTarget::global(&layout, None)
-            .resolve(&nix, &layout)
-            .expect("resolve nixpkgs");
-        let hello = store::provision(
-            &nix,
-            &layout,
-            &data.path().join("roots").join("hello"),
-            &nixpkgs,
-            "hello",
-            "bin/hello",
-        )
-        .expect("provision hello");
+        let Some([hello]) = realised(&nix, &layout, [("hello", "bin/hello")]) else {
+            return;
+        };
 
         let shared_store = layout.store_dir();
         let shared_paths = shared_store.join("nix").join("store");
