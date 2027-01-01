@@ -307,7 +307,7 @@ fn told(tried: Tried, silent: Vec<String>, cut: bool) -> Json {
 mod tests {
     use super::super::api::tests::Desk;
     use super::super::finished::tests::Was;
-    use super::super::live::tests::Machine;
+    use super::super::live::tests::{Launched, Machine, bound};
     use super::*;
     use crate::sandbox::control::{HttpVer, LogRing, RpcKind};
     use crate::session::{Kind, SessionRuntime};
@@ -325,13 +325,24 @@ mod tests {
         plane: Plane,
         verdict: LogVerdict,
     ) {
+        answered(log, method, (host, "/v1?key=1"), proto, plane, verdict);
+    }
+
+    fn answered(
+        log: &LogRing,
+        method: &str,
+        (host, path): (&str, &str),
+        proto: Proto,
+        plane: Plane,
+        verdict: LogVerdict,
+    ) {
         let port = if proto == Proto::Http { 80 } else { 443 };
         log.push(
             false,
             host,
             port,
             Some(method),
-            Some("/v1?key=1"),
+            Some(path),
             verdict,
             "allowed",
             proto,
@@ -540,6 +551,67 @@ mod tests {
             (&json!(2), &json!(2))
         );
         assert_eq!(said["gone"], json!(["lost"]));
+    }
+
+    /// The answer is not about such a session, which may have sent what the change refuses.
+    #[test]
+    fn a_session_that_cannot_be_read_is_named() {
+        use std::io::Write as _;
+        let (desk, machine) = at_work();
+        let (project, data) = (desk.project(), machine.data.path());
+        asked(&machine.log, "GET", "api.test", Proto::Https, Plane::Agent);
+        // One that ended, whose record is not text past the lines that say what it is of.
+        let was = Was {
+            project: &project,
+            app: None,
+            pid: 1,
+            ticks: 7,
+        };
+        drop(was.record(control_dir(data)));
+        let record = lens::record_path(&control_dir(data), was.pid, was.ticks);
+        let mut record = std::fs::OpenOptions::new()
+            .append(true)
+            .open(record)
+            .unwrap();
+        record.write_all(b"\xff\n").unwrap();
+        // One that runs, and never says what it did.
+        let mute = Launched::under(data, &project);
+        let _listens = bound(&control_socket(data, mute.0.id()));
+
+        let (said, lines) = tried(&desk, &machine, "[network]\nmode = \"none\"\n");
+        assert_eq!(lines, ["demo GET api.test/v1 allowed refused - x1"]);
+        let silent = said["silent"].as_array().unwrap();
+        assert_eq!(silent.len(), 2, "{said}");
+        let unread = silent[0].as_str().unwrap();
+        assert!(unread.starts_with("1: invalid utf-8"), "{unread}");
+        assert_eq!(silent[1], format!("{}: no answer in time", mute.0.id()));
+        assert_eq!(said["sessions"], 1);
+    }
+
+    /// The page lists so many changes, and says how many it leaves out.
+    #[test]
+    fn the_changes_past_those_listed_are_counted() {
+        let (desk, machine) = at_work();
+        let project = desk.project();
+        let was = Was {
+            project: &project,
+            app: None,
+            pid: 1,
+            ticks: 7,
+        };
+        let record = was.record(control_dir(machine.data.path()));
+        let log = LogRing::new(4).with_record(Some(record));
+        let asks = |n: usize| {
+            let (path, plane) = (format!("/{n}"), Plane::Agent);
+            let to = ("api.test", &*path);
+            answered(&log, "GET", to, Proto::Https, plane, LogVerdict::Allow);
+        };
+        for (more, asked) in [(0, 0..CHANGES_MAX), (1, CHANGES_MAX..CHANGES_MAX + 1)] {
+            asked.for_each(asks);
+            let (said, lines) = tried(&desk, &machine, "[network]\nmode = \"none\"\n");
+            assert_eq!((lines.len(), &said["more"]), (CHANGES_MAX, &json!(more)));
+            assert_eq!(said["changed"], CHANGES_MAX + more);
+        }
     }
 
     /// The page names a project by its real path, and a session may have been started through a link

@@ -286,13 +286,16 @@ fn printed(data_dir: &Path, pid: u32, launched: SystemTime) -> Json {
 
 #[cfg(test)]
 mod tests {
-    use super::super::api::tests::Desk;
+    use super::super::api::{self, tests::Desk};
+    use super::super::live::tests::registered;
     use super::super::runs::WARNINGS_MAX;
-    use super::super::runs::tests::Bench;
+    use super::super::runs::tests::{Bench, WITHIN};
+    use super::super::terminal::tests::rows;
     use super::*;
     use crate::cli::app::learning_of;
     use crate::config::manage::Scope;
     use crate::session::{self, Registry, Session, SessionRuntime};
+    use std::time::Instant;
 
     impl Bench {
         /// Let the script go past where it waits for the file `name`.
@@ -373,6 +376,65 @@ mod tests {
         assert_eq!(bench.call("starting", json!({})).1["run"]["id"], *id);
         bench.call("leave", json!({ "id": id }));
         assert_eq!(bench.call("starting", json!({})).1["run"], Json::Null);
+    }
+
+    /// The pid of a session is given again once it has ended, and a session outlives the folder of
+    /// its project.
+    #[test]
+    fn a_shell_is_opened_in_the_session_that_is_named_wherever_its_project_went() {
+        let tmp = crate::testutil::TmpDir::new();
+        let [data, project] = ["data", "shop"].map(|name| tmp.path().join(name));
+        for dir in [&data, &project] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        let project = project.canonicalize().unwrap();
+        let exe = tmp.path().join("sbx");
+        crate::testutil::write_script(&exe, "echo \"$@\"\npwd -P");
+        let state = api::State::starting_with(Some(data.clone()), exe);
+        let asks = |name: &str, args: Json| -> (u16, Json) {
+            let answer = api::call(name, args.to_string().as_bytes(), &state).unwrap();
+            (
+                answer.status(),
+                serde_json::from_slice(answer.body()).unwrap(),
+            )
+        };
+        let me = registered(&data, &project);
+        let attach = |start: u64| {
+            let size = json!({ "columns": 300, "rows": 5 });
+            let start = start.to_string();
+            asks(
+                "attach",
+                json!({ "pid": me.pid, "start": start, "terminal": size }),
+            )
+        };
+        let (status, refused) = attach(me.start_ticks + 1);
+        assert_eq!(status, 409, "{refused}");
+        assert_eq!(asks("live", json!({})).1["terminals"], json!([]));
+
+        let runs_from = |dir: &Path| {
+            let (status, opened) = attach(me.start_ticks);
+            assert_eq!(status, 200, "{opened}");
+            let seen = json!({ "id": opened["terminal"], "seen": 0, "past": 0 });
+            let by = Instant::now() + WITHIN;
+            let told = loop {
+                let (_, told) = asks("screen", seen.clone());
+                if !told["over"].is_null() {
+                    break told;
+                }
+                assert!(Instant::now() < by, "still {told}");
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            let ran = [
+                format!("session attach {}", me.pid),
+                dir.display().to_string(),
+            ];
+            assert_eq!(rows(&told)[..2], ran);
+            let of = json!({ "session": me.pid, "start": me.start_ticks.to_string() });
+            assert_eq!(told["of"], of);
+        };
+        runs_from(&project);
+        std::fs::remove_dir(&project).unwrap();
+        runs_from(Path::new("/"));
     }
 
     /// The daemon of a launch is a session of its own, and is what sets the sandbox up.

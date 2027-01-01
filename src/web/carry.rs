@@ -481,6 +481,50 @@ mod tests {
         assert!(!file.exists() && !kept.exists());
     }
 
+    /// Import an app, the bundle it uses and the group it names, which stops at the bundle for a
+    /// reason that says `why`: what an app would be given without is written before it.
+    fn stops_at_the_bundle(desk: &Desk, why: &str) {
+        let all = [("agent", APP), ("tools", BUNDLE), ("hosts", GROUP)];
+        let (status, done) = desk.brings(&all, true);
+        let written = json!([{ "kind": "group", "name": "hosts" }]);
+        assert_eq!((status, &done["written"]), (200, &written), "{done}");
+        assert_eq!(done["failed"]["name"], "tools", "{done}");
+        assert!(
+            done["failed"]["why"].as_str().unwrap().contains(why),
+            "{done}"
+        );
+        let here = |file: &str| desk.config_dir().join(file);
+        let group = std::fs::read_to_string(here("net-groups/hosts.toml"));
+        assert_eq!(group.unwrap(), GROUP);
+        assert!(!here("apps/agent.toml").exists(), "the app was written");
+    }
+
+    #[test]
+    fn an_import_ends_at_a_file_whose_copy_cannot_be_kept() {
+        let desk = Desk::new();
+        desk.write_global("bundles/tools.toml", "allow = []\n");
+        let here = desk.config_dir().join("bundles/tools.toml");
+        std::fs::create_dir(here.with_extension("toml.replaced")).unwrap();
+        stops_at_the_bundle(&desk, "the bundle it replaces cannot be kept at ");
+        assert_eq!(std::fs::read_to_string(&here).unwrap(), "allow = []\n");
+    }
+
+    #[test]
+    fn an_import_ends_at_a_file_that_cannot_be_written() {
+        use std::os::unix::fs::PermissionsExt;
+        let desk = Desk::new();
+        let dir = desk.config_dir().join("bundles");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, PermissionsExt::from_mode(0o555)).unwrap();
+        if std::fs::write(dir.join("probe"), "").is_ok() {
+            std::fs::set_permissions(&dir, PermissionsExt::from_mode(0o755)).unwrap();
+            skip_incapable!("skipping: this user writes in a directory that is closed to writes");
+            return;
+        }
+        stops_at_the_bundle(&desk, "bundles/tools.toml");
+        std::fs::set_permissions(&dir, PermissionsExt::from_mode(0o755)).unwrap();
+    }
+
     /// A file kept elsewhere and linked to is not written from here.
     #[test]
     fn an_import_does_not_replace_a_link() {

@@ -673,6 +673,43 @@ mod tests {
         answer
     }
 
+    /// What the browser is told to hold the page to is a matter of no answer in particular: one
+    /// that went without would be framed by another page, read as another type, or kept in a cache.
+    #[test]
+    fn every_answer_says_what_the_browser_holds_the_page_to() {
+        let (console, at) = served();
+        let ticket = console.gate.ticket().unwrap();
+        let token = console.gate.exchange(&ticket).unwrap();
+        // `told` ends the headers, which here ends the body.
+        let signed = format!("Authorization: Bearer {token}\r\nContent-Length: 4\r\n\r\n{{}}");
+        for (request, more, status) in [
+            ("GET /", "", 200),
+            ("GET /app.js", "", 200),
+            ("POST /api/moving", &*signed, 200),
+            ("POST /api/moving", "", 401),
+            ("GET /nope", "", 404),
+        ] {
+            let answer = told(at, request, more);
+            let (head, _) = answer.split_once("\r\n\r\n").unwrap();
+            let lines: Vec<&str> = head.split("\r\n").collect();
+            let first = format!("HTTP/1.1 {status} ");
+            assert!(lines[0].starts_with(&first), "{request}: {head}");
+            for held in [
+                "Content-Security-Policy: default-src 'none'; script-src 'self'; \
+                 style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; \
+                 form-action 'none'; frame-ancestors 'none'; base-uri 'none'",
+                "X-Content-Type-Options: nosniff",
+                "X-Frame-Options: DENY",
+                "Referrer-Policy: no-referrer",
+                "Cross-Origin-Opener-Policy: same-origin",
+                "Cross-Origin-Resource-Policy: same-origin",
+                "Cache-Control: no-store",
+            ] {
+                assert!(lines.contains(&held), "{request} goes without {held}");
+            }
+        }
+    }
+
     /// A machine out of descriptors refuses each connection for as long as it is, at once: what is
     /// asked again and again without a pause takes a whole core. The console goes on after it.
     #[test]

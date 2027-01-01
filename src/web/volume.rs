@@ -442,11 +442,46 @@ pub(super) mod tests {
                 "{name}: {refused}"
             );
         }
+        refuses_each(&bench, "run `sbx web` again");
         assert_eq!(bench.call("cleaning", json!({})).1["run"], Json::Null);
         let (status, live) = ask("live");
         assert_eq!((status, &live["moved"]["how"]), (200, &json!("elsewhere")));
         assert_eq!(ask("storage").1["moved"], live["moved"]);
         assert_eq!(ask("overview").0, 200);
+    }
+
+    /// Nothing is done to a volume, whatever is asked: `why` is what each is refused for.
+    fn refuses_each(bench: &Bench, why: &str) {
+        for of in [
+            json!({ "what": "create", "image": "/v", "size": "20G", "label": null, "twice": false }),
+            json!({ "what": "migrate", "image": "/v" }),
+            json!({ "what": "use", "image": "/v" }),
+            json!({ "what": "unuse" }),
+            json!({ "what": "up" }),
+            json!({ "what": "down" }),
+        ] {
+            let (status, refused) = act(bench, of.clone());
+            assert_eq!(status, 409, "{of}: {refused}");
+            let told = refused["error"].as_str().unwrap();
+            assert!(told.contains(why), "{of}: {told}");
+        }
+        assert_eq!(bench.call("moving", json!({})).1["run"], Json::Null);
+    }
+
+    /// The sessions are looked for where the console reads, and what moves the data under those it
+    /// does not see would leave them in a place no command lists.
+    #[test]
+    fn no_volume_is_touched_from_a_console_that_reads_elsewhere_than_sbx() {
+        let (found, ..) = bench(|base, image| {
+            storage::write_pointer(base, image).unwrap();
+            std::fs::write(image, "/run/media/nobody/sbx-storage").unwrap();
+        });
+        refuses_each(&found.reading(None), "sbx found no data directory");
+        let (named, ..) = bench(|_, _| {});
+        refuses_each(
+            &named.keeping(Kept::named()),
+            "`SBX_DATA_DIR` names where this console reads the data",
+        );
     }
 
     fn detached(base: &Path, image: &Path) {

@@ -595,7 +595,7 @@ pub(super) mod tests {
     }
 
     /// The rows as they read.
-    fn rows(told: &Json) -> Vec<String> {
+    pub(in crate::web) fn rows(told: &Json) -> Vec<String> {
         let text = |run: &Json| run[0].as_str().unwrap().to_owned();
         let row = |row: &Json| row[1].as_array().unwrap().iter().map(text).collect();
         told["rows"].as_array().unwrap().iter().map(row).collect()
@@ -660,6 +660,53 @@ pub(super) mod tests {
                 .as_bool()
                 .is_none_or(|over| !over)
         );
+    }
+
+    /// A program that asks where its cursor is waits for the answer to come as if it were typed.
+    #[test]
+    fn a_program_is_given_the_answer_to_what_it_asks_its_terminal() {
+        let (terminals, id) = runs(
+            "stty -icanon -echo min 1; printf '\\033[3;5H\\033[6n'; \
+             told=$(dd bs=1 count=6 2>/dev/null); printf '\\nread %s\\n' \"${told#?}\"",
+        );
+        once(&terminals, id, shows("read [3;5R"));
+    }
+
+    /// What waits for a program that reads nothing is bounded, whether a person typed it or the
+    /// program asked for it.
+    #[test]
+    fn a_program_that_reads_nothing_leaves_no_more_than_so_much_waiting() {
+        let (terminals, id) = runs("stty raw -echo; echo ready; exec sleep 300.371");
+        once(&terminals, id, |told| {
+            rows(told).iter().any(|row| row.contains("ready"))
+        });
+        let one = terminals.named(id).unwrap_or_else(|_| panic!("closed"));
+        let fills = || {
+            let mut state = locked(&one.state);
+            let left = TYPED_MAX - state.typed.len();
+            state.typed.extend(std::iter::repeat_n(b'x', left));
+        };
+        // Each is many times what the kernel takes for a program that does not read.
+        const ASKED: usize = 50_000;
+        fills();
+        one.draw(&b"\x1b[6n".repeat(ASKED));
+        let waits = locked(&one.state).typed.len();
+        assert!(waits <= TYPED_MAX, "{waits} bytes wait for the program");
+
+        fills();
+        let text = "y".repeat(4 * ASKED);
+        let refused = terminals.typed(&Typed { id, text }).unwrap_err();
+        assert_eq!(
+            (refused.status(), refused.why().as_deref()),
+            (
+                409,
+                Some("the program does not read what is typed: it may be stopped or stuck")
+            )
+        );
+        // There is room again once some of it is gone.
+        locked(&one.state).typed.clear();
+        assert!(typed(&terminals, id, "y").is_ok());
+        assert!(terminals.close(&Named { id }).is_ok());
     }
 
     #[test]
