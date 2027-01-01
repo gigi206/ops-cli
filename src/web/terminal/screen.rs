@@ -927,6 +927,8 @@ impl Act for Sheet {
                         c: 'E',
                         ..Cell::blank(Style::default())
                     };
+                    // A wide character the edge of the screen cuts has its other half past it.
+                    self.split(at, columns);
                     self.row_at(at).cells[..columns].fill(cell);
                 }
             }
@@ -1224,6 +1226,15 @@ mod tests {
         assert_eq!(screen(6, 1, "日本語\x1b[2Gx").text(), [" x本語"]);
         assert_eq!(screen(6, 1, "日本語\x1b[3G\x1b[K").text(), ["日"]);
         assert_eq!(screen(6, 1, "日本語\x1b[2G\x1b[P").text(), [" 本語"]);
+        // One the edge of a narrower screen cuts is gone once the screen is filled, and what comes
+        // back with the width is blank.
+        let mut of = screen(6, 1, "日本語");
+        of.resize(5, 1);
+        of.write(b"\x1b#8");
+        of.resize(6, 1);
+        assert_eq!(of.text(), ["EEEEE"]);
+        of.write(b"\x1b[6Gx");
+        assert_eq!(of.text(), ["EEEEEx"]);
         // An accent is written on the letter before it, wherever the cursor went from there.
         assert_eq!(screen(3, 1, "abe\u{301}").text(), ["abe\u{301}"]);
         assert_eq!(
@@ -1446,17 +1457,21 @@ mod tests {
     }
 
     proptest! {
-        /// Nothing a sandbox writes ends the console, or leaves half of a wide character.
+        /// Nothing a sandbox writes ends the console, or leaves half of a wide character, whatever
+        /// size the page is given meanwhile.
         #[test]
         fn whatever_is_written_the_screen_holds_together(
             (columns, rows) in (2usize..12, 1usize..8),
-            (first, second) in (written(), written()),
+            (between, also) in (2usize..12, 1usize..8),
+            (first, second, third) in (written(), written(), written()),
             (wider, taller) in (2usize..12, 1usize..8),
         ) {
             let mut of = Screen::new(columns, rows);
             of.write(&first);
-            of.resize(wider, taller);
+            of.resize(between, also);
             of.write(&second);
+            of.resize(wider, taller);
+            of.write(&third);
             let sheet = &of.sheet;
             prop_assert_eq!(of.size(), (wider, taller));
             prop_assert!(sheet.cursor.row < taller && sheet.cursor.column < wider);
@@ -1466,6 +1481,11 @@ mod tests {
                 for (at, cell) in row.cells[..wider].iter().enumerate() {
                     if cell.takes == Takes::Rest {
                         prop_assert!(at > 0 && row.cells[at - 1].takes == Takes::Two);
+                    }
+                    // The other half may be past the edge, where a wider screen finds it.
+                    if cell.takes == Takes::Two {
+                        let rest = row.cells.get(at + 1);
+                        prop_assert!(rest.is_some_and(|cell| cell.takes == Takes::Rest));
                     }
                 }
             }
