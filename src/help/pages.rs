@@ -3162,7 +3162,7 @@ pub(super) const PAGES: &[Page] = &[
             ),
             (
                 "-s, --source <src>",
-                "show only one source: config (the .sbx.toml/global rules), builtin (the always-allowed self-equip set), or session (live `--session` rules; `manual` is accepted as an alias)",
+                "show only one source: config (the .sbx.toml/global rules), builtin (the always-allowed self-equip set), or session (live `--session` rules)",
             ),
             (
                 "-f, --filter <substr>",

@@ -59,11 +59,10 @@ The **sources**:
 - `builtin`, the [always-allowed self-equip hosts](modes#the-built-in-self-equip-set),
   unioned into every filtering policy regardless of trust.
 - `session`, the remembered rules of this project's live sessions, under any filtering
-  posture (from
-  [`--session` answers](ask#remembering-vs-persisting-an-answer); `manual` is accepted
-  as an alias). With `-a <name>` it asks that app's sessions instead, whatever project they run
-  in. A rule given a time with [`--for`](../cli/net#sbx-net-allow-and-deny) shows what is left of
-  it, the longest where several sessions hold it (`left`, in seconds, under `--json`).
+  posture (from [`--session` answers](ask#remembering-vs-persisting-an-answer)). With
+  `-a <name>` it asks that app's sessions instead, whatever project they run in. A rule given a
+  time with [`--for`](../cli/net#sbx-net-allow-and-deny) shows what is left of it, the longest
+  where several sessions hold it (`left`, in seconds, under `--json`).
 
 Under `shared`/`none` there are no rules (no proxy). `-a <name>` shows an app's
 effective policy, the same policy [`sbx test net --app`](#sbx-test-net) tests a URL

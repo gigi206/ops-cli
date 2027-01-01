@@ -92,9 +92,8 @@ fn option_group(path: &[&str]) -> Option<(&'static str, &'static [&'static str])
 /// and every guard-test iteration — so the table below is what turns a typed alias into
 /// the path help, completion and the option lists are keyed by.
 ///
-/// Only subcommand spellings belong here. A flag alias (`--optimise`/`--optimize`) or an
-/// option-value alias (`--source session`/`manual`) names no command path, so it is
-/// documented on the page that accepts it and nothing resolves it.
+/// Only subcommand spellings belong here. A flag alias (`--optimise`/`--optimize`) names no
+/// command path, so it is documented on the page that accepts it and nothing resolves it.
 const ALIASES: &[(&[&str], &str, &str)] = &[
     (&[], "log", "logs"),
     (&[], "project", "projects"),

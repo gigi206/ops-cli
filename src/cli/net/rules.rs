@@ -173,9 +173,8 @@ fn rule_source(value: &str) -> Result<config::view::RuleSourceView, String> {
     match value {
         "config" => Ok(RuleSourceView::Config),
         "builtin" => Ok(RuleSourceView::Builtin),
-        // `session` is the live `--session`-answered overlay; `manual` is kept as an accepted alias
-        // for the same source.
-        "session" | "manual" => Ok(RuleSourceView::Manual),
+        // The live `--session`-answered overlay.
+        "session" => Ok(RuleSourceView::Manual),
         other => Err(format!(
             "sbx: unknown rule source {other:?} (known: config, builtin, session)"
         )),

@@ -188,10 +188,14 @@ fn net_rules_source_session_is_accepted_and_empty_without_live_sessions() {
     assert_eq!(v["mode"], "session");
     assert_eq!(v["rules"].as_array().map(|a| a.len()), Some(0));
 
-    // `manual` is still accepted as an alias for `session` (back-compat).
-    let alias = fx.run(&["net", "rules", "--source", "manual"]);
-    assert!(alias.status.success(), "manual is accepted as an alias");
-    assert!(String::from_utf8_lossy(&alias.stdout).contains("session egress rules"));
+    // A source has one name, the one the refusal of any other gives.
+    let refused = fx.run(&["net", "rules", "--source", "manual"]);
+    assert_eq!(refused.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&refused.stderr)
+            .contains("unknown rule source \"manual\" (known: config, builtin, session)"),
+        "{refused:?}"
+    );
 }
 
 #[test]
