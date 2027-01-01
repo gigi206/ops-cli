@@ -1100,34 +1100,66 @@ fn a_handoff_carrying_one_descriptor_is_accepted() {
 
 /// A signal delivered while the receive waits does not end the handoff: the receive is asked
 /// again and takes the descriptor that follows. sbx handles signals without `SA_RESTART`, so an
-/// interrupted receive read as a failure refused a handoff that was still coming.
+/// interrupted receive read as a failure would refuse a handoff that is still coming.
+///
+/// The signal is sent once the thread is seen waiting in the call, and what came of it is read once
+/// the handler has run and the thread is either back in the call or through: a signal that lands
+/// outside the call interrupts nothing.
 #[test]
 fn a_signal_during_the_handoff_receive_does_not_refuse_it() {
-    extern "C" fn noop(_: libc::c_int) {}
-    // SAFETY: a no-op handler for a signal this test sends only to the thread it names below.
-    unsafe {
-        let mut sa: libc::sigaction = std::mem::zeroed();
-        sa.sa_sigaction = noop as *const () as usize;
-        sa.sa_flags = 0;
-        libc::sigemptyset(&mut sa.sa_mask);
-        libc::sigaction(libc::SIGUSR1, &sa, std::ptr::null_mut());
+    use std::sync::atomic::AtomicUsize;
+    static HANDLED: AtomicUsize = AtomicUsize::new(0);
+    extern "C" fn handled(_: libc::c_int) {
+        HANDLED.fetch_add(1, Ordering::SeqCst);
     }
+    if std::fs::read("/proc/thread-self/syscall").is_err() {
+        skip_incapable!("skipping: no reading the call a thread is in");
+        return;
+    }
+    let until = |what: &str, reached: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !reached() {
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
     let (recv, send) = UnixStream::pair().unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
     let receiver = std::thread::spawn(move || {
-        // SAFETY: names the calling thread. Sent as an integer: musl's `pthread_t` is a pointer,
-        // which is not `Send`.
-        tx.send(unsafe { libc::pthread_self() } as usize).unwrap();
+        // SAFETY: each names the calling thread. The first is sent as an integer: musl's
+        // `pthread_t` is a pointer, which is not `Send`.
+        let named = unsafe { (libc::pthread_self() as usize, libc::gettid()) };
+        tx.send(named).unwrap();
         recv_fd_raw(&recv)
     });
-    let thread = rx.recv().unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(200));
-    // SAFETY: `thread` is the receiver, alive until it has taken the descriptor sent below.
-    assert_eq!(
-        unsafe { libc::pthread_kill(thread as libc::pthread_t, libc::SIGUSR1) },
-        0
+    let (thread, tid) = rx.recv().unwrap();
+    let receives = || {
+        let call = std::fs::read_to_string(format!("/proc/self/task/{tid}/syscall"));
+        call.is_ok_and(|call| call.starts_with(&format!("{} ", libc::SYS_recvmsg)))
+    };
+    until("the thread never waits for the descriptor", &receives);
+
+    // SAFETY: an all-zero action is a valid one, here with a handler that only counts. The signal
+    // is sent to the one thread named above, and the action found here is put back.
+    let (sent, before) = unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        let mut before: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = handled as *const () as usize;
+        libc::sigemptyset(&mut action.sa_mask);
+        libc::sigaction(libc::SIGUSR1, &action, &mut before);
+        let sent = libc::pthread_kill(thread as libc::pthread_t, libc::SIGUSR1);
+        (sent, before)
+    };
+    assert_eq!(sent, 0);
+    until("the signal is never handled", &|| {
+        HANDLED.load(Ordering::SeqCst) == 1
+    });
+    // SAFETY: the action read above, put back once the signal it was replaced for is handled.
+    unsafe { libc::sigaction(libc::SIGUSR1, &before, std::ptr::null_mut()) };
+    until(
+        "the thread is neither back in the call nor through",
+        &|| receiver.is_finished() || receives(),
     );
-    std::thread::sleep(std::time::Duration::from_millis(200));
     assert!(
         !receiver.is_finished(),
         "the receive ended on the signal: {:?}",
@@ -2862,7 +2894,13 @@ fn a_parked_fifo_read_that_cannot_be_released_waits_for_its_writer() {
             },
         ));
     });
-    std::thread::sleep(Duration::from_millis(1200));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while asked.load(Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < deadline, "the caller is never checked");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Long enough for the next checks to have been made, were there any.
+    std::thread::sleep(FIFO_CALLER_CHECK * 4);
     std::fs::set_permissions(&fifo, std::fs::Permissions::from_mode(0o600)).expect("chmod");
     let writer = writer_joins(&fifo).expect("a reader waits for this writer");
     let opened = rx.recv_timeout(Duration::from_secs(10));
@@ -2876,6 +2914,124 @@ fn a_parked_fifo_read_that_cannot_be_released_waits_for_its_writer() {
         1,
         "a refusal that will not change is not asked again"
     );
+}
+
+/// A `python3 -c` program that opens the pipe `argv[1]` names from more threads than the supervisor
+/// lets wait at once, `argv[2]` of them, and becomes the writer they wait for once `argv[3]` have
+/// been refused, or after five seconds. It says how many were opened and how many refused.
+const MORE_READERS_THAN_MAY_WAIT: &str = "import errno, os, signal, sys, threading, time\n\
+     signal.alarm(20)\n\
+     pipe, readers, over = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])\n\
+     said = []\n\
+     def read():\n\
+     \x20   try:\n\
+     \x20       os.close(os.open(pipe, os.O_RDONLY))\n\
+     \x20       said.append('opened')\n\
+     \x20   except OSError as e:\n\
+     \x20       said.append(errno.errorcode[e.errno])\n\
+     threads = [threading.Thread(target=read) for _ in range(readers)]\n\
+     for thread in threads: thread.start()\n\
+     late = time.monotonic() + 5\n\
+     while len(said) < over and time.monotonic() < late: time.sleep(0.01)\n\
+     writer = os.open(pipe, os.O_RDWR)\n\
+     for thread in threads: thread.join()\n\
+     print(said.count('opened'), said.count('EACCES'))\n";
+
+/// A cage that opens more pipes nobody writes to than may wait at once is refused the ones past the
+/// bound, and the others are served once a writer comes: none is handed back to the kernel, which
+/// would walk the path a second time. Every place is given back.
+///
+/// Run in a process of its own: the bound is the whole process's, and the pipes another test opens
+/// meanwhile would be counted, or refused.
+#[test]
+fn an_open_past_the_bound_on_those_that_wait_is_refused() {
+    need_host_programs!("/usr/bin/python3");
+    let ran = crate::testutil::run_alone(concat!(
+        module_path!(),
+        "::the_opens_past_the_bound_on_those_that_wait"
+    ));
+    assert!(
+        ran.ended_well(),
+        "the process ended with {}: {}{}",
+        ran.status,
+        ran.stdout,
+        ran.stderr
+    );
+}
+
+/// The opens [`an_open_past_the_bound_on_those_that_wait_is_refused`] reads; anywhere else it does
+/// nothing.
+#[test]
+#[ignore = "run alone, as the only one in its process to have opens wait"]
+fn the_opens_past_the_bound_on_those_that_wait() {
+    const OVER: usize = 6;
+    crate::testutil::when_run_alone(|dir| {
+        let dir = std::path::Path::new(dir);
+        let pipe = dir.join("pipe");
+        crate::testutil::make_fifo(&pipe);
+        let payload = [
+            "/usr/bin/python3",
+            "-I",
+            "-c",
+            MORE_READERS_THAN_MAY_WAIT,
+            pipe.to_str().expect("a utf-8 fixture path"),
+            &(PARKED_OPEN_CAP + OVER).to_string(),
+            &OVER.to_string(),
+        ];
+        let (code, out) = run_with_open_lens(&payload, &[r"sk-[A-Za-z0-9]{12,}"], dir);
+        assert_eq!(out, format!("{PARKED_OPEN_CAP} {OVER}\n"), "{code:?}");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while PARKED_OPENS.load(Ordering::SeqCst) != 0 {
+            assert!(Instant::now() < deadline, "a place is never given back");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
+    });
+}
+
+/// A `python3 -c` program that opens, in the directory `argv[1]` names, one end of each of two
+/// pipes without waiting for the other, and a file with no name, and says what each came to: its
+/// mode and whether it is still one that never waits, or the errno. It ends by a signal if one of
+/// them is never answered.
+const OPENS_THAT_DO_NOT_WAIT: &str = "import errno, fcntl, os, signal, sys\n\
+     signal.alarm(10)\n\
+     os.umask(0)\n\
+     for name, flags in (('read', os.O_RDONLY | os.O_NONBLOCK),\n\
+     \x20                   ('write', os.O_WRONLY | os.O_NONBLOCK),\n\
+     \x20                   ('.', os.O_RDWR | os.O_TMPFILE)):\n\
+     \x20   try:\n\
+     \x20       fd = os.open(sys.argv[1] + '/' + name, flags, 0o640)\n\
+     \x20       waits = not fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_NONBLOCK\n\
+     \x20       said = oct(os.fstat(fd).st_mode & 0o777), waits\n\
+     \x20       os.close(fd)\n\
+     \x20   except OSError as e:\n\
+     \x20       said = (errno.errorcode[e.errno],)\n\
+     \x20   print(name, *said, flush=True)\n";
+
+/// An open that asked not to wait is answered at once, as the kernel would: a pipe's reader without
+/// a writer is opened and still never waits, a writer without a reader is told there is none. And a
+/// file with no name is the kernel's to make, with the mode the cage asked for.
+#[test]
+fn an_open_that_asked_not_to_wait_is_answered_as_the_kernel_would() {
+    need_host_programs!("/usr/bin/python3");
+    let dir = TmpDir::new();
+    for pipe in ["read", "write"] {
+        crate::testutil::make_fifo(&dir.join(pipe));
+    }
+    let root = dir.path().to_str().expect("a utf-8 fixture path");
+    let payload = ["/usr/bin/python3", "-I", "-c", OPENS_THAT_DO_NOT_WAIT, root];
+    let expected = "read 0o600 False\nwrite ENXIO\n. 0o640 True\n";
+    let alone = std::process::Command::new(payload[0])
+        .args(&payload[1..])
+        .output()
+        .expect("run the program with no supervisor");
+    assert_eq!(
+        String::from_utf8_lossy(&alone.stdout),
+        expected,
+        "{alone:?}"
+    );
+    let (code, out) = run_with_open_lens(&payload, &[r"sk-[A-Za-z0-9]{12,}"], dir.path());
+    assert_eq!(out, expected, "{code:?}");
 }
 
 /// The undo of a creation removes the name only while it still holds the file made there: a
@@ -4831,6 +4987,27 @@ fn a_program_that_waits_is_announced_and_one_refused_at_once_is_not() {
     let (waits, said) = announced("/bin/no-such-program", 0, true);
     assert!(!waits, "nobody is asked about a program that is not there");
     assert!(said.is_empty(), "{said:?}");
+}
+
+/// A call that is neither an open nor a launch is refused, whatever the policy allows. The filter
+/// notifies of none, so one that comes says that the filter and the supervisor disagree about what
+/// is supervised: the program is answered, and the call does not run.
+#[test]
+fn a_notified_call_of_neither_kind_is_refused() {
+    need_host_programs!("/bin/true");
+    let dir = TmpDir::new();
+    let (mut child, notif) = asks_to_run(&dir, "/bin/true");
+    let mut req = next_notification(notif);
+    req.data.nr = libc::SYS_getpid as libc::c_int;
+    let allows = ProcPolicy::new(ProcMode::Enforce, &[], &[]);
+    handle_notif(notif, &req, &DecidingParts::new().cx(&allows));
+    let code = code_within_ten_seconds(&mut child);
+    close_owned(notif);
+    assert_eq!(
+        code,
+        Some(126),
+        "the program runs, or is left without answer"
+    );
 }
 
 /// A question whose program is gone is over: it is not listed, an answer to it decides nothing and
@@ -10483,10 +10660,10 @@ fn a_file_whose_mode_flips_under_the_scan_never_crosses_unread() {
         })
     };
     let script = format!(
-        "i=0; while [ $i -lt 400 ]; do /bin/cat {} 2>/dev/null; i=$((i+1)); done",
+        "i=0; while [ $i -lt 400 ]; do /bin/cat {} 2>/dev/null; i=$((i+1)); done; echo rounds=$i",
         sh_word(&secret)
     );
-    let (_, out) = run_with_open_lens(
+    let (code, out) = run_with_open_lens(
         &["/bin/sh", "-c", &script],
         &[r"sk-[A-Za-z0-9]{12,}"],
         &dir.join("."),
@@ -10498,6 +10675,7 @@ fn a_file_whose_mode_flips_under_the_scan_never_crosses_unread() {
         "{} crossed",
         out.matches(SECRET).count()
     );
+    assert_all_rounds_ran(code, &out, 400);
 }
 
 /// A learning run's record carries the deny rules a person gave the session that are in force as it

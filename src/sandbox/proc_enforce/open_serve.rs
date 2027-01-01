@@ -609,10 +609,11 @@ pub(super) fn open_for_reading_while(
 /// The same shape as the `ask` registry's cap and for the same reason: a cage that can create pipes
 /// can create them faster than anyone drains them, and a registry that grows with what the cage asks
 /// for is a registry the cage sizes.
-const PARKED_OPEN_CAP: usize = 64;
+pub(super) const PARKED_OPEN_CAP: usize = 64;
 
 /// Opens currently parked on a thread of their own.
-static PARKED_OPENS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub(super) static PARKED_OPENS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 /// How often a write-direction FIFO open asks again while it waits for a reader.
 const FIFO_RETRY: Duration = Duration::from_millis(10);
