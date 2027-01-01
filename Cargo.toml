@@ -91,8 +91,8 @@ memchr = "2.8.3"
 # mimalloc removes the growth for about 2% of binary size, so the refusal is not about cost. An
 # allocator sits on *every* allocation path, including the ones holding credentials and request
 # bodies, which makes it the most transverse third-party surface this binary could take on; and
-# mimalloc, jemalloc and snmalloc all carry C or C++ into a build kept pure Rust for the reason
-# given on `miniz_oxide` above.
+# mimalloc, jemalloc and snmalloc would each add a second body of C or C++ to the one the build
+# compiles for `aws-lc-rs`.
 #
 # What reopens it: a real session observed holding hundreds of MiB in the supervisor. Reusing a
 # connection costs nothing here (the growth follows connections, not requests), so an agent talking

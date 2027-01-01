@@ -115,7 +115,8 @@ function rewrite(body, name) {
     .replace(/\]\(\.\.\/([a-z0-9-]+)\/README\.md\)/g, ']($1)')
     // a sibling recipe, referenced as its directory in the repository
     .replace(/\]\(\.\.\/([a-z0-9-]+)\/\)/g, ']($1)')
-    .replace(/\]\(\.\.\/\.\.\/([a-z0-9/-]+)\)/g, '](https://github.com/gigi206/ops-cli/tree/ops-v2/$1)');
+    // `../../x` of a recipe, `examples/secrets/<name>/README.md`, is `examples/x`
+    .replace(/\]\(\.\.\/\.\.\/([a-z0-9/-]+)\)/g, '](https://github.com/gigi206/ops-cli/tree/ops-v2/examples/$1)');
   // A stray angle bracket in prose is a build error three minutes later, in a file
   // nobody edited; say so here, naming the source the author actually opens.
   const stray = prose(out).match(/<[^\s>]+>/);
