@@ -309,9 +309,9 @@ pub(super) fn permitted(
 ) -> Result<Vec<IpAddr>, ConnectRefusal> {
     // *Every* permitted address, in resolution order — not the first one. The guard is applied to
     // each, so nothing here widens what may be dialled; what changes is that a caller can move on
-    // from an address that will not connect. Keeping only the first meant a multi-homed host whose
-    // first A record was out of service answered `502 upstream-unreachable`, where an ordinary
-    // client — which walks the list — would have reached the second.
+    // from an address that will not connect. Keeping only the first would make a multi-homed host
+    // whose first A record is out of service answer `502 upstream-unreachable`, where an ordinary
+    // client — which walks the list — reaches the second.
     let permitted: Vec<IpAddr> = ips
         .iter()
         .copied()
@@ -512,10 +512,10 @@ mod tests {
 
     /// No synchronous plane opens an upstream connection without a deadline.
     ///
-    /// The three of them each spelled `TcpStream::connect(..)`, whose only bound is the kernel's,
-    /// while the asynchronous h2 plane wrapped its own in `tokio::time::timeout`. Counted rather
-    /// than trusted, because the two forms look alike and the difference only shows against a
-    /// destination that is deliberately silent.
+    /// A bare `TcpStream::connect(..)` is bounded by the kernel alone, while the asynchronous h2
+    /// plane wraps its own in `tokio::time::timeout`. Counted rather than trusted, because the two
+    /// forms look alike and the difference only shows against a destination that is deliberately
+    /// silent.
     #[test]
     fn no_synchronous_plane_dials_without_a_deadline() {
         for (name, source) in [
@@ -542,10 +542,10 @@ mod tests {
         //
         // Each case carries the verdict it *should* get, rather than asserting the boolean against
         // `ip_refusal(..).is_none()`: `ip_permitted` is defined as exactly that expression, so
-        // comparing the two was a tautology that held whatever the classifier did — the shape of
-        // test that cannot fail. Spelling the answer out means a change to `classify_ip` or to the
-        // exact-host exception is caught here, and the two readings are still pinned together
-        // because both are asserted per case.
+        // comparing the two would be a tautology that holds whatever the classifier does — the
+        // shape of test that cannot fail. Spelling the answer out means a change to `classify_ip`
+        // or to the exact-host exception is caught here, and the two readings are still pinned
+        // together because both are asserted per case.
         let exact = allowlist::classify("10.0.0.5").unwrap();
         let wild = allowlist::classify("re:.*").unwrap();
         for (ip, host, deciding, permitted) in [
@@ -591,12 +591,12 @@ mod tests {
     /// self-equip lane.
     ///
     /// `ip_refusal`'s contract names three shapes the exception excludes — `*.domain`, regex, and
-    /// built-in — and the code implemented two. Six of the eight built-in entries are bare hosts, so
-    /// they classify as `RuleKind::Host` and satisfied the exact-host test; the two `*.` entries are
-    /// `Subdomain` and were excluded, which is what made the gap invisible. A cage with an *empty*
-    /// allowlist therefore reached a private address for `github.com` whenever the host's own
-    /// resolver said so — split-horizon DNS to an appliance on 10.x, a Pi-hole `address=` entry, an
-    /// NXDOMAIN-hijacking resolver — with no rule of the user's authorising anything.
+    /// built-in. The built-in entries that are bare hosts classify as `RuleKind::Host` and satisfy
+    /// the exact-host test, while the `*.` entries are `Subdomain` and excluded by it, so a missing
+    /// third exclusion is easy to overlook. Without it, a cage with an *empty* allowlist would
+    /// reach a private address for `github.com` whenever the host's own resolver says so —
+    /// split-horizon DNS to an appliance on 10.x, a Pi-hole `address=` entry, an NXDOMAIN-hijacking
+    /// resolver — with no rule of the user's authorising anything.
     ///
     /// The user-written arm is asserted in the same breath: the exception has to keep working for the
     /// deliberate internal target it exists for, or this would be satisfied by refusing everything.
@@ -755,9 +755,9 @@ mod tests {
         // the pre-existing v4-mapped case still folds to its v4 class
         assert!(matches!(c("::ffff:127.0.0.1"), IpClass::Private));
 
-        // IPv4-compatible `::a.b.c.d`, the one v4 spelling this function did not unwrap:
-        // `::127.0.0.1` is not `::1`, not `fe80::/10` and not `fc00::/7`, so the v6 classifier
-        // called it public while every other spelling of that address is refused.
+        // IPv4-compatible `::a.b.c.d`: `::127.0.0.1` is not `::1`, not `fe80::/10` and not
+        // `fc00::/7`, so without unwrapping it the v6 classifier would call it public while every
+        // other spelling of that address is refused.
         assert!(matches!(c("::127.0.0.1"), IpClass::Private));
         assert!(matches!(c("::169.254.169.254"), IpClass::Blocked));
         assert!(matches!(c("::10.0.0.1"), IpClass::Private));

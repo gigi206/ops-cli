@@ -34,8 +34,8 @@ use super::inject::{Search, SecretNeedle};
 /// nothing they carry is captured, and they may interleave a fragmented message without disturbing
 /// its decoding. They are still **scanned**, though: RFC 6455 §5.5.2 and §5.5.3 both allow a ping
 /// and a pong to carry "Application data" and close carries a reason, so up to 125 bytes a frame
-/// are whatever the cage put there — skipping them outright, as this once did, left a channel past
-/// the outbound-secret tripwire that needed no reassembly and no compression to use.
+/// are whatever the cage put there — skipping them outright would leave a channel past the
+/// outbound-secret tripwire that needs no reassembly and no compression to use.
 pub(super) struct FrameTee {
     /// The capture's sink, when the launch captures bodies.
     sink: Option<Arc<CapBuf>>,
@@ -323,13 +323,13 @@ impl Inflater {
     /// `plaintext` in stream order, the order the scan across pieces relies on.
     ///
     /// Driven through the decoder itself rather than `miniz_oxide`'s stream wrapper, whose window
-    /// is the same one, for what the wrapper did with it. It copied what a call decoded into the
-    /// caller's buffer only as far as that buffer held, kept the rest back, and answered every call
-    /// after a fault with the fault, so the rest never came out. A stretch that decoded more than
-    /// the buffer before a corrupt byte lost the end of what it decoded, a secret included, while
-    /// the same bytes cut finer handed all of it on. Here the window is the output: whatever a call
-    /// decoded is handed on before its status is read, so what the scan reads up to a fault
-    /// depends on the stream and not on how it was cut.
+    /// is the same one, for what the wrapper does with it. It copies what a call decoded into the
+    /// caller's buffer only as far as that buffer holds, keeps the rest back, and answers every
+    /// call after a fault with the fault, so the rest never comes out. A stretch that decodes more
+    /// than the buffer before a corrupt byte would lose the end of what it decoded, a secret
+    /// included, while the same bytes cut finer would hand all of it on. Here the window is the
+    /// output: whatever a call decoded is handed on before its status is read, so what the scan
+    /// reads up to a fault depends on the stream and not on how it was cut.
     ///
     /// A block marked final ends a stream and not the message: the bytes behind it, from the next
     /// whole byte on, are another stream, whose back-references reach into what the one before it
@@ -774,13 +774,13 @@ impl FrameTee {
             }
             let take = self.payload_left.min((chunk.len() - at) as u64) as usize;
             if self.keeps || (self.control && self.scan.is_some()) {
-                // The payload as its sender wrote it. The copy this made of every piece existed
-                // only to give the unmask loop somewhere to write, and a frame carrying no mask key
-                // has nothing to undo — RFC 6455 §5.3 masks one direction of a tunnel, so the
-                // direction carrying a streamed response was copying every byte for nothing. A frame
-                // that does carry a key is unmasked into a buffer reused for the whole read, which
-                // is one allocation where there was one per frame. The key is read off the frame
-                // header either way, so a peer that masks when it should not is still handled.
+                // The payload as its sender wrote it, and not a copy: a copy would only give the
+                // unmask loop somewhere to write, and a frame carrying no mask key has nothing to
+                // undo — RFC 6455 §5.3 masks one direction of a tunnel, so the direction carrying a
+                // streamed response would copy every byte for nothing. A frame that does carry a
+                // key is unmasked into a buffer reused for the whole read, which is one allocation
+                // rather than one per frame. The key is read off the frame header either way, so a
+                // peer that masks when it should not is still handled.
                 let piece: &[u8] = match self.mask {
                     None => &chunk[at..at + take],
                     Some(key) => {
@@ -1133,13 +1133,13 @@ mod tests {
     /// A plaintext far past what any capture here keeps, which compresses to a few hundred bytes.
     const PAD: usize = 256 * 1024;
 
-    /// What a compressed message decoded before a byte that does not decode is scanned, however much
-    /// came before it in the read. The stream wrapper this decoder went through handed a call's
-    /// output on only as far as the caller's sixteen-kilobyte buffer held, kept the rest back, and
-    /// answered every call after the fault with the fault, so a secret decoded past that point of
-    /// one read, ahead of a corrupt byte, was never named, while the same bytes read in smaller
-    /// pieces named it. Each case is one read: the secret past the first sixteen kilobytes, and the
-    /// secret straddling the end of the decoder's 32 KiB window, where its output wraps.
+    /// What a compressed message decoded before a byte that does not decode is scanned, however
+    /// much came before it in the read. A decoder that hands a call's output on only as far as the
+    /// caller's sixteen-kilobyte buffer holds, keeps the rest back, and answers every call after
+    /// the fault with the fault would never name a secret decoded past that point of one read,
+    /// ahead of a corrupt byte, while the same bytes read in smaller pieces would name it. Each
+    /// case is one read: the secret past the first sixteen kilobytes, and the secret straddling the
+    /// end of the decoder's 32 KiB window, where its output wraps.
     #[test]
     fn a_secret_decoded_before_a_corrupt_byte_is_named_however_much_came_before_it() {
         use miniz_oxide::deflate::core::CompressorOxide;
@@ -1872,8 +1872,9 @@ mod tests {
             );
         }
         // The same list, split over two header fields, which RFC 6455 §9.1 allows. Reading only the
-        // first field never examined the second, so an entry the decoder cannot follow was skipped
-        // past and the tee inflated a stream that other extension had already transformed.
+        // first field would leave the second unexamined, so an entry the decoder cannot follow
+        // would be skipped past and the tee would inflate a stream that other extension has already
+        // transformed.
         for head in [
             b"HTTP/1.1 101 Switching Protocols\r\n\
               Sec-WebSocket-Extensions: permessage-deflate\r\n\
@@ -2201,9 +2202,9 @@ mod tests {
     /// A control frame carries application data, so the scan has to read it.
     ///
     /// RFC 6455 §5.5.2 and §5.5.3 both say a ping and a pong "MAY include 'Application data'", and
-    /// close carries a reason — up to 125 bytes the cage chooses, on a frame the tee used to skip
-    /// whole. That is a clean exfiltration channel past the outbound-secret tripwire: no reassembly,
-    /// no compression, 125 bytes a frame and as many frames as it likes.
+    /// close carries a reason — up to 125 bytes the cage chooses. Skipped whole, such a frame would
+    /// be a clean exfiltration channel past the outbound-secret tripwire: no reassembly, no
+    /// compression, 125 bytes a frame and as many frames as it likes.
     #[test]
     fn a_secret_in_a_control_frame_payload_is_seen() {
         for opcode in [0x9u8, 0xa, 0x8] {
@@ -2244,12 +2245,12 @@ mod tests {
 
     /// A control frame that declares more than RFC 6455 §5.5 allows is refused, not followed.
     ///
-    /// [`CONTROL_MAX`] bounded only the gather buffer, so the decoder went on counting the declared
-    /// length down: fourteen bytes — a masked ping claiming 2^63-1 — made every byte behind them
-    /// that frame's payload for the life of the tunnel. `payload_left` never reached zero, so no
-    /// further header was ever parsed; `done` was never set, so nothing could report it; and the
-    /// relay went on forwarding the ordinary frames behind it verbatim with the leak tripwire and
-    /// the `--with-body` transcript both off.
+    /// With [`CONTROL_MAX`] bounding only the gather buffer, the decoder would go on counting the
+    /// declared length down: fourteen bytes — a masked ping claiming 2^63-1 — would make every byte
+    /// behind them that frame's payload for the life of the tunnel. `payload_left` would never
+    /// reach zero, so no further header would be parsed; `done` would never be set, so nothing
+    /// could report it; and the relay would go on forwarding the ordinary frames behind it verbatim
+    /// with the leak tripwire and the `--with-body` transcript both off.
     #[test]
     fn a_control_frame_declaring_more_than_the_protocol_allows_stops_the_direction() {
         // The whole of it: FIN|ping, masked, an 8-byte length of 2^63-1, and a mask key.

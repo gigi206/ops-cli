@@ -5,21 +5,20 @@
 //! **per-connection current-thread tokio runtime** built and dropped inside [`handle`], so tokio
 //! never leaks into sbx's std-thread world.
 //!
-//! Security parity with the HTTP/1.1 path is the invariant, and since the verdict was folded it is
-//! no longer a parity that has to be maintained by hand: every stream goes through
-//! [`decide_https`], the same function the tunnel and the absolute-form forward call, so there is
-//! one policy decision rather than three that must be kept in step. This path passes
-//! [`AskPosture::RefuseUnsupported`](super::AskPosture), which is the single way it diverges — see
-//! the call site for why it cannot park. The `:authority` is re-verified against the CONNECT host
-//! **per stream** (h2 lets a client vary it), every stream's connection is the supervisor's as it
-//! is on the other planes (a check where the name would be resolved, the connection itself where
-//! one is opened, the address guard applied by the supervisor to both), the upstream cert is
-//! validated as [`connect_upstream`](super::connect_upstream) validates it, and gRPC is HTTP/2
-//! end-to-end (no downgrade). The secret machinery is replicated too: the outbound tripwire
-//! ([`carries_secret`]) refuses a request whose head or trailers carry a configured secret
-//! verbatim, matching host-scoped credentials are injected (strip-and-replace) onto the upstream
-//! request, and a reflected secret is masked out of the response DATA/headers/trailers for an
-//! injection-target host ([`relay_body_redacting`]).
+//! Security parity with the HTTP/1.1 path is the invariant, and it is not a parity maintained by
+//! hand: every stream goes through [`decide_https`], the same function the tunnel and the
+//! absolute-form forward call, so there is one policy decision rather than three that must be kept
+//! in step. This path passes [`AskPosture::RefuseUnsupported`](super::AskPosture), which is the
+//! single way it diverges — see the call site for why it cannot park. The `:authority` is
+//! re-verified against the CONNECT host **per stream** (h2 lets a client vary it), every stream's
+//! connection is the supervisor's as it is on the other planes (a check where the name would be
+//! resolved, the connection itself where one is opened, the address guard applied by the supervisor
+//! to both), the upstream cert is validated as [`connect_upstream`](super::connect_upstream)
+//! validates it, and gRPC is HTTP/2 end-to-end (no downgrade). The secret machinery is replicated
+//! too: the outbound tripwire ([`carries_secret`]) refuses a request whose head or trailers carry a
+//! configured secret verbatim, matching host-scoped credentials are injected (strip-and-replace)
+//! onto the upstream request, and a reflected secret is masked out of the response
+//! DATA/headers/trailers for an injection-target host ([`relay_body_redacting`]).
 
 #![allow(
     clippy::expect_used,
@@ -298,12 +297,12 @@ async fn accept_streams<T>(
                         // Backstop the advertised SETTINGS limit: refuse the excess stream
                         // rather than letting an in-cage client open unbounded work per tunnel.
                         //
-                        // Recorded before it is answered. `refuse` only writes the response; the
-                        // log is `refuse_upstream`'s doing, and this site took the bare form, so
-                        // the one cap an in-cage client can reach on this plane left no trace
-                        // anywhere — no stat, no log line, no notice. `Blocked` rather than
-                        // `Error`: its own documentation files the splice cap there, and this is
-                        // that cap's h2 twin, not a downstream failure.
+                        // Recorded before it is answered. `refuse` only writes the response, and
+                        // the log is `refuse_upstream`'s doing, so without this line the one cap an
+                        // in-cage client can reach on this plane would leave no trace anywhere — no
+                        // stat, no log line, no notice. `Blocked` rather than `Error`: its own
+                        // documentation files the splice cap there, and this is that cap's h2 twin,
+                        // not a downstream failure.
                         log_excess(&req, connect_host, port, ctx);
                         let _ = refuse(respond, StatusCode::TOO_MANY_REQUESTS, "http2-stream-cap");
                         continue;
@@ -620,9 +619,8 @@ async fn relay(
     // same status, framed rather than written.
     //
     // Settled here, *before* the upstream is opened and before the allow is recorded, which is
-    // where the HTTP/1.1 paths settle it too. Left where the injection used to sit — after the
-    // allow — a refused stream would have been counted twice, once allowed and once blocked, which
-    // is the same asymmetry between the plans that once made an h2 refusal invisible, inverted.
+    // where the HTTP/1.1 paths settle it too. Left after the allow, a refused stream would be
+    // counted twice, once allowed and once blocked.
     let injected_ids = matching_injection_ids(creds, host, port, path, who, ctx);
     // As on the HTTP/1.1 planes: a credential held for other programs under `by_other = "deny"`
     // refuses the stream rather than letting it leave without the credential.
@@ -759,11 +757,11 @@ async fn relay(
     // tunneled path — that is what keeps the byte totals attributable to the exchange that moved
     // them, on a transport where one connection carries many.
     //
-    // Without it `sbx net live` — the whole point of which is seeing what is moving right now — was
-    // empty for every gRPC tunnel, and its `↑`/`↓` totals zero, while the same transfer to the same
-    // host over HTTP/1.1 showed a row with running counts. A long-lived bidirectional stream is the
-    // canonical durable row, and it was the one kind that never appeared. This path stays `https`:
-    // an h2 stream over the MITM is inspected TLS like any other.
+    // Without it `sbx net live` — the whole point of which is seeing what is moving right now —
+    // would be empty for every gRPC tunnel, and its `↑`/`↓` totals zero, while the same transfer to
+    // the same host over HTTP/1.1 shows a row with running counts. A long-lived bidirectional
+    // stream is the canonical durable row, and it would be the one kind that never appears. This
+    // path stays `https`: an h2 stream over the MITM is inspected TLS like any other.
     let flow = ctx.register_flow(host, port, Proto::Https);
 
     // Open the traffic capture for this stream, when the launch captures. The head recorded is the
@@ -1161,11 +1159,11 @@ impl RelayEnd {
 /// ([`UPSTREAM_TIMEOUT`](super::ctx::UPSTREAM_TIMEOUT)), for every read and every write,
 /// through `SO_RCVTIMEO`/`SO_SNDTIMEO` on the client socket. This plane puts the same socket in
 /// nonblocking mode and hands it to tokio, which drops those bounds, and the tunnel's idle timer is
-/// armed only while no stream is open. So an established stream had no bound of any kind, and a
-/// cage that advertises `SETTINGS_INITIAL_WINDOW_SIZE = 0` and never reads holds a host thread and
-/// an upstream connection for the life of the launch.
+/// armed only while no stream is open. So without this an established stream would have no bound of
+/// any kind, and a cage that advertises `SETTINGS_INITIAL_WINDOW_SIZE = 0` and never reads would
+/// hold a host thread and an upstream connection for the life of the launch.
 ///
-/// This is that socket bound restored on the one plane that lost it, and it is deliberately not a
+/// This is that socket bound restored on the one plane that drops it, and it is deliberately not a
 /// deadline on the *stream*: a gRPC call may legitimately run for hours, and the module header
 /// rules a stream deadline out for exactly that reason. What is bounded is a peer that grants
 /// nothing at all, which is a peer that is not reading. A stream that moves never reaches it.
@@ -1365,14 +1363,14 @@ async fn relay_body(
 /// Hold a direction's trailers to the same strip its head passed: no connection-specific header,
 /// and — on the request side — none of the names sbx injected.
 ///
-/// Both directions, because the head of each is filtered and only one of the two sets of trailers
-/// was. A request's trailers going through untouched let a cage put its own `authorization` after
-/// the body instead of before it, beside sbx's; a response's going through untouched let an upstream
-/// put a connection-specific field where RFC 9113 §8.2.2 forbids one, on the plane that carries
-/// gRPC and where trailers are ordinary traffic. Nothing was demonstrated to open by the second —
-/// the only reader is the cage's own client, and a peer that can send trailers can already reset the
-/// stream — but a head and its trailers filtered by different rules is a difference with no reason
-/// behind it, and it is the shape a later change reads as deliberate.
+/// Both directions, because the head of each is filtered. A request's trailers going through
+/// untouched would let a cage put its own `authorization` after the body instead of before it,
+/// beside sbx's; a response's going through untouched would let an upstream put a
+/// connection-specific field where RFC 9113 §8.2.2 forbids one, on the plane that carries gRPC and
+/// where trailers are ordinary traffic. The second is not known to open anything — the only reader
+/// is the cage's own client, and a peer that can send trailers can already reset the stream — but a
+/// head and its trailers filtered by different rules is a difference with no reason behind it, and
+/// it is the shape a later change reads as deliberate.
 ///
 /// Split out of [`relay_body`] because it is the decision rather than the plumbing, and because the
 /// pump around it needs a live h2 stream pair while this needs nothing.
@@ -1606,8 +1604,9 @@ struct UpstreamPool {
 struct Pooled {
     ids: Vec<usize>,
     /// The credential generation the set was resolved under. The positions in `ids` are equal
-    /// across a re-resolution, so without it a connection that carried one value stayed on offer to
-    /// a stream carrying the value that replaced it, which the HTTP/1.1 pool keys out the same way.
+    /// across a re-resolution, so without it a connection that carried one value would stay on
+    /// offer to a stream carrying the value that replaced it, which the HTTP/1.1 pool keys out the
+    /// same way.
     generation: u64,
     peer: IpAddr,
     send: h2::client::SendRequest<Bytes>,
@@ -1803,19 +1802,19 @@ async fn handshaken(
         // how much *state* a remote server can make the host hold. The proxy is a MITM and a remote
         // server is untrusted here by the same rule that makes its certificate worth validating.
         //
-        // Server push is the one that matters. h2 sends no `SETTINGS_ENABLE_PUSH` of its own and the
-        // default is on, so an allowlisted upstream could emit PUSH_PROMISE frames on a stream that
-        // never ends — which is the shape this plane exists for, a server-streaming RPC. Nothing
-        // here ever drains `ResponseFuture::push_promises`, and a reserved stream is explicitly
-        // outside the concurrency budget, so each promise's decoded head — up to the full
-        // `MAX_HEADER_LIST`, from a couple of HPACK indexed bytes on the wire — was retained for the
-        // life of the tunnel. That growth lands in the supervisor, which is deliberately outside the
-        // cage's cgroup, so the cage's `MemoryMax` does not contain it. Refused, the upstream's own
-        // stack will not send one at all, and h2 answers a PUSH_PROMISE that arrives anyway with a
-        // connection PROTOCOL_ERROR.
+        // Server push is the one that matters. h2 sends no `SETTINGS_ENABLE_PUSH` of its own and
+        // the default is on, so without this an allowlisted upstream could emit PUSH_PROMISE frames
+        // on a stream that never ends — which is the shape this plane exists for, a
+        // server-streaming RPC. Nothing here ever drains `ResponseFuture::push_promises`, and a
+        // reserved stream is explicitly outside the concurrency budget, so each promise's decoded
+        // head — up to the full `MAX_HEADER_LIST`, from a couple of HPACK indexed bytes on the wire
+        // — would be retained for the life of the tunnel. That growth would land in the supervisor,
+        // which is deliberately outside the cage's cgroup, so the cage's `MemoryMax` does not
+        // contain it. Refused, the upstream's own stack will not send one at all, and h2 answers a
+        // PUSH_PROMISE that arrives anyway with a connection PROTOCOL_ERROR.
         //
         // The stream budget is the ordinary half: the cage-facing server advertises `MAX_STREAMS`,
-        // and a leg that advertised nothing let the peer open as many as it liked.
+        // and a leg that advertised nothing would let the peer open as many as it likes.
         .enable_push(false)
         .max_concurrent_streams(MAX_STREAMS)
         .handshake::<_, Bytes>(upstream_tls)
@@ -2196,13 +2195,13 @@ mod tests {
 
     /// The scheme the upstream is told is the one the transport is, not the one the cage wrote.
     ///
-    /// This plane is reached only through a `CONNECT` whose TLS sbx terminated, so `https` is a fact
-    /// about the exchange. The pseudo-header was read for the tripwire blob and never checked, and
-    /// the upstream request is rebuilt from this URI: `:scheme: http` travelled to the server as
-    /// written, on a connection that was not. Nothing opened — host, port, certificate and policy
-    /// are all bound to the `CONNECT` — but a server routing on the scheme was handed a
-    /// contradiction. The authority and the path are untouched: they are matched and bound
-    /// elsewhere, and rewriting them here would move a decision into a rebuild.
+    /// This plane is reached only through a `CONNECT` whose TLS sbx terminated, so `https` is a
+    /// fact about the exchange. The upstream request is rebuilt from the stream's URI, so an
+    /// unchecked `:scheme: http` would travel to the server as written, on a connection that is
+    /// not. Nothing would open — host, port, certificate and policy are all bound to the `CONNECT`
+    /// — but a server routing on the scheme would be handed a contradiction. The authority and the
+    /// path are untouched: they are matched and bound elsewhere, and rewriting them here would move
+    /// a decision into a rebuild.
     #[test]
     fn the_upstream_is_told_the_scheme_the_transport_is() {
         let pinned = |raw: &str| {
@@ -2242,10 +2241,10 @@ mod tests {
     /// The h2 plane drops the proxy-hop credential too, and keeps what gRPC needs.
     ///
     /// `forbidden_request_header` is the h2 rebuild's only filter, so a header absent from it is
-    /// forwarded to the origin. `proxy-authorization` was, handing the far end a secret the client
-    /// addressed to sbx — while both HTTP/1.1 planes have always dropped it. `te` is asserted in the
-    /// same test because gRPC requires `te: trailers` and a careless widening of this list would
-    /// take it out.
+    /// forwarded to the origin. For `proxy-authorization`, that would hand the far end a secret the
+    /// client addressed to sbx — while both HTTP/1.1 planes drop it. `te` is asserted in the same
+    /// test because gRPC requires `te: trailers` and a careless widening of this list would take it
+    /// out.
     #[test]
     fn the_proxy_credential_is_not_forwarded_and_grpc_keeps_its_te() {
         assert!(forbidden_request_header("proxy-authorization"));
@@ -2261,15 +2260,15 @@ mod tests {
 
     /// A peer whose stream window is smaller than one relayed chunk must still be relayed to.
     ///
-    /// h2 assigns at most the peer's window, so `capacity()` plateaus there. Both relay directions
-    /// used to wait for `capacity() >= chunk.len()` before sending anything — which never arrives:
+    /// h2 assigns at most the peer's window, so `capacity()` plateaus there. A relay that waited
+    /// for `capacity() >= chunk.len()` before sending anything would wait for what never arrives:
     /// the proxy will not send until it can send the whole chunk, and the peer will not enlarge the
     /// window until it has read something, which it cannot because nothing was sent. A cage picks
-    /// its own `SETTINGS_INITIAL_WINDOW_SIZE`, so an in-cage client advertising a small one wedged
-    /// the stream and held the tunnel's thread and its upstream connection with it.
+    /// its own `SETTINGS_INITIAL_WINDOW_SIZE`, so an in-cage client advertising a small one would
+    /// wedge the stream and hold the tunnel's thread and its upstream connection with it.
     ///
     /// Driven over an in-memory duplex against a real h2 client, so what is exercised is h2's own
-    /// capacity assignment rather than a model of it. The old spelling stalls rather than answering
+    /// capacity assignment rather than a model of it. Such a relay stalls rather than answering
     /// wrongly, so the timeout is the assertion.
     #[test]
     fn a_body_larger_than_the_peers_window_is_relayed_in_pieces_rather_than_deadlocking() {
@@ -2887,10 +2886,10 @@ mod tests {
     /// A request's trailers are held to the same strip its head passed.
     ///
     /// The head rebuild drops a connection-specific header and every name sbx injects, "so the
-    /// injected value is the only one the upstream sees". Trailers were forwarded untouched, so a
-    /// cage could send its own `authorization` *after* the body instead of before it and have it
-    /// reach the upstream beside sbx's — and this plane exists for gRPC, where trailers are ordinary
-    /// traffic. The HTTP/1.1 planes never had the hole: they de-chunk and re-frame, forwarding no
+    /// injected value is the only one the upstream sees". Trailers forwarded untouched would let a
+    /// cage send its own `authorization` *after* the body instead of before it and have it reach
+    /// the upstream beside sbx's — and this plane exists for gRPC, where trailers are ordinary
+    /// traffic. The HTTP/1.1 planes need no such strip: they de-chunk and re-frame, forwarding no
     /// trailer at all.
     #[test]
     fn a_requests_trailers_are_stripped_like_its_head() {
@@ -3384,8 +3383,8 @@ mod tests {
         while inflight.next().await.is_some() {}
     }
 
-    /// A loopback HTTP/2 TLS upstream serving `conns` connections — one per stream, since this
-    /// plane opens a fresh upstream connection for every stream it relays.
+    /// A loopback HTTP/2 TLS upstream serving `conns` connections. The streams of one tunnel share
+    /// its pooled connections, so this counts connections and not streams.
     ///
     /// It runs on **its own OS thread with its own runtime**: the proxy's leg is a current-thread
     /// runtime, and an upstream sharing it would be one blocking call away from starving the very
@@ -3940,7 +3939,7 @@ mod tests {
     }
 
     /// The reason a stream was reset for, as the half `send` of it learns it, or `None` when it is
-    /// told nothing within a few seconds.
+    /// told nothing within ten seconds.
     async fn told(
         reset: impl FnMut(&mut std::task::Context<'_>) -> std::task::Poll<Result<h2::Reason, h2::Error>>,
     ) -> Option<h2::Reason> {
@@ -4474,11 +4473,10 @@ mod tests {
         );
     }
 
-    /// The happy path this plane never had: an allowed gRPC stream is relayed to a real HTTP/2
-    /// upstream and its whole answer comes back — head, message, and the `grpc-status` trailer that
-    /// carries the call's actual result. Everything else here refuses before the connect, so this
-    /// is the only test that exercises the relay: the upstream TLS with ALPN `h2`, the request
-    /// rebuilt from the decoded head, and both body directions under flow control.
+    /// The happy path: an allowed gRPC stream is relayed to a real HTTP/2 upstream and its whole
+    /// answer comes back — head, message, and the `grpc-status` trailer that carries the call's
+    /// actual result. It exercises the relay end to end: the upstream TLS with ALPN `h2`, the
+    /// request rebuilt from the decoded head, and both body directions under flow control.
     #[test]
     fn an_allowed_h2_stream_is_relayed_to_a_real_upstream_and_the_whole_answer_returns() {
         use crate::sandbox::control::{HttpVer, LogVerdict, RpcKind};
@@ -5566,11 +5564,10 @@ mod tests {
         );
     }
 
-    /// The response-side leak backstop, end to end at last: a host an injection targets reflects the
+    /// The response-side leak backstop, end to end: a host an injection targets reflects the
     /// credential back in a header, in the DATA, and in a trailer, and all three reach the cage
-    /// masked. Until this harness existed only the header-masking helper could be exercised, in
-    /// isolation; the three sinks are separate code paths, and a response body is masked frame by
-    /// frame as it streams.
+    /// masked. The three sinks are separate code paths, which the header-masking helper exercised
+    /// in isolation would not show, and a response body is masked frame by frame as it streams.
     #[test]
     fn a_secret_reflected_in_a_header_body_or_trailer_is_masked_before_it_re_enters_the_cage() {
         use crate::allowlist::classify;
@@ -5811,17 +5808,17 @@ mod tests {
         )
     }
 
-    /// A stream that policy allowed but that never reached its host must leave a trace. It used to
-    /// leave none: the allow is recorded only once the upstream is up, and these refusals answered
-    /// the client without logging, so the one thing a reader could look for was absent. Each of the
-    /// five failures now surfaces exactly once, as an `error` carrying its own reason.
+    /// A stream that policy allowed but that never reached its host must leave a trace. The allow
+    /// is recorded only when the upstream is up, so a refusal that answered the client without
+    /// logging would leave none, and the one thing a reader could look for would be absent. Each of
+    /// the five failures surfaces exactly once, as an `error` carrying its own reason.
     ///
     /// The two HTTP/2 ones are the reason this matters beyond bookkeeping. A peer that will not
     /// speak `h2` is a working, correctly certified server that simply does not do gRPC, and it can
     /// say so in two places — by refusing the ALPN outright (a `no_application_protocol` alert
     /// during the handshake) or by ignoring ALPN and negotiating nothing. Both are the same fact
-    /// about the upstream, and both now say so; reporting the first as a rejected certificate, as it
-    /// once did, pointed the reader at the one thing that was not wrong.
+    /// about the upstream, and both say so; reporting the first as a rejected certificate would
+    /// point the reader at the one thing that is not wrong.
     #[test]
     fn each_way_an_h2_upstream_can_fail_to_open_is_answered_and_recorded_as_itself() {
         use crate::sandbox::control::LogVerdict;
@@ -5895,10 +5892,10 @@ mod tests {
 
     /// The other side of the same coin: an upstream that is reached, takes the call, and then goes
     /// away without answering. The allow is already recorded by then, so this stream reads as an
-    /// allow whose status never arrived with an `upstream-closed` beside it — the shape the HTTP/1.1
-    /// path leaves for the same event, and the reason that keeps "reached and then lost" apart from
-    /// "never reached". It answered `upstream-unreachable` until now, which said the connection was
-    /// never made when it plainly had been.
+    /// allow whose status never arrived with an `upstream-closed` beside it — the shape the
+    /// HTTP/1.1 path leaves for the same event, and the reason that keeps "reached and then lost"
+    /// apart from "never reached". Answering `upstream-unreachable` would say the connection was
+    /// never made when it plainly was.
     #[test]
     fn an_upstream_that_takes_the_call_and_goes_away_is_reported_as_closed_not_unreachable() {
         use crate::sandbox::control::LogVerdict;
@@ -6009,11 +6006,11 @@ mod tests {
     /// `serve` retires the per-socket timeouts when it hands the stream to tokio, and bounds only
     /// the TLS accept and the h2 handshake after that. The no-overall-deadline choice documented
     /// beside them is about a *stream* that may legitimately be long-lived; it says nothing about a
-    /// connection with nothing on it, and that state had no bound at all where the HTTP/1.1 tunnel
-    /// bounds the gap between two requests with the same `ctx.idle`. A cage could complete
+    /// connection with nothing on it, which takes the bound the HTTP/1.1 tunnel puts on the gap
+    /// between two requests, the same `ctx.idle`. Without it a cage could complete
     /// `max_connections` tunnels, send nothing further, and pin every host handler thread — with
-    /// `ctx.conns` stuck at its ceiling, so ordinary egress to every other allowed host was answered
-    /// `503 connection-cap` with no timeout that could ever recover it.
+    /// `ctx.conns` stuck at its ceiling, so ordinary egress to every other allowed host would be
+    /// answered `503 connection-cap` with no timeout that could ever recover it.
     ///
     /// The bound is the assertion: with none, the accept loop never returns and the join below
     /// elapses.

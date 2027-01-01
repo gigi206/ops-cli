@@ -30,8 +30,8 @@
 //! the SSRF guard. The tap adds a doorway, never a second policy.
 //!
 //! A connect whose address is *not* in the table is a client that bypassed DNS (a literal address,
-//! or one cached before the cage existed). It is refused, and — unlike today's silent
-//! `ENETUNREACH` — the refusal is a line, not a guess.
+//! or one cached before the cage existed). It is refused, and the refusal is a line, not a guess,
+//! where a bare `ENETUNREACH` would be silent.
 //!
 //! ## Where it runs, and what that costs
 //!
@@ -537,12 +537,12 @@ pub(crate) fn adopt_report_end(fd: std::os::fd::RawFd) -> io::Result<std::os::fd
 /// currently held.
 ///
 /// **The report is handed to a thread of its own, never delivered on the caller's.** Delivering it
-/// in line put a send — bounded by [`REPORT_TIMEOUT`], not by anything faster — on the
+/// in line would put a send — bounded by [`REPORT_TIMEOUT`], not by anything faster — on the
 /// single-threaded UDP resolver, between a query arriving and its answer going out. Every *fresh*
-/// name paid it, one at a time, so a cage asking for names nobody has asked for before slowed its
-/// own resolution by however long the control plane took to read, and the queries behind it waited
-/// their turn. The tap's job is to answer; the record is what it says about
-/// having answered, and the two must not be the same wait.
+/// name would pay it, one at a time, so a cage asking for names nobody has asked for before would
+/// slow its own resolution by however long the control plane takes to read, and the queries behind
+/// it would wait their turn. The tap's job is to answer; the record is what it says about having
+/// answered, and the two must not be the same wait.
 ///
 /// The queue is bounded and a full one **drops** rather than blocks, which is the only choice that
 /// keeps the property above: blocking on a full queue would put the coupling straight back, and
@@ -1224,9 +1224,10 @@ fn serve_captured(
         let dest = match original_dst(&stream) {
             Ok(dest) => dest,
             Err(e) => {
-                // Without the original destination there is no name and nothing to dial. This is
-                // the shape a connection made *directly* to the tap's port takes — the redirect
-                // did not create it, so conntrack has nothing to report.
+                // Without the original destination there is no name and nothing to dial. A
+                // connection made *directly* to the tap's port is another case: the call answers it
+                // with the local address, and the capture reports it under its own name
+                // (`Capture::Direct`).
                 errln!("__net-tap: no original destination ({e}); connection dropped");
                 let _ = stream.shutdown(Shutdown::Both);
                 continue;

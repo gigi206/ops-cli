@@ -637,9 +637,10 @@ pub(crate) fn write_frame(
 ///
 /// **An implementation must bound its own wait.** The deadline is not in this signature because a
 /// test's decider answers from a script and has nothing to wait on; the one that drives a real
-/// plugin gives each line it reads or writes one budget, over a socket that also has a timeout. A decider that can block forever holds a
-/// cage connection, a host connection and a thread with it, and no ceiling elsewhere bounds that:
-/// [`MAX_QUERIES_PER_FRAME`] bounds a *talkative* plugin, never a silent one.
+/// plugin gives each line it reads or writes one budget, over a socket that also has a timeout. A
+/// decider that can block forever holds a cage connection, a host connection and a thread with it,
+/// and no ceiling elsewhere bounds that: [`MAX_QUERIES_PER_FRAME`] bounds a *talkative* plugin,
+/// never a silent one.
 pub(crate) trait Decider {
     /// Put one frame to the decider and read back its answer. An error means no verdict was
     /// obtained, which every caller treats as a refusal.
@@ -907,9 +908,9 @@ pub(crate) fn relay_one<H: Read + Write>(
         match answer.verdict {
             Verdict::Query(bytes) => {
                 // A query's answer is the host's, and without `inspect_replies` the manifest
-                // promised not to show the plugin what the host answers. Serving one anyway let a
-                // plugin query with the cage's own frame, read the answer, and hand it back as its
-                // reply: every answer seen, under a grant that says none is.
+                // promised not to show the plugin what the host answers. Serving one anyway would
+                // let a plugin query with the cage's own frame, read the answer, and hand it back
+                // as its reply: every answer seen, under a grant that says none is.
                 if !spec.inspect_replies {
                     return Err("the plugin asked to query the host resource, which needs \
                          `inspect_replies`: a query's answer is the host's"
@@ -1340,10 +1341,10 @@ const CAGE_FIRST_FRAME: std::time::Duration = std::time::Duration::from_secs(30)
 ///
 /// It bounds the first frame from the moment the cage connects, every later frame from the moment
 /// its first byte arrives, and every frame sbx writes to the cage. Between frames the connection
-/// may sit idle as long as its protocol likes, which is what a broker connection normally does.
-/// What it closes is a cage that begins a frame and stops, or stops reading what it is sent: either
-/// held a thread and one of the broker's slots for good, with a plugin process and a connection to
-/// the host resource behind it.
+/// may sit idle as long as its protocol likes, which is what a broker connection normally
+/// does. What it closes is a cage that begins a frame and stops, or stops reading what it is sent:
+/// without a budget, either would hold a thread and one of the broker's slots for good, with a
+/// plugin process and a connection to the host resource behind it.
 fn cage_frame_budget(spec: &crate::plugins::broker::BrokerSpec) -> std::time::Duration {
     spec.host_deadline.min(CAGE_FIRST_FRAME)
 }
@@ -1563,13 +1564,13 @@ fn cage_first_frame(
 ///
 /// The order is the point. Standing the plugin up is a `bwrap` spawn — new user, mount and pid
 /// namespaces — plus a handshake round trip, and opening the host resource puts a connection in
-/// front of the user's own agent or daemon; both used to happen before the cage had said anything,
-/// so a cage looping `connect()`/`close()` drove that cost at whatever rate the machine allowed,
+/// front of the user's own agent or daemon; were both to happen before the cage has said anything,
+/// a cage looping `connect()`/`close()` would drive that cost at whatever rate the machine allows,
 /// host-side, where its own cgroup limits do not reach. Hearing the first frame first makes a
 /// connection that never speaks cost an accept and no more. A greeting protocol cannot be served
 /// that way — the host speaks first and the plugin has to rule on the greeting before the cage may
 /// send anything — so there the first frame is read inside [`serve_exchanges`] instead, under the
-/// same budget. The ssh-agent broker beside this one has always had this order.
+/// same budget. The ssh-agent broker beside this one has the same order.
 ///
 /// The order spares only a caller that never speaks. One that sends a frame of a few bytes starts a
 /// plugin all the same, and under a greeting protocol every connection does; what bounds how fast
@@ -1809,13 +1810,11 @@ fn connection_refused(ring: &super::broker_control::BrokerRing, name: &str, why:
 /// would otherwise be free to put it in a reply of its own. Like every tripwire on this path it
 /// matches the plain value only, and blocks rather than strips.
 ///
-/// A function rather than the check spelled out at each write site, because one site did not have
-/// it. The rule lived inline in the request loop under a comment calling that "the last place bytes
-/// can reach the cage"; the host's greeting reaches the cage from a *different* loop above it, which
-/// wrote back whatever the plugin returned. So on a `host_greets` protocol a plugin could teach the
-/// cage the marker in exchange 0, before the cage had said anything at all — and the record would
-/// show a forwarded greeting. Both sites call this now, so the promise that comment makes is one
-/// place rather than two that must be kept in step.
+/// A function rather than the check spelled out at each write site, because there are two: the
+/// request loop, and the loop above it that carries the host's greeting to the cage. With the rule
+/// inline in the request loop alone, a plugin on a `host_greets` protocol could teach the cage the
+/// marker in exchange 0, before the cage has said anything at all — and the record would show a
+/// forwarded greeting.
 fn write_to_cage(
     cage_w: &mut impl Write,
     spec: &crate::plugins::broker::BrokerSpec,
@@ -2632,6 +2631,9 @@ mod tests {
 
     /// The property the whole type exists for: a refused frame must leave no trace of having been
     /// attempted at the host resource.
+    ///
+    /// A plugin's own refusal outranks the manifest's constant: the constant exists for the case
+    /// where nothing is there to answer, not to override an answer that is.
     #[test]
     fn a_refused_frame_never_reaches_the_host() {
         for (declared, plugin_bytes, expect) in [
@@ -2664,8 +2666,6 @@ mod tests {
         }
     }
 
-    /// A plugin's own refusal outranks the manifest's constant: the constant exists for the case
-    /// where nothing is there to answer, not to override an answer that is.
     #[test]
     fn a_reply_answers_the_cage_without_the_host() {
         let mut host = FakeHost::with(Vec::new());
@@ -3023,8 +3023,8 @@ done"#,
             return;
         };
         // Accepts the handshake, then writes well past the ceiling without ever ending the line.
-        // The flood is finite on purpose: an endless one makes a *regression* here take the machine
-        // rather than fail the test — measured, the OOM killer ends the run instead of an assertion.
+        // The flood is finite on purpose: an endless one would make a *regression* here take the
+        // machine rather than fail the test, the OOM killer ending the run instead of an assertion.
         // Four mebibytes is eight times the ceiling, enough that a reader without the bound is
         // plainly buffering and not merely reading a large answer.
         let (_root, plugin) = staged_broker(
@@ -3264,13 +3264,13 @@ printf '{"ok":false,"error":"this build brokers nothing"}\n'"#,
         assert!(host.seen.is_empty(), "nothing reaches the host");
     }
 
-    /// The tripwire belongs on a query's answer too, and it was missing there. The guard beside it
-    /// refuses the *marker* in a query — the plugin arranging for the answer to carry the secret —
-    /// but a host resource can echo the credential for reasons of its own (an API reflecting the
-    /// `Authorization` header in an error body is the ordinary one). That reply becomes `ask_data`
-    /// and is handed straight to the plugin, which is exactly what the plugin is promised never to
-    /// see. `collect_reply` has always checked every frame on the way back; this is the one other
-    /// frame that comes back from the host.
+    /// The tripwire belongs on a query's answer too. The guard beside it refuses the *marker* in a
+    /// query — the plugin arranging for the answer to carry the secret — but a host resource can
+    /// echo the credential for reasons of its own (an API reflecting the `Authorization` header in
+    /// an error body is the ordinary one). That reply becomes `ask_data` and is handed straight to
+    /// the plugin, which is exactly what the plugin is promised never to see. `collect_reply`
+    /// checks every frame on the way back; this is the one other frame that comes back from the
+    /// host.
     #[test]
     fn a_query_answer_carrying_the_credential_is_refused_before_the_plugin_reads_it() {
         let marker = marker_for("hunter2");
@@ -3309,9 +3309,9 @@ printf '{"ok":false,"error":"this build brokers nothing"}\n'"#,
         assert!(err.contains("answer the cage"), "{err}");
     }
 
-    /// A refusal reaches the cage like any other answer, so it is held to the same rule. This was
-    /// the path the guard first missed: it covered `reply` and not `deny`, and a plugin could have
-    /// taught the cage the marker inside the very frame it refused with.
+    /// A refusal reaches the cage like any other answer, so it is held to the same rule. A guard
+    /// that covered `reply` and not `deny` would let a plugin teach the cage the marker inside the
+    /// very frame it refuses with.
     #[test]
     fn the_marker_is_refused_in_the_frame_a_plugin_denies_with() {
         let marker = marker_for("hunter2");
@@ -4417,17 +4417,17 @@ printf '{"ok":false,"error":"this build brokers nothing"}\n'"#,
     /// Nothing is stood up for a connection until the cage has spoken, and hearing it out first
     /// costs the frames behind it nothing.
     ///
-    /// A connection used to arrive with a `bwrap` spawn (new user, mount and pid namespaces), a
-    /// plugin handshake and a `connect()` to the user's own agent or daemon already behind it,
-    /// before `read` was ever called on the cage. The concurrency ceiling bounds how many of those
-    /// stand at once and nothing bounded the *rate*, so a cage looping `connect()`/`close()` drove
+    /// Behind a served connection stand a `bwrap` spawn (new user, mount and pid namespaces), a
+    /// plugin handshake and a `connect()` to the user's own agent or daemon. The concurrency
+    /// ceiling bounds how many of those stand at once and not their *rate*, so standing them up
+    /// before `read` is called on the cage would let a cage looping `connect()`/`close()` drive
     /// host-side process creation for free — the cost class threads parked host-side belong to,
     /// outside the cage's own cgroup. Reading the first frame up front makes that loop cost an
     /// accept and no more.
     ///
-    /// The second half is what the reordering could have broken. The first frame is read straight
-    /// from the socket rather than through a buffered reader, because the rest of the connection
-    /// reads through a reader of its own: a `BufReader` here would draw the frames behind it into a
+    /// The second half is what that order could break. The first frame is read straight from the
+    /// socket rather than through a buffered reader, because the rest of the connection reads
+    /// through a reader of its own: a `BufReader` here would draw the frames behind it into a
     /// buffer that is then dropped, and a client that pipelined two requests would have the second
     /// silently swallowed.
     #[test]
@@ -4664,10 +4664,11 @@ printf '{"ok":false,"error":"this build brokers nothing"}\n'"#,
     /// A host resource that takes a request a byte at a time does not hold an exchange past its
     /// deadline, whether the request is the frame forwarded or a query the plugin asked for.
     ///
-    /// The socket's write timeout bounds one `write`, and every byte taken starts it afresh, so the
-    /// write ran for as long as the request was long at the resource's pace. Below, the budget is
-    /// two hundred milliseconds and taking the request would take ten seconds. A forward that ends
-    /// this way has still begun to reach the resource, and says so.
+    /// The socket's write timeout bounds one `write`, and every byte taken starts it afresh, so
+    /// that timeout alone would let the write run for as long as the request is long at the
+    /// resource's pace. Below, the budget is two hundred milliseconds and taking the request would
+    /// take ten seconds. A forward that ends this way has still begun to reach the resource, and
+    /// says so.
     #[test]
     fn a_host_resource_taking_a_request_slowly_does_not_hold_the_exchange() {
         let mut spec = inspecting(None);
@@ -4881,10 +4882,10 @@ printf '{"ok":false,"error":"this build brokers nothing"}\n'"#,
     }
 
     /// A greeting the plugin refuses ends the connection, whatever the manifest's `deny_frame`
-    /// says. The greeting path read "no frames" as the refusal, which is only the same thing when
-    /// the manifest declares no rejection message: declare one and the refusal came back carrying
-    /// it, the frame count was one, and the connection went on to serve every request that followed
-    /// a greeting the broker had just refused. The record said nothing about it either.
+    /// says. "No frames" means a refusal only when the manifest declares no rejection message: with
+    /// one declared, the refusal comes back carrying it and the frame count is one. A greeting path
+    /// that went by the count would go on to serve every request that follows a greeting the broker
+    /// has just refused, and the record would say nothing about it either.
     #[test]
     fn a_refused_greeting_ends_the_connection_even_with_a_rejection_frame() {
         let mut spec = spec(Some(b"NO".to_vec()));
@@ -4928,10 +4929,10 @@ printf '{"ok":false,"error":"this build brokers nothing"}\n'"#,
         );
     }
 
-    /// A reply the plugin refuses partway through its run ends the connection once the cage has
-    /// the refusal. The rest of that run is still in the host's stream, and the loop used to go on
-    /// to the cage's next request: its exchange read that rest as the answer, the plugin judged it
-    /// as one, and the cage was handed a frame of the run the plugin had just withheld.
+    /// A reply the plugin refuses partway through its run ends the connection once the cage has the
+    /// refusal. The rest of that run is still in the host's stream: if the loop went on to the
+    /// cage's next request, its exchange would read that rest as the answer, the plugin would judge
+    /// it as one, and the cage would be handed a frame of the run the plugin has just withheld.
     #[test]
     fn a_reply_refused_mid_run_ends_the_connection_before_the_next_request() {
         let mut spec = spec(Some(b"NO".to_vec()));
@@ -4989,9 +4990,10 @@ printf '{"ok":false,"error":"this build brokers nothing"}\n'"#,
     }
 
     /// The record's kind says whether the host resource had the request, since that is what an
-    /// audit needs from it: a resource that had it may have acted on it. A refusal on the way back
-    /// and an exchange that failed after the write were both recorded as `refuse`, whose meaning is
-    /// that the frame was never sent, and the failed one also lost that it carried the credential.
+    /// audit needs from it: a resource that had it may have acted on it. The meaning of `refuse` is
+    /// that the frame was never sent, so a refusal on the way back and an exchange that failed
+    /// after the write are not recorded under it, and the failed one still says that it carried the
+    /// credential.
     ///
     /// The other two arms pin the opposite direction, so that calling everything withheld does
     /// not pass: a plugin that fails before the write, and one that queries the resource with the
@@ -5137,11 +5139,11 @@ printf '{"ok":false,"error":"this build brokers nothing"}\n'"#,
 
     /// Every frame bound for the cage is held to the marker rule — the host's greeting included.
     ///
-    /// The rule lived inline in the request loop, under a comment calling that "the last place bytes
-    /// can reach the cage". It was not: a `host_greets` protocol relays exchange 0 from a loop above
-    /// it, which wrote back whatever `collect_reply` produced — and a host frame forwarded as it
-    /// stands is scanned for the marker nowhere else. A greeting carrying the marker therefore taught
-    /// it to the cage before the cage had said a word, and the record called that a forward.
+    /// The rule is held where bytes are written to the cage, and not in the request loop: a
+    /// `host_greets` protocol relays exchange 0 from a loop above that one, and a host frame
+    /// forwarded as it stands is scanned for the marker nowhere else. Held in the request loop
+    /// alone, the rule would let a greeting carrying the marker teach it to the cage before the
+    /// cage has said a word, and the record would call that a forward.
     ///
     /// The second arm is what keeps the guard from being satisfied by refusing every greeting: an
     /// ordinary one still reaches the cage, and is not recorded as a refusal.
@@ -5217,10 +5219,10 @@ printf '{"ok":false,"error":"this build brokers nothing"}\n'"#,
 
     /// A message the protocol answers with nothing does not end the conversation.
     ///
-    /// Measured on GnuPG: `PKDECRYPT` makes the agent inquire, and the client then sends its
-    /// ciphertext as data lines the agent answers only at the end. Reading the empty verdict as a
-    /// closed exchange cut the connection in the middle of every decryption, and the client
-    /// reported an end of file where a fence had simply stopped relaying.
+    /// In GnuPG, `PKDECRYPT` makes the agent inquire, and the client then sends its ciphertext as
+    /// data lines the agent answers only at the end. Reading the empty verdict as a closed exchange
+    /// would cut the connection in the middle of every decryption, and the client would report an
+    /// end of file where a fence had simply stopped relaying.
     #[test]
     fn a_message_the_protocol_answers_with_nothing_is_followed_by_the_next_one() {
         let spec = spec(None);
@@ -5329,8 +5331,8 @@ printf '{"ok":false,"error":"this build brokers nothing"}\n'"#,
             dir.join("agent").to_string_lossy()
         );
 
-        // Without the declaration, sbx's own namespace — which is where every broker stood before
-        // this existed, and where one whose clients are told the path still stands.
+        // Without the declaration, sbx's own namespace, which is where a broker whose clients are
+        // told the path stands.
         spec.at_host_path = false;
         assert_eq!(
             cage_socket("gpg-agent", &spec, &unix),

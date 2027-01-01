@@ -578,8 +578,8 @@ fn close_and_drain(tls: &mut StreamOwned<ClientConnection, UnixStream>) {
 /// body as that head's framing delimits, with any interim `1xx` collected on the way.
 ///
 /// Reading to end of stream instead would work only against a server that closes after answering,
-/// and an intercepted tunnel that may carry a further request does not. What comes back is the same
-/// bytes a read-to-end produced when it did: head, then body.
+/// and an intercepted tunnel that may carry a further request does not. What comes back is the
+/// bytes a read to the end would give: head, then body.
 ///
 /// The reader belongs to the caller because bytes it pulled past one response are the next one: a
 /// fresh reader per response would drop a pipelined response on the floor, and what it left behind
@@ -993,10 +993,9 @@ fn leaf_for_caches_per_host() {
     );
 }
 
-/// The productized spike: a client that trusts only the ephemeral CA completes a TLS
-/// handshake to a server whose certificate is minted on the fly by the [`super::ca::CertResolver`]
-/// for the SNI host. This is the interception seam — if the resolver or the CA signing
-/// were wrong, the handshake would fail.
+/// A client that trusts only the ephemeral CA completes a TLS handshake to a server whose
+/// certificate is minted on the fly by the [`super::ca::CertResolver`] for the SNI host. This is
+/// the interception seam — if the resolver or the CA signing were wrong, the handshake would fail.
 #[test]
 fn a_client_trusting_the_ca_handshakes_through_the_resolver() {
     let ca = Arc::new(Ca::ephemeral().unwrap());
@@ -1258,12 +1257,12 @@ fn a_session_mute_overlay_suppresses_a_deny_like_a_config_mute() {
     );
 }
 
-/// A streamed response that idles longer than the per-read timeout must not be cut: the failure
-/// that truncated streaming agents mid-completion with a rustls "peer closed
-/// connection without sending TLS close_notify". The timeout is shrunk to 200 ms and the upstream
-/// pauses 500 ms mid-response; the whole body must still arrive. Teeth: without
-/// `begin_response_stream` lifting the upstream read timeout, the pause aborts the relay and the
-/// second half is lost — the assertion on `second` fails.
+/// A streamed response that idles longer than the per-read timeout must not be cut: a cut truncates
+/// a streaming agent mid-completion with a rustls "peer closed connection without sending TLS
+/// close_notify". The per-read timeout is 1 s here and the upstream pauses 3 s mid-response; the
+/// whole body must still arrive. Teeth: without `begin_response_stream` lifting the upstream read
+/// timeout, the pause aborts the relay and the second half is lost — the assertion on `second`
+/// fails.
 #[test]
 fn a_streaming_response_that_idles_past_the_timeout_is_not_cut() {
     let (addr, upstream_ca, up) = spawn_upstream_idle(
@@ -1447,11 +1446,11 @@ fn a_websocket_transcript_keeps_bytes_that_are_not_text() {
 
 /// An interim `1xx` ahead of the `101` is read past, not taken for the upstream's answer.
 ///
-/// A server may send `103 Early Hints` (or `100 Continue`) before its final response. The upgrade
-/// relay read exactly one head, so the `103` became "the upstream declined", and an upgrade the
-/// upstream was about to accept was relayed to the cage as an ordinary response with the tunnel
-/// closed behind it. The request plane has read past interim heads all along
-/// (`relay_response_head`); this plane differs only in that a `101` here *is* the answer.
+/// A server may send `103 Early Hints` (or `100 Continue`) before its final response. An upgrade
+/// relay that read exactly one head would take the `103` for "the upstream declined", and relay an
+/// upgrade the upstream is about to accept to the cage as an ordinary response with the tunnel
+/// closed behind it. The request plane reads past interim heads too (`relay_response_head`); this
+/// plane differs only in that a `101` here *is* the answer.
 #[test]
 fn an_interim_head_before_the_101_does_not_decline_the_upgrade() {
     let (addr, upstream_ca, up) = spawn_ws_upstream_prefixed(
@@ -1879,8 +1878,8 @@ fn a_websocket_upgrade_to_a_denied_host_is_refused() {
     let transcript =
         through_proxy_websocket(ctx, proxy_ca_der, "denied.test", addr.port()).unwrap();
     // Asserted on the status LINE, not on the digits anywhere in the transcript: a refusal names
-    // the target it refused (`denied.test:<port>`), and an ephemeral port carrying `101` — `34101`,
-    // measured on a hosted runner — reads as an upgrade that never happened.
+    // the target it refused (`denied.test:<port>`), and an ephemeral port carrying `101`, as
+    // `34101` does, reads as an upgrade that never happened.
     assert!(
         transcript.contains("HTTP/1.1 403"),
         "a denied-host upgrade must be refused, not tunneled: {transcript:?}"
@@ -2412,12 +2411,12 @@ fn a_cleartext_http_request_is_forwarded_in_origin_form_when_allowed() {
 
 #[test]
 fn a_session_http_overlay_opens_a_cleartext_host_for_an_allowlist_agent() {
-    // The user's exact case: a session in **allowlist** mode (deny-by-default, NOT `ask`) whose
-    // config does not list the host. A live `sbx net allow http://host --session` folds an
-    // `http://` allow into the effective policy, so a cleartext request to that host now proceeds
-    // — the whole point of `--session` working outside `ask`. An unscoped overlay allow admits
-    // every verb (it is a deliberate live grant), so a POST proceeds too, not just the GET a
-    // `curl` would send (the method-scope gotcha a GET-only test would hide).
+    // A session in **allowlist** mode (deny-by-default, NOT `ask`) whose config does not list the
+    // host. A live `sbx net allow http://host --session` folds an `http://` allow into the
+    // effective policy, so a cleartext request to that host proceeds — the whole point of
+    // `--session` working outside `ask`. An unscoped overlay allow admits every verb (it is a
+    // deliberate live grant), so a POST proceeds too, not just the GET a `curl` would send (the
+    // method-scope gotcha a GET-only test would hide).
     use crate::sandbox::control::{ManualRules, Verdict};
     for method in ["GET", "POST"] {
         let (addr, _up_head) = spawn_plain_upstream(
@@ -3516,9 +3515,8 @@ fn a_proxy_authorization_header_is_never_forwarded_upstream() {
 
 /// A WebSocket handshake in absolute form does not open a WebSocket: this plane relays one request
 /// and one response. The handshake reaches the upstream without the `Connection: Upgrade` an
-/// upgrade needs, and a `101` the upstream sends anyway reaches the client with nothing of what
-/// the upstream pushes behind it. Pinned so the networking guide, which once said the client takes
-/// the connection over, keeps saying this.
+/// upgrade needs, and a `101` the upstream sends anyway reaches the client with nothing of what the
+/// upstream pushes behind it. Pinned because the networking guide says so.
 #[test]
 fn an_absolute_form_websocket_handshake_opens_no_websocket() {
     let (addr, upstream_ca, rx) = spawn_upstream_capturing(
@@ -3653,12 +3651,12 @@ fn read_response_head_hands_back_a_head_the_upstream_cut_short() {
 /// A plane that serves one request tells the client `close` in sbx's own words, whatever the
 /// upstream answered.
 ///
-/// The cleartext and https-forward planes force `Connection: close` on the request, and used to
-/// relay the response head untouched on the reasoning that a response to such a request must itself
-/// say `close`. It must — but saying so is the upstream's job, and the upstream is not a party sbx
-/// trusts to do its job. One that answers `keep-alive` anyway would have handed the cage a promise
-/// of a second request on a connection sbx closes the moment the body ends, and its
-/// `Keep-Alive: timeout=` would have described the upstream's socket while reading as this leg's.
+/// The cleartext and https-forward planes force `Connection: close` on the request, and a response
+/// to such a request must itself say `close`. But saying so is the upstream's job, and the upstream
+/// is not a party sbx trusts to do its job. Relayed untouched, the head of one that answers
+/// `keep-alive` anyway would hand the cage a promise of a second request on a connection sbx closes
+/// the moment the body ends, and its `Keep-Alive: timeout=` would describe the upstream's socket
+/// while reading as this leg's.
 #[test]
 fn a_one_request_leg_states_its_own_close_over_an_upstream_that_offered_reuse() {
     let wire = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\
@@ -4635,9 +4633,8 @@ fn spawn_upstream_gone_after_one(
                     // answered instead of refused.
                     //
                     // The second wait is a *peek*, so it is a fact rather than a guess. A fixed
-                    // stretch of wall clock decides which branch runs by whichever of the proxy and
-                    // this thread the scheduler happens to reach first, and under a loaded suite it
-                    // decided the wrong way often enough to be seen.
+                    // stretch of wall clock would decide which branch runs by whichever of the
+                    // proxy and this thread the scheduler happens to reach first.
                     if nth == 1 {
                         thread::sleep(Duration::from_millis(80));
                         // A bound so a proxy that never sends again ends this thread rather than
@@ -4685,17 +4682,17 @@ fn spawn_upstream_gone_after_one(
     (addr, ca_der, witness)
 }
 
-/// A parked connection the far side destroyed must never cost the request that finds it. Two
-/// guards stand between the two: the probe at checkout, and — when the close arrives as a reset
-/// the probe did not see — the write failing, which retries on a fresh connection exactly as a
-/// connection that takes the request and answers nothing does.
+/// A parked connection the far side destroyed must never cost the request that finds it. Two guards
+/// stand between the two: the probe at checkout, and, when the close arrives as a reset the probe
+/// did not see, a retry on a fresh connection, whether the write fails or the connection takes the
+/// request and answers nothing.
 ///
-/// What this pins is the invariant, not which guard caught it, and the distinction is measured
-/// rather than assumed: with the write-failure branch removed, this test still passes. Landing a
-/// reset in the window between the probe and the write is a microsecond race no harness here can
-/// schedule, and forcing it would mean a switch in the serving path that every other test in
-/// this binary runs concurrently with. So the branch is covered by reasoning and this test
-/// covers the promise: a destroyed parked connection is never what the cage sees.
+/// The upstream resets only when the next request is on the wire, so the case played here is the
+/// last one: the request is taken and nothing answers it. A reset landing between the probe and the
+/// write is a microsecond race no harness here can schedule, and forcing it would mean a switch in
+/// the serving path that every other test in this binary runs concurrently with. What this pins is
+/// the invariant, not which guard keeps it: a destroyed parked connection is never what the cage
+/// sees.
 #[test]
 fn a_parked_connection_the_upstream_reset_does_not_fail_the_next_request() {
     let (addr, upstream_ca, upstream) =
@@ -4805,11 +4802,11 @@ fn a_kept_connection_closed_with_tlss_own_notice_is_not_taken_for_an_answer() {
 
 /// A host whose first address does not answer is reached at its second, with the guard on both.
 ///
-/// `checked_address` returned the *first* permitted address and every caller composed only that
-/// one, so a multi-homed name whose first A record was out of service answered
-/// `502 upstream-unreachable` — where an ordinary client, which walks the address list, connects.
-/// The walk is not a second chance at the guard: the list it walks is the list the guard passed, so
-/// an address it refused is not in it and cannot be tried.
+/// A caller that composed only the *first* permitted address would answer
+/// `502 upstream-unreachable` for a multi-homed name whose first A record is out of service — where
+/// an ordinary client, which walks the address list, connects. The walk is not a second chance at
+/// the guard: the list it walks is the list the guard passed, so an address it refused is not in it
+/// and cannot be tried.
 #[test]
 fn a_host_whose_first_address_refuses_is_reached_at_its_second() {
     let (addr, upstream_ca, _upstream) =
@@ -5191,9 +5188,8 @@ fn a_request_the_supervisors_copy_refuses_is_refused_under_its_own_reason() {
     assert_eq!(upstream.connections(), 0);
 }
 
-/// The whole point of the increment: two requests to the same host, one TLS handshake. Nothing
-/// else in this file could show it — every other upstream helper serves one request and closes,
-/// so reuse would look identical to no reuse.
+/// Two requests to the same host, one TLS handshake. An upstream helper that serves one request and
+/// closes could not show it: reuse would look identical to no reuse.
 #[test]
 fn two_requests_to_one_host_share_a_single_upstream_connection() {
     let (addr, upstream_ca, upstream) =
@@ -5230,10 +5226,10 @@ fn two_requests_to_one_host_share_a_single_upstream_connection() {
 /// behind, and one over it does not.
 ///
 /// Reuse asks one thing of a request: that it could be sent a second time, because a connection the
-/// far side closed while parked only shows up after the write. A streamed body is gone once written,
-/// so such a request used to open its own connection and pay a handshake for it every time. Holding
-/// a small body trades a copy for that handshake, which is why the ceiling exists and why the test
-/// covers both sides of it.
+/// far side closed while parked only shows up after the write. A streamed body is gone once
+/// written, so such a request opens its own connection and pays a handshake for it every
+/// time. Holding a small body trades a copy for that handshake, which is why the ceiling exists and
+/// why the test covers both sides of it.
 #[test]
 fn a_small_declared_body_reuses_a_parked_connection_and_a_large_one_does_not() {
     let body_of = |n: usize| -> Vec<u8> {
@@ -5356,9 +5352,9 @@ fn without_the_setting_each_request_opens_its_own_upstream_connection() {
 /// Drive several requests down **one** intercepted tunnel — one CONNECT, one client TLS handshake,
 /// several requests — which is what an ordinary HTTP client's connection pool does through a proxy.
 ///
-/// `pipelined` decides whether the client waits for each response before sending the next request or
-/// puts them all on the wire at once. The second shape is the one the proxy used to make impossible
-/// by closing after every response, and it is the one a per-request check has to survive.
+/// `pipelined` decides whether the client waits for each response before sending the next request
+/// or puts them all on the wire at once. The second shape is the one a per-request check has to
+/// survive.
 ///
 /// It stops as soon as the proxy stops answering, so the number of responses is itself the
 /// assertion: a tunnel that carried two requests returns two, and one that closed after refusing
@@ -5448,8 +5444,8 @@ fn through_one_tunnel_doing(
     Ok(out)
 }
 
-/// The point of the increment: an ordinary client keeps its tunnel and sends its next request down
-/// it, so the CONNECT and the interception handshake are paid once rather than per request.
+/// An ordinary client keeps its tunnel and sends its next request down it, so the CONNECT and the
+/// interception handshake are paid once rather than per request.
 #[test]
 fn one_tunnel_carries_several_requests() {
     let (addr, upstream_ca, upstream) =
@@ -5657,8 +5653,8 @@ fn a_later_request_on_a_tunnel_still_has_to_name_the_tunnel_s_host() {
 }
 
 /// Pipelining — the client putting its second request on the wire before the first response comes
-/// back — was what the one-request-per-connection rule ruled out. It is admitted now, and the check
-/// it must not skip is the same one: the second request is read as its own turn, and refused.
+/// back — is admitted, and the check it must not skip is the same one: the second request is read
+/// as its own turn, and refused.
 #[test]
 fn a_pipelined_second_request_is_judged_rather_than_carried() {
     let (addr, upstream_ca, upstream) =
@@ -5963,12 +5959,11 @@ fn an_idle_tunnel_ends_at_the_configured_bound() {
     assert!(matches!(end, Ok(0)), "{end:?}, {rest:?}");
 }
 
-/// The third consumer of the same bound, and the one that had drifted: what the tunnel is actually
-/// held for between requests. It was `min(request timeout, idle_timeout)`, so a launch that asked
-/// for a long idle got the request timeout instead — while the response head kept announcing the
-/// configured number. A client that believes what it was told comes back inside the window it was
-/// given and finds the connection gone, which for a request the proxy must not repeat is a failed
-/// call.
+/// The third consumer of the same bound: what the tunnel is actually held for between
+/// requests. Held for `min(request timeout, idle_timeout)`, a launch that asks for a long idle
+/// would get the request timeout instead — while the response head announces the configured number.
+/// A client that believes what it is told would come back inside the window it was given and find
+/// the connection gone, which for a request the proxy must not repeat is a failed call.
 ///
 /// The request timeout is deliberately the *shorter* of the two here: the pause outlives it and
 /// stays well inside the idle bound, so a tunnel that survives can only be one held for the idle
@@ -6022,11 +6017,11 @@ fn the_tunnel_is_held_for_the_configured_idle_bound_not_the_request_timeout() {
 /// The other consumer of the same bound, and the one a wire test cannot see: a parked upstream
 /// connection older than it is not handed to the next request.
 ///
-/// One setting with two consumers is exactly the shape that had already gone wrong once here — the
-/// proxy applying a built-in bound while `sbx config show` reported the configured one — so the
-/// second consumer is asserted rather than assumed. The bound is a nanosecond, which makes "older
-/// than it" true of anything: what is being tested is that the pool reads the launch's number at
-/// all, not where a threshold falls.
+/// One setting with two consumers is exactly the shape that goes wrong — the proxy applying a
+/// built-in bound while `sbx config show` reports the configured one — so the second consumer is
+/// asserted rather than assumed. The bound is a nanosecond, which makes "older than it" true of
+/// anything: what is being tested is that the pool reads the launch's number at all, not where a
+/// threshold falls.
 #[test]
 fn a_parked_connection_older_than_the_configured_bound_is_not_reused() {
     let (addr, upstream_ca, upstream) =
@@ -6197,8 +6192,8 @@ fn a_connection_over_the_cap_is_told_why() {
     );
 }
 
-/// The claim the whole increment rests on, asked of a real client rather than of sbx: an ordinary
-/// HTTP client fetching two URLs from one host through the proxy opens **one** connection to it.
+/// The claim connection reuse rests on, asked of a real client rather than of sbx: an ordinary HTTP
+/// client fetching two URLs from one host through the proxy opens **one** connection to it.
 ///
 /// The tests above prove sbx serves a second request off a tunnel; this proves a client sends one,
 /// which is what turns a capability into a saving. `curl` is the client because it is the one every
@@ -6792,8 +6787,8 @@ fn a_re_resolution_during_a_forwarded_requests_check_does_not_share_its_connecti
 /// a response head crosses to the cage as it arrived, so the cage's client reads that line as
 /// whatever its own parser makes of it. Framing the body by it and then offering the connection for
 /// another request is the response-side desync: sbx stops after five bytes and reads what follows
-/// as the next head, while the client is still delimiting the first body. Measured before the
-/// parser refused it, the cage was handed `Content-Length : 5` alongside sbx's own
+/// as the next head, while the client is still delimiting the first body. With such a head
+/// accepted, the cage would be handed `Content-Length : 5` alongside sbx's own
 /// `Connection: keep-alive` and `Keep-Alive: timeout=10`.
 #[test]
 fn a_response_head_sbx_alone_can_frame_does_not_keep_the_connection() {
@@ -6915,10 +6910,10 @@ fn a_connection_holding_bytes_past_the_message_is_not_reused() {
     }
 }
 
-/// An upstream that closes without answering used to relay nothing and end the tunnel, which the
-/// cage reads as a successful empty response. It is now named: a `502 upstream-closed`. That is
-/// also where the one failure reuse can produce surfaces — a connection the far side closed
-/// between the pool's probe and the write — so it must not be a silent success.
+/// An upstream that closes without answering is named: a `502 upstream-closed`. Relaying nothing
+/// and ending the tunnel would read to the cage as a successful empty response. That is also where
+/// the one failure reuse can produce surfaces — a connection the far side closed between the pool's
+/// probe and the write — so it must not be a silent success.
 #[test]
 fn an_upstream_that_closes_without_answering_is_refused_rather_than_relayed_empty() {
     let (addr, upstream_ca, up) = spawn_upstream("upstream.test", b"");
@@ -8071,8 +8066,8 @@ fn tunnel_ended_as(
             let mut answer = [0u8; 512];
             assert!(test_end.read(&mut answer).unwrap() > 0, "the proxy answers");
             // A half-close, so the proxy reads an end of stream. Dropping a socket with the rest of
-            // the proxy's answer unread would reach it as a reset instead, a failed read that was
-            // logged before this shape was.
+            // the proxy's answer unread would reach it as a reset instead, a failed read, which is
+            // another case.
             test_end.shutdown(std::net::Shutdown::Write).unwrap();
         }
         HandshakeEnd::AlertsAndStays => {
@@ -8103,11 +8098,11 @@ fn tunnel_ended_as(
 /// whose handshake finished and which then carried nothing is how a persistent connection ends, and
 /// it stays silent.
 ///
-/// The first read of a turn drives the handshake, and a client that closed, or fell silent past the
-/// socket timeout, used to be read there as a tunnel its client had finished with. A cage speaking
-/// a protocol whose server speaks first, through a CONNECT no `tcp://` rule splices, waited for a
-/// greeting while the proxy waited for a TLS hello, and the connection then dropped with nothing in
-/// `sbx net logs`.
+/// The first read of a turn drives the handshake, so a client that closed, or fell silent past the
+/// socket timeout, must not be read there as a tunnel its client had finished with. A cage speaking
+/// a protocol whose server speaks first, through a CONNECT no `tcp://` rule splices, waits for a
+/// greeting while the proxy waits for a TLS hello, and the connection would then drop with nothing
+/// in `sbx net logs`.
 ///
 /// Nothing is written back to a client that never completed the handshake: there is no session to
 /// carry it, and trying would drive the handshake again and hold the thread for a second timeout.
@@ -8254,7 +8249,7 @@ fn digesting_injection_for(to: &str) -> HeaderInjection {
 /// upstream framed exactly as it would have been had no signer asked, because forcing a length is
 /// how a *re-framed* body is made unambiguous and a bodyless request has nothing to re-frame.
 ///
-/// Forcing it there put a `Content-Length: 0` on every `GET` to a signed destination.
+/// Forced there, it would put a `Content-Length: 0` on every `GET` to a signed destination.
 #[test]
 fn holding_a_body_to_digest_it_reframes_only_a_request_that_has_one() {
     let framed = |request: &[u8]| {
@@ -8442,9 +8437,9 @@ fn the_body_budget_is_bounded_by_a_share_of_host_ram() {
 ///
 /// Four relays read a request body into memory: each plane's held path (a signer asking for a
 /// digest) and each plane's chunked path (de-chunked and re-framed, whatever any signer wanted).
-/// The reservation was applied to all four by hand, and a test that removes the ceiling inside the
-/// helper cannot catch a site that never calls the helper — which is exactly how the absolute-form
-/// plane went uncovered once already. So each site is driven with the ceiling already spent.
+/// Each one asks for its own reservation, and a test that removes the ceiling inside the helper
+/// cannot catch a site that never calls the helper. So each site is driven with the ceiling already
+/// spent.
 ///
 /// A `503` and not a `4xx`: nothing is wrong with the request, the proxy is holding other bodies.
 #[test]
@@ -8516,10 +8511,10 @@ fn every_site_that_buffers_a_body_refuses_once_the_ceiling_is_spent() {
 ///
 /// Two facts have to agree for a request to be safe on a pooled connection: whether it was allowed
 /// to take one, and whether the proxy still holds every byte it sent. Holding a body to digest it
-/// changes the first — a `Content-Length` request that used to stream now qualifies, where before
-/// it opened its own connection every time — so the second has to change with it, or a request
-/// would ride a connection the upstream closed while it was parked with nothing left to send
-/// again. The code makes them one binding; this proves the property that binding exists for.
+/// changes the first — a `Content-Length` request that would otherwise stream, on a connection of
+/// its own, qualifies — so the second has to change with it, or a request would ride a connection
+/// the upstream closed while it was parked with nothing left to send again. The code makes them one
+/// binding; this proves the property that binding exists for.
 ///
 /// Both halves, because either alone is satisfied by the wrong implementation: reuse without
 /// re-sendability loses the second body, and re-sendability without reuse is a property nothing
@@ -8965,11 +8960,11 @@ fn read_chunked_body_concatenates_multiple_chunks_and_strips_trailers() {
 
 /// The trailer section after the zero chunk is bounded in line *count*, not only per line.
 ///
-/// `CHUNK_LINE_MAX` caps each line and nothing capped how many there could be, so a cage that sent
-/// `0\r\n` and then kept writing `x: y\r\n` held the reading thread in that loop for as long as it
-/// cared to — a `ctx.conns` token held with it, no read timeout firing against a peer that writes
-/// continuously, and every one of those bytes discarded rather than forwarded. The head has both a
-/// size cap and a deadline; this section had neither.
+/// `CHUNK_LINE_MAX` caps each line and says nothing of how many there can be. Were their number not
+/// bounded too, a cage that sends `0\r\n` and then keeps writing `x: y\r\n` would hold the reading
+/// thread in that loop for as long as it cares to — a `ctx.conns` token held with it, no read
+/// timeout firing against a peer that writes continuously, and every one of those bytes discarded
+/// rather than forwarded.
 ///
 /// A short trailer section is still accepted below, so the bound cannot be satisfied by refusing
 /// trailers outright.
@@ -9939,8 +9934,8 @@ fn a_session_injected_allow_makes_a_request_proceed_without_parking() {
 /// Generous on purpose. What these waits are *about* is the shape of the head that arrived, never
 /// how fast it arrived — and the suite runs thousands of tests in parallel on however many cores
 /// the machine has, so a budget tight enough to be meaningful is a budget a loaded scheduler can
-/// miss. One did, once, on a run where nothing was wrong with the code. A hung test still fails,
-/// just later, which is the right trade for a wait that is not the subject.
+/// miss, with nothing wrong in the code. A hung test still fails, just later, which is the right
+/// trade for a wait that is not the subject.
 const UPSTREAM_WAIT: Duration = Duration::from_secs(60);
 
 /// How long a test waits when it is asserting that *nothing* reached the upstream.
@@ -11789,11 +11784,10 @@ fn run_with_refresh(
 
 /// Every inspected plane refuses the same framing, and names it the same way.
 ///
-/// This is the property the shared inspector exists for, asserted rather than assumed. The check was
-/// written out three times before, and the copies drifted twice: a bare CR was refused on one plane
-/// while two forwarded it, and the reason tokens diverged so that the cleartext path answered a bare
-/// `bad-request` for four distinct faults. Both were found by someone looking. This test is what
-/// looks now, and it fails the moment a plane grows an answer of its own.
+/// This is the property the shared inspector exists for, asserted rather than assumed. Written out
+/// on each plane, the check would drift from copy to copy: a bare CR refused on one plane while two
+/// forward it, or reason tokens that diverge until the cleartext path answers a bare `bad-request`
+/// for four distinct faults. This test fails the moment a plane grows an answer of its own.
 ///
 /// The sentence may still differ — the cleartext path forwards no chunked framing at all, where the
 /// other two de-chunk and re-frame — and the token may not, because the token is what a caller
@@ -11862,15 +11856,12 @@ fn every_inspected_plane_refuses_the_same_framing_with_the_same_reason() {
     }
 }
 
-/// The same, asked of the **absolute-form `https://`** plane, which is the one where it matters
-/// most: that plane exists for a client whose only egress transport is this form, and the traffic
-/// that put it there was an OAuth token exchange. A credential acquired that way and never observed
-/// is one the tripwires do not cover afterwards, on any plane, because the scan set is shared.
-///
-/// It ran on one plane out of three until this test asked the other two, and on three out of four
-/// until [`the_cleartext_plane_observes_a_credential_the_cage_sent_itself`] asked the last one. The
-/// count is the lesson: each time, the plane that was missed was found by enumerating them, never by
-/// reading the one in front of me.
+/// The absolute-form `https://` plane learns the credentials the cage sends, and it is the plane
+/// where that matters most: it exists for a client whose only egress transport is this form, such
+/// as one exchanging an OAuth token. A credential acquired that way and never observed is one the
+/// tripwires would not cover afterwards, on any plane, because the scan set is shared. The
+/// cleartext plane is asked the same in
+/// [`the_cleartext_plane_observes_a_credential_the_cage_sent_itself`].
 #[test]
 fn the_absolute_form_plane_observes_a_credential_the_cage_sent_itself() {
     let (addr, upstream_ca, _up) = spawn_upstream(
@@ -11906,15 +11897,14 @@ fn the_absolute_form_plane_observes_a_credential_the_cage_sent_itself() {
     );
 }
 
-/// The same, asked of the **inspected-cleartext (`http://`)** plane, which is the fourth one and the
-/// one that observed nothing: its only use of the credential state was the outbound scan, so a token
-/// the cage sent here joined no scan set.
+/// The **inspected-cleartext (`http://`)** plane learns the credentials the cage sends too.
 ///
-/// The plane injects nothing, deliberately, because a bearer must not travel in the clear. Observing
-/// is the other half and does not follow from that: what is learned here is what refuses the same
-/// value on a *TLS* plane, toward a host it was never acquired on. Until it is a needle, that
-/// re-send is not refused anywhere, so the plane where a credential is most exposed was the one
-/// contributing least to covering it.
+/// The plane injects nothing, deliberately, because a bearer must not travel in the
+/// clear. Observing is the other half and does not follow from that: what is learned here is what
+/// refuses the same value on a *TLS* plane, toward a host it was never acquired on. Until it is a
+/// needle, that re-send is not refused anywhere, so with the credential state used for the outbound
+/// scan alone, the plane where a credential is most exposed would be the one contributing least to
+/// covering it.
 #[test]
 fn the_cleartext_plane_observes_a_credential_the_cage_sent_itself() {
     let (addr, _up_head) = spawn_plain_upstream(
@@ -11948,8 +11938,7 @@ fn the_cleartext_plane_observes_a_credential_the_cage_sent_itself() {
     );
 }
 
-/// The inbound backstop, asked of the **inspected-cleartext (`http://`)** plane — the fourth one,
-/// and the one that answered the question by assuming it.
+/// The inbound backstop, asked of the **inspected-cleartext (`http://`)** plane.
 ///
 /// A cleartext host can be an injection target. `validate_secret_target` forces a `[secret] to` rule
 /// to `Layer::L7`, which is what keeps the bearer itself off this wire, but it says nothing about
@@ -12084,9 +12073,9 @@ fn a_header_sbx_replaces_teaches_no_credential() {
 }
 
 /// What observing buys, end to end, and where it stops. A token the cage obtained by its own
-/// sign-in belongs to no declaration, so nothing used to refuse it on the way out. Once the proxy
-/// has seen the cage send it to an allowed host, carrying it to a DIFFERENT host is refused like a
-/// declared secret's would be — the same tripwire, now covering a credential nobody configured.
+/// sign-in belongs to no declaration, so no declared secret refuses it on the way out. When the
+/// proxy has seen the cage send it to an allowed host, carrying it to a DIFFERENT host is refused
+/// like a declared secret's would be — the same tripwire, covering a credential nobody configured.
 ///
 /// Sending it back to the host it was acquired on is allowed, and that half is as load-bearing as
 /// the other. A session token exists to be re-sent to its own service on every subsequent request;
@@ -12393,12 +12382,12 @@ fn a_reflected_injected_secret_is_masked_in_the_response() {
 /// The seam between the two maskers, which is why a head that never ends is refused rather than
 /// relayed in pieces.
 ///
-/// A head past [`HEAD_MAX`] used to cross truncated, with everything after the cut arriving as a
-/// `ToEof` body. The head's mask ran over its own bytes and the body's carry started empty, so a
-/// needle lying across the cut was seen by neither and reached the cage in the clear — the one
-/// thing masking a relayed head exists to stop. Three offsets: wholly inside what would have been
-/// the head, straddling the cut, and past it. The witness that the mask still works on a head this
-/// size is [`a_reflected_injected_secret_is_masked_in_a_response_header`], which ends its head.
+/// A head past [`HEAD_MAX`] relayed truncated would have everything after the cut arrive as a
+/// `ToEof` body. The head's mask runs over its own bytes and the body's carry starts empty, so a
+/// needle lying across the cut would be seen by neither and reach the cage in the clear — the one
+/// thing masking a relayed head exists to stop. Three offsets: wholly inside what would be the
+/// head, straddling the cut, and past it. The witness that the mask still works on a head this size
+/// is [`a_reflected_injected_secret_is_masked_in_a_response_header`], which ends its head.
 #[test]
 fn a_secret_straddling_the_response_head_budget_never_reaches_the_cage() {
     const SECRET: &str = "sbx-secret-value";
@@ -12808,10 +12797,10 @@ fn a_value_that_begins_another_does_not_hide_it() {
 }
 
 /// A response body crosses whole however the upstream's reads are split and interrupted, on either
-/// pump and under every framing. An interrupted read moves no byte: the pumps ended the relay on
-/// one, and the chunked framing lost the `\r` it had read of a chunk's closing CRLF when the read
-/// after it was interrupted, so retrying in the pumps alone would have turned a cut response into
-/// a corrupted one.
+/// pump and under every framing. An interrupted read moves no byte, so a pump that ended the relay
+/// on one would cut the response. Retrying in the pumps is not enough: a chunked framing that loses
+/// the `\r` it has read of a chunk's closing CRLF, when the read after it is interrupted, would
+/// turn the cut response into a corrupted one.
 #[test]
 fn an_interrupted_upstream_read_neither_ends_the_relay_nor_loses_a_byte() {
     use crate::testutil::Trickle;
@@ -14965,9 +14954,9 @@ fn a_websocket_transcript_is_captured_in_both_directions_without_disturbing_the_
 
 /// The WebSocket handshake is captured on both sides, INCLUDING the upstream's `101` — and it is
 /// filed at the `101` rather than at teardown, so it reaches a reader while the tunnel is still
-/// open. Teeth: the capture used to be filed before the upstream response was even read, so the
-/// `101` could not appear; and a capture held until the guard dropped would arrive only when the
-/// tunnel closed, which for a real WebSocket can be hours.
+/// open. Teeth: a capture filed before the upstream response is read could not hold the `101`; and
+/// a capture held until the guard drops would arrive only when the tunnel closes, which for a real
+/// WebSocket can be hours.
 ///
 /// This upstream does not speak real framing, which pins the other half of the contract: a byte
 /// stream that is not WebSocket framing yields no transcript rather than an invented one.
@@ -15251,9 +15240,9 @@ fn a_signer_refusal_answered_into_the_cage_carries_no_credential() {
 ///
 /// The HTTP/1.1 planes serialize the body themselves and the HTTP/2 plane sends it as a DATA
 /// frame, so the text is the only thing they share and the only thing that can drift. A caller
-/// must not learn a different explanation for the same refusal depending on which protocol
-/// version it happened to speak to the proxy over, which is the shape the signer refusal had
-/// before: written on one plane, dropped on the other.
+/// must not learn a different explanation for the same refusal depending on which protocol version
+/// it happened to speak to the proxy over, as it would with a sentence written on one plane and
+/// dropped on the other.
 #[test]
 fn a_refusal_says_the_same_thing_whichever_plane_answers_it() {
     let refusal = super::SignRefusal {
@@ -15406,15 +15395,16 @@ fn a_request_head_carrying_a_control_byte_is_refused_on_every_plane() {
     }
 }
 
-/// A body too large to hold is refused **permanently**, at every declared size — including the sizes
-/// that used to meet the budget's *transient* refusal instead.
+/// A body too large to hold is refused **permanently**, at every declared size — including the
+/// sizes no shared budget could hold, which must not meet the budget's *transient* refusal instead.
 ///
 /// The two refusals say opposite things to a caller. `signer-body-too-large` says this request will
 /// never be taken, whatever happens next; `body-buffer-cap` says the proxy is full at this instant
 /// and the very same request goes through once something in flight completes. A declared length
-/// above the per-request ceiling is the first at every size, so a client is never told to retry what
-/// cannot succeed. It was told exactly that above the shared budget: the reservation ran first, and
-/// a length no budget could ever admit produced the transient answer for a permanent condition.
+/// above the per-request ceiling is the first at every size, so a client is never told to retry
+/// what cannot succeed. With the reservation first, it would be told exactly that above the shared
+/// budget: a length no budget could ever admit would produce the transient answer for a permanent
+/// condition.
 ///
 /// The three sizes are the three regions: over the per-request ceiling, over the whole shared
 /// budget, and the largest a `Content-Length` can declare.
@@ -15511,10 +15501,9 @@ fn the_body_budget_refuses_a_length_that_would_overflow_its_total() {
     );
 }
 
-/// The three things the two inspected planes say differently, now that they share one admission
-/// path. Each was a literal token duplicated per plane before, so a wrong mapping here is exactly
-/// the divergence the shared function exists to prevent — and the `http://`/`https://` detail is
-/// interpolated rather than written out, so nothing else pins it.
+/// The three things the two inspected planes say differently, while they share one admission path.
+/// A wrong mapping here is exactly the divergence the shared function exists to prevent — and the
+/// `http://`/`https://` detail is interpolated rather than written out, so nothing else pins it.
 #[test]
 fn each_inspected_plane_keeps_its_own_scheme_proto_and_chunked_rule() {
     use crate::sandbox::control::Proto;
@@ -15530,12 +15519,10 @@ fn each_inspected_plane_keeps_its_own_scheme_proto_and_chunked_rule() {
 
 /// Neither inspected plane chooses between the redacting pump and the plain one itself.
 ///
-/// Both wrote that block — the counting reader, the tee, and the `masks_reflection` branch — so a
-/// **security decision** lived in two copies, and a fix landing on one of them is the shape of
-/// defect this proxy's history is full of ("a message past the scan cap must not blind the ones
-/// behind it", "the proxy-hop credential does not go to the origin server"). `relay_response_body`
-/// is the one definition now; this counts the call that would reopen the split rather than trusting
-/// the two planes to stay converted.
+/// With that block written in each — the counting reader, the tee, and the `masks_reflection`
+/// branch — a **security decision** would live in two copies, and a fix could land on one of them
+/// alone. `relay_response_body` is the one definition; this counts the call that would reopen the
+/// split.
 #[test]
 fn neither_inspected_plane_pumps_a_response_body_itself() {
     for (name, source) in [

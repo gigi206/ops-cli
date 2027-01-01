@@ -3315,10 +3315,10 @@ mod tests {
     }
 
     /// A privileged port cannot be bound by a capability-less cage, so it gets no listener — and is
-    /// recorded as reachable only through an explicit CONNECT. Measured, not assumed: in a live cage
-    /// a `tcp://github.com:22` rule left the mapped name pointing at an address nothing listened on,
-    /// and ssh reported a bare "connection refused". A rule naming an ordinary port beside it keeps
-    /// that one, so a host declared on both is served both ways.
+    /// recorded as reachable only through an explicit CONNECT. Without that record, a
+    /// `tcp://github.com:22` rule would leave the mapped name pointing at an address nothing
+    /// listens on, and ssh would report a bare "connection refused". A rule naming an ordinary port
+    /// beside it keeps that one, so a host declared on both is served both ways.
     #[test]
     fn a_privileged_port_gets_no_listener_but_a_connect_route() {
         let plan = tcp_destinations(&tcp_policy(&["tcp://github.com:22,2200"]));
@@ -3593,10 +3593,10 @@ mod tests {
     /// rule it dropped.
     ///
     /// `localhost` is already the cage's loopback and `127.0.0.1` is that address written out, so
-    /// both land on `127.0.0.1:5432`. Emitting both wrote two identical `TCP-LISTEN` clauses: the
-    /// second `bind` fails, socat's diagnostic goes to `/dev/null` with the detached preamble, and
-    /// the wait that should have caught it counts the surviving listener once per pattern. Nothing
-    /// opened that should not — the destination just stopped working, quietly.
+    /// both land on `127.0.0.1:5432`. Emitting both would write two identical `TCP-LISTEN` clauses:
+    /// the second `bind` fails, socat's diagnostic goes to `/dev/null` with the detached preamble,
+    /// and the wait that should catch it counts the surviving listener once per pattern. Nothing
+    /// would open that should not — the destination would just stop working, quietly.
     #[test]
     fn one_cage_address_and_port_gets_one_listener_however_it_was_spelled() {
         let plan = tcp_destinations(&tcp_policy(&[
@@ -4090,13 +4090,12 @@ mod tests {
     /// deliberately narrow: the one that proves only an absolute PATH entry may name a program sets
     /// `PATH` to a relative entry while it runs. Rust's harness runs tests as threads of one
     /// process, so the shared `env_lock` serialises those writers against each other but cannot
-    /// stop a spawner that does not take it, and a fixture launched in that window failed: with
-    /// `env: 'bash': No such file or directory`, at about one run in twenty-five, while the
-    /// shebang went through `env`; then with `sleep: not found` once the shebang was absolute and
-    /// the body still looked `sleep` up. Every writer puts `PATH` back before it lets the lock
-    /// go, so the value read under it is the host's, and a body written later is covered without
-    /// naming its programs. A test that holds the lock writes its fixture before taking it: the
-    /// lock is not reentrant.
+    /// stop a spawner that does not take it. A fixture launched in that window would fail: with
+    /// `env: 'bash': No such file or directory` if its shebang went through `env`, or with
+    /// `sleep: not found` if its body looked `sleep` up. Every writer puts `PATH` back before it
+    /// lets the lock go, so the value read under it is the host's, and a body written later is
+    /// covered without naming its programs. A test that holds the lock writes its fixture before
+    /// taking it: the lock is not reentrant.
     ///
     /// `/bin/sh` rather than a bash found somewhere: the bodies below are POSIX, so the one
     /// interpreter every host is required to have at a fixed path is enough.
@@ -4747,12 +4746,12 @@ mod tests {
 
     /// `optional = true` answers for its own declaration, whatever the launch kind asks for.
     ///
-    /// Which answer an unresolvable credential got used to be a property of the launch alone: an
-    /// interactive launch refused, a batch roll denied. That made a credential the session has to
-    /// be able to **re-obtain** a deadlock — a login that re-issues the token lives inside the app,
-    /// so a launch refused over the expired token is a launch that cannot reach the login either.
-    /// The field lifts the refusal for that one declaration and nothing more: its destination is
-    /// still denied, and every other credential still resolves or still refuses.
+    /// Were the answer to an unresolvable credential a property of the launch alone (an interactive
+    /// launch refuses, a batch roll denies), a credential the session has to be able to
+    /// **re-obtain** would be a deadlock: a login that re-issues the token lives inside the app, so
+    /// a launch refused over the expired token is a launch that cannot reach the login either. The
+    /// field lifts the refusal for that one declaration and nothing more: its destination is still
+    /// denied, and every other credential still resolves or still refuses.
     #[test]
     fn an_optional_credential_is_denied_where_a_required_one_refuses_the_launch() {
         let _lock = env_lock();
@@ -4914,11 +4913,10 @@ mod tests {
 
     /// Both answers to an unresolvable credential name the same declaration.
     ///
-    /// The refusing form used to name the header alone, which is the one field that says nothing
-    /// about *which* declaration failed: a launch declaring two `Authorization` credentials
-    /// reported the same sentence whichever of them was unreadable — which is why the fixture's
-    /// three declarations all carry that header. Both answers are now built on
-    /// [`credential_failure`], so the destination is named either way and a reader who met one
+    /// The header alone says nothing about *which* declaration failed: a launch declaring two
+    /// `Authorization` credentials would report the same sentence whichever of them is unreadable —
+    /// which is why the fixture's three declarations all carry that header. Both answers are built
+    /// on [`credential_failure`], so the destination is named either way and a reader who met one
     /// recognises the other.
     #[test]
     fn a_refusal_names_the_destination_the_denial_names() {

@@ -1262,11 +1262,11 @@ mod tests {
 
     /// A bridge whose cage side goes away returns, even while the host client sits idle with the
     /// connection open — the shape at cage teardown, when socat dies and a browser keep-alive
-    /// connection is still parked on the host port. Joining both copy threads (what this did
-    /// before) never returned here: the host→cage copy stayed blocked in `read` on a client that
-    /// sends nothing and closes nothing, pinning the thread and one of the `MAX_CONCURRENT_CONNS`
-    /// slots for the life of the process. `the_host_bridge_round_trips_bytes_through_the_cage_socket`
-    /// is the other half of this: the teardown must not cost the bytes that were in flight.
+    /// connection is still parked on the host port. Joining both copy threads would never return
+    /// here: the host→cage copy stays blocked in `read` on a client that sends nothing and closes
+    /// nothing, pinning the thread and one of the `MAX_CONCURRENT_CONNS` slots for the life of the
+    /// process. `the_host_bridge_round_trips_bytes_through_the_cage_socket` is the other half of
+    /// this: the teardown must not cost the bytes that were in flight.
     #[test]
     fn a_bridge_returns_when_the_cage_side_closes_while_the_client_sits_idle() {
         use std::os::unix::net::UnixListener;
@@ -1721,10 +1721,9 @@ mod tests {
     /// arrived.
     ///
     /// A bare `accept()` waits for ever, which turns a defect in the code under test into a
-    /// **hang** rather than a failure — and a hang carries none of the information a red line
-    /// does. Met for real: under the shipping target the bridge could not dial the cage socket, so
-    /// nothing ever connected here, and the test written to prove exactly that printed no verdict
-    /// at all. The run had to be killed to learn which test it was.
+    /// **hang** rather than a failure — and a hang carries none of the information a red line does.
+    /// A bridge that cannot dial the cage socket would have nothing ever connect here, and the test
+    /// written to prove exactly that would print no verdict at all.
     ///
     /// Polled rather than given a socket timeout, because `accept` takes none: the listener goes
     /// non-blocking for the wait and back to blocking for the caller, which uses the connection

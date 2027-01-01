@@ -96,8 +96,8 @@ impl CapBuf {
         if room == 0 {
             // The buffer was already full and more arrived: that is the truncation. An empty chunk
             // is not more, and settles nothing: a WebSocket's empty compressed message decodes to
-            // no bytes, and a feeder that stopped on it filed its transcript as whole with text
-            // still to come.
+            // no bytes, and a feeder that stopped on it would file its transcript as whole with
+            // text still to come.
             g.truncated = g.truncated || !chunk.is_empty();
             return g.truncated;
         }
@@ -187,10 +187,10 @@ impl<R: Read> Read for CaptureReader<R> {
 /// not of the transport that happens to be carrying it, and four planes deciding it separately is
 /// four places a plane can quietly stop capturing.
 ///
-/// An enum rather than a `Box<dyn Read>`, which is what the relays reached for: every consumer that
-/// stacks on this is already generic over its reader, so the branch costs neither an allocation nor
-/// an indirect call — and the uncaptured launch, which is the common one, pays nothing at all for a
-/// capture it never asked for.
+/// An enum rather than a `Box<dyn Read>`: every consumer that stacks on this is already generic
+/// over its reader, so the branch costs neither an allocation nor an indirect call — and the
+/// uncaptured launch, which is the common one, pays nothing at all for a capture it never asked
+/// for.
 pub(super) enum MaybeTee<R> {
     /// Teed into the exchange's sink as it is relayed.
     Tee(CaptureReader<R>),
@@ -670,8 +670,8 @@ mod tests {
         );
     }
 
-    /// The mirror case: a body that ends exactly at the cap is NOT truncated. Without this, the fix
-    /// above could just mark everything and be vacuously "safe".
+    /// The mirror case: a body that ends exactly at the cap is NOT truncated. Without this, a count
+    /// that marked everything would pass the test above and be vacuously "safe".
     #[test]
     fn a_body_ending_exactly_at_the_cap_is_not_reported_truncated() {
         let buf = Arc::new(CapBuf::new(8));

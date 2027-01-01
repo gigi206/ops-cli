@@ -1240,10 +1240,9 @@ enum Question {
 /// way.
 ///
 /// The answer is handed to the answer thread with the question's place against the cap, and that
-/// thread gives the place back before it writes. Given back after the write, as it was, the place
-/// was still held when the proxy read the answer and asked its next question at once, and that
-/// question was refused busy although the proxy had kept to its bound: two streams of three
-/// answered 503 on a loaded runner.
+/// thread gives the place back before it writes. Given back after the write, the place could still
+/// be held when the proxy reads the answer and asks its next question at once, and that question
+/// would be refused busy although the proxy has kept to its bound.
 fn serve_question(side: &Arc<SupervisorSide>, id: u64, question: Question) {
     let Some(serving) = side.judge.enter() else {
         return refuse(side, id, ConnectRefusal::Busy);
@@ -2668,10 +2667,10 @@ mod tests {
         );
     }
 
-    /// An answer the proxy holds no longer counts against the judge's cap: its place was given back
+    /// An answer the proxy holds does not count against the judge's cap: its place was given back
     /// before it was written, so a proxy that asks again as soon as it is answered, and never has
     /// more questions out than the cap, is never refused busy. With the place given back after the
-    /// write, a proxy quick enough to ask before the answering thread ended found the cap still
+    /// write, a proxy quick enough to ask before the answering thread ends would find the cap still
     /// full.
     #[test]
     fn an_answer_the_proxy_holds_no_longer_counts_against_the_cap() {

@@ -95,15 +95,15 @@ pub(super) fn handle_https_forward(
     // 4d. A WebSocket handshake is decided under the `WS` pseudo-verb, as `serve_tunneled_request`
     //     decides one inside a tunnel: only a rule that names `WS` admits it — NOT an unrestricted
     //     `{*}` and NOT the read-by-default `{GET,HEAD}`. Deciding it as the literal `GET` it
-    //     arrives as, which is what this plane did, handed the absolute form an upgrade the same
-    //     launch's `CONNECT` would have refused `denied-method`: the opt-in is a property of the
-    //     request, not of the transport that carried it here.
+    //     arrives as would hand the absolute form an upgrade the same launch's `CONNECT` refuses
+    //     `denied-method`: the opt-in is a property of the request, not of the transport that
+    //     carried it here.
     //
     //     `verb` is what every *record* this plane leaves names — the verdict, the allow, the
     //     refusals, the stats and the `[notify] events.network` feed — which is the invariant
     //     `serve_tunneled_request` states in as many words ("the verdict, the log and the stats all
-    //     name it"). It reached only the refusing paths here, so a WebSocket *denial* read `WS` and a
-    //     WebSocket *allow* read `GET`, on a plane the agent chooses by sending its handshake in the
+    //     name it"). Kept on the refusing paths alone, a WebSocket *denial* would read `WS` and a
+    //     WebSocket *allow* `GET`, on a plane the agent chooses by sending its handshake in the
     //     absolute form. `method` stays the literal verb for the three things that are about the
     //     request on the wire rather than about the decision: the origin-form request line, the
     //     signer's `RequestFacts`, the response framing, and whether a lost connection may be
@@ -369,9 +369,9 @@ pub(super) fn handle_https_forward(
     // 7b. Remember any credential the cage sent for itself, on the same terms and in the same place
     //     as the tunneled path — after the verdict, after the outbound scan, after the injection
     //     match. This plane is where it matters most: it exists for a client whose only egress
-    //     transport is the absolute form, and the traffic that brought it here was an OAuth token
-    //     exchange. A credential acquired that way and never observed is one the tripwires do not
-    //     cover afterwards, on any plane.
+    //     transport is the absolute form, such as one exchanging an OAuth token. A credential
+    //     acquired that way and never observed is one the tripwires do not cover afterwards, on
+    //     any plane.
     let injected_names = injected_names(&injected);
     ctx.credentials
         .observe_head(&head.headers, &injected_names, &host);
@@ -756,9 +756,9 @@ mod tests {
 
     #[test]
     fn an_absolute_form_upgrade_is_decided_under_the_ws_pseudo_verb() {
-        // `{GET}` is not `{WS}`: the same handshake through a CONNECT reads `denied-method`, and this
-        // plane claims that verdict. Decided as its literal `GET`, which is what it did, an
-        // unrestricted-method or read-by-default rule admitted an upgrade nobody opted into.
+        // `{GET}` is not `{WS}`: the same handshake through a CONNECT reads `denied-method`, and
+        // this plane claims that verdict. Decided as its literal `GET`, an unrestricted-method or
+        // read-by-default rule would admit an upgrade nobody opted into.
         let transcript = served(
             &["{GET} ws-host.test:*"],
             vec![],
@@ -798,10 +798,10 @@ mod tests {
     ///
     /// The tunneled plane answers `403 ip-literal` before any rule is read, because a MITM has to
     /// mint a leaf and a literal carries no name to bind one to; this plane mints nothing, so the
-    /// two answers legitimately differ and the module header says so. It used to claim the planes
-    /// were identical, which sent an operator whose rule already named the address toward a
-    /// `tcp://` splice — a strictly wider rule than the one already in place. Pinned here so the
-    /// prose and the plane cannot drift apart again in either direction.
+    /// two answers legitimately differ and the module header says so. Prose that claimed the planes
+    /// identical would send an operator whose rule already names the address toward a `tcp://`
+    /// splice — a strictly wider rule than the one already in place. Pinned here so the prose and
+    /// the plane cannot drift apart in either direction.
     #[test]
     fn an_ip_literal_target_is_decided_by_the_policy_not_refused_ahead_of_it() {
         let request =
@@ -917,10 +917,10 @@ mod tests {
 
     /// A WebSocket handshake this plane *allows* is recorded under `WS`, exactly as one it refuses.
     ///
-    /// `verb` reached the verdict and every refusing path, and the literal `method` reached
-    /// everything else — so a `{WS}`-admitted upgrade was logged, counted and announced as a plain
-    /// `GET`, while the identical handshake through a `CONNECT` was attributed. The agent chooses
-    /// which transport carries its handshake, so this was a reporting channel it picked. The
+    /// With `verb` reaching the verdict and the refusing paths alone, and the literal `method`
+    /// everything else, a `{WS}`-admitted upgrade would be logged, counted and announced as a plain
+    /// `GET`, while the identical handshake through a `CONNECT` is attributed. The agent chooses
+    /// which transport carries its handshake, so that would be a reporting channel it picks. The
     /// tunneled path states the invariant in as many words: the verdict, the log and the stats all
     /// name it.
     ///

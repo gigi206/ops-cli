@@ -701,8 +701,8 @@ mod tests {
         }
     }
 
-    /// The start carries the host's memory as the supervisor read it: the proxy's cage has no `/proc`,
-    /// and a test process, where the proxy's body runs on a thread, has one.
+    /// The start carries the host's memory as the supervisor read it: the proxy's cage has no
+    /// `/proc`, so the proxy cannot read it for itself.
     #[test]
     fn the_start_carries_the_hosts_memory_which_the_proxys_cage_cannot_read() {
         let dir = TmpDir::new();

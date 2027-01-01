@@ -332,9 +332,9 @@ pub(super) fn relay_upgrade(
         match parse_status_code(&head) {
             Some(code) if (100..200).contains(&code) && code != 101 => {
                 // Counted before it is written on, as `relay_response_head` counts it: an upstream
-                // that only ever sends interim heads holds one of the proxy's threads and pours
-                // bytes into the cage, and this plane had no ceiling at all while the other three
-                // stopped at the same small number.
+                // that only ever sends interim heads would hold one of the proxy's threads and pour
+                // bytes into the cage without a ceiling. It is the same small number the other
+                // three planes stop at.
                 interim_seen += 1;
                 if interim_seen > INTERIM_HEAD_MAX {
                     return refuse_upgrade(
@@ -601,12 +601,13 @@ struct Followed {
 /// ([`SecretNeedle::scanned_for`]): every declared secret, and every credential the cage *learned*
 /// except on the host it was learned from.
 ///
-/// Scanning the whole set here contradicted that rule on the one path where it costs the most. A
-/// tunnel to `chat.example` carries the session token the app obtained from `chat.example` in its
-/// very first frame; the tripwire read it as a leak, and under `[network] websocket_secret = block`
-/// closed the socket the app had just opened — the app cutting its own session off, reported as an
-/// exfiltration attempt. The way back is filtered on the same set, so the credential's own service
-/// echoing it is not filed as a secret that "came back" either.
+/// Scanning the whole set here would contradict that rule on the one path where it costs the most.
+/// A tunnel to `chat.example` carries the session token the app obtained from `chat.example` in its
+/// very first frame; the tripwire would read it as a leak, and under
+/// `[network] websocket_secret = block` close the socket the app has just opened — the app cutting
+/// its own session off, reported as an exfiltration attempt. The way back is filtered on the same
+/// set, so the credential's own service echoing it is not filed as a secret that "came back"
+/// either.
 fn tunnel_needles(needles: &[SecretNeedle], dest: &str) -> Vec<SecretNeedle> {
     needles
         .iter()
@@ -620,14 +621,14 @@ fn tunnel_needles(needles: &[SecretNeedle], dest: &str) -> Vec<SecretNeedle> {
 ///
 /// One function because the **order** is the property rather than an ordering detail.
 ///
-/// [`crate::allowlist::WebsocketSecret::Block`] states its guarantee in those terms — "the scan runs
-/// on each chunk read from the cage, before that chunk is written on, so a secret whole inside one
-/// chunk never crosses" — and the relay loop keeps it for every chunk it reads. On this one chunk it
-/// was inverted: the frames were written into the upstream's rustls send buffer first, and what
-/// follows a sighting is `send_close_notify` + [`flush_tls`], which drains the already-encrypted
-/// application data ahead of the close_notify. The secret was delivered and the tunnel was closed
-/// behind it — available exactly once per tunnel, on the ~8 KiB a cage that does not wait for the
-/// `101` gets to choose.
+/// [`crate::allowlist::WebsocketSecret::Block`] states its guarantee in those terms — "the scan
+/// runs on each chunk read from the cage, before that chunk is written on, so a secret whole inside
+/// one chunk never crosses" — and the relay loop keeps it for every chunk it reads. Inverted on
+/// this one chunk, the frames would be written into the upstream's rustls send buffer first, and
+/// what follows a sighting is `send_close_notify` + [`flush_tls`], which drains the
+/// already-encrypted application data ahead of the close_notify. The secret would be delivered and
+/// the tunnel closed behind it — exactly once per tunnel, on the ~8 KiB a cage that does not wait
+/// for the `101` gets to choose.
 ///
 /// A direction whose decoder has *stopped* is refused on the same terms as a sighting: under `block`
 /// a tunnel this posture can no longer police must end rather than relay bytes nothing is watching.
@@ -998,9 +999,9 @@ mod tests {
     /// The method is part of what makes a head a WebSocket handshake, not an assumption about it.
     ///
     /// RFC 6455 requires `GET`, and the declined-upgrade path frames the upstream's response with
-    /// the rules for a `GET`. A `HEAD` carrying the upgrade headers was routed here anyway, and its
-    /// bodiless response was then read as though it had the body its `Content-Length` announced —
-    /// waiting for bytes that never come, until the read timeout.
+    /// the rules for a `GET`. A `HEAD` carrying the upgrade headers, routed here, would have its
+    /// bodiless response read as though it had the body its `Content-Length` announces — waiting
+    /// for bytes that never come, until the read timeout.
     #[test]
     fn only_a_get_carrying_the_upgrade_headers_is_a_websocket_handshake() {
         let head = |method: &str| {
@@ -1034,11 +1035,11 @@ mod tests {
 
     /// A tunnel must not scan for a credential the cage learned on the very host the tunnel goes to.
     ///
-    /// `carries_secret` already waves that case through on the request planes ([`SecretNeedle::scanned_for`]):
-    /// re-sending a session token to the service that issued it is the app using its own sign-in.
-    /// The tunnel scanned the whole set instead, so under `[network] websocket_secret = block` the
-    /// first frame carrying the app's own token closed the socket it had just opened — the app
-    /// cutting off its own session, reported as an exfiltration attempt.
+    /// `carries_secret` waves that case through on the request planes
+    /// ([`SecretNeedle::scanned_for`]): re-sending a session token to the service that issued it is
+    /// the app using its own sign-in. A tunnel that scanned the whole set instead would, under
+    /// `[network] websocket_secret = block`, close the socket on the first frame carrying the app's
+    /// own token — the app cutting off its own session, reported as an exfiltration attempt.
     ///
     /// The declared needle and the needle learned on *another* host are asserted kept in the same
     /// breath, so the filter cannot be satisfied by scanning for nothing.
@@ -1093,11 +1094,11 @@ mod tests {
     /// A handshake may legally declare framing — `inspect_framing` accepts it and
     /// `an_open_websocket_holds_no_body_budget` pins the shape — but the upgrade path hands the
     /// socket to [`relay_upgrade`] at the `101` and reads no body at all. The reserializer keeps
-    /// `Connection`/`Upgrade` on purpose, and it used to keep what sat beside them: the upstream was
-    /// told to expect bytes that arrive only after the switch, where they are frames. A strict
-    /// server waits for them until its deadline and the exchange ends `502`; a lax one answers
-    /// `101` and reads the client's first frames as the body. The rest of the head is untouched:
-    /// what the handshake means is carried, what it does not mean is not.
+    /// `Connection`/`Upgrade` on purpose, and drops the framing beside them: kept, it would tell
+    /// the upstream to expect bytes that arrive only after the switch, where they are frames. A
+    /// strict server waits for them until its deadline and the exchange ends `502`; a lax one
+    /// answers `101` and reads the client's first frames as the body. The rest of the head is
+    /// untouched: what the handshake means is carried, what it does not mean is not.
     #[test]
     fn the_forwarded_handshake_promises_no_body() {
         let head = wire::parse_head(
@@ -1216,8 +1217,8 @@ mod tests {
     /// The credential the client addressed to the **proxy hop** must not reach the origin server.
     ///
     /// `reserialize_request` drops `Proxy-Authorization` on both HTTP/1.1 planes, saying why in as
-    /// many words; the upgrade reserializer did not, so a `ws://`/`wss://` handshake handed the
-    /// far end a secret that was meant for sbx. `Connection` is asserted to survive in the same
+    /// many words; were the upgrade reserializer to keep it, a `ws://`/`wss://` handshake would
+    /// hand the far end a secret meant for sbx. `Connection` is asserted to survive in the same
     /// breath, because an upgrade needs it and a blanket hop-by-hop strip would break the feature
     /// this function exists for.
     #[test]
@@ -1253,10 +1254,10 @@ mod tests {
     /// `identity`, exactly as an ordinary request on that host is.
     ///
     /// The mask the declining answer's body passes through strikes out verbatim occurrences, and a
-    /// compressed body holds none. This plane copied the client's `Accept-Encoding` upstream, so a
-    /// host that declined the upgrade with a gzipped body echoing the injected credential handed it
-    /// back to the cage in the clear. The scoping is the other half: a handshake nothing scans keeps
-    /// the client's own offer, since no body is read looking for a value.
+    /// compressed body holds none. With the client's `Accept-Encoding` copied upstream, a host that
+    /// declined the upgrade with a gzipped body echoing the injected credential would hand it back
+    /// to the cage in the clear. The scoping is the other half: a handshake nothing scans keeps the
+    /// client's own offer, since no body is read looking for a value.
     #[test]
     fn an_upgrade_whose_response_will_be_scanned_is_asked_for_uncompressed() {
         let head = Head {
@@ -1307,14 +1308,14 @@ mod tests {
 
     /// The frames a cage pipelines behind its handshake are gated BEFORE they are written upstream.
     ///
-    /// `WebsocketSecret::Block` states its guarantee as an order — "the scan runs on each chunk read
-    /// from the cage, before that chunk is written on, so a secret whole inside one chunk never
-    /// crosses" — and the relay loop keeps it for every chunk it reads. On this one chunk the write
-    /// came first: the frames were already in the upstream's rustls send buffer, and the `flush_tls`
-    /// that follows the close drains encrypted application data ahead of the close_notify, so the
-    /// secret was delivered and the tunnel was closed behind it. A cage that does not wait for the
-    /// `101` chooses those bytes, so the bypass was available exactly once per tunnel, on the frames
-    /// the attacker picks.
+    /// `WebsocketSecret::Block` states its guarantee as an order — "the scan runs on each chunk
+    /// read from the cage, before that chunk is written on, so a secret whole inside one chunk
+    /// never crosses" — and the relay loop keeps it for every chunk it reads. Were the write to
+    /// come first on this one chunk, the frames would already be in the upstream's rustls send
+    /// buffer, and the `flush_tls` that follows the close drains encrypted application data ahead
+    /// of the close_notify, so the secret would be delivered and the tunnel closed behind it. A
+    /// cage that does not wait for the `101` chooses those bytes, so the bypass would be available
+    /// exactly once per tunnel, on the frames the attacker picks.
     #[test]
     fn frames_pipelined_behind_the_handshake_are_gated_before_they_are_written_upstream() {
         let ctx = ProxyCtx::new(

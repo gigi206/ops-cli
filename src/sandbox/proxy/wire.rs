@@ -45,14 +45,14 @@ pub(crate) fn folded_header_name(name: &str) -> impl Iterator<Item = u8> {
 /// whitespace.
 ///
 /// A line beginning with SP or HTAB is a **continuation** of the header above it (the obsolete line
-/// folding of RFC 9112 §5.2), not a header of its own. Splitting it on `:` like any other line —
-/// which is what this did — gave sbx a second view of the same head, and the response side has two
-/// readers that must not disagree: `Content-Length: 5` written as a continuation of the header above
-/// it framed the body for [`response_framing`] while [`rewrite_client_connection`], which already
-/// reads a fold as a fold, relayed it to the cage as text inside that other header. A body two
-/// parsers delimit differently is the response-side desync every other check on this path exists to
-/// prevent — and after it, sbx would park the connection with the rest of the real body still on it.
-/// Unfolded here instead, so every reader of a parsed head sees the one value the fold denotes; the
+/// folding of RFC 9112 §5.2), not a header of its own. Splitting it on `:` like any other line
+/// would give sbx a second view of the same head, and the response side has two readers that must
+/// not disagree: `Content-Length: 5` written as a continuation of the header above it would frame
+/// the body for [`response_framing`] while [`rewrite_client_connection`], which reads a fold as a
+/// fold, relays it to the cage as text inside that other header. A body two parsers delimit
+/// differently is the response-side desync every other check on this path exists to prevent — and
+/// after it, sbx would park the connection with the rest of the real body still on it. Unfolded
+/// here instead, so every reader of a parsed head sees the one value the fold denotes; the
 /// inspected planes reserialize what they parsed, so the upstream sees that same single line.
 pub(super) fn parse_head(bytes: &[u8]) -> io::Result<Head> {
     let text = std::str::from_utf8(bytes).map_err(|_| invalid("non-UTF-8 request head"))?;
@@ -167,10 +167,10 @@ fn trim_ows(value: &str) -> &str {
 /// off ([`trim_ows`]) and nothing more: the one reading of every token list the proxy decides a
 /// message's framing or its connection by (`Transfer-Encoding`, `Connection`, `Upgrade`).
 ///
-/// These lists were read with `str::trim`, which [`parse_head`] had kept off the values. So a
-/// response's `Transfer-Encoding: \u{a0}chunked` was framed as chunked and its connection kept for
-/// the next request, while the cage's client, which reads a coding it does not know, waited for
-/// the close; and `\u{a0}close`, `\u{a0}websocket` read as tokens no peer sees there.
+/// `str::trim` takes off more, and [`parse_head`] keeps it off the values too. Read with it, a
+/// response's `Transfer-Encoding: \u{a0}chunked` would be framed as chunked and its connection kept
+/// for the next request, while the cage's client, which reads a coding it does not know, waits for
+/// the close; and `\u{a0}close`, `\u{a0}websocket` would read as tokens no peer sees there.
 pub(super) fn list_names(value: &str, token: &str) -> bool {
     value
         .split(',')
@@ -238,10 +238,10 @@ pub(super) struct FramingRefusal {
 
 /// Read a request's framing, refusing every ambiguity that could desync a downstream parser.
 ///
-/// **One function for every inspected plane**, and that is the point rather than a tidiness. This
-/// check was written out three times, once per plane, and the copies drifted: a bare CR reached two
-/// planes after being refused on the third, and the reason tokens diverged for years — each divergence
-/// found later, by someone looking, rather than by the code refusing to hold two answers.
+/// **One function for every inspected plane**, and that is the point rather than a
+/// tidiness. Written out once per plane, the check could drift: a bare CR refused on one plane and
+/// relayed by another, or two reason tokens for one refusal, with no code refusing to hold two
+/// answers.
 ///
 /// What legitimately differs is `forwards_chunked`. The two inspected planes de-chunk a `chunked`
 /// body and re-frame it with a synthesized `Content-Length`, so no CL/TE ambiguity reaches the
@@ -412,9 +412,9 @@ pub(super) fn request_line_method(line: &str) -> Option<&str> {
 /// ([`request_authority`]) of the same grammar, so the line that opens a tunnel and the header
 /// that is bound to it cannot read one string two ways.
 ///
-/// It had its own, and took what the header refused: `[good.com]:443` as `good.com`, `+443` as
-/// 443, and `::1:443` cut at its last `:`, and port 0, which no rule can write and a `:*` rule
-/// then admitted.
+/// A reading of its own could take what the header refuses: `[good.com]:443` as `good.com`, `+443`
+/// as 443, `::1:443` cut at its last `:`, or port 0, which no rule can write and a `:*` rule would
+/// then admit.
 pub(super) fn connect_authority(target: &str) -> Option<(String, u16)> {
     match request_authority(target)? {
         (host, Some(port)) => Some((host, port)),
@@ -444,14 +444,14 @@ pub(super) fn request_authority(value: &str) -> Option<(String, Option<u16>)> {
 ///
 /// One definition for every plane that asks, because the string sbx authorizes is the string it
 /// forwards: the HTTP/1.1 planes relay the header as written, and h2 re-emits the authority whole.
-/// The planes used to answer apart. The HTTP/1.1 check compared the host alone, so `good.com:8443`
-/// on a tunnel opened to port 443 passed there and was refused on HTTP/2, while the HTTP/2 check
-/// let a port too large to parse through as though none were written. A port that differs is
-/// refused because a front end that routes on `host:port` would take the request somewhere the
-/// verdict never looked; a port that is absent is not, since a client on the scheme's default
-/// port omits it. Userinfo (`victim.example@grpc.test`) names no host here: RFC 9113 §8.3.1 makes
-/// an `:authority` carrying it malformed for an intermediary to relay, and an edge that reads the
-/// segment before the `@` would route on it.
+/// Two checks could answer apart: one comparing the host alone would pass `good.com:8443` on a
+/// tunnel opened to port 443 where the other refuses it, and one that dropped a port too large to
+/// parse would take it as though none were written. A port that differs is refused because a front
+/// end that routes on `host:port` would take the request somewhere the verdict never looked; a port
+/// that is absent is not, since a client on the scheme's default port omits it. Userinfo
+/// (`victim.example@grpc.test`) names no host here: RFC 9113 §8.3.1 makes an `:authority` carrying
+/// it malformed for an intermediary to relay, and an edge that reads the segment before the `@`
+/// would route on it.
 pub(super) fn authority_bound_to(value: &str, host: &str, port: u16) -> bool {
     request_authority(value)
         .is_some_and(|(named, named_port)| named == host && named_port.is_none_or(|p| p == port))
@@ -578,18 +578,17 @@ pub(super) const CHUNK_LINE_MAX: u64 = 8 * 1024;
 
 /// The most trailer lines a chunked body may carry after its zero chunk.
 ///
-/// [`CHUNK_LINE_MAX`] bounds each line and nothing bounded their *number*, so a cage that sent
-/// `0\r\n` and then an endless stream of `x: y\r\n` held a proxy thread in that loop for as long as
-/// it kept writing, holding a `ctx.conns` token with it. No read timeout fires against a peer that
-/// writes continuously, and these bytes are discarded rather than forwarded — so the loop could
-/// run forever over content nothing would ever read.
+/// [`CHUNK_LINE_MAX`] bounds each line and not their *number*. Without this bound, a cage that
+/// sends `0\r\n` and then an endless stream of `x: y\r\n` would hold a proxy thread in that loop
+/// for as long as it keeps writing, and a `ctx.conns` token with it. No read timeout fires against
+/// a peer that writes continuously, and these bytes are discarded rather than forwarded — so the
+/// loop could run forever over content nothing would ever read.
 ///
 /// A count, not a deadline, and the difference is worth naming: neither production caller of
 /// [`read_chunked_body`] hands in a [`Deadlined`] reader (`forward.rs` wraps the client socket in a
 /// plain `BufReader`, and the held-body path takes the caller's), so the whole chunked body — data
 /// and trailers alike — is bounded by size and not by time. Bounding the count ends the unbounded
-/// loop, which is this defect; a slow drip is a property of the body path as a whole and is not
-/// closed here.
+/// loop; a slow drip is a property of the body path as a whole and is not closed here.
 const TRAILER_LINES_MAX: usize = 64;
 
 /// De-chunk a `Transfer-Encoding: chunked` body into one buffer, fail-closed on malformed framing
@@ -637,8 +636,8 @@ pub(crate) fn read_chunk_crlf<R: Read>(r: &mut R) -> io::Result<()> {
 ///
 /// The blank line is required. A body that stops after the zero chunk, or inside a trailer line,
 /// ended before its last line, and the two readers that decode a body refuse it alike, as
-/// [`FramedBody`] reports the same wire as not having ended where its framing said. Both decoders
-/// accepted it, each with its own grammar, while the relay reported it unframed.
+/// [`FramedBody`] reports the same wire as not having ended where its framing said. A decoder that
+/// accepted it would call whole a body the relay reports unframed.
 pub(crate) fn read_chunked_trailers<R: BufRead>(r: &mut R) -> io::Result<()> {
     for _ in 0..=TRAILER_LINES_MAX {
         let line = read_line_bounded(r, CHUNK_LINE_MAX)?;
@@ -691,8 +690,8 @@ pub(crate) fn read_chunk_size_line<R: BufRead>(r: &mut R) -> io::Result<u64> {
 /// handed to Rust's integer parser, which accepts more than the grammar does. This is the same
 /// refusal [`content_length`] makes and for the same reason, so the two framing readers cannot be
 /// laxer than one another: `+a` parses as ten there too, and `str::trim` strips not only SP and
-/// HTAB but U+00A0 and U+3000, so `\u{a0}a` read as ten while an origin server reads those bytes
-/// as part of the size and refuses the line.
+/// HTAB but U+00A0 and U+3000, so `\u{a0}a` would read as ten while an origin server reads those
+/// bytes as part of the size and refuses the line.
 ///
 /// The consequence is sharper here than for a header. [`FramedBody`] relays the size line to the
 /// cage **verbatim** while framing the body from its own reading of it, so a laxity is sbx and
@@ -778,9 +777,8 @@ pub(crate) enum BodyFraming {
     /// ambiguous: a duplicated or unparsable `Content-Length`, a final coding other than `chunked`,
     /// both framings at once, or a control byte the cage's client may split the head by
     /// ([`head_carries_control_byte`]). Ambiguity **degrades to this rather than failing** — the
-    /// forced `Connection: close` makes a close-delimited relay correct, and it is exactly what this
-    /// path did before it framed anything, so framing can shorten the wait but never truncate a
-    /// response it merely failed to understand.
+    /// forced `Connection: close` makes a close-delimited relay correct, so framing can shorten the
+    /// wait but never truncate a response it merely failed to understand.
     ToEof,
 }
 
@@ -950,8 +948,8 @@ pub(super) fn offer_reuse_in_head(head: &[u8], idle: Duration) -> Vec<u8> {
 /// `Proxy-Connection` is the non-standard hop header a proxy-aware client sends and some servers
 /// echo. It describes a hop that ended at sbx, so relaying it tells the cage about a connection it
 /// does not have — the same reason the other two are replaced rather than passed through. The h2
-/// rebuild already dropped it (`forbidden_response_header`), and this was the one header where the
-/// two versions of "strip what is hop-by-hop" disagreed.
+/// rebuild drops it too (`forbidden_response_header`), so the two versions of "strip what is
+/// hop-by-hop" agree.
 fn rewrite_client_connection(head: &[u8], replacement: &[u8]) -> Vec<u8> {
     let (rewritten, terminated) = drop_headers(head, replacement, |name| {
         [&b"connection"[..], b"keep-alive", b"proxy-connection"]
@@ -1221,8 +1219,8 @@ impl<R: BufRead> Read for FramedBody<R> {
 ///
 /// An interrupted read is retried here, as `read_exact` retries one, rather than handed back. The
 /// bytes already read are in `buf` and nowhere else, so a caller that retried would start after
-/// them: the `\r` of a chunk's closing CRLF went missing from the relay, and the CRLF check then
-/// read the bytes after it instead.
+/// them: the `\r` of a chunk's closing CRLF would go missing from the relay, and the CRLF check
+/// would then read the bytes after it instead.
 fn read_full<R: Read>(r: &mut R, buf: &mut [u8]) -> io::Result<usize> {
     let mut got = 0;
     while got < buf.len() {
@@ -1481,21 +1479,21 @@ mod tests {
         );
     }
 
-    /// The same defect as the fold above, in a second spelling, and on the side where the head is
+    /// The same rule as for the fold above, in a second spelling, and on the side where the head is
     /// not written out again.
     ///
     /// `Content-Length : 5` is malformed: RFC 9112 §5.1 admits no whitespace between a field name
     /// and its colon, and says a recipient must reject such a message. Splitting on the colon and
-    /// trimming the name -- which is what this did -- gave sbx a clean `content-length` nobody else
-    /// need agree with. It framed the body at five bytes, announced the connection reusable, and
-    /// relayed the malformed line to the cage verbatim, since a response head crosses as it
-    /// arrived. Whatever the cage's client makes of that line, it is not what sbx made of it, and
-    /// the bytes after the fifth are then read as the head of the next response.
+    /// trimming the name would give sbx a clean `content-length` nobody else need agree with. It
+    /// would frame the body at five bytes, announce the connection reusable, and relay the
+    /// malformed line to the cage verbatim, since a response head crosses as it arrived. Whatever
+    /// the cage's client makes of that line, it is not what sbx makes of it, and the bytes after
+    /// the fifth would then be read as the head of the next response.
     ///
-    /// The request side never had this: a request is reserialized from what sbx parsed, so the
+    /// The request side does not have this: a request is reserialized from what sbx parsed, so the
     /// upstream sees sbx's reading and not the client's spelling. Refusing here is stricter than
-    /// that normalization, and it is the posture the framing readers already take -- an unreadable
-    /// head delimits by close, which is correct rather than merely safe.
+    /// that normalization, and it is the posture the framing readers take -- an unreadable head
+    /// delimits by close, which is correct rather than merely safe.
     #[test]
     fn whitespace_before_a_field_colon_is_refused_rather_than_trimmed_away() {
         let spaced = &b"HTTP/1.1 200 OK\r\nContent-Length : 5\r\n\r\n"[..];
@@ -1777,10 +1775,9 @@ mod tests {
 
     #[test]
     fn malformed_chunked_framing_degrades_to_the_close_rather_than_truncating() {
-        // The rule the increment turns on: framing decides how long to READ, never what to forward.
-        // A body that stops being decodable mid-stream falls back to relaying until the upstream
-        // closes — which is what this path did before it framed anything — so an upstream's framing
-        // bug can never become a truncation the cage blames on sbx.
+        // Framing decides how long to READ, never what to forward. A body that stops being
+        // decodable mid-stream falls back to relaying until the upstream closes, so an upstream's
+        // framing bug can never become a truncation the cage blames on sbx.
         let head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
         let wire = b"5\r\nhello\r\nNOTHEX\r\nrest of it";
         assert_eq!(framed(head, "GET", wire), wire);
@@ -2050,14 +2047,12 @@ mod tests {
     /// Every reader of the request line goes through a helper that splits it the way an origin
     /// server does.
     ///
-    /// The readers that existed were written independently and had the same defect, so the rule is
-    /// pinned by a count rather than by a comment on each: a new one either calls a helper or fails
-    /// here. Two things the first version of this guard got wrong, both of which let a real reader
-    /// through. It named three files and there are five — the cleartext plane and the WebSocket
-    /// plane read the line too — and it matched the literal `request_line.split_whitespace`, which
-    /// rustfmt had already broken across three lines in the very file the list did name, so that
-    /// file counted zero while carrying one. Whitespace is squeezed out of the source before the
-    /// match now, and the population is every plane.
+    /// Each reader is written in a file of its own, so the rule is pinned by a count rather than by
+    /// a comment on each: a new one either calls a helper or fails here. The population is every
+    /// plane that reads the line, the cleartext and the WebSocket ones included, and whitespace is
+    /// squeezed out of the source before the match, since rustfmt may break
+    /// `request_line.split_whitespace` across several lines and a literal match would then count
+    /// zero in a file carrying one.
     #[test]
     fn no_plane_reads_the_request_line_with_a_unicode_aware_split() {
         for (name, src) in [

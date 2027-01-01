@@ -106,8 +106,7 @@ const MAX_HOSTS: usize = 256;
 /// session dies. At an ordinary request rate that is a few writes a second and the interval never
 /// binds. Under a flood it is the difference between the caller in the cage choosing how fast the
 /// host writes to storage and the host choosing: a refused request costs the caller one line on a
-/// socket and was costing the host a rewrite of every row it had ever recorded, measured at roughly
-/// four kilobytes for every sixty bytes asked.
+/// socket, and would cost the host a rewrite of every row it has ever recorded.
 ///
 /// Short enough that a person reading `sbx net stats` beside a running session sees live numbers,
 /// which is the property being traded against — see [`start_flusher`] for the other half of keeping
@@ -824,7 +823,7 @@ fn fold(egress_dir: &Path, prune: bool, remove: &dyn Fn(&Path) -> io::Result<()>
         let session = match read_stats_file(&path) {
             Ok(session) => session,
             Err(e) => {
-                // One taken away since it was listed, by a reset, leaves nothing to keep.
+                // One taken away since it was listed leaves nothing to keep.
                 if name.starts_with(ROLLUP_PREFIX) && e.kind() != io::ErrorKind::NotFound {
                     unread.push(path);
                 }
@@ -874,9 +873,9 @@ fn fold(egress_dir: &Path, prune: bool, remove: &dyn Fn(&Path) -> io::Result<()>
                 kept.merge(&tally);
                 continue;
             }
-            // A file another process removed first counts as gone: `sbx net stats --reset` races
-            // this fold, and a source that is no longer on disk answers for nothing, so its counters
-            // belong in the rollup exactly like a source this pass unlinked itself.
+            // A file another process removed first counts as gone: a source that is not on disk
+            // answers for nothing, so its counters belong in the rollup exactly like a source this
+            // pass unlinked itself.
             let gone = match remove(&path) {
                 Ok(()) => true,
                 Err(err) => err.kind() == io::ErrorKind::NotFound,
@@ -1349,9 +1348,9 @@ mod tests {
         assert_eq!(aggregate(egress, "/p", None), before);
     }
 
-    /// `sbx net stats --reset` removes session files without taking the fold lock, so a source can
-    /// be gone by the time the fold unlinks it. It is gone either way: it answers for nothing on
-    /// disk, so its counters stay in the rollup rather than being dropped as a survivor's.
+    /// A source can be gone by the time the fold unlinks it, whoever removed it. It is gone either
+    /// way: it answers for nothing on disk, so its counters stay in the rollup rather than being
+    /// dropped as a survivor's.
     #[test]
     fn a_source_removed_underneath_the_fold_keeps_its_counters() {
         let dir = TmpDir::new();
@@ -1510,7 +1509,7 @@ mod tests {
             "the session must stay visible to the project that owns it"
         );
 
-        // The read side holds alone, for a file written before that rule existed — or by hand.
+        // The read side holds alone, for a file written by hand or by a version without that rule.
         let forged = "project=/home/u/proj\napi.example.com\t1\t0\t0\nproject=/tmp/x\t0\t0\t1\n";
         assert_eq!(parse(forged).unwrap().project, "/home/u/proj");
     }
@@ -1781,9 +1780,9 @@ mod tests {
     /// than written per decision, and none of it is lost.
     ///
     /// The interval exists because the file is rewritten whole and the destination is the caller's
-    /// to choose: uncapped, an in-cage caller decides how fast the host writes to storage, measured
-    /// at roughly four kilobytes of writes for a sixty-byte refused request. What it must not become
-    /// is a change to what the file *means*, which is what the trailing write settles.
+    /// to choose: uncapped, an in-cage caller would decide how fast the host writes to storage,
+    /// each small refused request costing a rewrite of the file. What it must not become is a
+    /// change to what the file *means*, which is what the trailing write settles.
     #[test]
     fn a_burst_is_rate_limited_but_never_lost() {
         let dir = TmpDir::new();

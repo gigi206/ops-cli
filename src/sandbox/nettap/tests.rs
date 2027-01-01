@@ -562,7 +562,8 @@ fn assert_not_dialled(proxy: &UnixListener) {
 }
 
 /// A refusal cannot be explained to a client that believes it is already speaking to its
-/// destination, so the connection is closed — and, unlike today's silent `ENETUNREACH`, it is named.
+/// destination, so the connection is closed — and it is named, where a bare `ENETUNREACH` would be
+/// silent.
 #[test]
 fn a_refused_request_closes_the_captured_connection() {
     let dir = TmpDir::new();
@@ -606,10 +607,10 @@ fn an_address_the_tap_never_handed_out_is_refused_and_named() {
 }
 
 /// `SO_ORIGINAL_DST` does *not* fail on a connection that was never redirected — it answers with
-/// the socket's own local address (measured: a plain loopback connect returns `127.0.0.1:<the
-/// listener's port>`). So a cage process dialing the tap's port directly arrives here with a
-/// loopback destination, and without its own refusal it would be told it bypassed DNS: a wrong
-/// diagnosis, on a connection that never carried a destination at all.
+/// the socket's own local address (`127.0.0.1:<the listener's port>` for a plain loopback connect).
+/// So a cage process dialing the tap's port directly arrives here with a loopback destination, and
+/// without its own refusal it would be told it bypassed DNS: a wrong diagnosis, on a connection
+/// that never carried a destination at all.
 #[test]
 fn a_connection_made_to_the_tap_itself_is_refused_under_its_own_name() {
     let dir = TmpDir::new();
@@ -849,8 +850,8 @@ fn the_ruleset_leaves_the_cages_own_address_alone() {
 }
 
 /// Two properties nftables itself enforces, and one the egress path depends on. They are asserted
-/// on the text because the kernel is what proves them and a unit test cannot install a rule: the
-/// ruleset was measured against a live namespace, and this pins the spelling that passed.
+/// on the text because the kernel is what proves them and a unit test cannot install a rule: this
+/// pins the spelling the kernel takes.
 #[test]
 fn the_ruleset_keeps_what_nftables_and_the_egress_forwarder_require() {
     let rules = redirect_ruleset();
@@ -1138,8 +1139,9 @@ fn the_taps_arguments_are_parsed_strictly() {
             "descriptor {refused} is not a report channel's end"
         );
     }
-    // The paths the tap reported on before it was handed a channel: a launcher still passing one
-    // is handing over a socket anyone who sees it can reach, which this process must not accept.
+    // Two flags that name a socket by its path: a launcher passing one hands over a socket anyone
+    // who sees it can reach, which this process must not accept. The tap is handed a channel
+    // instead.
     for flag in ["--report", "--control"] {
         assert_eq!(
             parse_tap_args(&[

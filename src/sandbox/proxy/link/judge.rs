@@ -19,12 +19,12 @@
 //! it is handed. The host is taken only as the proxy's planes spell one ([`is_request_host`]): no
 //! byte of it ends the host where a `re:` rule reads it while the resolver reads on.
 //!
-//! Two questions, asked where the proxy used to do the work itself. A **check** replaces the
-//! resolution and the address guard: it answers whether the request may connect, and keeps the
-//! addresses it found. A **connect** replaces the dial: it judges again, dials the addresses the
-//! check kept, and hands the connection over. Two, because a proxy does things between the two that
-//! a request refused by the guard must never reach (it reads the body, asks a signer, learns the
-//! credentials the request carries), and one connect in place of both would move those refusals
+//! Two questions, asked where the work would fall if the proxy did it itself. A **check** stands
+//! for the resolution and the address guard: it answers whether the request may connect, and keeps
+//! the addresses it found. A **connect** stands for the dial: it judges again, dials the addresses
+//! the check kept, and hands the connection over. Two, because a proxy does things between the two
+//! that a request refused by the guard must never reach (it reads the body, asks a signer, learns
+//! the credentials the request carries), and one connect in place of both would move those refusals
 //! after them.
 
 use super::Overlay;

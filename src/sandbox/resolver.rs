@@ -1643,15 +1643,15 @@ mod tests {
 
     /// A plugin's cage carries the same mandatory syscall denylist an agent's cage does.
     ///
-    /// It did not, and the asymmetry ran the wrong way. This is the cage that runs code sbx did not
-    /// write, fetched from a store, and it is also the process a signer's credential is handed to;
-    /// the agent's own cage, running the user's own agent, was the hardened one. A plugin had
+    /// This is the cage that runs code sbx did not write, fetched from a store, and it is also the
+    /// process a signer's credential is handed to, so it needs the hardening at least as much as
+    /// the agent's own cage, running the user's own agent. Without the denylist a plugin would have
     /// `ptrace`, `bpf`, `perf_event_open`, `userfaultfd`, the keyring calls and the whole
     /// mount-and-namespace family available to it.
     ///
     /// Read off the composed argv rather than the spec, because the filters are not in the spec's
-    /// argv at all: they are descriptors prefixed at the invocation, which is exactly the step this
-    /// path was skipping.
+    /// argv at all: they are descriptors prefixed at the invocation, which is exactly the step a
+    /// path of its own could skip.
     #[test]
     fn a_plugin_cage_carries_the_mandatory_seccomp_denylist() {
         use std::os::unix::fs::PermissionsExt;
@@ -2149,7 +2149,7 @@ mod tests {
     /// The two are one fact written twice: `cage_spec` lays these before the grant's binds, and
     /// bwrap resolves a bind's source in the original root, so a grant naming one replaces it with
     /// the host's. A mount added here and not there would be reachable again with nothing to say
-    /// so, which is exactly how the `/proc` case arrived.
+    /// so.
     #[test]
     fn every_structural_mount_of_the_plugin_cage_is_named_in_the_grant_denylist() {
         let dir = TmpDir::new();
@@ -2537,14 +2537,13 @@ mod tests {
         assert_eq!(out.trim_end(), "started=0");
     }
 
-    /// A program already looked up is not queried again, measured rather than reasoned about.
+    /// A program already looked up is not queried again.
     ///
     /// Every secret in a task resolves in its own cage, and each cage composes its own grant, so a
     /// task naming several secrets of one scheme walks this path once per secret with the same
     /// program every time. The store engine is driven through a stand-in that records one line per
     /// invocation, so the file's length is the number of processes actually spawned, not an
-    /// estimate of it: two calls, one subprocess. Without the memo it reads two, which is what this
-    /// measured before it existed.
+    /// estimate of it: two calls, one subprocess. Without the memo it would read two.
     ///
     /// The program path is unique to this test. The memo lives for the process, so a path shared
     /// with another test would be answered from its entry and this stand-in would never run.
@@ -2866,10 +2865,10 @@ printf 'run-%s' "$n""#,
     /// The rule the cage test below cannot state on a host that cannot sandbox: a configured
     /// path-valued variable is bound and passed, or neither.
     ///
-    /// The relative case was warned about, not bound, and passed anyway — so the plugin was handed
-    /// a path the cage does not have instead of being left to read its own default, which is the
+    /// A relative value that was warned about, not bound, and passed anyway would hand the plugin a
+    /// path the cage does not have instead of leaving it to read its own default, which is the
     /// exact failure `allow_env_paths` exists to remove. The sibling rule for a value read from
-    /// sbx's own environment has always dropped both.
+    /// sbx's own environment drops both too.
     #[test]
     fn a_configured_path_that_cannot_be_bound_is_not_passed_either() {
         let paths = vec!["STORE".to_string()];
@@ -3015,10 +3014,10 @@ printf 'run-%s' "$n""#,
     }
 
     /// The same rule for a value that comes from a `[plugin.<name>]` table rather than from sbx's
-    /// environment. That path warned that it was not binding the value and then passed the variable
-    /// anyway, so the plugin was handed a relative path the cage does not have instead of being
-    /// left to read its own default. A refused value does not fall back to the ambient one either:
-    /// the config named it, so the ambient answer is not what was asked for.
+    /// environment. Warning that the value is not bound and then passing the variable anyway would
+    /// hand the plugin a relative path the cage does not have instead of leaving it to read its own
+    /// default. A refused value does not fall back to the ambient one either: the config named it,
+    /// so the ambient answer is not what was asked for.
     #[test]
     fn run_drops_a_relative_configured_path_variable_along_with_its_bind() {
         let Some(bwrap) = sandbox_prereqs() else {
@@ -3361,8 +3360,8 @@ printf 'run-%s' "$n""#,
     /// This is the property killing the process does *not* give: `sh` forks `sleep`, `sleep`
     /// inherits the descriptor, and killing the shell leaves the write end held for another thirty
     /// seconds. So the wait is what is bounded — the readers are abandoned where they stand — and
-    /// the elapsed time is the only thing that says so. Measured before it was written: reading to
-    /// EOF after the kill took the full thirty seconds.
+    /// the elapsed time is the only thing that says so: reading to EOF after the kill would take
+    /// the full thirty seconds.
     #[test]
     fn a_command_whose_pipe_outlives_it_does_not_hold_the_call() {
         let started = std::time::Instant::now();

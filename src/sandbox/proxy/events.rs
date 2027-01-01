@@ -371,10 +371,10 @@ struct Sent {
 }
 
 // An event runs to a few hundred bytes against a barrier's eight, which the size lint flags. The
-// queue's slots held a whole event before barriers crossed it, and a barrier is one per flush, so a
-// slot is the size of an event either way; boxing would add an allocation to every event the proxy
-// reports for no memory saved. Written above the doc block rather than under it: a `//` between the
-// `///` and the item severs the two.
+// queue's slots hold a whole event, and a barrier is one per flush, so a slot is the size of an
+// event either way; boxing would add an allocation to every event the proxy reports for no memory
+// saved. Written above the doc block rather than under it: a `//` between the `///` and the item
+// severs the two.
 /// What the queue carries to the thread writing the channel.
 #[allow(clippy::large_enum_variant)]
 enum Outgoing {

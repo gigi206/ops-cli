@@ -1579,8 +1579,8 @@ mod tests {
     }
 
     /// A read-only bind refuses a write exactly like a read-only mask, and only after the work
-    /// that produced the bytes — the shape this section exists to announce. Listing one and not
-    /// the other left the caveat below promising that an unlisted path takes a write.
+    /// that produced the bytes — the shape this section exists to announce. Listing one and not the
+    /// other would leave the caveat below promising that an unlisted path takes a write.
     #[test]
     fn a_read_only_bind_is_listed_beside_a_read_only_mask() {
         let (_tmp, masks) = masks_for(&[], &["certs/"]);
@@ -2135,7 +2135,7 @@ mod tests {
         let text = egress_contract(&NetworkPolicy::Shared, &[]);
         assert!(text.contains("host network"));
         assert!(text.contains("TCP and"));
-        // The blocking content bug: never claim ICMP/ping works under shared.
+        // Never claim that ICMP or ping works under shared.
         assert!(!text.to_lowercase().contains("icmp works"));
         assert!(!text.to_lowercase().contains("ping works"));
     }

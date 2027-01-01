@@ -494,7 +494,7 @@ impl SignerProcess {
             brokers: &[],
         };
         // Shared with the broker (`spawn_caged_plugin`): the pair, the deadlines, the
-        // clone-before-spawn ordering and the stdio handover were written out here as well.
+        // clone-before-spawn ordering and the stdio handover.
         let super::resolver::CagedPlugin {
             child,
             writer,
@@ -840,7 +840,7 @@ mod tests {
     /// One header spelt two ways is refused, and the refusal says which header. The count that
     /// separates "declared" from "left over" cannot tell the two causes apart on its own: the case
     /// duplicate is left over *because* the walk already took its twin, so reading it as an
-    /// undeclared header produced a sentence with an empty list — a refusal naming nothing.
+    /// undeclared header would produce a sentence with an empty list — a refusal naming nothing.
     #[test]
     fn one_header_set_under_two_spellings_is_refused_by_name() {
         let err = answer(serde_json::json!({

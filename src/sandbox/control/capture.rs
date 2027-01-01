@@ -1062,9 +1062,9 @@ mod tests {
     }
 
     /// A credential re-resolved between the exchange and its filing — a `401` refresh, the ordinary
-    /// case — must not leave the superseded value in the ring. The masking ran against the *live*
-    /// needles only, so the token the exchange actually carried was the one value it could not
-    /// mask, and `sbx net logs --with-headers` printed it in cleartext.
+    /// case — must not leave the superseded value in the ring. Masking against the *live* needles
+    /// only, the token the exchange actually carried would be the one value left unmasked, and
+    /// `sbx net logs --with-headers` would print it in cleartext.
     #[test]
     fn a_superseded_credential_is_still_masked_out_of_a_capture_filed_after_the_refresh() {
         use crate::sandbox::proxy::{CredentialSet, Credentials};
@@ -1105,17 +1105,17 @@ mod tests {
     /// A credential still in use is never trimmed out of the masking set, however long the launch
     /// runs.
     ///
-    /// The set is capped, and the cap dropped from the front on the reasoning that the live values
-    /// are appended last. They are not: the merge does not re-append a value already in the
-    /// history, so a credential declared once and never re-resolved keeps the index it was seeded
-    /// at while a refreshing token pushes the union past the ceiling. The static one was then
-    /// dropped — and the very `insert` that dropped it filed *its* capture against the trimmed
-    /// set, so that one exchange went into the ring with the key in cleartext for
-    /// `sbx net logs --with-headers` to print.
+    /// The set is capped, and the live values are not always the last ones in it: the merge does
+    /// not re-append a value already in the history, so a credential declared once and never
+    /// re-resolved keeps the index it was seeded at while a refreshing token pushes the union past
+    /// the ceiling. A cap that dropped from the front would then drop the static one — and the very
+    /// `insert` that dropped it would file *its* capture against the trimmed set, so that one
+    /// exchange would go into the ring with the key in cleartext for `sbx net logs --with-headers`
+    /// to print.
     ///
     /// Checked on every round rather than at the end, because the window is one insert wide: the
-    /// round after the drop finds the value missing from the history and re-appends it at the
-    /// tail, which repairs the set and hides the exchange that was already filed.
+    /// round after such a drop would find the value missing from the history and re-append it at
+    /// the tail, which repairs the set and hides the exchange already filed.
     #[test]
     fn a_static_credential_is_never_trimmed_out_of_the_set_that_masks_its_own_capture() {
         use crate::sandbox::proxy::{CredentialSet, Credentials};

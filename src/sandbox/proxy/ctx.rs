@@ -945,9 +945,8 @@ fn announced(kind: StatKind, reason: &str, muted: bool, notices: bool) -> bool {
 ///
 /// It **amends** the policy rather than rebuilding one, and that is the whole point: this is the
 /// policy the proxy context reads every transport setting from, and a rebuild carries only the
-/// settings someone remembered to name. The list was right until each new setting was added — the
-/// idle bound and the connection cap were both dropped here on their first day, found by a test that
-/// asked what the wire actually said. [`EgressPolicy::with_rules`] cannot drop what it never
+/// settings someone remembered to name. Such a list is right only until the next setting is added,
+/// and then drops it with nothing to say so. [`EgressPolicy::with_rules`] cannot drop what it never
 /// touches.
 pub(crate) fn union_with_builtin(user: EgressPolicy) -> EgressPolicy {
     let mut allow = user.allow_rules().to_vec();
@@ -1121,13 +1120,13 @@ mod wiring_tests {
 
     /// The command a refusal *notification* offers is the command the refusal *body* offers.
     ///
-    /// The notification exists precisely because the agent is under no obligation to surface a `403`
-    /// body, so the copy-paste fix a person actually reads is this one — and it was built from the
-    /// bare host while both bodies spelled a destination. A `denied-default` on `:8443` told the
-    /// user to run `sbx net allow api.test`, which writes an https rule on **443** and leaves the
-    /// retry refused by the very policy they had just been told to fix; a cleartext refusal got the
-    /// same command, which writes an https rule that cannot open the clear at all. Both now go
-    /// through the one [`rule_destination`](super::rule_destination) the bodies use.
+    /// The notification exists precisely because the agent is under no obligation to surface a
+    /// `403` body, so the copy-paste fix a person actually reads is this one. Built from the bare
+    /// host while both bodies spell a destination, it would mislead: a `denied-default` on `:8443`
+    /// would tell the user to run `sbx net allow api.test`, which writes an https rule on **443**
+    /// and leaves the retry refused by the very policy they have just been told to fix; a cleartext
+    /// refusal would get the same command, which writes an https rule that cannot open the clear at
+    /// all. Both go through the one [`rule_destination`](super::rule_destination) the bodies use.
     #[test]
     fn a_refusal_notification_offers_the_destination_it_was_refused_on() {
         fn announced(proto: crate::sandbox::control::Proto, port: u16) -> String {

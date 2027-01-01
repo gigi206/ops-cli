@@ -2788,9 +2788,8 @@ fn format_event_line(ev: &LogEvent) -> String {
 mod tests {
     /// `as_str` and `parse` are a pair, and only one of them is checked by the compiler: `parse`
     /// matches on `&str` with a fallback, so a variant added to `as_str` alone compiles and then
-    /// **silently drops the event** on the reader's side of the control wire. That is not a
-    /// hypothetical: `resolved` and `dns` were added to `as_str` first, and the resolutions the tap
-    /// reported never reached `sbx net logs` until this guard was written.
+    /// **silently drops the event** on the reader's side of the control wire: with `resolved` and
+    /// `dns` in `as_str` alone, the resolutions the tap reports would never reach `sbx net logs`.
     #[test]
     fn every_verdict_and_transport_survives_the_control_wire() {
         for v in LogVerdict::ALL {
@@ -3832,8 +3831,8 @@ mod tests {
             "err bad-request\n"
         );
 
-        // `REMEMBER MUTE <rule>` loads into the dedicated mute overlay (a log filter, not a verdict),
-        // so it lands in `mute_snapshot`, never the allow/deny verdict lists.
+        // `REMEMBER MUTE <rule>` loads into the dedicated mute overlay (a log filter, not a
+        // verdict), so it lands in the snapshot's `mute` list, never the allow/deny verdict lists.
         assert_eq!(
             dispatch(
                 "REMEMBER MUTE play.googleapis.com",
@@ -3994,8 +3993,8 @@ mod tests {
         assert!(!manual.is_empty());
         assert_eq!(manual.snapshot().allow.rules().len(), 1);
 
-        // The flow registry: a tunnel opened after the poisoning appears, and closing it removes it
-        // — the half that skipped the removal instead of recovering, which would have left a closed
+        // The flow registry: a tunnel opened after the poisoning appears, and closing it removes
+        // it. A removal that skipped a poisoned lock instead of recovering it would leave a closed
         // tunnel listed for the rest of the session.
         let flows = Arc::new(FlowRegistry::new());
         let poisoner = Arc::clone(&flows);
@@ -4042,13 +4041,13 @@ mod tests {
         );
     }
 
-    /// A command that fills the bound without a terminator was truncated, and a truncated command
-    /// is a different command.
+    /// A command that fills the bound without a terminator is truncated, and a truncated command is
+    /// a different command.
     ///
     /// `REMEMBER ALLOW <rule>` cut short is another rule, and this form loads straight into the
-    /// live overlay the proxy folds into its policy. The reply half of the same exchange already
-    /// refuses a line that filled its bound with no newline, for the mirror-image reason: a partial
-    /// host that `--save` would persist. The command half read it as complete and dispatched it.
+    /// live overlay the proxy folds into its policy. The reply half of the same exchange refuses a
+    /// line that filled its bound with no newline, for the mirror-image reason: a partial host that
+    /// `--save` would persist.
     #[test]
     fn a_command_that_fills_the_bound_without_a_newline_is_refused() {
         use crate::testutil::TmpDir;
@@ -4158,7 +4157,7 @@ mod tests {
     }
 
     /// A `LOG` cursor that does not parse is refused, rather than read as no cursor at all, which
-    /// answered a follow read with the whole window.
+    /// would answer a follow read with the whole window.
     #[test]
     fn a_log_cursor_that_does_not_parse_is_refused() {
         let (state, manual, log, flows) = (
@@ -4786,9 +4785,9 @@ mod tests {
     /// A verdict carrying another incarnation's tag is refused, and the request stays parked.
     ///
     /// The window this closes: the id routes on the pid alone (`control-<pid>.sock`) and the
-    /// sequence restarts at zero in every session, so a session given a dead one's pid was handed
-    /// its predecessor's ids and answered them against its own queue. What the operator meant is
-    /// gone with the session that parked it; `not-found` is what actually happened.
+    /// sequence restarts at zero in every session, so a session given a dead one's pid can be
+    /// handed its predecessor's ids, and would answer them against its own queue. What the operator
+    /// meant is gone with the session that parked it, and `not-found` says so.
     #[test]
     fn a_verdict_tagged_for_another_incarnation_is_refused() {
         let state = Arc::new(PendingState::new());

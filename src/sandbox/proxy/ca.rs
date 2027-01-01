@@ -198,11 +198,10 @@ impl Ca {
             CertificateParams::new(vec![host.to_string()]).map_err(io::Error::other)?;
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
         // An Authority Key Identifier naming the signing CA. RFC 5280 §4.2.1.1 requires it on every
-        // certificate a conforming CA issues (only a self-signed root may omit it), and OpenSSL 3.6
-        // began enforcing that: without it, a client on such a build refuses the leaf outright with
-        // `Missing Authority Key Identifier` and cannot reach any inspected host. Not every TLS
-        // stack checks, which is exactly why its absence went unnoticed — one stack fails, another
-        // does not.
+        // certificate a conforming CA issues (only a self-signed root may omit it), and OpenSSL
+        // enforces that from 3.6 on: without it, a client on such a build refuses the leaf outright
+        // with `Missing Authority Key Identifier` and cannot reach any inspected host. Not every
+        // TLS stack checks, so its absence would go unnoticed on the ones that do not.
         params.use_authority_key_identifier_extension = true;
         let leaf = params
             .signed_by(&leaf_key, &self.issuer)

@@ -1281,13 +1281,13 @@ fn masking_after(
             merged.push(n.clone());
         }
     }
-    // "The live values are appended last" is not enough to make dropping from the front safe, and
-    // this is what the split repairs. A value already in the history is not re-appended by the loop
-    // above, since it is already there, so a credential declared once and never re-resolved (a
-    // static `API_KEY`) stays at index 0 for the life of the launch while a refreshing OAuth token
-    // pushes the set past the cap. A drain from the front then took the static one, and the next
-    // capture was masked against a set no longer containing it: `sbx net logs --with-headers` would
-    // print that key in cleartext.
+    // "The live values are appended last" is not enough to make dropping from the front safe, hence
+    // the split. A value already in the history is not re-appended by the loop above, since it is
+    // already there, so a credential declared once and never re-resolved (a static `API_KEY`) stays
+    // at index 0 for the life of the launch while a refreshing OAuth token pushes the set past the
+    // cap. A drain from the front would then take the static one, and the next capture would be
+    // masked against a set without it: `sbx net logs --with-headers` would print that key in
+    // cleartext.
     //
     // `partition` keeps relative order within each half, which is what the drain depends on: each
     // half stays least-recently-seen-first. And the cap yields before a live value does, since the
@@ -1383,12 +1383,12 @@ const OBSERVE_MIN_LEN: usize = 16;
 ///
 /// Reaching it evicts the least recently learned rather than refusing the new value, and the
 /// difference is the whole of what this ceiling is worth against a cage that fills it deliberately.
-/// Refusing meant eight requests to an allowed host settled the set for the rest of the launch, and
-/// every credential the app obtained afterwards stayed outside the outbound tripwire and the
+/// Refusing would mean eight requests to an allowed host settle the set for the rest of the launch,
+/// and every credential the app obtains afterwards stays outside the outbound tripwire and the
 /// response mask. Under recency the same manoeuvre costs eight further values for every value it
 /// wants uncovered, and covers nothing in the window between a credential being seen and those
-/// eight arriving. It also fits the ordinary case it was written for, an app whose token rotates:
-/// the current values are the ones held.
+/// eight arriving. It also fits the ordinary case, an app whose token rotates: the current values
+/// are the ones held.
 const OBSERVE_MAX: usize = 8;
 
 /// The credential inside an auth header value: the token, with a `Bearer`/`Basic`/`Token` scheme
@@ -3061,11 +3061,12 @@ mod tests {
         );
     }
 
-    /// The same exclusion, reached through the spelling that used to slip past it. The strip on the
-    /// injection path compares header names with [`super::header_name_eq`], which folds `_` onto `-`;
-    /// this filter compared case only. So an injection declared `X_Api_Key` stripped the client's
-    /// `X-Api-Key` and this filter did not recognise the two as the same header — the placeholder was
-    /// learned, and the very next request carrying it was refused as an outbound leak.
+    /// The same exclusion, reached through the spelling a comparison by case alone would let past.
+    /// The strip on the injection path compares header names with [`super::header_name_eq`], which
+    /// folds `_` onto `-`, and this filter has to as well. With case alone folded here, an
+    /// injection declared `X_Api_Key` would strip the client's `X-Api-Key` and this filter would
+    /// not recognise the two as the same header — the placeholder would be learned, and the very
+    /// next request carrying it refused as an outbound leak.
     ///
     /// Teeth: with the filter back on `eq_ignore_ascii_case`, `kept` is 2 and the placeholder has a
     /// needle. The `Authorization` in the same head is the other half of the assertion — it is not

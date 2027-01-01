@@ -536,8 +536,8 @@ fn configure(holder: libc::pid_t, info: OwnedFd, block: OwnedFd, tap: Option<&Ta
 
     // Stand the transparent-capture tap up, if the launcher wired one. Best-effort by design: the
     // tap is not a containment layer, so every failure here degrades to the environment-variable
-    // egress path — which is what the cage had before this existed — rather than failing the
-    // launch. The empty namespace and the host proxy are untouched either way.
+    // egress path rather than failing the launch. The empty namespace and the host proxy are
+    // untouched either way.
     let tap = tap.and_then(wire_tap);
     let _ = write_byte(&block);
     drop(block);
@@ -1289,8 +1289,8 @@ fn wire_tap(tap: &TapWiring) -> Option<std::process::Child> {
     // the kernel's route lookup — which precedes the `nat` `OUTPUT` hook for locally generated
     // traffic — refuses every connect with `ENETUNREACH` before netfilter is consulted at all. The
     // rules and the tap are therefore unreachable rather than harmful, and the cage behaves exactly
-    // as it did before capture existed. Killing the tap would change nothing for the cage and would
-    // open a window where a connect could arrive at a port that had just stopped listening.
+    // as one without capture. Killing the tap would change nothing for the cage and would open a
+    // window where a connect could arrive at a port that has just stopped listening.
     if let Err(e) = with_netlink(add_default_route) {
         degraded(&format!("the capture route could not be installed ({e})"));
     }
@@ -1950,8 +1950,8 @@ mod tests {
 
     /// The default route is what makes the redirect reachable at all: for a locally generated
     /// packet the kernel looks the route up **before** the `nat` `OUTPUT` hook, so without one a
-    /// connect fails `ENETUNREACH` and the tap listens to silence. Measured that way on a real
-    /// launch, which is why the body is pinned here.
+    /// connect fails `ENETUNREACH` and the tap listens to silence, which is why the body is pinned
+    /// here.
     #[test]
     fn the_default_route_body_is_a_zero_prefix_through_the_dummys_own_subnet() {
         let body = default_route_body(7);

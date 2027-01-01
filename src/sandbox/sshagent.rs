@@ -1485,11 +1485,11 @@ mod tests {
 
     #[test]
     fn a_cage_connection_that_says_nothing_is_given_up_on_and_recorded() {
-        // A connection costs the session a thread and one of `MAX_CONCURRENT_CONNS` slots, and used
-        // to cost it a connection to the user's own agent as well — all of it committed before the
-        // cage had said a word. Silent connections could therefore fill the ceiling and leave the
-        // cage's own `ssh` with no broker to reach. The deadline is what bounds that, and the
-        // record is what makes it visible rather than a channel that mysteriously stopped working.
+        // A connection costs the session a thread and one of `MAX_CONCURRENT_CONNS` slots,
+        // committed before the cage has said a word. Silent connections could therefore fill the
+        // ceiling and leave the cage's own `ssh` with no broker to reach. The deadline is what
+        // bounds that, and the record is what makes it visible rather than a channel that
+        // mysteriously stops working.
         let (cage, _held) = UnixStream::pair().expect("a socket pair");
         let ring = AgentRing::new(64);
 
@@ -1522,10 +1522,10 @@ mod tests {
 
     #[test]
     fn a_cage_connection_that_trickles_is_given_up_on_at_the_deadline() {
-        // The other half of the same bound, and the one a socket timeout alone did not give: a
-        // message arrives across several reads, so a client sending one byte just inside the timeout
-        // reset it forever and held a thread and one of `MAX_CONCURRENT_CONNS` slots for as long as
-        // it liked. The budget is wall-clock, so the dribble buys nothing.
+        // The other half of the same bound, and the one a socket timeout alone does not give: a
+        // message arrives across several reads, so a client sending one byte just inside the
+        // timeout would reset it forever and hold a thread and one of `MAX_CONCURRENT_CONNS` slots
+        // for as long as it liked. The budget is wall-clock, so the dribble buys nothing.
         let (cage, mut held) = UnixStream::pair().expect("a socket pair");
         let ring = AgentRing::new(64);
         let first_message = std::time::Duration::from_millis(200);
@@ -1982,11 +1982,11 @@ mod tests {
 
     /// What a launch does with `confirm`, including the arm no host these tests run on can reach.
     ///
-    /// `search` is already driven with empty candidate lists above, but the *decision* it feeds was
-    /// only reachable through the launch, which searches the real host — and this one always has a
-    /// helper. The distinction that carries the security is between the two arms that both wire no
-    /// helper: not asking means sign without prompting, asking and finding none means **no agent at
-    /// all**. Collapsing them would hand the cage a key while dropping the condition it was granted
+    /// `search` is already driven with empty candidate lists above, but reaching the *decision* it
+    /// feeds through the launch would search the real host, which may well have a helper. The
+    /// distinction that carries the security is between the two arms that both wire no helper: not
+    /// asking means sign without prompting, asking and finding none means **no agent at
+    /// all**. Collapsing them would hand the cage a key while dropping the condition it is granted
     /// under, and nothing in the types stops that collapse.
     #[test]
     fn confirm_with_no_helper_on_the_host_refuses_the_grant_rather_than_dropping_the_prompt() {
@@ -2370,11 +2370,11 @@ mod tests {
     /// OpenSSH numbers each add twice: `SSH_AGENTC_ADD_RSA_ID_CONSTRAINED` (24) beside
     /// `SSH_AGENTC_ADD_RSA_IDENTITY` (7), `SSH2_AGENTC_ADD_ID_CONSTRAINED` (25) beside
     /// `SSH2_AGENTC_ADD_IDENTITY` (17), and `SSH_AGENTC_ADD_SMARTCARD_KEY_CONSTRAINED` (26) beside
-    /// `SSH_AGENTC_ADD_SMARTCARD_KEY` (20). 26 sat in the *remove* arm, so an attempt to plant a
-    /// key — the most alarming thing this broker can witness, and what `ssh-add -s <provider> -c`
-    /// sends — was filed as an attempted removal; 24 sat in no arm at all and read as a type the
-    /// broker had never heard of. The allowlist refuses every one of them whatever they are called,
-    /// so nothing was ever granted: what was wrong was the account of it.
+    /// `SSH_AGENTC_ADD_SMARTCARD_KEY` (20). With 26 in the *remove* arm, an attempt to plant a key
+    /// — the most alarming thing this broker can witness, and what `ssh-add -s <provider> -c` sends
+    /// — would be filed as an attempted removal; with 24 in no arm at all, it would read as a type
+    /// the broker has never heard of. The allowlist refuses every one of them whatever they are
+    /// called, so nothing is granted either way: what is at stake is the account of it.
     #[test]
     fn a_constrained_key_add_is_recorded_as_a_key_add_and_not_as_a_removal() {
         for kind in [7u8, 17, 24, 25] {

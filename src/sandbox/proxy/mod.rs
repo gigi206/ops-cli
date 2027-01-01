@@ -702,13 +702,14 @@ fn handle_client(mut client: UnixStream, ctx: &ProxyCtx) -> io::Result<()> {
             //
             // `ctx.idle` alone, not `min` with the request timeout. The two answer different
             // questions — how long one request may take, against how long a caller may think
-            // between requests — and the `min` silently capped the configured one: with
-            // `idle_timeout = "2m"` the tunnel was closed after 30 seconds while the response head
-            // told the client `Keep-Alive: timeout=120` ([`super::wire::offer_reuse_in_head`] reads
-            // `ctx.idle`). A client that believes what it was told reuses at 60 seconds and finds
-            // the connection gone, which for a request the proxy must not repeat is a failed call.
-            // The cost of honouring it is the one `idle_timeout` is documented to carry, a host
-            // thread and a descriptor per idle connection, bounded by `max_connections`.
+            // between requests — and the `min` would silently cap the configured one: with
+            // `idle_timeout = "2m"` the tunnel would be closed after 30 seconds while the response
+            // head tells the client `Keep-Alive: timeout=120` ([`super::wire::offer_reuse_in_head`]
+            // reads `ctx.idle`). A client that believes what it was told would reuse at 60 seconds
+            // and find the connection gone, which for a request the proxy must not repeat is a
+            // failed call. The cost of honouring it is the one `idle_timeout` is documented to
+            // carry, a host thread and a descriptor per idle connection, bounded by
+            // `max_connections`.
             let _ = br.get_ref().sock.set_read_timeout(Some(ctx.idle));
         }
         match serve_tunneled_request(br, ctx, &who, &connect_host, port)? {
@@ -1533,9 +1534,8 @@ impl BodyLimits {
     /// size, including the one where the share bites, which is not the machine the tests happen to
     /// run on.
     ///
-    /// A host whose RAM cannot be read gets the multiple alone: that was the whole bound until now,
-    /// and failing open here keeps a launch working where `/proc` is not readable rather than
-    /// silently shrinking its budget to zero.
+    /// A host whose RAM cannot be read gets the multiple alone: failing open here keeps a launch
+    /// working where `/proc` is not readable rather than silently shrinking its budget to zero.
     ///
     /// The floor is one body. A budget below `per_request` would refuse every chunked upload
     /// outright, which turns a bound on *concurrency* into a switch that turns the feature off, and
@@ -1556,12 +1556,12 @@ impl BodyLimits {
 /// A body the proxy holds is one it can send a second time, and that is the whole of what makes a
 /// request eligible for a pooled upstream connection: a connection the far side closed while it was
 /// parked only shows up after the write, so a body already streamed away cannot be recovered. A
-/// streamed body therefore opened its own connection and paid a TLS handshake for it, every time.
+/// streamed body therefore opens its own connection and pays a TLS handshake for it, every time.
 ///
 /// Holding it instead trades a copy for that handshake, so the ceiling is where the two meet. The
-/// handshake is a fixed cost and the copy grows with the body, which puts the crossing at several
-/// hundred kilobytes on this machine; this sits comfortably below it and covers the request bodies
-/// an API client actually sends. Past it the request streams exactly as it did before.
+/// handshake is a fixed cost and the copy grows with the body; this ceiling stays below the size
+/// where the copy costs more, and covers the request bodies an API client actually sends. Past it
+/// the request streams.
 const POOL_HOLD_MAX: u64 = 256 * 1024;
 
 /// The reason token a request refused for want of buffer budget carries. Its own token, and a
@@ -1742,13 +1742,13 @@ pub(crate) fn one_writer_a_header<'a, N: Ord>(
 ///
 /// Read off the answer rather than off the declarations, because for a signer the two differ: a
 /// manifest's `sets_headers` is what the plugin *may* set, and a plugin that declines one on this
-/// request leaves the client's own copy of that header on the wire. Asking the declaration told
-/// `observe_head` to skip a header nothing had replaced, so a credential the cage sent for itself
-/// there was never learned — not redacted in `sbx net logs`, and not covered by the outbound
+/// request leaves the client's own copy of that header on the wire. Asking the declaration would
+/// tell `observe_head` to skip a header nothing replaced, so a credential the cage sends for itself
+/// there would never be learned — not redacted in `sbx net logs`, and not covered by the outbound
 /// tripwire afterwards, on any plane.
 ///
-/// It is also the list [`reserialize_request`] strips by, so the two now answer with one voice:
-/// exactly the headers sbx replaced are the ones skipped.
+/// It is also the list [`reserialize_request`] strips by, so the two answer with one voice: exactly
+/// the headers sbx replaced are the ones skipped.
 fn injected_names(injected: &[(String, String)]) -> Vec<&str> {
     injected.iter().map(|(name, _)| name.as_str()).collect()
 }
@@ -1766,10 +1766,10 @@ fn injected_names(injected: &[(String, String)]) -> Vec<&str> {
 /// Each inspected plane still decides *when* it holds a final status, because they read it from
 /// different places: the two HTTP/1.1 planes parse a status line and skip the interim `1xx` they
 /// already relayed, while the h2 plane takes the response's `:status` directly. What happens once
-/// they hold one is a single decision, and lives here — written out per plane it had already
-/// drifted, the h2 copy recording the status without the refresh, so an injected token that went
-/// stale mid-session stayed stale for every later stream on that plane while the very same
-/// credential refreshed on the other two.
+/// they hold one is a single decision, and lives here — written out per plane it could drift, and a
+/// copy that recorded the status without the refresh would leave an injected token that goes stale
+/// mid-session stale for every later stream on that plane, while the very same credential refreshes
+/// on the other two.
 fn note_final_status(
     ctx: &ProxyCtx,
     seq: Option<u64>,
@@ -2205,15 +2205,15 @@ fn relay_response_head<R: BufRead, W: Write>(
             });
         }
         // A head that ran past the budget without its blank line, which the reader signals by
-        // handing back more than it was given. Relaying it as a head plus a `ToEof` body is what
-        // this used to do, and it splits one byte stream across two maskers: the head's runs once
-        // over its own bytes and the body's carry starts empty, so a needle straddling the cut is
-        // seen by neither and reaches the cage in the clear. That is the one thing the mask on a
-        // relayed head exists to stop. The truncation was already breaking the exchange — the rest
-        // of the head crossed as body and the connection could not be reused — so the honest answer
-        // is to refuse under its own reason rather than relay a message no client can read. The
-        // other way a head arrives incomplete is an upstream that closed or timed out mid-head:
-        // that one says something different about the server and keeps `upstream-closed`.
+        // handing back more than it was given. Relaying it as a head plus a `ToEof` body would
+        // split one byte stream across two maskers: the head's runs once over its own bytes and the
+        // body's carry starts empty, so a needle straddling the cut would be seen by neither and
+        // reach the cage in the clear. That is the one thing the mask on a relayed head exists to
+        // stop. The truncation breaks the exchange anyway — the rest of the head would cross as
+        // body and the connection could not be reused — so the honest answer is to refuse under its
+        // own reason rather than relay a message no client can read. The other way a head arrives
+        // incomplete is an upstream that closed or timed out mid-head: that one says something
+        // different about the server and keeps `upstream-closed`.
         if !complete && head.len() > HEAD_MAX {
             return Ok(RelayedHead {
                 head: Vec::new(),
@@ -2375,8 +2375,8 @@ impl NoFinalHead {
     /// Every plane writes this one refusal when its upstream yields no final response: for the
     /// three causes the relay reports, and for a request the upstream would not take, which is
     /// [`Self::UpstreamClosed`] reached earlier — the connection reset or closed under the write.
-    /// That last one used to leave the plane as a bare error, dropping the client's connection with
-    /// no status and leaving no line in the log beside the allow already recorded.
+    /// Leaving the plane as a bare error, that last one would drop the client's connection with no
+    /// status and leave no line in the log beside the allow already recorded.
     #[allow(clippy::too_many_arguments)]
     fn refuse<W: Write>(
         self,
@@ -2412,13 +2412,12 @@ const INTERIM_HEAD_MAX: usize = 8;
 
 /// What a relayed head should tell the client about the **client's own** connection.
 ///
-/// Neither variant relays the upstream's answer. What the upstream said describes the *upstream's*
-/// socket, and the two legs are not the same connection: a plane that serves one request had been
-/// passing a `Connection: close` request's response through untouched, on the reasoning that such a
-/// response must itself say `close`. It must, but saying so is the upstream's job, and an upstream
-/// that answers `keep-alive` anyway would have told the cage it could send a second request into a
-/// connection sbx is about to close. sbx states its own answer instead, which it is the only side
-/// in a position to know.
+/// What the upstream said describes the *upstream's* socket, and the two legs are not the same
+/// connection, so neither variant relays the upstream's answer. A response to a `Connection: close`
+/// request must itself say `close`, but saying so is the upstream's job, and one that answers
+/// `keep-alive` anyway, passed through untouched, would tell the cage it can send a second request
+/// into a connection sbx is about to close. sbx states its own answer instead, which it is the only
+/// side in a position to know.
 enum ClientLeg {
     /// Rewrite the final head to `Connection: close`: this connection serves one request, and the
     /// client is told so rather than left to find out when the stream ends.
@@ -2933,11 +2932,10 @@ fn names_a_websocket(method: &str) -> bool {
 /// the target, reject request smuggling, reject request fronting, and refuse an outbound credential
 /// leak. `Ok(None)` means the request was refused and the refusal already written.
 ///
-/// Written once for both inspected planes on purpose. The per-plane copy is precisely the mistake
-/// [`wire::inspect_framing`] exists to have fixed — its own header records that a bare CR reached
-/// two planes after being refused on the third, and that the reason tokens diverged for years,
-/// because the check was written per plane. Step 2 here is the call to that fix; steps 1, 3 and 4
-/// were still copied, and now are not.
+/// Written once for both inspected planes on purpose. Copied per plane, the checks could drift
+/// apart with nothing to say so (a bare CR refused on one plane and relayed by another, or two
+/// reason tokens for one refusal), which is what [`wire::inspect_framing`], step 2 here, exists to
+/// prevent for the framing.
 ///
 /// The `push_log` / `outcome` split is deliberate and load-bearing: steps 1 and 2 log without
 /// counting, steps 3 and 4 log and count. It is the part most likely to drift under copying, which
@@ -3177,12 +3175,13 @@ mod suggestion_tests {
 
     /// A `denied-default` body hands the agent a command to run, so that command has to admit the
     /// request it was printed for. A bare host is an `https://` rule on **443**: for a refusal on
-    /// `:8443` the suggestion `sbx net allow api.test` wrote a rule that changed nothing observable
-    /// — the retry was refused again, by the policy the user had just been told to fix.
+    /// `:8443` the suggestion `sbx net allow api.test` would write a rule that changes nothing
+    /// observable — the retry would be refused again, by the policy the user has just been told to
+    /// fix.
     ///
     /// The assertion runs on the sentence [`PolicyRefusal::message`] actually prints, not on the
-    /// token helper beside it: the defect was the refusal arm passing the bare host, so a test that
-    /// only exercised the helper would pass with the bare host back in the body.
+    /// token helper beside it: the refusal arm is what passes the destination, so a test that only
+    /// exercised the helper would pass with the bare host in the body.
     #[test]
     fn a_denied_default_suggestion_admits_the_port_it_was_refused_on() {
         let ctx = ProxyCtx::new(
@@ -3233,9 +3232,9 @@ mod suggestion_tests {
     ///
     /// `sbx net allow host` writes an `https`/443 rule, which opens nothing on the clear at all —
     /// the granted egress and the requested egress then have no port and no layer in common. Naming
-    /// the scheme and dropping the port, which the cleartext refusal body did, is the same defect
-    /// the inspected-TLS suggestion above was fixed for: an `http://` entry defaults to port 80, so
-    /// a refusal on `:8080` was answered with a command that opens a port nothing asked for.
+    /// the scheme and dropping the port is the defect the inspected-TLS test above rules out: an
+    /// `http://` entry defaults to port 80, so a refusal on `:8080` would be answered with a
+    /// command that opens a port nothing asked for.
     #[test]
     fn a_cleartext_denied_default_suggestion_admits_the_scheme_and_the_port_it_was_refused_on() {
         for port in [80u16, 8080] {

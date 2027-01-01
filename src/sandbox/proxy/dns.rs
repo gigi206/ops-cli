@@ -244,8 +244,8 @@ pub(super) fn caching_resolver(ttl: Duration, cap: usize) -> Resolver {
 /// The same number the leaf certificate cache holds, and the same number by derivation rather than
 /// by coincidence: both are keyed by the hosts one launch actually talks to, and in both the key is
 /// chosen by the cage. Which hosts those are is not "a handful" whenever a rule is a pattern — a
-/// `re:.*` or a `*.example.com` admits as many distinct names as an agent cares to invent, and each
-/// one resolved was an entry that stayed for the life of the launch.
+/// `re:.*` or a `*.example.com` admits as many distinct names as an agent cares to invent, and
+/// without a ceiling each one resolved would be an entry that stays for the life of the launch.
 pub(super) const DNS_CACHE_CAP: usize = super::ca::LEAF_CACHE_CAP;
 
 /// The cache core of [`caching_resolver`], parameterised by the inner resolver so its behaviour is
@@ -313,8 +313,8 @@ mod tests {
     /// it still is.
     ///
     /// The ceiling exists because "a proxy fronts a handful of hosts" stops being true the moment a
-    /// rule is a pattern: a `re:.*` admits as many names as an agent invents, and each resolved one
-    /// used to stay for the life of the launch.
+    /// rule is a pattern: a `re:.*` admits as many names as an agent invents, and without a ceiling
+    /// each resolved one would stay for the life of the launch.
     #[test]
     fn a_flood_of_distinct_hosts_stops_being_remembered_at_the_ceiling() {
         use std::sync::atomic::Ordering;
@@ -344,11 +344,11 @@ mod tests {
         );
     }
 
-    /// The ttl frees room, because it now governs more than reads.
+    /// The ttl frees room, because it governs more than reads.
     ///
-    /// It only ever governed reads: an entry for a host never asked for again was never removed, so
-    /// a cache filled once stayed filled. Without the sweep a ceiling would turn that into a cache
-    /// that stops working after the first flood.
+    /// Governing reads alone, it would never remove an entry for a host never asked for again, so a
+    /// cache filled once would stay filled, and the ceiling would turn that into a cache that stops
+    /// working after the first flood.
     #[test]
     fn an_expired_entry_makes_room_rather_than_holding_the_ceiling() {
         use std::sync::atomic::Ordering;

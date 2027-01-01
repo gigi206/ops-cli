@@ -415,18 +415,18 @@ pub(super) fn serve_tunneled_request(
     // costs no connection. Released with the buffer it covers, once the forwarded bytes are on the
     // wire: holding it through the response relay would turn a ceiling on what is *held* into a
     // limit on how many responses may be in flight.
-    // Whether a `Content-Length` body is read into memory although nothing asked for its digest.
-    // A performance decision, not a policy one: a held body is a re-sendable one, and re-sendable is
-    // exactly what makes a request eligible for a pooled upstream connection. Streamed, it opened
-    // its own connection and paid a handshake for it every time. See [`POOL_HOLD_MAX`].
+    // Whether a `Content-Length` body is read into memory although nothing asked for its digest. A
+    // performance decision, not a policy one: a held body is a re-sendable one, and re-sendable is
+    // exactly what makes a request eligible for a pooled upstream connection. Streamed, it opens
+    // its own connection and pays a handshake for it every time. See [`POOL_HOLD_MAX`].
     //
     // `!ws_upgrade` for the same reason the `keep_alive` binding below carries it: an upgrade takes
     // the connection over entirely, so there is no reuse for a held body to buy. Without it the
-    // bytes were pulled off the client's TLS stream into `held` and then dropped on the floor — the
-    // `if ws_upgrade` branch returns into `relay_upgrade` and never looks at `held` — while the
-    // handshake forwarded to the upstream still declared the `Content-Length` those bytes belonged
-    // to. The relay that follows is a byte-exact pipe, so the upstream sat waiting for a body that
-    // had already been consumed, and the frames the cage then sent were read as the tail of it.
+    // bytes would be pulled off the client's TLS stream into `held` and then dropped on the floor —
+    // the `if ws_upgrade` branch returns into `relay_upgrade` and never looks at `held` — while the
+    // handshake forwarded to the upstream still declares the `Content-Length` those bytes belong
+    // to. The relay that follows is a byte-exact pipe, so the upstream would sit waiting for a body
+    // already consumed, and read the frames the cage then sends as the tail of it.
     let hold_for_reuse = ctx.pool.is_some()
         && !ws_upgrade
         && digest_wanted.is_none()
@@ -712,7 +712,7 @@ pub(super) fn serve_tunneled_request(
     //    same binding is what keeps the two in step — a request that took a parked connection and
     //    then could not be sent again would drop the client's connection instead of retrying.
     // The serialized head and the body, kept apart and written one after the other. Joined, the
-    // copy of a held body lived beside the body itself until the join was done, outside the
+    // copy of a held body would live beside the body itself until the join is done, outside the
     // reservation that bounds what the proxy holds: up to twice `BodyLimits::total` at once.
     let forwarded: Option<(Vec<u8>, Vec<u8>)> = if !replayable {
         // A body streaming straight from the client: gone once written, which is why such a request

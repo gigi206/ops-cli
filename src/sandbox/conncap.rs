@@ -449,8 +449,8 @@ mod tests {
     }
 
     /// A serving thread that panics gives its slot back, because the guard's `Drop` runs while the
-    /// stack unwinds. The manual release this replaces did not: a panic leaked the slot for good,
-    /// and enough of them closed the socket to every later caller.
+    /// stack unwinds. A release written by hand after the work would not run: a panic would leak
+    /// the slot for good, and enough of them would close the socket to every later caller.
     #[test]
     fn a_slot_held_by_a_thread_that_panics_comes_back() {
         let cap = ConnCap::new(1);
@@ -487,9 +487,9 @@ mod tests {
     /// A connection whose thread the host refuses gives back everything that connection held, the
     /// loop is told, and nothing unwinds.
     ///
-    /// The bare `std::thread::spawn` this replaces panicked instead, and the panic unwound the
-    /// detached accept loop that owns the listener — closing the plane for the rest of the launch
-    /// under precisely the host pressure the accept-error arm above it already anticipates.
+    /// A bare `std::thread::spawn` would panic instead, and the panic would unwind the detached
+    /// accept loop that owns the listener — closing the plane for the rest of the launch under
+    /// precisely the host pressure the accept-error arm above it already anticipates.
     #[test]
     fn a_refused_thread_gives_the_connection_back_and_leaves_the_loop_standing() {
         let cap = ConnCap::new(1);
@@ -575,11 +575,10 @@ mod tests {
 
     /// Contending takers never hold more slots at once than the ceiling allows.
     ///
-    /// This is the property the check-then-take shape does not have, and testing it by *counting*
-    /// what a burst admitted does not catch that: measured, a barrier of sixty-four threads against
-    /// a ceiling of eight admitted exactly eight with the racy shape in place. What catches it is
-    /// watching the peak — a ceiling of one, taken and released in a tight loop by every thread, so
-    /// two takers reading the same value below the ceiling show up as two holders at once.
+    /// This is the property the check-then-take shape does not have. *Counting* what a burst admits
+    /// does not tell the two shapes apart; watching the peak does — a ceiling of one, taken and
+    /// released in a tight loop by every thread, so two takers reading the same value below the
+    /// ceiling show up as two holders at once.
     #[test]
     fn contending_takers_never_hold_more_than_the_ceiling_at_once() {
         let cap = ConnCap::new(1);
