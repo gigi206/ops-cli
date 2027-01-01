@@ -1687,14 +1687,17 @@ SHA256: 3333333333333333333333333333333333333333333333333333333333333333
         let data = TmpDir::new();
         let layout = Layout::under(data.path());
         const INDEX: &str = "https://downloads.claude.ai/claude-desktop/apt/stable/dists/stable/main/binary-amd64/Packages";
-        let (url, _) = match resolve_apt_deb_url(&nix, &layout, INDEX, true, false, RollMode::Apply)
-        {
-            Ok(u) => u,
-            Err(e) => {
-                skip_unreachable!("skipping deb:apt live resolve (network/nix): {e}");
-                return;
-            }
-        };
+        let index = index_for_host_arch(INDEX);
+        // Only an index that cannot be fetched is a reason to skip: what sbx then makes of it is
+        // what this test is about.
+        if let Err(e) = crate::sandbox::nixhub::fetch_url_text(&nix, &layout, &index, false) {
+            skip_unreachable!("skipping deb:apt live resolve (network/nix): {e}");
+            return;
+        }
+        let (url, _) = resolve_apt_deb_url(&nix, &layout, &index, true, false, RollMode::Apply)
+            .expect("the vendor's index resolves");
+        let arch = prebuilt::arch_label(&super::super::current_system());
+        let suffix = format!("_{arch}.deb");
         // The derived URL passed the same charset validation a hand-written `deb:` URL does, and
         // names the claude-desktop pool.
         assert!(
@@ -1704,7 +1707,7 @@ SHA256: 3333333333333333333333333333333333333333333333333333333333333333
         assert!(
             url.starts_with("https://downloads.claude.ai/claude-desktop/apt/stable/pool/")
                 && url.contains("/claude-desktop_")
-                && url.ends_with("_amd64.deb"),
+                && url.ends_with(&suffix),
             "unexpected derived URL: {url}"
         );
         // It is a *current* pick: the version embedded in the resolved filename orders at or above
@@ -1712,7 +1715,7 @@ SHA256: 3333333333333333333333333333333333333333333333333333333333333333
         // not a stale or lexical choice.
         let ver = url
             .rsplit_once("claude-desktop_")
-            .and_then(|(_, tail)| tail.strip_suffix("_amd64.deb"))
+            .and_then(|(_, tail)| tail.strip_suffix(&suffix))
             .expect("version token in filename");
         let (parsed, floor) = (
             parse_numeric_version(ver).expect("numeric version"),
@@ -2602,11 +2605,14 @@ SHA256: 3333333333333333333333333333333333333333333333333333333333333333
 
     #[test]
     fn a_stronger_digest_wins_and_an_unattested_path_has_no_answer() {
-        let release = "SHA256:\n abcd 10 main/x\nSHA512:\n ef01 10 main/x\n";
-        let (algorithm, hex, _) = signed_digest(release, "main/x").expect("attested");
-        assert_eq!((algorithm, hex.as_str()), ("SHA512", "ef01"));
+        let (weaker, stronger) = ("SHA256:\n abcd 10 main/x\n", "SHA512:\n ef01 10 main/x\n");
+        for release in [[weaker, stronger].concat(), [stronger, weaker].concat()] {
+            let (algorithm, hex, _) = signed_digest(&release, "main/x").expect("attested");
+            assert_eq!((algorithm, hex.as_str()), ("SHA512", "ef01"), "{release}");
+        }
+        let release = [weaker, stronger].concat();
         // A path the signature says nothing about must not fall back to anything.
-        assert!(signed_digest(release, "main/y").is_none());
+        assert!(signed_digest(&release, "main/y").is_none());
         // A file named inside a section, but under a weak header, is not an answer either.
         assert!(signed_digest("MD5Sum:\n abcd 10 main/x\n", "main/x").is_none());
         // An indented line under no section at all is ignored rather than adopted by the last one.

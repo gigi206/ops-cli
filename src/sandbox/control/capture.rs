@@ -1340,6 +1340,8 @@ mod tests {
             CapturePart::ReqBody,
             CapturePart::ResHead,
             CapturePart::ResBody,
+            CapturePart::WsUp,
+            CapturePart::WsDown,
         ] {
             assert_eq!(CapturePart::parse(part.as_str()), Some(part));
         }

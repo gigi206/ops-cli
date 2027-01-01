@@ -1700,24 +1700,14 @@ mod tests {
         );
     }
 
-    /// Destinations only. A credential's name, its header and above all its source locator say
-    /// nothing a caller can act on, and the last would disclose where the plaintext lives — which
-    /// the task socket itself refuses, for the same reason.
+    /// Between its head and its note the section holds the destinations it was handed and nothing
+    /// else: what it is handed is where a credential's name, header and source are left out.
     #[test]
-    fn the_credentials_section_discloses_nothing_but_the_destination() {
-        let out = credentials_section(&["https://api.demo.test".to_string()]);
-        for withheld in [
-            "env://",
-            "sops://",
-            "GITHUB_TOKEN",
-            "Authorization",
-            "bearer",
-        ] {
-            assert!(
-                !out.contains(withheld),
-                "only the destination belongs here: `{withheld}` in {out}"
-            );
-        }
+    fn the_credentials_section_lists_the_destinations_it_is_handed() {
+        let handed = ["https://b.demo.test", "https://a.demo.test"].map(String::from);
+        let listed = "- `https://a.demo.test`\n- `https://b.demo.test`\n";
+        let whole = format!("{CREDENTIALS_HEAD}\n{listed}{CREDENTIALS_NOTE}");
+        assert_eq!(credentials_section(&handed), whole);
     }
 
     /// A posture that authenticates nothing, or one whose every credential was denied for this
@@ -2025,7 +2015,13 @@ mod tests {
             "a wire-injected credential names its destination — the same one `sbx task secrets` \
              already prints: {text}"
         );
-        for locator in ["sops://", "secrets/prod.yaml", "db.password", "env://"] {
+        for locator in [
+            "sops://",
+            "secrets/prod.yaml",
+            "db.password",
+            "env://",
+            "UPSTREAM_TOKEN",
+        ] {
             assert!(
                 !text.contains(locator),
                 "a credential's source must never reach the cage: `{locator}` in {text}"
@@ -2131,13 +2127,11 @@ mod tests {
     }
 
     #[test]
-    fn the_shared_contract_does_not_assert_icmp_works() {
+    fn the_shared_contract_says_that_ping_may_fail() {
         let text = egress_contract(&NetworkPolicy::Shared, &[]);
         assert!(text.contains("host network"));
         assert!(text.contains("TCP and"));
-        // Never claim that ICMP or ping works under shared.
-        assert!(!text.to_lowercase().contains("icmp works"));
-        assert!(!text.to_lowercase().contains("ping works"));
+        assert!(text.contains("raw ICMP (`ping`) may still fail"), "{text}");
     }
 
     /// A destination this run denied for want of its credential leaves the reachable listing and is

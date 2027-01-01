@@ -3492,6 +3492,15 @@ mod tests {
         );
         assert_eq!(kinds("LOG", Some(&ring)), bare);
         assert_eq!(kinds("LOG capture", None), bare);
+
+        // What fills the budget on its own pushes the other one out.
+        let asked = || dispatch("LOG capture", &state, &manual, &log, &flows, Some(&ring));
+        assert!(!asked().contains("capture-evicted="));
+        let mut whole = Capture::new(3);
+        whole.res_body.bytes = vec![b'x'; super::capture::CAPTURE_TOTAL_BUDGET];
+        ring.insert(whole.mask(&[], "third.test"));
+        let told = asked();
+        assert!(told.lines().any(|line| line == "capture-evicted=1"));
     }
 
     /// The live log this `RESOLVED` lands in is bounded, so a cage that asks for enough names
@@ -3639,7 +3648,7 @@ mod tests {
     }
 
     /// The owner's verbs, each in a form the owner's socket would carry out.
-    const OWNER_VERBS: [&str; 14] = [
+    const OWNER_VERBS: [&str; 16] = [
         "LIST",
         "ALLOW 1",
         "ALLOW 1 session",
@@ -3654,6 +3663,8 @@ mod tests {
         "FORGET MUTE https://api.test",
         "RULES",
         "LOG",
+        "TRAFFIC",
+        "FLOWS",
     ];
 
     /// The tap's channel takes its two reports and nothing else. The tap parses what the cage
@@ -3662,7 +3673,7 @@ mod tests {
     #[test]
     fn the_report_channel_answers_no_owner_verb() {
         let log = LogRing::new(LOG_RING_CAP);
-        for verb in OWNER_VERBS.iter().chain(&["FLOWS", ""]) {
+        for verb in OWNER_VERBS.iter().chain(&[""]) {
             assert_eq!(
                 report(verb, &log, None),
                 "err bad-request\n",
@@ -4011,6 +4022,34 @@ mod tests {
         );
     }
 
+    /// A proxy that reports flows it does not have fills the registry and no more: past its bound
+    /// an opening is not listed, and one that closes leaves its place to the next.
+    #[test]
+    fn the_registry_lists_a_bounded_number_of_flows() {
+        let flows = FlowRegistry::new();
+        let most = MAX_OPEN_FLOWS as u64;
+        for id in 0..=most {
+            flows.open(id, "api.test", 443, Proto::Https);
+        }
+        let listed = || locked(&flows.inner).keys().next_back().copied();
+        assert_eq!(locked(&flows.inner).len(), MAX_OPEN_FLOWS);
+        assert_eq!(listed(), Some(most - 1));
+        flows.close(0);
+        flows.open(most, "api.test", 443, Proto::Https);
+        assert_eq!(listed(), Some(most));
+    }
+
+    /// Every RPC framing reads back from the token an event is sent with.
+    #[test]
+    fn an_rpc_framing_round_trips_through_its_token() {
+        let every = [RpcKind::Grpc, RpcKind::GrpcWeb, RpcKind::Connect];
+        for kind in every {
+            assert_eq!(RpcKind::parse(kind.as_str()), kind);
+        }
+        assert_eq!(RpcKind::parse(""), RpcKind::None);
+        assert_eq!(RpcKind::parse("soap"), RpcKind::None);
+    }
+
     #[test]
     fn flows_verb_lists_open_tunnels_and_round_trips() {
         // `FLOWS` returns one `flow …` line per open tunnel then `ok`, and the client parser reads each
@@ -4333,7 +4372,14 @@ mod tests {
                 .unwrap();
             let _ = (&stream).write_all(b"LIST\n");
             let mut reply = String::new();
-            let _ = (&stream).read_to_string(&mut reply);
+            // A connection left open unanswered is not one that was closed.
+            if let Err(e) = (&stream).read_to_string(&mut reply) {
+                let held = matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                );
+                assert!(!held, "the connection is held open: {e}");
+            }
             reply
         };
         // Each silent connection holds its slot while the server waits for its command.
@@ -5150,22 +5196,14 @@ mod tests {
         // An older control server (one predating `--all`) replies `err bad-request` to a bulk drain.
         // `drain_session` must report that as `Unsupported`, NOT silently swallow it as an empty drain
         // — the difference between "nothing parked" and "this session is too old to drain in bulk".
-        use crate::testutil::TmpDir;
-        use std::io::{BufRead, BufReader, Write};
-        let data = TmpDir::new();
+        let data = crate::testutil::TmpDir::new();
         std::fs::create_dir_all(control_dir(data.path())).unwrap();
         let pid = 24242u32;
         let socket = control_socket(data.path(), pid);
         let listener = UnixListener::bind(&socket).unwrap();
-        let server = thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
-            let mut cmd = String::new();
-            BufReader::new(&stream).read_line(&mut cmd).unwrap();
-            assert!(cmd.starts_with("ALLOW *"));
-            (&stream).write_all(b"err bad-request\n").unwrap();
-        });
+        let server = crate::testutil::answers_one(listener, b"err bad-request\n");
         let outcome = drain_session(data.path(), pid, Verdict::Allow, false).unwrap();
-        server.join().unwrap();
+        assert!(server.join().unwrap().starts_with("ALLOW *"));
         assert!(
             matches!(outcome, DrainOutcome::Unsupported),
             "an `err` reply must surface as Unsupported"
@@ -5876,13 +5914,14 @@ mod tests {
 
     /// A session does not wait when no follower has anything left to read: with no follower, with
     /// one that has read everything, for an amendment a follower does not show, for one whose next
-    /// read falls past the bound, and for one that has stopped reading.
+    /// read falls past the bound, and for one that has stopped reading. A wait for a follower lasts
+    /// [`FOLLOW_SLACK`] at least.
     #[test]
     fn linger_does_not_wait_when_no_follower_has_anything_left_to_read() {
         let quick = |ring: &LogRing| {
             let begun = Instant::now();
             ring.linger(LINGER_MAX);
-            begun.elapsed() < Duration::from_millis(50)
+            begun.elapsed() < FOLLOW_SLACK
         };
 
         let ring = LogRing::new(LOG_RING_CAP);
@@ -6164,7 +6203,7 @@ mod tests {
     /// session. The counters `sbx net stats` keeps for it are untouched, which is the contract mute
     /// already had.
     #[test]
-    fn a_muted_refusal_is_counted_but_never_recorded() {
+    fn a_muted_refusal_is_kept_in_memory_and_never_recorded() {
         let dir = crate::testutil::TmpDir::new();
         let path = dir.path().join("record-1-2.log");
         let record = crate::sandbox::lens::Recorder::create(

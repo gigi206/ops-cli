@@ -877,6 +877,66 @@ pub(crate) fn accepts_within(
     }
 }
 
+/// Accept one connection on `listener` within a bounded wait, or fail saying what never arrived.
+///
+/// A bare `accept()` waits for ever, which turns a defect in the code under test into a hang, and a
+/// hang says nothing of which test it is.
+///
+/// Polled rather than given a socket timeout, because `accept` takes none: the listener goes
+/// non-blocking for the wait and back to blocking for the caller, which uses the connection the
+/// ordinary way.
+pub(crate) fn accept_within(
+    listener: &std::os::unix::net::UnixListener,
+    what: &str,
+) -> std::os::unix::net::UnixStream {
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + ACCEPT_DEADLINE;
+    listener
+        .set_nonblocking(true)
+        .expect("poll the stand-in listener");
+    loop {
+        match listener.accept() {
+            Ok((conn, _)) => {
+                let _ = listener.set_nonblocking(false);
+                conn.set_nonblocking(false)
+                    .expect("the accepted connection is used blocking");
+                return conn;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(
+                    Instant::now() < deadline,
+                    "{what} within {}s",
+                    ACCEPT_DEADLINE.as_secs()
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => panic!("{what}: {e}"),
+        }
+    }
+}
+
+/// How long [`accept_within`] waits.
+const ACCEPT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A server that takes one client at `listener`, reads the line it sends and answers it with
+/// `reply`. The thread ends on the line it read.
+pub(crate) fn answers_one(
+    listener: std::os::unix::net::UnixListener,
+    reply: impl AsRef<[u8]> + Send + 'static,
+) -> std::thread::JoinHandle<String> {
+    use std::io::{BufRead as _, Write as _};
+    std::thread::spawn(move || {
+        let stream = accept_within(&listener, "no client came");
+        let wait = stream.set_read_timeout(Some(ACCEPT_DEADLINE));
+        wait.expect("a wait that is not zero");
+        let mut line = String::new();
+        let read = std::io::BufReader::new(&stream).read_line(&mut line);
+        read.expect("the client sends its line");
+        (&stream).write_all(reply.as_ref()).expect("answer it");
+        line
+    })
+}
+
 /// How long a process [`run_within`] runs has to end before it is killed and the test that ran it
 /// fails.
 const END_WITHIN: std::time::Duration = std::time::Duration::from_secs(30);

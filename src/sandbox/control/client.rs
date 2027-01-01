@@ -854,22 +854,10 @@ pub(crate) fn answer_request(
     let cmd = format!("{verb} {seq}{tag}{remembered}\n");
     (&stream).write_all(cmd.as_bytes())?;
     (&stream).flush()?;
-    let mut response = String::new();
-    let n = BufReader::new((&stream).take(REPLY_MAX)).read_line(&mut response)?;
-    // A server writes a line for every answer it gives, so a stream that ends before one is an
-    // answer cut short ([`crate::sandbox::reply`]): the verdict may have landed, and a request it
-    // does not have is not what the caller can be told.
-    if n == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "the session's answer ended before it was given",
-        ));
-    }
-    // If the reply filled the bound with no terminating newline it was truncated — refuse to parse a
-    // partial host (which `--save` would persist as a wrong rule) and report it as not answered.
-    if n as u64 >= REPLY_MAX && !response.ends_with('\n') {
-        return Ok(AnswerOutcome::NotFound);
-    }
+    // An answer cut short is an error: the verdict may have landed, so a request the session does
+    // not have is not what the caller can be told, and the part of a host that arrived is not one
+    // `--save` may write down as a rule.
+    let response = crate::sandbox::reply::one_line(&stream, REPLY_MAX)?;
     let mut outcome = parse_answer_reply(response.trim());
     // `session` is not echoed: every session has known that word.
     if let (AnswerOutcome::Answered { held, .. }, Some(Held::Session)) = (&mut outcome, remember) {
@@ -1354,12 +1342,7 @@ mod tests {
         // One connection to `pid`, answered with `reply` once its command is read, then closed.
         let serve = |pid: u32, reply: &'static [u8]| {
             let listener = UnixListener::bind(control_socket(data.path(), pid)).unwrap();
-            std::thread::spawn(move || {
-                let (stream, _) = listener.accept().unwrap();
-                let mut line = String::new();
-                BufReader::new(&stream).read_line(&mut line).unwrap();
-                (&stream).write_all(reply).unwrap();
-            })
+            crate::testutil::answers_one(listener, reply)
         };
         let mut taken_as_answers = Vec::new();
         for (pid, reply) in [
@@ -1379,14 +1362,23 @@ mod tests {
                 Ok(_) => taken_as_answers.push(format!("drain {reply:?}: another outcome")),
             }
         }
-        let server = serve(13, b"");
-        let answered = answer_request(data.path(), 13, 1, None, Verdict::Allow, None);
-        server.join().unwrap();
-        match answered {
-            Err(e) if crate::sandbox::reply::unanswered(&e) => {}
-            Err(e) => taken_as_answers.push(format!("by id: {e} ({:?})", e.kind())),
-            Ok(AnswerOutcome::NotFound) => taken_as_answers.push("by id: not found".into()),
-            Ok(_) => taken_as_answers.push("by id: another outcome".into()),
+        for (pid, reply) in [
+            (13, &b""[..]),
+            (16, b"ok host=a.te"),
+            (17, b"ok host=a.test count=1"),
+        ] {
+            let server = serve(pid, reply);
+            let answered = answer_request(data.path(), pid, 1, None, Verdict::Allow, None);
+            server.join().unwrap();
+            let reply = String::from_utf8_lossy(reply);
+            match answered {
+                Err(e) if crate::sandbox::reply::unanswered(&e) => {}
+                Err(e) => taken_as_answers.push(format!("by id {reply:?}: {e} ({:?})", e.kind())),
+                Ok(AnswerOutcome::NotFound) => {
+                    taken_as_answers.push(format!("by id {reply:?}: not found"))
+                }
+                Ok(_) => taken_as_answers.push(format!("by id {reply:?}: another outcome")),
+            }
         }
         // What became of a rule: neither in force nor refused.
         for (pid, reply) in [(14, &b""[..]), (15, b"err unconf")] {
@@ -1415,7 +1407,7 @@ mod tests {
         std::fs::create_dir(control_dir(data.path())).unwrap();
         let listener = UnixListener::bind(control_socket(data.path(), 14)).unwrap();
         let server = std::thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
+            let stream = crate::testutil::accept_within(&listener, "the drain never came");
             stream
                 .set_read_timeout(Some(Duration::from_secs(10)))
                 .unwrap();
@@ -1445,12 +1437,7 @@ mod tests {
         let data = crate::testutil::TmpDir::new();
         std::fs::create_dir(control_dir(data.path())).unwrap();
         let listener = UnixListener::bind(control_socket(data.path(), 5)).unwrap();
-        let server = std::thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
-            let mut line = String::new();
-            BufReader::new(&stream).read_line(&mut line).unwrap();
-            (&stream).write_all(b"err bad-request\n").unwrap();
-        });
+        let server = crate::testutil::answers_one(listener, b"err bad-request\n");
         let swept = log_all(data.path(), false, false, None);
         server.join().unwrap();
         assert!(swept.read.is_empty());
@@ -1467,12 +1454,7 @@ mod tests {
         let data = crate::testutil::TmpDir::new();
         std::fs::create_dir(control_dir(data.path())).unwrap();
         let listener = UnixListener::bind(control_socket(data.path(), 6)).unwrap();
-        let server = std::thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
-            let mut line = String::new();
-            BufReader::new(&stream).read_line(&mut line).unwrap();
-            (&stream).write_all(b"err unknown command\n").unwrap();
-        });
+        let server = crate::testutil::answers_one(listener, b"err unknown command\n");
         let Err(e) = query_manual(data.path(), 6) else {
             panic!("an error answer must not read as a list");
         };
@@ -1504,15 +1486,7 @@ mod tests {
             std::fs::create_dir_all(control_dir(data.path())).unwrap();
             let socket = control_socket(data.path(), 7);
             let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
-            let session = std::thread::spawn(move || {
-                let (stream, _) = listener.accept().unwrap();
-                let mut cmd = String::new();
-                BufReader::new(&stream).read_line(&mut cmd).unwrap();
-                (&stream)
-                    .write_all(format!("{reply}\n").as_bytes())
-                    .unwrap();
-                cmd
-            });
+            let session = crate::testutil::answers_one(listener, format!("{reply}\n"));
             let outcome = answer_request(data.path(), 7, 3, None, Verdict::Allow, asked).unwrap();
             let AnswerOutcome::Answered { held, .. } = outcome else {
                 panic!("answered: {reply}");
