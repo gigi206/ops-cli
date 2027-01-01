@@ -2641,6 +2641,89 @@ fn no_shipped_package_is_frozen_at_the_version_it_names() {
     );
 }
 
+/// What a shipped app may change on a registry or a forge anybody may publish to, by name. Code of
+/// the cage may use such a lane under any token it holds, so an app that installs a package or
+/// clones a repository has the reads alone, and one that is given more is written down here.
+#[test]
+fn a_shipped_app_publishes_only_where_it_is_written_down() {
+    let policies = shipped_egress_policies();
+    let may = |host: &str, path: &str, method: &str| -> Vec<&str> {
+        let allowed = |policy: &crate::allowlist::EgressPolicy| {
+            let decided = policy.explain(host, 443, path, method);
+            matches!(decided, crate::allowlist::Decision::AllowedBy(_))
+        };
+        let of = policies.iter().filter(|(_, policy)| allowed(policy));
+        of.map(|(name, _)| name.as_str()).collect()
+    };
+    let npm = "registry.npmjs.org";
+    assert!(may(npm, "/a-package", "PUT").is_empty());
+    let push = "/someone/theirs.git/git-receive-pack";
+    assert_eq!(may("github.com", push, "POST"), ["freebuff-desktop"]);
+    let api = may("api.github.com", "/graphql", "POST");
+    assert_eq!(api, ["copilot", "freebuff-desktop"]);
+
+    // A lane that carries reads alone opens what each app reads.
+    let reads = may(npm, "/a-package", "GET");
+    let fetching = [
+        "aionui",
+        "freebuff-desktop",
+        "opencode-desktop",
+        "opencode-v2-desktop",
+        "openwork",
+        "orca-desktop",
+    ];
+    for name in fetching {
+        assert!(reads.contains(&name), "{name}");
+    }
+    for (host, path, app) in [
+        (
+            "main.vscode-cdn.net",
+            "/extensions/chat.json",
+            "antigravity",
+        ),
+        (
+            "hermes-agent.nousresearch.com",
+            "/docs/api/model-catalog.json",
+            "hermes",
+        ),
+        (
+            "hermes-agent.nousresearch.com",
+            "/docs/api/model-catalog.json",
+            "hermes-desktop",
+        ),
+    ] {
+        assert!(may(host, path, "GET").contains(&app), "{app}: {host}");
+        assert!(may(host, path, "POST").is_empty(), "{host}");
+    }
+    // The negotiation of a clone is a POST below the very address the step clones.
+    let step = shipped_install_step("trae");
+    let named = step.split_once("\nrepo_url=\"https://github.com");
+    let (repository, _) = named.unwrap().1.split_once('"').unwrap();
+    assert!(step.contains("git clone --depth 1 \"$repo_url\""));
+    let clone = format!("{repository}/git-upload-pack");
+    let clones = may("github.com", &clone, "POST");
+    assert!(
+        clones.contains(&"trae") && clones.contains(&"t3code"),
+        "{clones:?}"
+    );
+}
+
+/// OpenRouter is a choice of the person's own beside a key: the Hermes apps sign in with an
+/// account, and open none of it until that line is uncommented.
+#[test]
+fn the_hermes_apps_open_no_provider_their_account_does_not_use() {
+    let mut read = 0;
+    for (name, policy) in shipped_egress_policies() {
+        if name.starts_with("hermes") {
+            read += 1;
+            let decided = policy.explain("openrouter.ai", 443, "/api/v1/chat/completions", "POST");
+            let allowed = matches!(decided, crate::allowlist::Decision::AllowedBy(_));
+            assert!(!allowed, "{name}");
+        }
+    }
+    assert_eq!(read, 4);
+}
+
 /// The account token of these apps goes to two hosts of their service. One whose policy does not
 /// group them has the second refused by the tripwire.
 #[test]

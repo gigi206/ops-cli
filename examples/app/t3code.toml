@@ -7,17 +7,18 @@
 #   EGRESS GROUPS — shared lanes, imported once (shared, not per-agent):
 #     sbx net groups import examples/net-groups/models-catalog.toml
 #     sbx net groups import examples/net-groups/npm-registry.toml
-#     sbx net groups import examples/net-groups/github.toml
+#     sbx net groups import examples/net-groups/chromium-background.toml
 #     sbx net groups import examples/net-groups/chromium-spellcheck.toml
 #
 # T3 Code is a free, open-source Electron desktop app: ONE interface that drives OTHER coding agents
 # — Claude Code, Codex, OpenCode, Cursor — spawning each as a CLI subprocess, switching models
-# mid-conversation, and generating PRs with one-button commit/push to your GitHub. It does NOT ship
-# its own model backend and does NOT resell tokens: it orchestrates the agent CLIs you install, each
-# using ITS OWN credentials. Under sbx it runs CONFINED: it sees only the cage filesystem (the project
-# directory you launch it from, plus its own persistent isolated home and any `binds` below), reaches
-# only the hosts you allow, and its git/agent powers stop at the sandbox boundary (bubblewrap +
-# seccomp + an empty netns + the egress allowlist).
+# mid-conversation, and generating PRs with one-button commit/push to your GitHub (off in this cage
+# until you open it: see `allow` below). It does NOT ship its own model backend and does NOT resell
+# tokens: it orchestrates the agent CLIs you install, each using ITS OWN credentials. Under sbx it
+# runs CONFINED: it sees only the cage filesystem (the project directory you launch it from, plus
+# its own persistent isolated home and any `binds` below), reaches only the hosts you allow, and its
+# git/agent powers stop at the sandbox boundary (bubblewrap + seccomp + an empty netns + the egress
+# allowlist).
 #
 # T3 IS INERT WITHOUT A SUB-AGENT. The control plane does nothing on its own — it needs at least one
 # agent CLI installed AND authorized in the same environment (per T3's own docs: "you need Codex CLI
@@ -199,6 +200,9 @@ t3code = "appimage:github:pingdotgg/t3code"
 # every agent you use authenticates with an API key rather than OAuth.
 chromium = "nix:chromium"
 
+# What T3 opens a pull request with. It goes with the two GitHub groups of `allow` (see there).
+#gh = "nix:gh"
+
 # The agents T3 drives come from their BUNDLES — see `use` above, not this table.
 
 [env]
@@ -236,8 +240,16 @@ allow = [
     "@models-catalog",
     # mise's npm/aqua fetches for the agents provisioned into the cage.
     "@npm-registry",
-    # Git-forge integrations (opening a repo, generating a PR). Keep only the forge you use.
-    "@github",
+    # Cloning a GitHub repository and fetching from it: a read that git makes with a POST. The rest
+    # of what it reads there is in sbx's built-in set.
+    '{POST} re:^https://github\.com/[^/?]+/[^/?]+/git-upload-pack$',
+    # Pushing and generating a PR, off by default: either lets every agent of this cage write to any
+    # repository your credential reaches. T3 opens its PRs through the `gh` program, so the three go
+    # together: these two groups (`sbx net groups import examples/net-groups/github.toml`, then
+    # `github-api.toml`) and the commented `gh` line of `[packages]`.
+    #"@github",
+    #"@github-api",
+    # Another forge, for the same.
     #"{*} https://gitlab.com",
     #"{*} https://api.bitbucket.org",
     # Chromium's spellcheck dictionary, through the shared lane (GET-only, path-scoped).
@@ -249,6 +261,7 @@ allow = [
 # Denied by construction; muted so their refusals do not drown the actionable ones in
 # `sbx net logs` (they are still counted in `sbx net stats`, and shown with `--all`).
 mute = [
+    "@chromium-background",  # what the in-cage browser asks of Google on its own
     "us.i.posthog.com",
     "api.axiom.co",
     "*.sentry.io",

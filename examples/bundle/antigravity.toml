@@ -45,8 +45,8 @@ allow = [
     # The OAuth userinfo endpoint the login reads after the token exchange, path-scoped because
     # this host serves many other Google APIs.
     "{GET} https://www.googleapis.com/oauth2/*",
-    # The VS Code-fork asset CDN — Antigravity fetches extension and built-in metadata here.
-    "{*} https://main.vscode-cdn.net",
+    # The VS Code-fork asset CDN — Antigravity reads extension and built-in metadata here.
+    "{GET,HEAD,OPTIONS} https://main.vscode-cdn.net",
     # The extension MARKETPLACE (Open VSX): the gallery protocol OPTIONS-preflights and POSTs an
     # `extensionquery`, so all verbs. Remove it in the consuming app if you do not want the
     # marketplace reachable.

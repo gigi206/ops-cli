@@ -5,7 +5,6 @@
 #   sbx app run aionui
 #
 #   EGRESS GROUPS — shared lanes, imported once (shared, not per-agent):
-#     sbx net groups import examples/net-groups/npm-runtime.toml
 #     sbx net groups import examples/net-groups/npm-registry.toml
 #     sbx net groups import examples/net-groups/models-catalog.toml
 #     sbx net groups import examples/net-groups/npm-audit.toml
@@ -263,7 +262,7 @@ allow = [
     # AionUi's own app traffic (discovered live via `sbx net logs -a aionui`):
     # Chromium's spellcheck dictionary, through the shared lane (GET-only, path-scoped).
     "@chromium-spellcheck",
-    "@npm-runtime",                          # browser-automation Cowork: AionUi fetches the chrome-devtools-mcp package
+    "@npm-registry",                         # browser-automation Cowork: AionUi fetches the chrome-devtools-mcp package
 ]
 # Silence denied telemetry: keep refusals to Sentry out of the default `sbx net logs` (still denied,
 # still counted in `sbx net stats`; see them with `--all`). Watch the logs on first run and add any

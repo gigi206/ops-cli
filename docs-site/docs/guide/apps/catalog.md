@@ -123,7 +123,7 @@ every other entry here.
 | `cursor` | `deb:resolve` (+ `nix:chromium`) | `*.cursor.com` (Cursor account) |
 | `freebuff-desktop` | `appimage:resolve` (+ `nix:chromium`) | `www.codebuff.com` / `freebuff.com` (account) |
 | `goose-desktop` | `deb:github:aaif-goose/goose` | provider-dependent (BYOK) |
-| `hermes-desktop` | `flake:github:NousResearch/hermes-agent#desktop` (+ `nix:chromium`, `nix:nodejs`, …) | `openrouter.ai` (BYOK) |
+| `hermes-desktop` | `flake:github:NousResearch/hermes-agent#desktop` (+ `nix:chromium`, `nix:nodejs`, …) | Nous Research account, or `openrouter.ai` (BYOK, off until you uncomment it) |
 | `kiro` | `nix:kiro-cli.unwrapped` (+ `nix:chromium`) | `*.kiro.dev` (AWS/Kiro account) |
 | `kiro-desktop` | `tarball:resolve` (+ `nix:chromium`) | `app.kiro.dev` (AWS/Kiro account) |
 | `opencode-desktop` | `deb:resolve` (the newest v1 release) | provider-dependent (BYOK) |

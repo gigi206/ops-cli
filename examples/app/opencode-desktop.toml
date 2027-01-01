@@ -13,7 +13,7 @@
 #
 #   EGRESS GROUPS — shared lanes, imported once (shared, not per-agent):
 #     sbx net groups import examples/net-groups/models-catalog.toml
-#     sbx net groups import examples/net-groups/npm-runtime.toml
+#     sbx net groups import examples/net-groups/npm-registry.toml
 #     sbx net groups import examples/net-groups/npm-audit.toml
 #     sbx net groups import examples/net-groups/npm-jsr.toml
 #     sbx net groups import examples/net-groups/chromium-spellcheck.toml
@@ -124,7 +124,7 @@ mode = "deny"
 # (an app is read-by-default, and the app POSTs completions through the gateway). registry.npmjs.org
 # is a RUNTIME fetch — opencode pulls its `@opencode-ai/plugin` package at startup (and the app
 # checks GitHub releases for updates, already covered by the built-in github allow-set) — the
-# shared `@npm-runtime` group.
+# shared `@npm-registry` group, read-only.
 #
 # If a request is refused, the proxy names the host — watch `sbx net logs -a opencode-desktop` and
 # add it here (or check ahead with `sbx test net <url>`). For a DIRECT provider instead of the

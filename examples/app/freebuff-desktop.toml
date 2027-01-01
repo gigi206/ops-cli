@@ -12,7 +12,7 @@
 # requirements silently falls behind the app.
 #
 #   EGRESS GROUPS — shared lanes, imported once (shared, not per-agent):
-#     sbx net groups import examples/net-groups/npm-runtime.toml
+#     sbx net groups import examples/net-groups/npm-registry.toml
 #     sbx net groups import examples/net-groups/github.toml
 #     sbx net groups import examples/net-groups/github-api.toml
 #     sbx net groups import examples/net-groups/chromium-background.toml

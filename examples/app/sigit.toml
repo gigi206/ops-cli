@@ -23,10 +23,11 @@
 # BYOK key, no `[secret]` block, and nothing for the egress proxy to inject: after the model is on
 # disk, the agent works with **no model host reachable at all**.
 #
-# That also makes it the profile the cage fits best. A local model means the code you point it at
-# never leaves your machine — and here it additionally cannot leave the cage, since the only hosts
-# it can reach are read-only lanes: the bundle's npm install lane and model downloads, beside sbx's
-# built-in read-only set.
+# That also makes it the profile the cage fits best. A local model means no service is sent the code
+# you point it at, and here no write lane is open either: the hosts it can reach are read-only ones,
+# the bundle's npm install lane and model downloads beside sbx's built-in set. That narrows what may
+# leave, and is not a guarantee that nothing does: a `GET` carries what its path and query string
+# are made to say. See "The risk this does not close" in docs-site/docs/guide/networking/rules.md.
 #
 # PACKAGING. Upstream publishes the npm package as `@getsigit/sigit` (formerly `@smbcloud/sigit`,
 # which now prints a notice pointing to the new name) alongside cargo/brew/pip; it is a small shim
@@ -50,7 +51,7 @@
 # bundle mutes the host so that sbx's own egress log does not ALSO report a refusal the profile
 # intends, the way it already mutes the search backend. To take the other
 # posture, `sbx net allow sigit.si --app sigit` — and read the paragraph above first, since the
-# point of this profile is that nothing leaves the cage.
+# point of this profile is that no service is sent your code.
 #
 # UNVERIFIED (like every profile until run for real): the model download and the first inference in
 # the cage. The bundle's two model-download rules were measured against the shapes Hugging Face
@@ -124,8 +125,8 @@ allow = [
     # tarballs — the shim plus its ~78 MB platform package) and the model itself (the repository
     # metadata, and the LFS/CAS content hosts it redirects to) arrive with the bundle and are
     # unioned in at resolution.
-    # Its web-search tool's backend — refused on purpose, since a local-model agent that reaches no
-    # network at all is the point of this profile. Uncomment to let that tool work; the bundle's
+    # Its web-search tool's backend — refused on purpose, since a local-model agent that no service
+    # hears from is the point of this profile. Uncomment to let that tool work; the bundle's
     # mute of that host then has nothing to suppress (a mute only ever hides a *refusal*).
     #"{*} https://html.duckduckgo.com",
 ]

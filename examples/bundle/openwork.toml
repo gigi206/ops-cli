@@ -5,7 +5,7 @@
 #
 #   REQUIRES egress groups — import them once (they are shared, not per-agent):
 #     sbx net groups import examples/net-groups/models-catalog.toml
-#     sbx net groups import examples/net-groups/npm-runtime.toml
+#     sbx net groups import examples/net-groups/npm-registry.toml
 #     sbx net groups import examples/net-groups/chromium-spellcheck.toml
 #     sbx net groups import examples/net-groups/npm-audit.toml
 #     sbx net groups import examples/net-groups/npm-jsr.toml
@@ -84,7 +84,7 @@ allow = [
     # Runtime npm fetches: the engine's plugin loader pulls `@opencode-ai/plugin` (observed live in
     # the `opencode-desktop` egress log, the same engine). OpenWork's own plugins ship inside the
     # AppImage and need nothing here.
-    "@npm-runtime",
+    "@npm-registry",
     # Chromium's spellcheck dictionary, through the shared lane (GET-only, path-scoped).
     "@chromium-spellcheck",
     # The provider logos the model picker draws beside each entry: Google's favicon service, and the

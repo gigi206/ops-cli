@@ -12,7 +12,6 @@
 #     sbx net groups import examples/net-groups/chromium-background.toml
 #     sbx net groups import examples/net-groups/google-signin-incage.toml
 #     sbx net groups import examples/net-groups/chromium-spellcheck.toml
-#     sbx net groups import examples/net-groups/openrouter.toml
 #     sbx net groups import examples/net-groups/huggingface-hub.toml
 #
 # Derived from `examples/app/hermes-desktop.toml`, whose namesake profile names this bundle in
@@ -47,16 +46,16 @@ allow = [
     # `agent-browser`, fetched from npm at launch (mise's npm backend installs in-cage, unlike the
     # host-side `flake:` build). Its audit POST is noisy and non-essential, so it is muted below.
     "@npm-registry",
-    # The LLM provider. With a BYOK key that is OpenRouter; with the NousResearch account login
-    # instead (the shipped default), model traffic goes to the account's own API: portal is the
-    # OAuth token endpoint, inference-api serves the models.
-    "@openrouter",
+    # The LLM provider. With the NousResearch account login (the shipped default), model traffic
+    # goes to the account's own API: portal is the OAuth token endpoint, inference-api serves the
+    # models. OpenRouter is a BYOK choice, off by default: the consuming app opens `@openrouter`
+    # beside its key.
     "{*} https://portal.nousresearch.com",
     # The portal's static assets, which render on the sign-in page. Read-only.
     "{GET} https://web-assets.nousresearch.com",
     "{*} https://inference-api.nousresearch.com",
-    # Model catalogs (TTL-cached on disk, fail-soft if blocked).
-    "{*} https://hermes-agent.nousresearch.com",
+    # Model and plugin catalogs (TTL-cached on disk, fail-soft if blocked), and the documentation.
+    "{GET,HEAD} https://hermes-agent.nousresearch.com",
     "@models-catalog",
     # Hermes' "pet" gallery: a public read-only pixel-art sprite gallery, pinned to `*.petdex.dev`
     # by Hermes itself (anti-SSRF), GET-only, no data sent. Cosmetic.

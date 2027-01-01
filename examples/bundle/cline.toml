@@ -25,6 +25,9 @@
 allow = [
     "@npm-registry",
     "{*} https://api.cline.bot",
+    # Cline's feature flags, asked of its own PostHog server under an identifier of the account or
+    # of the machine: a request that leaves at a start, and that usage events may travel beside. To
+    # close it, `sbx net deny data.cline.bot -a <app>`, which wins over this line.
     "{*} https://data.cline.bot",
     "@models-catalog",
     "{*} https://api.workos.com",

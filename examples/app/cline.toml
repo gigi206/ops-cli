@@ -108,7 +108,9 @@ allow = [
 # count (`sbx net stats` still tallies it); it only keeps the line out of the default log. See it
 # anytime with `sbx net logs --all`, and edit this list from the CLI with
 # `sbx net mute|unmute <host> -a cline`. The day you decide to let the telemetry through, allow it
-# with `sbx net allow '{*} https://otel.cline.bot' -a cline`.
+# with `sbx net allow '{*} https://otel.cline.bot' -a cline`. One host of the kind is open: the
+# bundle allows `data.cline.bot`, where Cline asks for its feature flags under an identifier of
+# yours (`sbx net deny data.cline.bot -a cline` closes it).
 mute = [
     # Nothing here: the mute of Cline's OpenTelemetry sink (POST /v1/logs, which a live run hits
     # every few seconds) and the npm audit and JSR probes arrive with the bundle and are unioned in

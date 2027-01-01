@@ -14,7 +14,7 @@
 #
 #   EGRESS GROUPS — shared lanes, imported once (shared, not per-agent):
 #     sbx net groups import examples/net-groups/models-catalog.toml
-#     sbx net groups import examples/net-groups/npm-runtime.toml
+#     sbx net groups import examples/net-groups/npm-registry.toml
 #     sbx net groups import examples/net-groups/npm-audit.toml
 #     sbx net groups import examples/net-groups/npm-jsr.toml
 #     sbx net groups import examples/net-groups/chromium-spellcheck.toml
@@ -142,8 +142,8 @@ mode = "deny"
 # is the gateway ("Zen") plus auth and the config/theme schemas, opened to every verb with `{*}`
 # (an app is read-by-default, and the app POSTs completions through the gateway). The same host
 # serves the app's update feed, so its update check needs no extra grant. registry.npmjs.org is the
-# plugin lane, the shared `@npm-runtime` group: what reaches npm at runtime is opencode's plugin
-# loader, installing the plugin packages your config names.
+# plugin lane, the shared `@npm-registry` group, read-only: what reaches npm at runtime is
+# opencode's plugin loader, installing the plugin packages your config names.
 #
 # If a request is refused, the proxy names the host — watch `sbx net logs -a opencode-v2-desktop`
 # and add it here (or check ahead with `sbx test net <url>`). For a DIRECT provider instead of the

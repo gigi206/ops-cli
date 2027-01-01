@@ -4,7 +4,6 @@
 #   # then in an app profile:   use = ["trae"]
 #
 #   REQUIRES egress groups — import them once (they are shared, not per-agent):
-#     sbx net groups import examples/net-groups/github.toml
 #     sbx net groups import examples/net-groups/pypi.toml
 #
 # Derived from `examples/app/trae.toml`, whose namesake profile names this bundle in `use` (thin
@@ -76,9 +75,10 @@ fi
 ''',
 ]
 allow = [
-    # The clone, and the wheels `uv tool install` resolves. No provider host: Trae is BYOK across
-    # many providers, so the consuming app opens the one it uses and supplies the key.
-    "@github",
+    # The clone, whose reads sbx's built-in set opens already and whose negotiation is this POST,
+    # and the wheels `uv tool install` resolves. No provider host: Trae is BYOK across many
+    # providers, so the consuming app opens the one it uses and supplies the key.
+    "{POST} https://github.com/bytedance/trae-agent.git/git-upload-pack",
     "@pypi",
 ]
 

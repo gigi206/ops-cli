@@ -6,7 +6,7 @@
 #
 #   REQUIRES egress groups — import them once (they are shared, not per-agent):
 #     sbx net groups import examples/net-groups/models-catalog.toml
-#     sbx net groups import examples/net-groups/npm-runtime.toml
+#     sbx net groups import examples/net-groups/npm-registry.toml
 #     sbx net groups import examples/net-groups/chromium-spellcheck.toml
 #     sbx net groups import examples/net-groups/npm-audit.toml
 #     sbx net groups import examples/net-groups/npm-jsr.toml
@@ -42,7 +42,7 @@ allow = [
     # The read-only model catalogue, and the npm lane opencode's plugin loader installs plugin
     # packages from at runtime — both shared lanes rather than per-agent copies.
     "@models-catalog",
-    "@npm-runtime",
+    "@npm-registry",
     # The gateway ("Zen") plus auth and the config/theme schemas, opened to every verb because the
     # app POSTs completions through it. The same host serves the app's own update feed
     # (`/update/api/latest/desktop/opencode/`).

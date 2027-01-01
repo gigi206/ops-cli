@@ -34,7 +34,8 @@ allow = [
     # is the NousResearch account login) — the hermes profiles ship it commented.
     "{*} https://portal.nousresearch.com",
     "{*} https://inference-api.nousresearch.com",
-    "{*} https://hermes-agent.nousresearch.com",
+    # The model and plugin catalogs, and the documentation.
+    "{GET,HEAD} https://hermes-agent.nousresearch.com",
     "@models-catalog",
     "{GET} https://*.petdex.dev",
     "@huggingface-hub",

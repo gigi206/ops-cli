@@ -381,12 +381,12 @@ The 69 shipped bundles, and what each carries:
 | `dirac` | 3 (`mise:`, `nix:`) | 6 egress entries | `npm-audit`, `npm-jsr`, `npm-registry` |
 | `droid` | 2 (`mise:`, `nix:`) | 10 egress entries, a shared-credential group | `npm-audit`, `npm-jsr`, `npm-registry` |
 | `freebuff` | 2 (`mise:`, `nix:`) | 9 egress entries | `npm-audit`, `npm-jsr`, `npm-registry` |
-| `freebuff-desktop` | 2 (`appimage:`, `nix:`) | 25 egress entries, a shared-credential group, an `appimage:` resolver | `chromium-background`, `chromium-spellcheck`, `github`, `github-api`, `google-signin-incage`, `npm-audit`, `npm-jsr`, `npm-runtime` |
+| `freebuff-desktop` | 2 (`appimage:`, `nix:`) | 25 egress entries, a shared-credential group, an `appimage:` resolver | `chromium-background`, `chromium-spellcheck`, `github`, `github-api`, `google-signin-incage`, `npm-audit`, `npm-jsr`, `npm-registry` |
 | `goose` | 1 (`mise:`) | 2 env vars | none |
 | `goose-desktop` | 1 (`deb:`) | 1 egress entry, 2 env vars | `chromium-spellcheck` |
 | `grok` | 1 (`binary:`) | 3 egress entries, 1 env var, a `binary:` resolver | none |
 | `hermes` | 2 (`flake:`, `nix:`) | 10 egress entries, 1 env var | `huggingface-hub`, `models-catalog`, `npm-audit`, `npm-jsr`, `npm-registry` |
-| `hermes-desktop` | 4 (`flake:`, `mise:`, `nix:`) | 22 egress entries, a shared-credential group, 1 env var, an install step | `chromium-background`, `chromium-spellcheck`, `google-signin-incage`, `huggingface-hub`, `models-catalog`, `npm-audit`, `npm-jsr`, `npm-registry`, `openrouter` |
+| `hermes-desktop` | 4 (`flake:`, `mise:`, `nix:`) | 21 egress entries, a shared-credential group, 1 env var, an install step | `chromium-background`, `chromium-spellcheck`, `google-signin-incage`, `huggingface-hub`, `models-catalog`, `npm-audit`, `npm-jsr`, `npm-registry` |
 | `jcode` | 1 (`mise:`) | 1 egress entry, 2 env vars | none |
 | `junie` | 2 (`mise:`, `nix:`) | 8 egress entries, 1 env var, an install step | `npm-audit`, `npm-jsr`, `npm-registry` |
 | `kilocode` | 1 (`mise:`) | 4 egress entries | `models-catalog` |
@@ -403,10 +403,10 @@ The 69 shipped bundles, and what each carries:
 | `openclaw` | 2 (`mise:`, `nix:`) | 4 egress entries, 1 env var | `npm-audit`, `npm-jsr`, `npm-registry` |
 | `opencode` | 1 (`tarball:`) | 5 egress entries, a `tarball:` resolver | `models-catalog`, `npm-audit`, `npm-jsr`, `npm-registry` |
 | `opencode-v2` | 1 (`tarball:`) | 5 egress entries, a `tarball:` resolver | `models-catalog`, `npm-audit`, `npm-jsr`, `npm-registry` |
-| `opencode-desktop` | 1 (`deb:`) | 7 egress entries, a `deb:` resolver | `chromium-spellcheck`, `models-catalog`, `npm-audit`, `npm-jsr`, `npm-runtime` |
-| `opencode-v2-desktop` | 1 (`deb:`) | 7 egress entries, a `deb:` resolver, 5 `deb:` library attributes | `chromium-spellcheck`, `models-catalog`, `npm-audit`, `npm-jsr`, `npm-runtime` |
+| `opencode-desktop` | 1 (`deb:`) | 7 egress entries, a `deb:` resolver | `chromium-spellcheck`, `models-catalog`, `npm-audit`, `npm-jsr`, `npm-registry` |
+| `opencode-v2-desktop` | 1 (`deb:`) | 7 egress entries, a `deb:` resolver, 5 `deb:` library attributes | `chromium-spellcheck`, `models-catalog`, `npm-audit`, `npm-jsr`, `npm-registry` |
 | `openfox` | 2 (`mise:`, `nix:`) | an install step | none |
-| `openwork` | 1 (`appimage:`) | 14 egress entries, an `appimage:` resolver | `chromium-spellcheck`, `models-catalog`, `npm-audit`, `npm-jsr`, `npm-runtime` |
+| `openwork` | 1 (`appimage:`) | 14 egress entries, an `appimage:` resolver | `chromium-spellcheck`, `models-catalog`, `npm-audit`, `npm-jsr`, `npm-registry` |
 | `pi` | 1 (`mise:`) | 1 egress entry | none |
 | `pool` | 1 (`tarball:`) | 1 egress entry, a `tarball:` resolver | none |
 | `prime-agent` | 7 (`nix:`) | 6 egress entries, 1 env var, an install step | `npm-audit`, `npm-jsr`, `npm-registry`, `pypi` |
@@ -418,7 +418,7 @@ The 69 shipped bundles, and what each carries:
 | `sigit` | 2 (`mise:`, `nix:`) | 7 egress entries, 1 env var | `huggingface-hub`, `npm-audit`, `npm-jsr`, `npm-registry` |
 | `snow` | 2 (`mise:`, `nix:`) | 3 egress entries | `npm-audit`, `npm-jsr`, `npm-registry` |
 | `stakpak` | 1 (`mise:`) | 5 egress entries | `models-catalog` |
-| `trae` | 2 (`nix:`) | 2 egress entries, an install step | `github`, `pypi` |
+| `trae` | 2 (`nix:`) | 2 egress entries, an install step | `pypi` |
 | `traycer` | 2 (`mise:`, `nix:`) | 8 egress entries | `github-install`, `npm-audit`, `npm-jsr`, `npm-registry` |
 | `traycer-desktop` | 2 (`deb:`, `nix:`) | 11 egress entries, 1 env var, a `deb:` resolver | `chromium-background`, `chromium-spellcheck`, `github-install` |
 | `vibe` | 4 (`mise:`, `nix:`) | 13 egress entries | `chromium-background`, `chromium-spellcheck`, `google-signin-incage`, `pypi` |

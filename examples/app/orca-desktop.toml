@@ -8,12 +8,12 @@
 # THIS PROFILE IS NOT SELF-CONTAINED, on purpose. The agent's package and hosts come from a shared
 # BUNDLE, so import it too:
 #     sbx bundle import examples/bundle/opencode.toml
-#     sbx net groups import examples/net-groups/npm-runtime.toml
 #     sbx net groups import examples/net-groups/npm-registry.toml
 #     sbx net groups import examples/net-groups/models-catalog.toml
 #     sbx net groups import examples/net-groups/npm-audit.toml
 #     sbx net groups import examples/net-groups/npm-jsr.toml
 #     sbx net groups import examples/net-groups/chromium-spellcheck.toml
+#     sbx net groups import examples/net-groups/chromium-background.toml
 #     sbx app import examples/app/orca-desktop.toml
 # One extra step, and it buys the thing that was actually broken here: a hand-copy of an agent's
 # requirements silently falls behind the agent.
@@ -143,8 +143,8 @@ mode = "deny"
 # Egress by construction, refused except what you open. The pilot `opencode` agent talks to the
 # same hosts as the `opencode` CLI profile (models.dev is the read-only model catalogue; opencode.ai
 # is the gateway/auth/schemas — opened to all verbs with `{*}` because an app is read-by-default
-# and completions are a POST; registry.npmjs.org is opencode's runtime plugin fetch). For a DIRECT
-# provider instead of the gateway, add its host (`{*} https://api.anthropic.com`,
+# and completions are a POST; registry.npmjs.org, read-only, is opencode's runtime plugin fetch).
+# For a DIRECT provider instead of the gateway, add its host (`{*} https://api.anthropic.com`,
 # `{*} https://api.openai.com`, or `{*} https://openrouter.ai`) and fill the [secret] block.
 # Orca's own hosts (`login.onorca.dev` account sign-in, `relay.onorca.dev` mobile pairing relay,
 # `www.onorca.dev` docs/update metadata) are denied by default; open the ones you use.
@@ -156,7 +156,6 @@ mode = "deny"
 allow = [
     # Chromium's spellcheck dictionary, through the shared lane (GET-only, path-scoped).
     "@chromium-spellcheck",
-    "@npm-runtime",
     # Direct-OpenRouter BYOK for the pilot opencode agent: uncomment together with the [secret]
     # block below.
     #"{*} https://openrouter.ai",
@@ -168,6 +167,7 @@ allow = [
 # already refuses (`denied-default`). `mute` keeps those refusals out of the default `sbx net logs`
 # (still denied, still counted in `sbx net stats`; see them with `--all`).
 mute = [
+    "@chromium-background",  # what the in-cage browser asks of Google on its own
     "us.i.posthog.com",
 ]
 

@@ -15,7 +15,6 @@
 #
 #   EGRESS GROUPS — shared lanes, imported once (shared, not per-agent):
 #     sbx net groups import examples/net-groups/pypi.toml
-#     sbx net groups import examples/net-groups/github.toml
 #
 # NOTE — `trae.ai` is ByteDance's commercial IDE product (Trae Code + Trae Work,
 # separate Electron apps with a vendor account). This profile is for the
@@ -178,7 +177,7 @@ use = ["trae"]
 [network]
 mode = "deny"
 allow = [
-    # Nothing here: the clone and install lanes (`@github`, `@pypi`) arrive with the `trae` bundle
+    # Nothing here: the clone of its repository and `@pypi` arrive with the `trae` bundle
     # (`use` above) and are unioned into this list at resolution — inspect them with
     # `sbx bundle trae`, and see the launch's own view with `sbx config show --app trae`. A host
     # the flow reaches that is not in the union is refused and named: watch `sbx net logs -a trae`.

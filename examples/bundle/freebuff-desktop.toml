@@ -5,7 +5,7 @@
 #   # then in an app profile:   use = ["freebuff-desktop"]
 #
 #   REQUIRES egress groups — import them once (they are shared, not per-agent):
-#     sbx net groups import examples/net-groups/npm-runtime.toml
+#     sbx net groups import examples/net-groups/npm-registry.toml
 #     sbx net groups import examples/net-groups/github.toml
 #     sbx net groups import examples/net-groups/github-api.toml
 #     sbx net groups import examples/net-groups/chromium-background.toml
@@ -51,8 +51,9 @@ allow = [
     # is polling for.
     "{*} https://*.challenges.cloudflare.com",
     "{*} https://www.google.com/recaptcha/*",
-    # Runtime npm fetches — the Bun orchestrator/SDK pulls packages (agent CLIs, plugins) at runtime.
-    "@npm-runtime",
+    # Runtime npm fetches — the Bun orchestrator/SDK pulls packages (agent CLIs, plugins) at
+    # runtime, which takes reads alone.
+    "@npm-registry",
     # GitHub account sign-in and forge access. sbx's built-in set already reads github.com and
     # api.github.com (`{GET,HEAD}`); these two groups open them to every verb, for the sign-in and the
     # forge writes.
