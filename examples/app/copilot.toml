@@ -18,7 +18,7 @@
 # registry and verifies it against the release's own `SHA256SUMS.txt` (a checksum published in
 # the same release — so, unlike `goose`, there is no external signing infrastructure to reach).
 # The binary lands in the app's persistent isolated home; it is equipped at the latest upstream
-# version on the first launch in a project, then pinned — advance it with `sbx app upgrade copilot`.
+# version on the app's first launch, then pinned — advance it with `sbx app upgrade copilot`.
 #
 # CREDENTIAL POSTURE — GitHub ACCOUNT, not a header-injectable provider key. Copilot
 # authenticates to your GitHub account, so there is no per-provider HTTP header for sbx's

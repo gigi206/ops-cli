@@ -26,7 +26,7 @@
 # (bin `openclaude`, a plain JS shim over a Node runtime — no `postinstall`, three runtime
 # dependencies, `engines.node >= 22` — per its package.json and bin/openclaude), running on a nix
 # node provisioned in-cage. No nixpkgs lag, no source build, no vendor OAuth SDK. Versioned at the
-# latest upstream on first launch in a project; `sbx upgrade mise` rolls it forward. Self-update
+# latest upstream on the app's first launch; `sbx upgrade mise` rolls it forward. Self-update
 # (`openclaude update` / the `/update` slash command) pulls GitHub releases, covered by sbx's
 # built-in github allow-set — sbx owns the version here.
 #

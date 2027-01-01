@@ -77,10 +77,9 @@
 # profile does NOT pre-open MCP server hosts — add the host of any server you
 # actually configure (the cage's deny-default is the point).
 #
-# DOCKER MODE — `trae-cli run --docker-image python:3.12 …` runs the task
-# inside a container; the cage's empty netns + seccomp is the security
-# boundary, so an additional docker inside is overkill but supported (the
-# `evaluation` extras pull `docker>=7.1.0`).
+# DOCKER MODE — `trae-cli run --docker-image python:3.12 …` asks a Docker daemon for a
+# container, and the cage has none to talk to. The cage is the boundary here: run the
+# task in it directly.
 #
 # TELEMETRY — none advertised (no Sentry / PostHog / Segment in the
 # `pyproject.toml` deps or the README). Local trajectory logs are written

@@ -14,8 +14,8 @@
 # VT Code ships as a self-contained Rust release binary on its own GitHub releases
 # (`vtcode-<version>-x86_64-unknown-linux-gnu.tar.gz`) — no node, no runtime deps. sbx equips it
 # fresh from upstream via mise's `github` backend (the same clean path `kilocode` uses); the binary
-# lands in the app's persistent isolated home, pinned at the version installed on the first launch
-# in a project. Advance it with `sbx app upgrade vtcode` — do NOT use the built-in `vtcode update`, which
+# lands in the app's persistent isolated home, pinned at the version installed on the app's first
+# launch. Advance it with `sbx app upgrade vtcode` — do NOT use the built-in `vtcode update`, which
 # would replace the binary underneath the pinned install.
 #
 # The agent's own search tools are external programs: ripgrep for content search and ast-grep for
@@ -75,9 +75,9 @@ exec vtcode "$@"
 #]
 
 # --- The agent's requirements come from its bundle ------------------------------------------------
-# `use` pulls in the `vtcode` BUNDLE — the package(s), the environment it reads, the hosts it must
-# reach, and its telemetry mutes — from one declaration shared with the bundle file itself, so this
-# profile cannot fall behind when the agent's requirements change.
+# `use` pulls in the `vtcode` BUNDLE — the package(s), the environment it reads and the hosts it
+# must reach — from one declaration shared with the bundle file itself, so this profile cannot fall
+# behind when the agent's requirements change.
 #
 # THE BUNDLE IS NOT IN THIS FILE — import it too, in either order:
 #     sbx bundle import examples/bundle/vtcode.toml

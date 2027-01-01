@@ -14,10 +14,10 @@
 # jcode ships as a self-contained Rust release binary on its own GitHub releases
 # (`jcode-linux-x86_64.tar.gz`). sbx equips it fresh from upstream via mise's `github`
 # backend (the same clean path `vtcode`/`cortex` use) — no nixpkgs lag, no node. The binary
-# lands in the app's persistent isolated home, pinned at the version installed on the first
-# launch in a project; advance it with `sbx app upgrade jcode`. Do NOT use a built-in updater —
+# lands in the app's persistent isolated home, pinned at the version installed on the app's first
+# launch; advance it with `sbx app upgrade jcode`. Do NOT use a built-in updater —
 # sbx owns the version here, and the upstream install script downloads from its own CDN
-# (jcode.sh/releases + the GitHub release), which stays denied below.
+# (jcode.sh/releases), which stays denied below.
 #
 # The Linux artifact is a DYNAMIC glibc binary (upstream's installer patchelf's it for
 # Termux). The tarball ships a tiny launcher (sh: LD_LIBRARY_PATH=self-dir, then `exec`s

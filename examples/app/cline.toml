@@ -21,18 +21,22 @@
 # self-contained native binary resolved through platform-specific optional dependencies
 # — so sbx equips it in-cage with a node runtime (for the npm install) plus mise's npm
 # backend. The native binary needs no node at runtime; the install fetches it (and the
-# package's deps) from registry.npmjs.org, so the first launch in a project needs the
-# network and the bundle's npm lane.
+# package's deps) from registry.npmjs.org, so the app's first launch needs the
+# network and the bundle's npm lane. The version it finds is kept until you run
+# `sbx app upgrade cline`: the bundle turns off Cline's own updater, which would install a
+# newer one over it.
 #
 # Cline is BYOK and multi-provider. This template keys it to OpenRouter (one key, hundreds
-# of models, OpenAI-compatible bearer auth). The real key is read on the HOST and injected
-# by the egress proxy on the wire to openrouter.ai — never in the cage. Provide it on the
-# host as $OPENROUTER_API_KEY (or point `from` at a resolver, e.g. sops://secrets.yaml#openrouter),
-# then select OpenRouter inside Cline (`cline auth`, persisted in the app's isolated home, or
-# launch `cline -P openrouter`). To use a different provider, change the allowlist host + the
-# [secret] block + the env var — e.g. Anthropic (api.anthropic.com, ANTHROPIC_API_KEY, header
-# "x-api-key", type "raw") or OpenAI (api.openai.com, OPENAI_API_KEY, header "Authorization",
-# type "bearer"). Cline reads ANTHROPIC_API_KEY / OPENAI_API_KEY / OPENROUTER_API_KEY directly.
+# of models, OpenAI-compatible bearer auth). It ships commented out: uncomment the
+# `openrouter.ai` line of `allow`, the [env] placeholder and the [secret] block. The real key is
+# then read on the HOST and injected by the egress proxy on the wire to openrouter.ai — never
+# in the cage. Provide it on the host as $OPENROUTER_API_KEY (or point `from` at a resolver, e.g.
+# sops://secrets.yaml#openrouter), then select OpenRouter inside Cline (`cline auth`, persisted in
+# the app's isolated home, or launch `cline -P openrouter`). To use a different provider, change the
+# allowlist host + the [secret] block + the env var — e.g. Anthropic (api.anthropic.com,
+# ANTHROPIC_API_KEY, header "x-api-key", type "raw") or OpenAI (api.openai.com, OPENAI_API_KEY,
+# header "Authorization", type "bearer"). Cline reads ANTHROPIC_API_KEY / OPENAI_API_KEY /
+# OPENROUTER_API_KEY directly.
 #
 # Cline stores its config + credentials under ~/.cline in the app's persistent isolated home.
 # (Cline probes the host name at startup; `hostname` comes from the `cline` bundle via `use`

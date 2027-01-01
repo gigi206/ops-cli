@@ -27,7 +27,7 @@
 # persists in the app's isolated home (`openclaw onboard` is the fuller wizard).
 #
 # The tool is equipped fresh from upstream via mise's npm backend — no nixpkgs lag.
-# It is equipped at the latest upstream version on the first launch in a project;
+# It is equipped at the latest upstream version on the app's first launch;
 # `sbx upgrade mise` rolls the installed version forward to the newest upstream release.
 #
 # OpenClaw is MULTI-PROVIDER and MULTI-CHANNEL, so its egress depends on the model
@@ -52,11 +52,10 @@ cmd = "openclaw"
 
 # OpenClaw is a MULTI-CHANNEL gateway that runs a local server (dashboard / webhook /
 # OAuth-callback listener). `forward` bridges a cage port back to the host so your HOST
-# browser can reach that in-cage server. VERIFY OpenClaw's actual listen port and set it
-# here — 18789 is a placeholder, and a wrong port just means the forward is inert. A port
-# already in use on the host fails the launch closed. Must stay a top-level key: written
-# after a `[table]` header, TOML would fold it into that table (e.g. `network.forward`)
-# and it would be silently ignored.
+# browser can reach that in-cage server. 18789 is the gateway's own default port; when your
+# config moves it, move it here too, since a port nothing listens on forwards to nothing. A port
+# already in use on the host stops the launch. Must stay a top-level key: written after the
+# `[network]` header below, it would be `network.forward`, which sbx ignores, saying so.
 forward = [18789]
 
 # Your host OpenClaw config, mounted read-write at its real absolute path. `binds` is a security

@@ -123,9 +123,8 @@ allow = [
 # the verdict (they stay refused) and never hides a count. See everything with
 # `sbx net logs --all`; edit with `sbx net mute|unmute <rule> -a nova`.
 mute = [
-    # Nothing here: npm's audit endpoint, the JSR mirror and the Cloudflare tunnel host the
-    # observability dashboard would reach (a feature the cage cannot run, see the header) arrive
-    # with the bundle and are unioned in at resolution.
+    # Nothing here: npm's audit endpoint and the JSR mirror arrive with the bundle and are unioned
+    # in at resolution.
 ]
 
 # --- Compass platform key (commented). The in-cage placeholder lets the CLI start and issue its

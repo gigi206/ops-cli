@@ -29,8 +29,8 @@
 # manual URL bump. The resolver travels with the package it resolves.
 #
 # FIELD ORDER MATTERS. The arrays come BEFORE the sub-tables: TOML reads a key after a
-# `[table]` header as belonging to that table, so an `allow` written below `[…packages]` would
-# silently become `packages.allow` — an unknown key, dropped without a word.
+# `[table]` header as belonging to that table, so an `allow` written below `[packages]` would be
+# `packages.allow`, which is refused, and the whole bundle with it.
 
 allow = [
     # Chromium's spellcheck dictionary, through the shared lane (GET-only, path-scoped).
@@ -85,8 +85,10 @@ mute = [
     "telemetry.us-east-1.kiro.dev",
     "telemetry.eu-central-1.kiro.dev",
     "prod.us-east-1.telemetry-v2.kiro.dev",
+    "prod.eu-central-1.telemetry-v2.kiro.dev",
     "prod.us-east-1.telemetry.kiro.aws.dev",
     "dataplane.rum.us-east-1.amazonaws.com",
+    "dataplane.rum.eu-central-1.amazonaws.com",
     "client-telemetry.us-east-1.amazonaws.com",
     # The cookie-consent banner's analytics/logging beacons (its assets are allowed above).
     "prod.log.shortbread.aws.dev",

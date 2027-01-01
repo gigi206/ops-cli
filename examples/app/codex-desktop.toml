@@ -145,9 +145,6 @@
 #     none. If the window ever does leave it running, press **Ctrl+C twice within 2s** to force-quit
 #     the session (sbx terminates the cage), or `sbx session stop <id>` from another terminal. The
 #     launch prints the same hint.
-#   * Credential persistence — confirm the login survives a relaunch. The app may want the system
-#     keyring, which a cage with `dbus = true` now provides, and should fall back to a file under the
-#     isolated home.
 #   * If the app signs in but comes back EMPTY — no settings, no thread list, no Codex sessions —
 #     while ordinary chat works, that is sbx refusing to carry a credential toward a host it was not
 #     acquired on. It is not declared here because it was not measured; the fix is a

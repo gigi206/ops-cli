@@ -150,13 +150,12 @@ exec prime-agent "$@"
 #]
 
 # --- The agent's requirements come from its bundle ------------------------------------------------
-# `use` pulls in the `prime-agent` BUNDLE — the runtime and PATH tools its installer needs, the hosts it reaches and the proxy variable its
-# Node runtime needs —
-# from one declaration shared with the bundle file itself, so this profile cannot fall behind when
-# the agent's requirements change — including the install step that fetches the agent, which sbx
-# runs before `cmd`. The bundle is COMPLETE: an app that names it gets the agent. What stays here is
-# the launch: the installer's prefixes go back on PATH (`~/.local/bin` since 0.10.x), then the
-# agent takes the process.
+# `use` pulls in the `prime-agent` BUNDLE — the runtime and PATH tools its installer needs, the
+# hosts it reaches and the proxy variable its Node runtime needs — from one declaration shared with
+# the bundle file itself, so this profile cannot fall behind when the agent's requirements change —
+# including the install step that fetches the agent, which sbx runs before `cmd`. The bundle is
+# COMPLETE: an app that names it gets the agent. What stays here is the launch: the installer's
+# prefixes go back on PATH (`~/.local/bin` since 0.10.x), then the agent takes the process.
 #
 # THE BUNDLE IS NOT IN THIS FILE — import it too, in either order:
 #     sbx bundle import examples/bundle/prime-agent.toml

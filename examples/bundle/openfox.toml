@@ -18,8 +18,8 @@
 # posture, and add what it asks for).
 #
 # FIELD ORDER MATTERS. The arrays come BEFORE the sub-tables: TOML reads a key after a
-# `[table]` header as belonging to that table, so an `allow` written below `[…packages]` would
-# silently become `packages.allow` — an unknown key, dropped without a word.
+# `[table]` header as belonging to that table, so an `allow` written below `[packages]` would be
+# `packages.allow`, which is refused, and the whole bundle with it.
 
 # The install step mise's `--ignore-scripts` leaves undone, and the reason this bundle is complete
 # rather than a package a consuming app cannot start. OpenFox depends on two NATIVE node addons,

@@ -20,7 +20,9 @@
 # runtime (nix) plus mise's npm backend. The npm package is a thin launcher: on the
 # first run it downloads the real ~46 MB binary from www.codebuff.com into the app's
 # isolated home (`~/.config/manicode/`), where it persists across launches. (This is
-# why the first launch needs the network and the bundle's allowlist.)
+# why the first launch needs the network and the bundle's allowlist.) What sbx pins, and what
+# `sbx app upgrade freebuff` moves, is the launcher: the program it downloads follows its
+# vendor, and sbx has neither its version nor its hash.
 #
 # CREDENTIAL POSTURE — different from the BYOK profiles. Freebuff is NOT bring-your-
 # own-key against a provider endpoint; it authenticates to a Codebuff ACCOUNT and

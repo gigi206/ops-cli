@@ -29,7 +29,7 @@
 # postinstall and no first-run download. Unlike `cline`/`droid` the executed binary's
 # launcher is the JS shim, so **node is needed at RUNTIME** (engines >= 18), not only to
 # install — hence `nix:nodejs` stays in the launch environment. sbx equips it fresh via
-# mise's npm backend; the first launch in a project fetches shim + binary from
+# mise's npm backend; the app's first launch fetches shim + binary from
 # registry.npmjs.org (the bundle's npm lane), then pins the version until `sbx upgrade mise`.
 #
 # CREDENTIAL — BYOK, but with a catch unique to Reasonix. It resolves its provider key

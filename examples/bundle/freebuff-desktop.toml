@@ -21,7 +21,8 @@
 #
 # It carries no `cmd` and no posture: the consuming app keeps its own command, network mode,
 # `gui`/`gpu`/`audio`/`dbus`, limits and home scope. The in-cage sign-in also needs the `[open]`
-# routing `examples/app/freebuff-desktop.toml` declares, which a bundle cannot carry.
+# routing `examples/app/freebuff-desktop.toml` declares, which stays with the profile: it names the
+# browser flags of that app's own display.
 #
 # DISTINCT FROM THE `freebuff` BUNDLE, which carries the CLI. This one carries the desktop
 # `.AppImage`, auto-upgraded through the resolver below: the vendor's download endpoint is a stable
@@ -32,8 +33,8 @@
 # the app actually calls: watch `sbx net logs -a <app>` on the first launch and login.
 #
 # FIELD ORDER MATTERS. The arrays come BEFORE the sub-tables: TOML reads a key after a
-# `[table]` header as belonging to that table, so an `allow` written below `[…packages]` would
-# silently become `packages.allow` — an unknown key, dropped without a word.
+# `[table]` header as belonging to that table, so an `allow` written below `[packages]` would be
+# `packages.allow`, which is refused, and the whole bundle with it.
 
 allow = [
     # Codebuff account + model backend (Freebuff is CodebuffAI's free tier). The login page, the

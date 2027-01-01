@@ -106,7 +106,7 @@ exec t3code --no-sandbox --ozone-platform=wayland --disable-dev-shm-usage --use-
 # reaches it; the managed file is loaded whatever options T3 Code passes, joined to your own
 # `CLAUDE.md` files rather than replacing them. `/etc` is the cage's own tmpfs: the link lives for
 # this launch only and never reaches the host. Measured by running this cage's `claude -p`. Another
-# agent you enable in `[packages]` takes the summary its own way, as its own profile shows.
+# agent you add to `use` takes the summary its own way, as its own profile shows.
 
 gui = "wayland"
 gpu = true

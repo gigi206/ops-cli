@@ -20,14 +20,14 @@
 #
 # The hosts below are the MiMo-flavored default: the Xiaomi MiMo platform backend (all model
 # traffic plus the built-in web search), the OAuth/account host, the model catalogue, the npm
-# install lane, the schema/docs site, and the self-update CDN. The alternate PROVIDER hosts are
-# BYOK and the profile leaves them commented (OpenRouter, OpenAI, …) — a bundle may only carry
-# what its profile declares, so the consuming app opens its OWN provider host (and supplies the
-# key).
+# install lane, the schema/docs site, and the store the native binary comes from. The alternate
+# PROVIDER hosts are BYOK and the profile leaves them commented (OpenRouter, OpenAI, …) — a bundle
+# may only carry what its profile declares, so the consuming app opens its OWN provider host (and
+# supplies the key).
 #
 # FIELD ORDER MATTERS. The arrays come BEFORE the sub-tables: TOML reads a key after a
-# `[table]` header as belonging to that table, so an `allow` written below `[…packages]` would
-# silently become `packages.allow` — an unknown key, dropped without a word.
+# `[table]` header as belonging to that table, so an `allow` written below `[packages]` would be
+# `packages.allow`, which is refused, and the whole bundle with it.
 
 allow = [
     # Xiaomi MiMo Open Platform API — OpenAI-compatible, base /v1: all model traffic
@@ -41,10 +41,11 @@ allow = [
     "{GET} https://mimo.xiaomi.com",
     # The model catalogue, a read-only fetch (opencode heredity).
     "@models-catalog",
-    # Install: the shim's packument + tarball and the platform optional-dep binary, via
-    # mise's npm backend — the registry is subject to this policy, opened read-only.
+    # Install: the shim's packument + tarball, via mise's npm backend — the registry is subject to
+    # this policy, opened read-only.
     "@npm-registry",
-    # The self-update binary CDN, hit by `mimo upgrade` (read-only).
+    # The native binary, which the shim downloads on its first run, and what `mimo upgrade` reads
+    # (read-only). Without it the app does not start from a clean home.
     "{GET} https://mimocode.cnbj1.mi-fds.com",
 ]
 mute = [
@@ -56,8 +57,9 @@ mute = [
 nodejs = "nix:nodejs"           # the `bin/mimo` Node shim is what launches — needed at RUNTIME
 mimo = "mise:npm:@mimo-ai/cli"  # the vendor's own npm scope
 # The npm package carries only a Node launcher: on the first run it downloads the native binary for
-# this platform from the vendor's file store (`mimocode.cnbj1.mi-fds.com`, allowed above), checks its
-# digest, and unpacks it by spawning `tar -xzf`. Neither `tar` nor the `gzip` it hands decompression
+# this platform from the vendor's file store (`mimocode.cnbj1.mi-fds.com`, allowed above), compares
+# it with the digest the same store publishes when there is one, and unpacks it by spawning
+# `tar -xzf`. Neither `tar` nor the `gzip` it hands decompression
 # to is part of the cage's base toolset, so without these the download succeeds and the launch ends
 # on `spawn tar ENOENT`, with no binary to run.
 tar = "nix:gnutar"

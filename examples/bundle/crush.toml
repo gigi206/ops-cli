@@ -16,14 +16,14 @@
 # could move its posture.
 #
 # The hosts below are the tool's own lanes: Hyper (Charm's first-party provider — the default
-# route), Catwalk (the provider registry it refreshes on startup), and GitHub (OAuth device
-# flow, the Copilot API, MCP catalog). The other 24+ PROVIDER hosts are BYOK and the profile
+# route), Catwalk (the provider registry it refreshes on startup), the Copilot API, and GitHub's
+# reads (the MCP catalog). The other 24+ PROVIDER hosts are BYOK and the profile
 # leaves them commented — a bundle may only carry what its profile declares, so the consuming
 # app opens its OWN provider host (and supplies the key).
 #
 # FIELD ORDER MATTERS. The arrays come BEFORE the sub-tables: TOML reads a key after a
-# `[table]` header as belonging to that table, so an `allow` written below `[…packages]` would
-# silently become `packages.allow` — an unknown key, dropped without a word.
+# `[table]` header as belonging to that table, so an `allow` written below `[packages]` would be
+# `packages.allow`, which is refused, and the whole bundle with it.
 
 allow = [
     # First-party Hyper — Charm's subscription model API, the default provider when no other

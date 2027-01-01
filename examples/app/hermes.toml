@@ -226,10 +226,12 @@ allow = [
     # git smart-HTTP fetch of the hermes-agent repo, the nix binary cache — never pass through this
     # allowlist. Runtime residual, left closed on purpose: installing an OPTIONAL MCP or skill
     # (`hermes mcp install …`) DOES fetch from inside the cage, and each catalog manifest picks its
-    # own mechanism — `npx -y <pkg>` hits registry.npmjs.org, a uvx/venv server hits PyPI, and a
-    # `install: {type: git}` manifest hits github.com. Those are refused by default rather than
-    # pre-opened; the proxy names the host it blocked, so open just the one you need with
-    # `sbx net allow -a hermes <url>`. A remote-HTTP MCP (e.g. Linear's) needs its own host too.)
+    # own mechanism — an `npx -y <pkg>` reads registry.npmjs.org, which the bundle opens; an
+    # `install: {type: git}` manifest reads github.com, which sbx's built-in set opens, and its
+    # clone also POSTs to `<repo>.git/git-upload-pack`, which nothing opens; a uvx/venv server reads
+    # PyPI, which nothing opens either. The proxy names what it blocked, so open just the one you
+    # need with `sbx net allow -a hermes <url>`. A remote-HTTP MCP (e.g. Linear's) needs its own
+    # host too.)
 ]
 
 # The real API key is read on the HOST and injected by the egress proxy — never in the cage.

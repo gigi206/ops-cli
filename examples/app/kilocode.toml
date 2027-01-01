@@ -17,7 +17,7 @@
 # The tool is equipped fresh from upstream: mise's `github` backend pulls Kilo Code's
 # standalone release binary (`kilo-linux-x64.tar.gz`) — verified by GitHub artifact
 # attestation + SLSA provenance, self-contained (no node/bun runtime), no nixpkgs lag. It
-# is equipped at the latest upstream version on the first launch in a project and pinned there,
+# is equipped at the latest upstream version on the app's first launch and pinned there,
 # so a later upstream release cannot change what runs under you; `sbx app upgrade kilocode`
 # advances that pin. The launched command is `kilo` (the binary); the imported app is named
 # `kilocode` (the product).

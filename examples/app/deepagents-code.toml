@@ -168,9 +168,9 @@ exec dcode "$@"
 #]
 
 # --- The agent's requirements come from its bundle ------------------------------------------------
-# `use` pulls in the `deepagents-code` BUNDLE — the package(s), the environment it reads, the hosts
-# it must reach, and its telemetry mutes — from one declaration shared with the bundle file itself,
-# so this profile cannot fall behind when the agent's requirements change.
+# `use` pulls in the `deepagents-code` BUNDLE — the package(s), the environment it reads and the
+# hosts it must reach — from one declaration shared with the bundle file itself, so this profile
+# cannot fall behind when the agent's requirements change.
 #
 # THE BUNDLE IS NOT IN THIS FILE — import it too, in either order:
 #     sbx bundle import examples/bundle/deepagents-code.toml

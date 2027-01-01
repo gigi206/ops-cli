@@ -20,8 +20,9 @@
 # self-contained native binary resolved through a platform-specific optional dependency
 # — so sbx equips it in-cage with a node runtime (for the npm install) plus mise's npm
 # backend. The native binary needs no node at runtime; the install fetches it from
-# registry.npmjs.org, so the first launch in a project needs the network and the bundle's npm
-# lane.
+# registry.npmjs.org, so the app's first launch needs the network and the bundle's npm
+# lane. The version it finds is kept until `sbx app upgrade droid`: the bundle turns off Droid's
+# own updater.
 #
 # CREDENTIAL POSTURE — account-centric (like the freebuff profile), NOT a header-injectable
 # provider key. Droid authenticates to a Factory ACCOUNT: an interactive launch logs in, and
@@ -97,8 +98,8 @@ allow = [
     # Nothing here: the npm install lane and Factory's account/login and API gateway arrive with
     # the bundle and are unioned in at resolution. Model traffic flows through Factory's gateway by
     # default (so no separate provider host is needed unless you switch to BYOK).
-    # (Add `downloads.factory.ai` only if you let Droid self-update its binary, and a model
-    #  provider host — e.g. `openrouter.ai` — only if you configure direct BYOK in settings.json.)
+    # (`downloads.factory.ai` serves the updater the bundle turns off. Add a model provider host —
+    #  e.g. `openrouter.ai` — only if you configure direct BYOK in settings.json.)
     # Uncomment for the direct-OpenRouter BYOK path below.
     #"{*} https://openrouter.ai",
 ]

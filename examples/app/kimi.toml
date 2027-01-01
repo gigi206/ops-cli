@@ -19,7 +19,7 @@
 #
 # The tool is equipped fresh from upstream (mise's `npm` backend pulls the
 # `@moonshot-ai/kimi-code` npm package) — no nixpkgs lag. It is equipped at the
-# latest upstream version on the first launch in a project; advancing an
+# latest upstream version on the app's first launch; advancing an
 # already-installed version is done with `sbx upgrade mise` (runs `mise upgrade`
 # in the app's own home and rolls the npm package forward).
 #

@@ -134,7 +134,7 @@ exec uvicorn app:app --host 127.0.0.1 --port 7000 "$@"
 #gui = "offscreen"
 
 # The inbound hole: forward host 127.0.0.1:7000 into the cage at the same port
-# (TOP-LEVEL, not under [network] — there it would be silently ignored). The host
+# (TOP-LEVEL, not under [network] — there sbx would ignore it and say so). The host
 # port and the cage port must match the `--port` in `cmd` above. A security field,
 # honored because this profile lives in your trusted config dir.
 forward = [7000]

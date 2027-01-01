@@ -31,8 +31,7 @@
 #     sbx app import examples/app/aionui.toml
 # One extra step, and it buys the thing that was actually broken here: a hand-copy of an agent's
 # requirements silently falls behind the agent (this file used to miss `platform.claude.com`). The
-# other standalone agent profiles point at their own bundles the same way; only the profiles
-# without a bundle (desktop/web builds) stay one-step imports.
+# other standalone agent profiles point at their own bundles the same way.
 # With `use` empty you Cowork with AionUi's BUILT-IN agent alone, which needs no CLI.
 #
 # THE `deb:` BACKEND. Upstream distributes AionUi for Linux only as a `.deb`/`.AppImage`/`.rpm`,

@@ -361,11 +361,11 @@ The 69 shipped bundles, and what each carries:
 | `amp` | 2 (`mise:`, `nix:`) | 5 egress entries, 1 env var, a freshness exemption | `npm-audit`, `npm-jsr`, `npm-registry` |
 | `ante` | 1 (`mise:`) | 3 egress entries | `huggingface-hub` |
 | `antigravity` | 2 (`nix:`, `tarball:`) | 21 egress entries, a shared-credential group, a `tarball:` resolver | `chromium-background`, `chromium-spellcheck`, `google-signin-incage` |
-| `auggie` | 2 (`mise:`, `nix:`) | 7 egress entries, 1 env var | `npm-audit`, `npm-jsr`, `npm-registry` |
+| `auggie` | 2 (`mise:`, `nix:`) | 7 egress entries, 2 env vars | `npm-audit`, `npm-jsr`, `npm-registry` |
 | `autohand` | 2 (`mise:`, `nix:`) | 6 egress entries | `github-install`, `npm-audit`, `npm-jsr`, `npm-registry` |
 | `claude-code` | 1 (`mise:`) | 6 egress entries, 3 env vars | none |
 | `claude-desktop` | 2 (`deb:`, `nix:`) | 29 egress entries, a shared-credential group, 3 env vars, 1 `deb:` library attribute | `chromium-background`, `chromium-spellcheck`, `google-signin-incage` |
-| `cline` | 3 (`mise:`, `nix:`) | 8 egress entries | `models-catalog`, `npm-audit`, `npm-jsr`, `npm-registry` |
+| `cline` | 3 (`mise:`, `nix:`) | 8 egress entries, 1 env var | `models-catalog`, `npm-audit`, `npm-jsr`, `npm-registry` |
 | `codebuddy` | 2 (`mise:`, `nix:`) | 5 egress entries, 2 env vars | `npm-audit`, `npm-jsr`, `npm-registry` |
 | `codex` | 1 (`mise:`) | 6 egress entries | none |
 | `codex-desktop` | 4 (`deb:`, `nix:`) | 24 egress entries, 4 `deb:` library attributes | `chromium-background`, `chromium-spellcheck` |
@@ -379,7 +379,7 @@ The 69 shipped bundles, and what each carries:
 | `deepseek-harness` | 2 (`mise:`) | 5 egress entries, 1 env var, a freshness exemption | `npm-audit`, `npm-jsr`, `npm-registry` |
 | `devin` | 1 (`tarball:`) | 4 egress entries, a `tarball:` resolver | none |
 | `dirac` | 3 (`mise:`, `nix:`) | 6 egress entries | `npm-audit`, `npm-jsr`, `npm-registry` |
-| `droid` | 2 (`mise:`, `nix:`) | 10 egress entries, a shared-credential group | `npm-audit`, `npm-jsr`, `npm-registry` |
+| `droid` | 2 (`mise:`, `nix:`) | 10 egress entries, a shared-credential group, 1 env var | `npm-audit`, `npm-jsr`, `npm-registry` |
 | `freebuff` | 2 (`mise:`, `nix:`) | 9 egress entries | `npm-audit`, `npm-jsr`, `npm-registry` |
 | `freebuff-desktop` | 2 (`appimage:`, `nix:`) | 25 egress entries, a shared-credential group, an `appimage:` resolver | `chromium-background`, `chromium-spellcheck`, `github`, `github-api`, `google-signin-incage`, `npm-audit`, `npm-jsr`, `npm-registry` |
 | `goose` | 1 (`mise:`) | 2 env vars | none |
@@ -392,11 +392,11 @@ The 69 shipped bundles, and what each carries:
 | `kilocode` | 1 (`mise:`) | 4 egress entries | `models-catalog` |
 | `kimi` | 2 (`mise:`, `nix:`) | 9 egress entries | `models-catalog`, `npm-audit`, `npm-jsr`, `npm-registry` |
 | `kiro` | 2 (`nix:`) | 34 egress entries, a shared-credential group, 2 env vars, an install step | `chromium-background`, `chromium-spellcheck`, `google-signin-incage` |
-| `kiro-desktop` | 2 (`nix:`, `tarball:`) | 32 egress entries, a shared-credential group, 1 env var, a `tarball:` resolver | `chromium-background`, `chromium-spellcheck`, `google-signin-incage` |
+| `kiro-desktop` | 2 (`nix:`, `tarball:`) | 34 egress entries, a shared-credential group, 1 env var, a `tarball:` resolver | `chromium-background`, `chromium-spellcheck`, `google-signin-incage` |
 | `mimo` | 4 (`mise:`, `nix:`) | 8 egress entries | `models-catalog`, `npm-audit`, `npm-jsr`, `npm-registry` |
 | `muse` | none | 4 egress entries, 1 env var, an install step | none |
 | `nanobot` | 3 (`mise:`, `nix:`) | 1 egress entry | `pypi` |
-| `nova` | 2 (`mise:`, `nix:`) | 6 egress entries | `npm-audit`, `npm-jsr`, `npm-registry` |
+| `nova` | 2 (`mise:`, `nix:`) | 5 egress entries | `npm-audit`, `npm-jsr`, `npm-registry` |
 | `odysseus` | 6 (`nix:`) | 7 egress entries, 3 env vars, an install step, a background service | `huggingface-hub`, `npm-audit`, `npm-jsr`, `npm-registry`, `pypi` |
 | `omp` | 1 (`mise:`) | 1 egress entry | none |
 | `openclaude` | 2 (`mise:`, `nix:`) | 3 egress entries | `npm-audit`, `npm-jsr`, `npm-registry` |

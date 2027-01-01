@@ -105,8 +105,8 @@
 #     A self-downloaded binary is NOT autoPatchelf'd, so it cannot run in the cage — the in-app updater
 #     is inert; **`sbx upgrade --app antigravity` is the real upgrade path**. The bundle mutes those
 #     hosts.
-#   * The real build + launch + Google login with your account is the pending live validation, as for
-#     every GUI profile (heavy build; not a per-run committed test).
+#   * No test of this repository plays the build, the launch and the Google sign-in of this app: the
+#     build is heavy and the sign-in needs an account.
 #
 # `--password-store=gnome-libsecret` (on both the app and Chromium): Chromium encrypts its session
 # cookie with a key from the OS keyring, and under `dbus = true` the cage's private bus carries a

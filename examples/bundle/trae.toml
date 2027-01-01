@@ -17,8 +17,8 @@
 # `git` is already in sbx's base toolset, so the clone the `provision` below runs needs no package.
 #
 # FIELD ORDER MATTERS. The arrays come BEFORE the sub-tables: TOML reads a key after a
-# `[table]` header as belonging to that table, so an `allow` written below `[…packages]` would
-# silently become `packages.allow` — an unknown key, dropped without a word.
+# `[table]` header as belonging to that table, so an `allow` written below `[packages]` would be
+# `packages.allow`, which is refused, and the whole bundle with it.
 
 # The install step itself: Trae Agent is published as a source repository rather than a package, so
 # what "installed" means here is a clone plus an isolated `uv tool install`, which puts `trae-cli`

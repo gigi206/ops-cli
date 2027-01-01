@@ -185,9 +185,8 @@ use = ["opencode"]
 # security field, honored only because this profile lives in your trusted config dir. Uncommented,
 # the bind appears at that host path and not under the cage's `$HOME` (`/home/sandbox`), so the app
 # keeps its isolated home and reaches these files only by their absolute path. The agent's own login
-# is made in the cage and kept in that home. It MUST stay at the TOP LEVEL — written below a
-# `[table]` header it would parse as that table's key, be dropped as unknown, and silently expose
-# nothing.
+# is made in the cage and kept in that home. It MUST stay at the TOP LEVEL — written below the
+# `[packages]` header it would be `packages.binds`, which is refused, and the whole profile with it.
 #binds = [
 #    { path = "~/.config/opencode", mode = "rw" },       # config
 #    { path = "~/.local/share/opencode", mode = "rw" },  # auth + sessions (SQLite)

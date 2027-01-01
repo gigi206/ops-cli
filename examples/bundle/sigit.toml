@@ -22,8 +22,8 @@
 # run with no key to supply and nothing to leak.
 #
 # FIELD ORDER MATTERS. The arrays come BEFORE the sub-tables: TOML reads a key after a `[table]`
-# header as belonging to that table, so an `allow` written below `[…packages]` would silently become
-# `packages.allow` — an unknown key, dropped without a word.
+# header as belonging to that table, so an `allow` written below `[packages]` would be
+# `packages.allow`, which is refused, and the whole bundle with it.
 
 allow = [
     "@npm-registry",
@@ -53,10 +53,10 @@ sigit = "mise:npm:@getsigit/sigit"   # upstream's npm package (formerly `@smbclo
 [env]
 # mise picks the client that performs an `npm:` install itself (`npm.package_manager = "auto"`), and
 # the one it picks refuses this package: the install ends in
-# `aube install failed: user aborted `mise add @smbcloud/sigit``, with no prompt a caller could answer,
-# so the tool is never equipped and the app cannot start from a clean home. The reference client
-# installs it without complaint, so this bundle names it rather than leaving the choice to be made
-# for it.
+# `aube install failed: user aborted `mise add @getsigit/sigit``, with no prompt a caller could
+# answer, so the tool is never equipped and the app cannot start from a clean home. The reference
+# client installs it without complaint, so this bundle names it rather than leaving the choice to be
+# made for it.
 #
 # Scoped to this bundle on purpose. The setting governs every `npm:` package in a cage, and the cage
 # this bundle builds carries exactly one. Measured cost on a package that works either way: 22 s

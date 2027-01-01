@@ -27,13 +27,12 @@
 # VERSION LAG is the trade. The channel carried 1.3.22-stable while upstream published 1.3.23, and
 # the CLI says so on every run ("You're using an outdated version"). That is the normal nixpkgs
 # cadence: `sbx upgrade nix` moves it when the channel does, and nothing self-updates behind your
-# back. The alternative — a `tarball:resolve` reading Atlassian's Homebrew formula — is blocked by
-# the archive's shape: it unpacks into a versioned sub-directory (`acli_<ver>_linux_amd64/acli`),
-# which the shared install phase refuses rather than reaching into.
+# back. The alternative is a `tarball:resolve` reading Atlassian's Homebrew formula: fresher, and a
+# second place to keep in step with the vendor's file names.
 #
 # FIELD ORDER MATTERS. The arrays come BEFORE the sub-tables: TOML reads a key after a
-# `[table]` header as belonging to that table, so an `allow` written below `[…packages]` would
-# silently become `packages.allow` — an unknown key, dropped without a word.
+# `[table]` header as belonging to that table, so an `allow` written below `[packages]` would be
+# `packages.allow`, which is refused, and the whole bundle with it.
 
 allow = [
     # The API the agent calls, and the three hosts its token exchange and account login span. The

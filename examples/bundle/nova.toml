@@ -24,8 +24,8 @@
 # need those two hosts, and opens its provider host itself.
 #
 # FIELD ORDER MATTERS. The arrays come BEFORE the sub-tables: TOML reads a key after a `[table]`
-# header as belonging to that table, so an `allow` written below `[…packages]` would silently become
-# `packages.allow` — an unknown key, dropped without a word.
+# header as belonging to that table, so an `allow` written below `[packages]` would be
+# `packages.allow`, which is refused, and the whole bundle with it.
 
 allow = [
     "@npm-registry",
@@ -35,7 +35,6 @@ allow = [
 mute = [
     "@npm-audit",
     "@npm-jsr",
-    "*.trycloudflare.com",
 ]
 
 [packages]

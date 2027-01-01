@@ -21,17 +21,14 @@
 # on npm as `@mimo-ai/cli`. It is a fork of opencode: the same TUI, LSP, MCP and plugin stack,
 # plus persistent memory, context management, subagent orchestration and the Compose workflows.
 # It is equipped fresh from upstream via mise's npm backend — no nixpkgs lag — at the latest
-# upstream version on the first launch in a project; `sbx upgrade mise` rolls it forward.
+# upstream version on the app's first launch; `sbx upgrade mise` rolls it forward.
 #
-# PACKAGING — npm + platform optional-dep (the `cline`/`droid`/`reasonix` mould, with a moot
-# postinstall). `@mimo-ai/cli` is a thin Node shim (`bin/mimo`) that probes the CPU (AVX2) and
-# libc (musl), resolves the matching platform binary — `@mimo-ai/mimocode-linux-x64`, or a
-# `-musl` / `-baseline` variant — from the shared `node_modules`, and `exec`s it. The vendor's
-# `postinstall` only hardlinks a `.mimocode` cache next to the shim and prints a migration
-# notice; mise's npm backend skips scripts, the cache is not needed, and no `cmd` wrapper is
-# required (the `dirac` near-miss, resolved PATH-first, in reverse: the shim resolves the
-# binary itself). Because the launched file IS the JS shim, **node is needed at RUNTIME**
-# (`nix:nodejs`, which the bundle carries), not only to install — like reasonix.
+# PACKAGING — npm carries a launcher, and the launcher downloads the program. `@mimo-ai/cli` is a
+# thin Node shim (`bin/mimo`): on the first run it fetches the native binary for this platform from
+# the vendor's file store (`mimocode.cnbj1.mi-fds.com`, which the bundle opens) and unpacks it into
+# the app's isolated home. What sbx pins, and what `sbx upgrade mise` moves, is the launcher.
+# Because the launched file IS the JS shim, **node is needed at RUNTIME** (`nix:nodejs`, which the
+# bundle carries), not only to install — like reasonix.
 #
 # CREDENTIALS — three postures, matching the first-launch wizard:
 #

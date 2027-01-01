@@ -16,7 +16,7 @@
 # app), shipped as a self-contained native Linux binary — so it needs no display and
 # runs headless in the hermetic cage. sbx equips it in-cage from the upstream GitHub
 # release via mise's `aqua` backend (the aqua registry entry renames the archive's inner
-# `antigravity` binary to `agy`), so the first launch in a project needs the network (the
+# `antigravity` binary to `agy`), so the app's first launch needs the network (the
 # release download rides sbx's built-in GitHub read lane).
 #
 # CREDENTIAL POSTURE — account / Google OAuth, NOT a header-injectable provider key.
@@ -40,10 +40,10 @@
 #
 # CAVEATS (honest, still to be proven with your Google account):
 #   * Keyring — Antigravity is documented to store its credential in the system keyring
-#     (Secret Service / dbus), which a cage with `dbus = true` now provides. If it cannot fall
-#     back to a token FILE under the isolated home, the login will not persist across
-#     launches (or may fail outright). This is the one unproven blocker; test it with your
-#     account before relying on the profile.
+#     (Secret Service / dbus). This profile asks for no `dbus`, so the cage has none. If it cannot
+#     fall back to a token FILE under the isolated home, the login will not persist across
+#     launches (or may fail outright), and `dbus = true` gives the cage a keyring of its own.
+#     This is the one unproven blocker; test it with your account before relying on the profile.
 #   * Self-update — the binary self-updates in the background during runs, phoning a Google
 #     Cloud Run host (allowlisted by the bundle). That fights version pinning; it is the price of
 #     the vendor's distribution model.

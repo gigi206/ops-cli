@@ -124,9 +124,9 @@ exec nanobot "$@"
 # `disabledSkills` drops it. `--config` stays unused, since it would replace your config.
 
 # --- The agent's requirements come from its bundle ------------------------------------------------
-# `use` pulls in the `nanobot` BUNDLE — the package(s) (uv/python312 for the pipx install), the
-# PyPI install lane, and its (empty) telemetry mutes — from one declaration shared with the
-# bundle file itself, so this profile cannot fall behind when the agent's requirements change.
+# `use` pulls in the `nanobot` BUNDLE — the package(s) (uv/python312 for the pipx install) and the
+# PyPI install lane — from one declaration shared with the bundle file itself, so this profile
+# cannot fall behind when the agent's requirements change.
 #
 # THE BUNDLE IS NOT IN THIS FILE — import it too, in either order:
 #     sbx bundle import examples/bundle/nanobot.toml

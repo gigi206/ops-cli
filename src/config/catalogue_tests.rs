@@ -3278,34 +3278,94 @@ fn a_shipped_credential_group_names_only_hosts_its_app_opens() {
     assert!(read > 20, "the scan read {read} host(s)");
 }
 
+/// One `[secret."<host>"]` block of a page or a profile, commented out or not.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct KeyBlock {
+    /// The destination, without the path a recipe narrows it by.
+    host: String,
+    /// The variable its `env://` source names on the host.
+    variable: String,
+    /// The header it writes, and how it shapes the value.
+    header: (String, String),
+}
+
+/// Every [`KeyBlock`] of `text`.
+fn key_blocks(text: &str) -> Vec<KeyBlock> {
+    let mut blocks: Vec<KeyBlock> = Vec::new();
+    let mut inside = false;
+    for line in text.lines() {
+        let line = line.trim_start_matches(['#', ' ']);
+        if line.starts_with('[') {
+            let named = line.strip_prefix("[secret.\"");
+            let host = named.and_then(|rest| rest.split_once("\"]"));
+            inside = host.is_some();
+            blocks.extend(host.map(|(host, _)| KeyBlock {
+                host: host.split('/').next().unwrap_or_default().to_string(),
+                ..KeyBlock::default()
+            }));
+        }
+        let (Some(block), Some((key, value))) = (blocks.last_mut(), line.split_once('=')) else {
+            continue;
+        };
+        let value = value.trim_start().strip_prefix('"');
+        let Some((value, _)) = value.and_then(|v| v.split_once('"')).filter(|_| inside) else {
+            continue;
+        };
+        match key.trim_end() {
+            "from" => {
+                let variable = value.strip_prefix("env://").unwrap_or_default();
+                block.variable = variable.to_string();
+            }
+            "header" => block.header.0 = value.to_string(),
+            "type" => block.header.1 = value.to_string(),
+            _ => {}
+        }
+    }
+    blocks
+}
+
+/// A table below a block is no part of it, whatever keys it has.
+#[test]
+fn a_key_block_ends_where_the_next_table_begins() {
+    let text = "#[secret.\"a.test/v1/*\"]\n#from = \"env://A_KEY\"\n#header = \"x-key\"\n\
+                #type = \"raw\"\n\n[service.b]\ntype = \"oneshot\"\n";
+    let block = KeyBlock {
+        host: "a.test".to_string(),
+        variable: "A_KEY".to_string(),
+        header: ("x-key".to_string(), "raw".to_string()),
+    };
+    assert_eq!(key_blocks(text), [block]);
+}
+
+/// [`key_blocks`] of every shipped profile, each with the profile's name.
+fn shipped_key_blocks() -> Vec<(String, KeyBlock)> {
+    let of = |path: std::path::PathBuf| {
+        let name = path.file_stem().unwrap().to_string_lossy().into_owned();
+        let profile = std::fs::read_to_string(&path).expect("read the profile");
+        let named = move |block| (name.clone(), block);
+        key_blocks(&profile).into_iter().map(named)
+    };
+    shipped_files("examples/app")
+        .into_iter()
+        .flat_map(of)
+        .collect()
+}
+
 /// The variable a shipped `[secret]` block reads on the host, commented out or not, is sent to the
-/// hosts of one domain. One that two providers' blocks read hands the key of the first to the second, for a person
-/// who has it in their shell and uncomments the other.
+/// hosts of one domain. One that two providers' blocks read hands the key of the first to the
+/// second, for a person who has it in their shell and uncomments the other.
 #[test]
 fn no_shipped_profile_sends_the_key_of_one_provider_to_another() {
     use std::collections::BTreeMap;
     let mut sent: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
-    for path in shipped_files("examples/app") {
-        let name = path.file_stem().unwrap().to_string_lossy().into_owned();
-        let profile = std::fs::read_to_string(&path).expect("read the profile");
-        let mut to = None;
-        for line in profile.lines() {
-            let line = line.trim_start_matches(['#', ' ']);
-            if line.starts_with('[') {
-                let host = line.strip_prefix("[secret.\"");
-                to = host.and_then(|rest| rest.split_once("\"]")).map(|(h, _)| h);
-            }
-            let from = line
-                .strip_prefix("from")
-                .map(|v| v.trim_start_matches([' ', '=']));
-            if let (Some(host), Some(from)) = (to, from.and_then(|v| v.strip_prefix("\"env://")))
-                && let Some((variable, _)) = from.split_once('"')
-            {
-                let hosts = sent.entry(variable.to_string()).or_default();
-                let dot = host.rmatch_indices('.').nth(1).map_or(0, |(at, _)| at + 1);
-                hosts.insert(host[dot..].to_string(), name.clone());
-            }
+    for (name, block) in shipped_key_blocks() {
+        if block.variable.is_empty() {
+            continue;
         }
+        let host = &block.host;
+        let dot = host.rmatch_indices('.').nth(1).map_or(0, |(at, _)| at + 1);
+        let hosts = sent.entry(block.variable.clone()).or_default();
+        hosts.insert(host[dot..].to_string(), name);
     }
     assert!(sent.len() > 15, "the scan read {} variable(s)", sent.len());
     let shared: Vec<_> = sent.iter().filter(|(_, hosts)| hosts.len() > 1).collect();
@@ -3313,6 +3373,98 @@ fn no_shipped_profile_sends_the_key_of_one_provider_to_another() {
         shared.is_empty(),
         "a variable is sent to more than one domain, each here with a profile that does: {shared:#?}"
     );
+}
+
+/// A provider's recipe and the profiles that call it read its key from the same variable and hand
+/// it over in the same header. Following one after the other, a person keeps one key in one
+/// variable, and the placeholder is replaced where the client put it.
+///
+/// Where they differ, the reason is the client's: what it reads, or the header it sends. The rest
+/// of the block is the recipe's all the same.
+#[test]
+fn a_recipe_and_the_profiles_hand_a_provider_its_key_alike() {
+    enum Own {
+        Variable(&'static str),
+        Header(&'static str, &'static str),
+    }
+    // The host, the one profile it is about or `*`, and what that profile writes of its own.
+    const THE_CLIENTS_OWN: [(&str, &str, Own); 3] = [
+        // The recipe says to name the header the client sends, and these clients send this one.
+        ("api.anthropic.com", "*", Own::Header("x-api-key", "raw")),
+        // These two name the variable their agent reads in the cage, and not the vendor's SDKs.
+        ("api.meta.ai", "muse", Own::Variable("META_API_KEY")),
+        (
+            "generativelanguage.googleapis.com",
+            "deepagents-code",
+            Own::Variable("GOOGLE_API_KEY"),
+        ),
+    ];
+    let with = |recipe: &KeyBlock, own: &Own| {
+        let mut block = recipe.clone();
+        match own {
+            Own::Variable(name) => block.variable = name.to_string(),
+            Own::Header(name, kind) => block.header = (name.to_string(), kind.to_string()),
+        }
+        block
+    };
+    let recipes = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/secrets");
+    let pages = crate::testutil::files_under(&recipes, &["md"]);
+    let told: Vec<KeyBlock> = pages
+        .iter()
+        .filter(|page| page.parent() != Some(recipes.as_path()))
+        .flat_map(|page| key_blocks(&crate::testutil::read_listed(page).expect("the recipe")))
+        .collect();
+    assert!(told.len() > 40, "{} recipe(s) read", told.len());
+
+    let (mut wrong, mut compared) = (Vec::new(), 0);
+    let mut excused = std::collections::BTreeSet::new();
+    for (name, block) in shipped_key_blocks() {
+        let same_host: Vec<&KeyBlock> = told.iter().filter(|r| r.host == block.host).collect();
+        if same_host.is_empty() {
+            continue;
+        }
+        compared += 1;
+        if same_host.contains(&&block) {
+            continue;
+        }
+        let own = THE_CLIENTS_OWN.iter().position(|(host, who, own)| {
+            *host == block.host
+                && (*who == name || *who == "*")
+                && same_host.iter().any(|recipe| with(recipe, own) == block)
+        });
+        match own {
+            Some(own) => drop(excused.insert(own)),
+            None => wrong.push(format!("{name}: {block:?}, and the recipe: {same_host:?}")),
+        }
+    }
+    assert!(compared > 60, "only {compared} blocks were compared");
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert_eq!(excused.len(), THE_CLIENTS_OWN.len(), "{excused:?}");
+}
+
+/// An agent that would replace itself is told not to: the version a launch finds is the one
+/// `sbx upgrade` put there, and moves when a person asks for it.
+#[test]
+fn the_agents_that_update_themselves_leave_their_version_to_sbx() {
+    for (name, variable, value) in [
+        ("amp", "AMP_SKIP_UPDATE_CHECK", "1"),
+        (
+            "atomic-agent",
+            "ATOMIC_AGENT_UPDATE_CHECK_ON_STARTUP",
+            "false",
+        ),
+        ("auggie", "AUGMENT_DISABLE_AUTO_UPDATE", "1"),
+        ("cline", "CLINE_NO_AUTO_UPDATE", "1"),
+        ("codebuddy", "DISABLE_AUTOUPDATER", "1"),
+        ("droid", "FACTORY_DROID_AUTO_UPDATE_ENABLED", "false"),
+        ("grok", "GROK_DISABLE_AUTOUPDATER", "1"),
+        ("muse", "MUSE_NO_AUTO_UPDATE", "1"),
+    ] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("examples/bundle/{name}.toml"));
+        let set = shipped_bundle(&path).env.get(variable).cloned();
+        assert_eq!(set.as_deref(), Some(value), "{name}: {variable}");
+    }
 }
 
 /// A profile that opens the host's sound server under a network policy says that the policy does not

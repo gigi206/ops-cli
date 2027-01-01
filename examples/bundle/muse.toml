@@ -27,8 +27,8 @@
 # one launch only: `sbx app run muse --env MUSE_SBX_UPDATE=1`.
 #
 # FIELD ORDER MATTERS. The arrays come BEFORE the sub-tables: TOML reads a key after a
-# `[table]` header as belonging to that table, so an `allow` written below `[…env]` would
-# silently become `env.allow` — an unknown key, dropped without a word.
+# `[table]` header as belonging to that table, so an `allow` written below `[env]` would be
+# `env.allow`, which is refused, and the whole bundle with it.
 
 # Meta's official installer, run once inside the cage, so the per-project build that `mise:`
 # backends automate is instead carried by the vendor's own script. `MUSE_INSTALL_DIR` pins the

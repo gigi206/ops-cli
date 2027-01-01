@@ -22,8 +22,9 @@
 # packages deliver a self-contained native binary), Auggie is a **pure-node** CLI: node
 # is needed at RUNTIME, not only to install. The cage synthesises `/usr/bin/env`, so its
 # `#!/usr/bin/env node` shebang resolves. The install fetches the package from
-# registry.npmjs.org, so the first launch in a project needs the network and the
-# bundle's npm lane.
+# registry.npmjs.org, so the app's first launch needs the network and the
+# bundle's npm lane. The version it finds is kept until `sbx app upgrade auggie`: the bundle
+# turns off Auggie's own updater, which would install a newer one over it.
 #
 # CREDENTIAL POSTURE — Augment ACCOUNT, NOT a header-injectable provider key. Auggie
 # authenticates to your Augment account and routes all model traffic through Augment's own
