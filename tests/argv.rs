@@ -585,8 +585,9 @@ fn help_reads_every_word_after_a_double_dash_as_a_command_path() {
 }
 
 /// A verb whose page documents no option refuses one in its name slot the same way it refuses one
-/// after it — `sbx plugins install --json` and `sbx plugins install foo --json` are the same
-/// mistake, and used to exit 1 and 2 respectively.
+/// after it: `sbx plugins install --json` and `sbx plugins install foo --json` are the same
+/// mistake. A name nothing is installed under is refused at the same exit and is quoted as well, so
+/// what is looked for is the option on the line that refuses it.
 #[test]
 fn a_name_only_verb_refuses_an_option_in_the_name_slot() {
     let home = TmpDir::new("argv");
@@ -598,13 +599,11 @@ fn a_name_only_verb_refuses_an_option_in_the_name_slot() {
     ];
     for args in cases {
         let (code, out) = run(args, home.path());
-        assert_eq!(
-            code,
-            2,
-            "`sbx {}` took an option as its name:\n{out}",
+        assert!(
+            refused(code, &out) && names_on_its_refusal(&out, "--json"),
+            "`sbx {}` took an option as its name (exit {code}):\n{out}",
             args.join(" ")
         );
-        assert!(out.contains("--json"), "{out}");
     }
 }
 
