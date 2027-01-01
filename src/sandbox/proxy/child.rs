@@ -769,9 +769,9 @@ mod tests {
         });
     }
 
-    /// A started proxy runs under its seccomp filters, and so does every thread it starts: the one
-    /// accepting the cage's connections carries exactly two filters more than the first thread of
-    /// the proxy's process, which never goes under them: those two are the proxy's own.
+    /// A started proxy runs under its seccomp filters, and so does every thread it starts: each
+    /// carries exactly two filters more than the first thread of the proxy's process, which never
+    /// goes under them: those two are the proxy's own.
     #[test]
     fn every_thread_a_proxy_starts_runs_under_its_filters() {
         if filters(Path::new("/proc/thread-self/status")).is_none() {
@@ -784,37 +784,49 @@ mod tests {
         let process =
             Path::new("/proc").join(launched.proxy.pid().expect("a proxy running").to_string());
         let own = filters(&process.join("status")).expect("the proxy's first thread");
-        let accepting_now = || {
-            let mut accepting = Vec::new();
-            for task in std::fs::read_dir(process.join("task")).unwrap().flatten() {
-                // A thread's name as the kernel keeps it, cut to fifteen bytes.
-                let comm = std::fs::read_to_string(task.path().join("comm")).unwrap_or_default();
-                if comm.trim_end() == "sbx-proxy-accep"
-                    && let Some(n) = filters(&task.path().join("status"))
-                {
-                    accepting.push(n);
-                }
-            }
-            accepting
+        // The threads a proxy has from its start, by the name the kernel keeps, cut to fifteen
+        // bytes: what reads the link, what serves its flushes, what writes the reports, what reads
+        // their acknowledgements, and what accepts the cage's connections.
+        let started = [
+            "sbx-link-proxy",
+            "sbx-link-flush",
+            "sbx-report",
+            "sbx-report-acks",
+            "sbx-proxy-accep",
+        ];
+        let first = process.file_name().unwrap();
+        let threads_now = || -> Vec<(String, u32)> {
+            let tasks = std::fs::read_dir(process.join("task")).unwrap().flatten();
+            tasks
+                .filter(|task| task.file_name() != first)
+                .filter_map(|task| {
+                    let comm = std::fs::read_to_string(task.path().join("comm")).ok()?;
+                    let under = filters(&task.path().join("status"))?;
+                    Some((comm.trim_end().to_string(), under))
+                })
+                .collect()
         };
         // Waited for rather than read once: a thread names itself when it first runs, so for a
-        // moment after the proxy says it is ready its accepting thread can still carry the name of
-        // the thread that started it.
+        // moment after the proxy says it is ready one can still carry the name of the thread that
+        // started it.
         let deadline = std::time::Instant::now() + STOP_WAIT;
-        let accepting = loop {
-            let accepting = accepting_now();
-            if !accepting.is_empty() || std::time::Instant::now() >= deadline {
-                break accepting;
+        let threads = loop {
+            let threads = threads_now();
+            let there = |name: &&str| threads.iter().any(|(comm, _)| comm == name);
+            if started.iter().all(there) || std::time::Instant::now() >= deadline {
+                break threads;
             }
             std::thread::sleep(Duration::from_millis(1));
         };
+        for name in started {
+            assert!(
+                threads.iter().any(|(comm, _)| comm == name),
+                "{name}: {threads:?}"
+            );
+        }
         assert!(
-            !accepting.is_empty(),
-            "no thread accepts the cage's connections"
-        );
-        assert!(
-            accepting.iter().all(|&n| n == own + 2),
-            "{own} filters on the proxy's first thread, {accepting:?} on the accepting ones"
+            threads.iter().all(|&(_, n)| n == own + 2),
+            "{own} filters on the proxy's first thread, {threads:?} on the others"
         );
     }
 
