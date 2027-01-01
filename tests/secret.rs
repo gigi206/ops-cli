@@ -38,6 +38,22 @@ fn check(fx: &Project, args: &[&str]) -> (Option<i32>, String, String) {
     answered(&cmd.output().expect("spawn sbx"))
 }
 
+/// Put the broker plugin `fence` in the data directory of `fx`, under the directory `dir`, with
+/// `manifest` at the end of its manifest.
+fn install_broker(fx: &Project, dir: &str, manifest: &str) {
+    let plugin = fx.data_home.path().join("sbx/plugins").join(dir);
+    std::fs::create_dir_all(&plugin).unwrap();
+    let manifest = format!(
+        "name = \"fence\"\ntype = \"broker\"\nexec = \"broker\"\n[broker]\n\
+         framing = \"line\"\nmax_frame = 64\n{manifest}"
+    );
+    std::fs::write(plugin.join("plugin.toml"), manifest).unwrap();
+    common::write_executable(&plugin.join("broker"), "#!/bin/sh\nexit 1\n");
+}
+
+/// What the manifest of a broker that places a credential adds.
+const PLACES: &str = "cage_env = [\"FENCE_SOCK\"]\nuses_secret = true\n";
+
 /// The exit code and the two streams of `out`, held to not showing [`PLAINTEXT`].
 #[track_caller]
 fn answered(out: &Output) -> (Option<i32>, String, String) {
@@ -126,6 +142,7 @@ fn secret_check_exits_on_a_credential_that_does_not_resolve() {
 #[test]
 fn secret_check_covers_every_credential_a_launch_reads() {
     let fx = Project::new("secret");
+    install_broker(&fx, "fence", PLACES);
     fx.write_global(&format!(
         "network = \"deny\"\n\
          distro = {{ image = \"oci:registry.example.test/base:1\", auth = \"env://SCK_SET\" }}\n\
@@ -181,6 +198,7 @@ fn secret_check_covers_every_credential_a_launch_reads() {
         ),
     ] {
         let alone = Project::new("secret");
+        install_broker(&alone, "fence", PLACES);
         alone.write_global(table);
         let (exit, stdout, stderr) = check(&alone, &[]);
         assert_eq!(exit, Some(1), "{stdout}{stderr}");
@@ -227,6 +245,142 @@ fn secret_check_covers_every_credential_a_launch_reads() {
     ] {
         assert!(stdout.contains(line), "`{line}` in:\n{stdout}");
     }
+}
+
+/// A launch that stands no broker up, or one whose plugin places no credential, goes on without
+/// reading the `secret`. So does the check: it says why, in the words of that launch, answers for
+/// no source, and its exit code is the one of the other credentials.
+#[test]
+fn secret_check_reads_no_credential_of_a_broker_a_launch_does_without() {
+    let fx = Project::new("secret");
+    let host = fx.scratch().join("host.sock");
+    let _host = std::os::unix::net::UnixListener::bind(&host).expect("bind the host resource");
+    let inside = fx.proj.path().join("host.sock");
+    let _inside = std::os::unix::net::UnixListener::bind(&inside).expect("bind in the project");
+    let link = fx.proj.path().join("link.sock");
+    std::os::unix::fs::symlink(&host, &link).unwrap();
+    let at = |path: &Path| path.to_str().expect("a path in UTF-8").to_string();
+    let absent = at(&fx.scratch().join("absent.sock"));
+    let at_host_path = "at_host_path = true\nuses_secret = true\n";
+    let places_none = "cage_env = [\"FENCE_SOCK\"]\n";
+    // The manifests installed, the socket bound, and the reason, if the launch has one.
+    for (manifests, socket, why) in [
+        (&[PLACES][..], at(&host), None),
+        (&[], at(&host), Some("names no installed broker plugin")),
+        (
+            &[PLACES, PLACES],
+            at(&host),
+            Some("claimed by more than one installed plugin"),
+        ),
+        (&[PLACES], absent, Some("which does not exist")),
+        (
+            &[PLACES],
+            at(&link),
+            Some("is a symlink where a cage writes"),
+        ),
+        (&[PLACES], at(&inside), Some("is where a cage writes")),
+        (
+            &[PLACES],
+            "tcp://db.example.test:5432".into(),
+            Some("which the network allowlist does not admit"),
+        ),
+        (
+            &[at_host_path],
+            "tcp://db.example.test:5432".into(),
+            Some("find the socket at a fixed path"),
+        ),
+        (
+            &[places_none],
+            at(&host),
+            Some("does not declare `uses_secret`"),
+        ),
+        (
+            &[places_none],
+            at(&inside),
+            Some("does not declare `uses_secret`"),
+        ),
+    ] {
+        let plugins = fx.data_home.path().join("sbx/plugins");
+        if plugins.exists() {
+            std::fs::remove_dir_all(&plugins).unwrap();
+        }
+        for (n, manifest) in manifests.iter().enumerate() {
+            install_broker(&fx, &format!("fence-{n}"), manifest);
+        }
+        // Whether the source would answer makes no difference to one that is not asked.
+        for source in ["SCK_SET", "SCK_UNSET"] {
+            fx.write_global(&format!(
+                "network = \"deny\"\n[broker.fence]\nsocket = {}\nsecret = \"env://{source}\"\n",
+                toml_text(&socket)
+            ));
+            let said = format!("{why:?} {source}");
+            let resolves = why.is_none() && source == "SCK_SET";
+            let (exit, stdout, stderr) = check(&fx, &["--json"]);
+            let code = i32::from(why.is_none() && !resolves);
+            assert_eq!(exit, Some(code), "{said}: {stdout}{stderr}");
+            let report: serde_json::Value = serde_json::from_str(&stdout).expect("JSON");
+            assert_eq!(report["ok"], code == 0, "{said}: {report}");
+            let one = &report["credentials"][0];
+            assert_eq!(one["ok"], resolves, "{said}: {report}");
+            assert_eq!(one["source"].is_string(), resolves, "{said}: {report}");
+            assert_eq!(one["error"].is_string(), code == 1, "{said}: {report}");
+            let unread = one["unread"].as_str();
+            match why {
+                Some(why) => assert!(unread.unwrap_or_default().contains(why), "{said}: {report}"),
+                None => assert_eq!(unread, None, "{said}: {report}"),
+            }
+
+            let (exit, stdout, stderr) = check(&fx, &[]);
+            assert_eq!(exit, Some(code), "{said}: {stdout}{stderr}");
+            let Some(unread) = unread else { continue };
+            let line = "  [warn] fence  the credential this broker places: \
+                        a launch does not read it. ";
+            assert_eq!(stdout, format!("{line}{unread}\n"), "{said}");
+            assert!(!stderr.contains(unread), "said twice, {said}: {stderr}");
+        }
+    }
+
+    // Nothing is made ready for it either, where the plugin its source asks for needs a cage to run
+    // in: the engine named here is a directory, which is refused as soon as an engine is asked for.
+    // And a credential that is not a broker's is read under whatever name the broker has.
+    std::fs::remove_dir_all(fx.data_home.path().join("sbx/plugins")).unwrap();
+    let vault = fx.data_home.path().join("sbx/plugins/vault");
+    std::fs::create_dir_all(&vault).unwrap();
+    std::fs::write(
+        vault.join("plugin.toml"),
+        "name = \"vault\"\ntype = \"resolver\"\nscheme = \"vault\"\nexec = \"resolve\"\n",
+    )
+    .unwrap();
+    common::write_executable(&vault.join("resolve"), "#!/bin/sh\nexit 1\n");
+    fx.write_global(&format!(
+        "network = \"deny\"\n\
+         distro = {{ image = \"oci:registry.example.test/base:1\", auth = \"env://SCK_SET\" }}\n\
+         [broker.auth]\nsocket = {}\nsecret = \"vault://token\"\n",
+        toml_text(&at(&host))
+    ));
+    let mut cmd = fx.cmd(&["secret", "check", "--json"]);
+    cmd.env("SCK_SET", PLAINTEXT)
+        .env("SBX_BWRAP_BIN", fx.scratch());
+    let (exit, stdout, stderr) = answered(&cmd.output().expect("spawn sbx"));
+    assert_eq!(exit, Some(0), "{stdout}{stderr}");
+    let report: serde_json::Value = serde_json::from_str(&stdout).expect("JSON");
+    let read: Vec<_> = report["credentials"]
+        .as_array()
+        .expect("the credentials")
+        .iter()
+        .map(|one| {
+            (
+                one["kind"].clone(),
+                one["unread"].is_string(),
+                one["ok"].clone(),
+            )
+        })
+        .collect();
+    let want = [("broker", true, false), ("registry", false, true)];
+    assert_eq!(
+        read,
+        want.map(|(kind, unread, ok)| (kind.into(), unread, ok.into()))
+    );
 }
 
 /// A credential sbx uses on the host is a declared one: a configuration whose only one is a

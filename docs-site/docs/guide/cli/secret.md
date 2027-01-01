@@ -110,6 +110,10 @@ A line that resolved names the source that answered, which for a
 - **`[warn]`**: the same, on an entry that says
   [`optional = true`](../configuration/secret#optional-what-an-unresolvable-credential-costs). A
   launch goes on and denies its destination.
+- **`[warn]`, with `a launch does not read it`**: the credential of a broker a launch [gives the
+  cage none of](../configuration/broker#what-happens-when-something-is-missing), for the reason the
+  line ends with, or of one whose plugin places no credential. The launch goes on, and no source is
+  read here either.
 
 The exit code is 1 when there is a `[FAIL]` and 0 otherwise. An unknown app and a `<ref>` that is no
 reference exit 2.
@@ -162,15 +166,17 @@ without being repeated, since it may be the secret itself, typed where its refer
       "optional": false,
       "ok": false,
       "source": null,
-      "error": "no source resolved the secret for `PGPASSWORD` (tried: env DEMO_DB_PASSWORD)"
+      "error": "no source resolved the secret for `PGPASSWORD` (tried: env DEMO_DB_PASSWORD)",
+      "unread": null
     }
   ]
 }
 ```
 
-`ok` at the top is the exit code's answer: true when every credential resolved or is optional. `kind`
-is `wire`, `task-env`, `broker` or `registry`, as in a listing, or `reference` for a `<ref>`, which
-has no `scope`.
+`ok` at the top is the exit code's answer: true when every credential resolved, is optional or is
+not read. `kind` is `wire`, `task-env`, `broker` or `registry`, as in a listing, or `reference` for
+a `<ref>`, which has no `scope`. `unread` is why a launch does not read the credential of a broker,
+and its `source` and `error` are then `null`.
 
 ## The declaration behind a listing
 

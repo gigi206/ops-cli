@@ -12,8 +12,9 @@ use std::process::ExitCode;
 use crate::cli::doctor::{tag_fail, tag_ok, tag_warn};
 use crate::cli::test::resolved_for;
 use crate::config::{HeaderSecret, Resolved, SecretSource};
-use crate::sandbox::{Brokered, CredentialProbe};
+use crate::sandbox::{Brokered, CredentialProbe, unread_broker_secrets};
 use crate::{config_cwd, diag, help, print_json, style};
+use std::collections::BTreeMap;
 
 /// What an error calls a reference typed on the command line, which no declaration names.
 const TYPED: &str = "this reference";
@@ -34,6 +35,8 @@ struct Declared<'a> {
     label: &'a str,
     sources: &'a [SecretSource],
     brokered: Brokered,
+    /// Why a launch does not read it, and goes on.
+    unread: Option<&'a str>,
 }
 
 /// What came of resolving one credential, as `--json` prints it.
@@ -49,6 +52,8 @@ struct Checked {
     source: Option<String>,
     /// Why none did.
     error: Option<String>,
+    /// Why a launch does not read it, and goes on. None of its sources was read then.
+    unread: Option<String>,
 }
 
 /// The answer of `sbx secret check`, and the document `--json` prints.
@@ -103,8 +108,15 @@ pub(super) fn secret_check(args: &[OsString]) -> ExitCode {
         Err(code) => return code,
     };
     let typed: SecretSource;
+    let mut unread = BTreeMap::new();
     let credentials = match reference {
-        None => declared(&resolved),
+        None => {
+            unread = match unread_broker_secrets(&resolved, &cwd) {
+                Ok(unread) => unread,
+                Err(code) => return code,
+            };
+            declared(&resolved, &unread)
+        }
         Some(reference) => {
             let mut warnings = Vec::new();
             typed = match resolved.source_of(reference, &mut warnings) {
@@ -126,6 +138,7 @@ pub(super) fn secret_check(args: &[OsString]) -> ExitCode {
                 label: TYPED,
                 sources: std::slice::from_ref(&typed),
                 brokered: Brokered::Yes,
+                unread: None,
             }]
         }
     };
@@ -133,7 +146,11 @@ pub(super) fn secret_check(args: &[OsString]) -> ExitCode {
     let probe = match CredentialProbe::new(
         &resolved,
         &cwd,
-        credentials.iter().map(|c| (c.sources, c.brokered)),
+        &unread,
+        credentials
+            .iter()
+            .filter(|c| c.unread.is_none())
+            .map(|c| (c.sources, c.brokered)),
     ) {
         Ok(probe) => probe,
         Err(code) => return code,
@@ -143,7 +160,9 @@ pub(super) fn secret_check(args: &[OsString]) -> ExitCode {
         .map(|credential| checked(credential, &probe))
         .collect();
     let report = Report {
-        ok: credentials.iter().all(|c| c.ok || c.optional),
+        ok: credentials
+            .iter()
+            .all(|c| c.ok || c.optional || c.unread.is_some()),
         credentials,
     };
 
@@ -162,9 +181,9 @@ pub(super) fn secret_check(args: &[OsString]) -> ExitCode {
     }
 }
 
-/// Every credential a launch under `resolved` resolves, the ones `sbx secret list` inventories, in
-/// its order.
-fn declared(resolved: &Resolved) -> Vec<Declared<'_>> {
+/// Every credential `resolved` declares for a launch, the ones `sbx secret list` inventories, in
+/// its order. `unread` says by the broker's name which of a broker's are not read, and why.
+fn declared<'a>(resolved: &'a Resolved, unread: &'a BTreeMap<String, String>) -> Vec<Declared<'a>> {
     fn wire(secret: &HeaderSecret, scope: String) -> Declared<'_> {
         Declared {
             name: &secret.name,
@@ -175,6 +194,7 @@ fn declared(resolved: &Resolved) -> Vec<Declared<'_>> {
             label: &secret.header,
             sources: &secret.sources,
             brokered: Brokered::Yes,
+            unread: None,
         }
     }
     let mut out: Vec<Declared<'_>> = resolved
@@ -193,32 +213,43 @@ fn declared(resolved: &Resolved) -> Vec<Declared<'_>> {
             label: &secret.var,
             sources: &secret.sources,
             brokered: Brokered::Yes,
+            unread: None,
         }));
         out.extend(task.injections.iter().map(|s| wire(s, scope.clone())));
     }
-    out.extend(
-        super::host_side(resolved)
-            .into_iter()
-            .map(|credential| Declared {
-                name: credential.name,
-                kind: credential.kind,
-                scope: Some(credential.scope),
-                to: None,
-                optional: false,
-                label: credential.label,
-                sources: credential.sources,
-                brokered: Brokered::No,
-            }),
-    );
+    out.extend(super::host_side(resolved).into_iter().map(|credential| {
+        Declared {
+            name: credential.name,
+            kind: credential.kind,
+            scope: Some(credential.scope),
+            to: None,
+            optional: false,
+            label: credential.label,
+            sources: credential.sources,
+            brokered: Brokered::No,
+            unread: (credential.kind == "broker")
+                .then(|| unread.get(credential.name).map(String::as_str))
+                .flatten(),
+        }
+    }));
     out
 }
 
-/// Resolve `credential` and keep what came of it.
+/// Resolve `credential` and keep what came of it. One a launch does not read is not read here.
 fn checked(credential: Declared<'_>, probe: &CredentialProbe) -> Checked {
-    let answer = probe.answering(credential.sources, credential.label, credential.brokered);
-    let (source, error) = match answer {
-        Ok(place) => (Some(credential.sources[place].describe()), None),
-        Err(why) => (None, Some(why.to_string())),
+    let Declared {
+        sources,
+        label,
+        brokered,
+        unread,
+        ..
+    } = credential;
+    let (source, error) = match unread {
+        Some(_) => (None, None),
+        None => match probe.answering(sources, label, brokered) {
+            Ok(place) => (Some(sources[place].describe()), None),
+            Err(why) => (None, Some(why.to_string())),
+        },
     };
     Checked {
         name: credential.name.to_string(),
@@ -229,6 +260,7 @@ fn checked(credential: Declared<'_>, probe: &CredentialProbe) -> Checked {
         ok: source.is_some(),
         source,
         error,
+        unread: unread.map(str::to_string),
     }
 }
 
@@ -244,9 +276,13 @@ fn render(report: &Report, pal: &style::Palette) -> String {
     let mut out = String::new();
     for credential in credentials {
         let place = place(credential);
-        let (tag, said) = match (&credential.source, &credential.error) {
-            (Some(source), _) => (tag_ok(pal), format!("{place}  from {source}")),
-            (None, error) => {
+        let (tag, said) = match (&credential.source, &credential.error, &credential.unread) {
+            (_, _, Some(why)) => (
+                tag_warn(pal),
+                format!("{place}: a launch does not read it. {why}"),
+            ),
+            (Some(source), ..) => (tag_ok(pal), format!("{place}  from {source}")),
+            (None, error, None) => {
                 let why = error.as_deref().unwrap_or_default();
                 match credential.optional {
                     false => (tag_fail(pal), format!("{place}: {why}")),

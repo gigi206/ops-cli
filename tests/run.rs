@@ -14286,29 +14286,51 @@ fn secret_check_answers_as_the_launch_does_through_a_plugin_and_its_broker() {
     };
     let registry =
         "[distro]\nimage = \"oci:registry.example.test/base:1\"\nauth = \"vault://token\"\n";
-    // What the config declares, the reference that resolves as it does when there is one, and what
-    // the plugin fails with.
-    for (declared, typed, why) in [
+    // Each verb says a single time why the broker stands for nobody, or without its credential.
+    let absent = format!(
+        "[broker.fence]\nsocket = {}\n",
+        toml_str(&config.path().join("absent.sock"))
+    );
+    let credential = "secret = \"env://SBX_TEST_UNREAD\"\n";
+    // What the config declares, the reference that resolves as it does when there is one, what the
+    // plugin fails with, and what each verb says once.
+    for (declared, typed, why, once) in [
         (
             format!("{}{fence}", wire("token")),
             Some("vault://token"),
             None,
+            None,
+        ),
+        (
+            format!("{}{fence}{credential}", wire("token")),
+            Some("vault://token"),
+            None,
+            Some("the broker runs without it"),
+        ),
+        (
+            format!("{}{absent}{credential}", wire("token")),
+            Some("vault://token"),
+            Some("the `vault` resolver plugin failed: unfenced"),
+            Some("absent.sock, which does not exist"),
         ),
         (
             format!("{}{fence}", wire("other")),
             Some("vault://other"),
             Some("the `vault` resolver plugin failed: locked"),
+            None,
         ),
         (
             wire("token"),
             Some("vault://token"),
             Some("the `vault` resolver plugin failed: unfenced"),
+            None,
         ),
         // The broker stands for the credential beside it, and not for the registry's.
         (
             format!("{}{registry}{fence}", wire("token")),
             None,
             Some("the `vault` resolver plugin failed: unfenced"),
+            None,
         ),
     ] {
         std::fs::write(
@@ -14328,6 +14350,9 @@ fn secret_check_answers_as_the_launch_does_through_a_plugin_and_its_broker() {
             assert_eq!(code, Some(i32::from(why.is_some())), "{args:?}: {said}");
             if let Some(why) = why {
                 assert!(said.contains(why), "{args:?}: {said}");
+            }
+            if let Some(once) = once {
+                assert_eq!(said.matches(once).count(), 1, "{args:?}: {said}");
             }
             let left: Vec<_> = std::fs::read_dir(data.path().join("sbx/broker"))
                 .into_iter()

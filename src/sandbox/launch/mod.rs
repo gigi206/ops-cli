@@ -90,7 +90,7 @@ use detach::launch_detached;
 use session::{launch_display_name, render_gui_stop_hint};
 
 pub(crate) use build::{RUNTIME_DIR_ENV, WAYLAND_DISPLAY_ENV};
-pub(crate) use credentials::{Brokered, CredentialProbe};
+pub(crate) use credentials::{Brokered, CredentialProbe, unread_broker_secrets};
 #[cfg(test)]
 pub(crate) use detach::{Launched, session_header};
 pub(crate) use detach::{

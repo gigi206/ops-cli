@@ -1812,6 +1812,9 @@ pub(super) struct BrokerHost<'a> {
     /// The credential set the launch's lines are redacted against, which each broker's own
     /// credential joins. `None` for a check, which writes no such line.
     pub(super) needles: Option<&'a crate::sandbox::notify_sink::Needles>,
+    /// The brokers whose `secret` the caller says itself is not read, and why
+    /// ([`unread_broker_secrets`]): that is not printed here too. `None` for a launch.
+    pub(super) told: Option<&'a std::collections::BTreeMap<String, String>>,
 }
 
 impl<'a> BrokerHost<'a> {
@@ -1824,8 +1827,137 @@ impl<'a> BrokerHost<'a> {
             bwrap: &prep.bwrap,
             quiet: prep.in_batch,
             needles: Some(needles),
+            told: None,
         }
     }
+}
+
+/// The plugin that stands in front of the resource `binding` names, or why a launch gives the cage
+/// no broker for it. Nothing is stood up to answer, and the `secret` is not read.
+fn broker_plugin<'r>(
+    registry: &'r crate::plugins::PluginRegistry,
+    binding: &crate::config::BrokerBinding,
+    network: &crate::config::NetworkPolicy,
+    trees: &crate::sandbox::written::WrittenTrees,
+) -> Result<&'r crate::plugins::broker::BrokerPlugin, String> {
+    use crate::config::BrokerTarget;
+    let name = &binding.name;
+    let table = crate::config::table_header("broker", name);
+    let Some(plugin) = registry.broker(name) else {
+        // Told apart, because the remedy differs: an ambiguous name is fixed by removing a plugin,
+        // a missing one by installing it.
+        return Err(match registry.name_conflict(name) {
+            Some(claimants) => format!(
+                "`{table}` names a broker claimed by more than one installed plugin ({}) — they \
+                 are all disabled, so the cage gets no broker",
+                crate::plugins::quoted_list(claimants)
+            ),
+            None => format!(
+                "`{table}` names no installed broker plugin — install one with `sbx plugins \
+                 install`, or drop the table. The cage gets no broker."
+            ),
+        });
+    };
+    match &binding.socket {
+        // A Unix socket has to be there *now*: a broker in front of nothing would accept the cage's
+        // connections and fail every frame, which reads as the resource misbehaving rather than as
+        // a configuration that does not hold.
+        BrokerTarget::Unix(path) if !path.exists() => {
+            return Err(format!(
+                "`{table} socket` names {}, which does not exist — the cage gets no broker",
+                path.display()
+            ));
+        }
+        BrokerTarget::Unix(path) => {
+            // Refused at every connection too, a link being there or not when the launch looks.
+            // Said here so that a broker that would refuse them all is not announced.
+            if let Err(why) = trees.unlinked(path) {
+                return Err(format!(
+                    "`{table} socket` names `{}`, and {why}: a session could lead sbx to another \
+                     socket of yours by it — the cage gets no broker. Name the socket where it is",
+                    crate::diag::visible_path(path)
+                ));
+            }
+            // A cage's own socket at that path would be sent the credential, so none is even
+            // resolved for it.
+            if !binding.secret.is_empty()
+                && plugin.broker.uses_secret
+                && let Some(tree) = trees.met_by(path)
+            {
+                return Err(format!(
+                    "`{table} socket` is where a cage writes, so a session could put a socket of \
+                     its own there and be sent the `secret` — the cage gets no broker. Keep the \
+                     socket outside every project you launch sbx in, and outside any read-write \
+                     bind. It is `{}`, reached through `{}`",
+                    crate::diag::visible_path(path),
+                    crate::diag::visible_path(&tree)
+                ));
+            }
+        }
+        // A protocol whose clients compute the socket's path has no path to compute when the
+        // resource is an endpoint: the two declarations are answering different questions, and
+        // standing the broker up anyway would put it where nothing looks.
+        BrokerTarget::Tcp { .. } if plugin.broker.at_host_path => {
+            return Err(format!(
+                "`{table} socket` names a tcp:// endpoint, but the plugin's clients find the \
+                 socket at a fixed path (`at_host_path`) — a tcp:// target has none, so the cage \
+                 gets no broker"
+            ));
+        }
+        // A TCP target is a way out of the cage, so it is admitted only where the network allowlist
+        // already admits it — decided by the very function the proxy and `sbx test net` decide
+        // through, so the three cannot drift apart on the rule. Without this there would be two
+        // different answers to what the cage may reach, and the one a reader checks would not be
+        // the one that decides. The address the name resolves to is judged by the proxy alone
+        // ([`crate::sandbox::ip_refusal`]): it guards a name the cage chose, and this one is the
+        // config's to write.
+        BrokerTarget::Tcp { host, port } => {
+            if let Some(why) = tcp_broker_refusal(network, &table, host, *port) {
+                return Err(why);
+            }
+        }
+    }
+    Ok(plugin)
+}
+
+/// Why the broker `plugin` stands without the `secret` of `binding`, `None` where it is given it or
+/// where there is none. The grant is the manifest's to make: a credential is not handed to a plugin
+/// that was not written to place one, whatever the config says.
+fn unplaced_secret(
+    plugin: &crate::plugins::broker::BrokerPlugin,
+    binding: &crate::config::BrokerBinding,
+) -> Option<String> {
+    (!plugin.broker.uses_secret).then(|| {
+        format!(
+            "`{} secret` names a credential, but the plugin's manifest does not declare \
+             `uses_secret` — the broker runs without it",
+            crate::config::table_header("broker", &binding.name)
+        )
+    })
+}
+
+/// Why a launch of `cfg` in `cwd` does not read the `secret` of a broker, by the broker's name: it
+/// gives the cage no broker of that name ([`broker_plugin`]), or one that places no credential
+/// ([`unplaced_secret`]). A broker that is not named is given its `secret`, or declares none.
+pub(super) fn unread_broker_secrets(
+    layout: &Layout,
+    cfg: &crate::config::Resolved,
+    cwd: &Path,
+) -> std::collections::BTreeMap<String, String> {
+    // What the registry has to say was told with the rest of what the configuration warns of.
+    let registry = crate::plugins::PluginRegistry::load(&layout.plugins_dir(), &mut Vec::new());
+    let trees = written_trees(&cfg.binds, cwd, layout);
+    cfg.brokers
+        .iter()
+        .filter(|binding| !binding.secret.is_empty())
+        .filter_map(|binding| {
+            let why = match broker_plugin(&registry, binding, &cfg.network, &trees) {
+                Ok(plugin) => unplaced_secret(plugin, binding)?,
+                Err(why) => why,
+            };
+            Some((binding.name.clone(), why))
+        })
+        .collect()
 }
 
 /// Stand up one broker per `[broker.<name>]`, pairing an installed plugin with the host resource
@@ -1891,105 +2023,29 @@ pub(super) fn broker_plugins(
         let trees = written_trees(&given.cfg.binds, given.cwd, given.layout);
         for binding in &given.cfg.brokers {
             let name = &binding.name;
-            let table = crate::config::table_header("broker", name);
-            let Some(plugin) = registry.broker(name) else {
-                // Told apart, because the remedy differs: an ambiguous name is fixed by removing a
-                // plugin, a missing one by installing it.
-                match registry.name_conflict(name) {
-                    Some(claimants) => crate::diag::warn_config(&format!(
-                        "`{table}` names a broker claimed by more than one installed \
-                         plugin ({}) — they are all disabled, so the cage gets no broker",
-                        crate::plugins::quoted_list(claimants)
-                    )),
-                    None => crate::diag::warn_config(&format!(
-                        "`{table}` names no installed broker plugin — install one with \
-                         `sbx plugins install`, or drop the table. The cage gets no broker."
-                    )),
-                }
-                continue;
-            };
-            // Two checks, and the second is the one that keeps a single answer to "where may this
-            // cage go".
-            match &binding.socket {
-                // A Unix socket has to be there *now*: a broker in front of nothing would accept
-                // the cage's connections and fail every frame, which reads as the resource
-                // misbehaving rather than as a configuration that does not hold.
-                crate::config::BrokerTarget::Unix(path) if !path.exists() => {
-                    crate::diag::warn_config(&format!(
-                        "`{table} socket` names {}, which does not exist — the cage gets \
-                         no broker",
-                        path.display()
-                    ));
-                    continue;
-                }
-                // Refused at every connection too, a link being there or not when the launch looks.
-                // Said here so that a broker that would refuse them all is not announced.
-                crate::config::BrokerTarget::Unix(path) => {
-                    if let Err(why) = trees.unlinked(path) {
-                        crate::diag::warn_config(&format!(
-                            "`{table} socket` names `{}`, and {why}: a session could lead sbx to \
-                             another socket of yours by it — the cage gets no broker. Name the \
-                             socket where it is",
-                            crate::diag::visible_path(path)
-                        ));
-                        continue;
-                    }
-                }
-                // A protocol whose clients compute the socket's path has no path to compute when
-                // the resource is an endpoint: the two declarations are answering different
-                // questions, and standing the broker up anyway would put it where nothing looks.
-                crate::config::BrokerTarget::Tcp { .. } if plugin.broker.at_host_path => {
-                    crate::diag::warn_config(&format!(
-                        "`{table} socket` names a tcp:// endpoint, but the plugin's clients \
-                         find the socket at a fixed path (`at_host_path`) — a tcp:// target has \
-                         none, so the cage gets no broker"
-                    ));
-                    continue;
-                }
-                // A TCP target is a way out of the cage, so it is admitted only where the network
-                // allowlist already admits it — decided by the very function the proxy and
-                // `sbx test net` decide through, so the three cannot drift apart on the rule.
-                // Without this there would be two different answers to what the cage may reach, and
-                // the one a reader checks would not be the one that decides. The address the name
-                // resolves to is judged by the proxy alone ([`crate::sandbox::ip_refusal`]): it
-                // guards a name the cage chose, and this one is the config's to write.
-                crate::config::BrokerTarget::Tcp { host, port } => {
-                    if let Some(why) = tcp_broker_refusal(&given.cfg.network, &table, host, *port) {
+            let told = given.told.and_then(|told| told.get(name));
+            let plugin = match broker_plugin(&registry, binding, &given.cfg.network, &trees) {
+                Ok(plugin) => plugin,
+                Err(why) => {
+                    if told.is_none() {
                         crate::diag::warn_config(&why);
-                        continue;
                     }
+                    continue;
                 }
-            }
+            };
+            let table = crate::config::table_header("broker", name);
             // The credential is resolved host-side, here, before anything is stood up: a broker
             // that was promised one and cannot get it must not run, or it would put an
             // unauthenticated connection in front of the cage and look like the resource refusing
             // it. The plugin never receives this value — only a marker standing in for it.
             let secret = if binding.secret.is_empty() {
                 None
-            } else if !plugin.broker.uses_secret {
-                // The grant is the manifest's to make: a credential is not handed to a plugin that
-                // was not written to place one, whatever the config says.
-                crate::diag::warn_config(&format!(
-                    "`{table} secret` names a credential, but the plugin's manifest does \
-                     not declare `uses_secret` — the broker runs without it"
-                ));
+            } else if let Some(why) = unplaced_secret(plugin, binding) {
+                if told.is_none() {
+                    crate::diag::warn_config(&why);
+                }
                 None
             } else {
-                // A cage's own socket at that path would be sent the credential, so none is even
-                // resolved for it.
-                if let crate::config::BrokerTarget::Unix(path) = &binding.socket
-                    && let Some(tree) = trees.met_by(path)
-                {
-                    crate::diag::warn_config(&format!(
-                        "`{table} socket` is where a cage writes, so a session could put a socket \
-                         of its own there and be sent the `secret` — the cage gets no broker. Keep \
-                         the socket outside every project you launch sbx in, and outside any \
-                         read-write bind. It is `{}`, reached through `{}`",
-                        crate::diag::visible_path(path),
-                        crate::diag::visible_path(&tree)
-                    ));
-                    continue;
-                }
                 // Resolved with **no** broker wired, which is what keeps the graph acyclic: a
                 // broker's own credential cannot be read through a broker, least of all through the
                 // one being stood up. A resolver that needs one fails here on its own terms, so say

@@ -1171,8 +1171,10 @@ pub(super) const PAGES: &[Page] = &[
             since it may be the secret itself.\n\
             \n\
             [FAIL] is a credential that does not resolve. [warn] is one whose entry says\n\
-            `optional = true`: a launch goes on and denies its destination. The exit code is 1 when\n\
-            there is a [FAIL], 0 otherwise, and 2 when the configuration is one a launch refuses.\n\
+            `optional = true`: a launch goes on and denies its destination. It is also the credential\n\
+            of a broker a launch gives the cage none of, or whose plugin places none: the line says\n\
+            why, and no source of it is read. The exit code is 1 when there is a [FAIL], 0 otherwise,\n\
+            and 2 when the configuration is one a launch refuses.\n\
             \n\
             The sources are really read, host-side: sops decrypts, and a resolver plugin runs in its\n\
             sandbox, where it may ask to unlock a vault, reach its network or renew a session, as it\n\

@@ -195,7 +195,7 @@ pub(crate) use launch::{
     announced_session, app, app_rolls_project_tools, attach, away_from_the_terminal,
     detach_log_path, distro_lock_path, effective_lock_target, end_session, gc, logged_sessions,
     parse_session_header, run, run_mise, shell_quote, stop, superseded_reclaimable_hint,
-    upgrade_mise_packages, upgrade_project_tools, upgrade_provision_steps,
+    unread_broker_secrets, upgrade_mise_packages, upgrade_project_tools, upgrade_provision_steps,
 };
 #[cfg(test)]
 pub(crate) use launch::{Launched, session_header};

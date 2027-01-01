@@ -2874,6 +2874,7 @@ fn a_brokers_credential_joins_what_the_launchs_lines_are_redacted_against() {
             bwrap: Path::new("/nonexistent/bwrap"),
             quiet: true,
             needles: Some(&needles),
+            told: None,
         };
         assert!(broker_plugins(&host, None).is_ok(), "the broker stands");
         let line = "cmd=curl fence value== by=fence_value__";
@@ -2922,6 +2923,7 @@ fn a_brokers_credential_is_not_read_for_a_socket_in_the_project() {
             bwrap: Path::new("/nonexistent/bwrap"),
             quiet: true,
             needles: None,
+            told: None,
         };
         broker_plugins(&host, None)
             .ok()
@@ -2935,6 +2937,27 @@ fn a_brokers_credential_is_not_read_for_a_socket_in_the_project() {
     let link = project.join("link.sock");
     std::os::unix::fs::symlink(&inside, &link).unwrap();
     assert_eq!(standing(&link, &[]), Some(0));
+}
+
+/// A broker that declares no `secret` is not among those whose `secret` a launch does not read, so
+/// that the reason it does not stand for is still said where the others' are left to the caller.
+#[test]
+fn a_broker_without_a_secret_is_not_told_of_as_one_whose_secret_is_not_read() {
+    let dir = TmpDir::new();
+    let layout = crate::store::Layout::under(&dir.path().join("data"));
+    let broker = |name: &str, secret| crate::config::BrokerBinding {
+        name: name.to_string(),
+        socket: crate::config::BrokerTarget::Unix(dir.path().join("absent.sock")),
+        allow: Vec::new(),
+        secret,
+        host: crate::plugins::HostConfig::default(),
+        origin: crate::config::Provenance::Global,
+    };
+    let secret = crate::config::SecretSource::File(dir.path().join("credential"));
+    let mut cfg = crate::testutil::resolved(Vec::new(), Vec::new());
+    cfg.brokers = vec![broker("bare", Vec::new()), broker("given", vec![secret])];
+    let unread = unread_broker_secrets(&layout, &cfg, dir.path());
+    assert_eq!(unread.keys().collect::<Vec<_>>(), ["given"]);
 }
 
 /// A launch stands up a broker for a `tcp://` address only where its network rules admit it, and
@@ -2974,6 +2997,7 @@ fn a_launch_stands_up_a_tcp_broker_its_rules_admit() {
             bwrap: Path::new("/nonexistent/bwrap"),
             quiet: true,
             needles: None,
+            told: None,
         };
         let Ok(up) = broker_plugins(&host, None) else {
             panic!("the launch stops, {reached}, under {rule}");

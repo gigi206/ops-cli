@@ -9,6 +9,7 @@
 use super::build::{BrokerHost, BrokersUp, broker_plugins};
 use super::{egress, unresolved_engine};
 use crate::config::SecretSource;
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -35,6 +36,26 @@ pub(crate) struct CredentialProbe {
     brokers: Option<BrokersUp>,
 }
 
+/// Why a launch of `cfg` for the project at `project_root` does not read the `secret` of a broker,
+/// by the broker's name. The error is one a launch stops on too, already printed.
+///
+/// Such a launch goes on, without the broker or with one that places no credential, so the source
+/// is not read to answer for it: it may unlock a vault for a value nothing would take.
+pub(crate) fn unread_broker_secrets(
+    cfg: &crate::config::Resolved,
+    project_root: &Path,
+) -> Result<BTreeMap<String, String>, ExitCode> {
+    if cfg.brokers.iter().all(|broker| broker.secret.is_empty()) {
+        return Ok(BTreeMap::new());
+    }
+    let layout = crate::layout_or_fail()?;
+    Ok(super::build::unread_broker_secrets(
+        &layout,
+        cfg,
+        project_root,
+    ))
+}
+
 impl CredentialProbe {
     /// Prepare to resolve `chains`, the credentials `cfg` declares for the project at
     /// `project_root`. The error is one a launch stops on too, already printed: the data directory
@@ -42,10 +63,11 @@ impl CredentialProbe {
     ///
     /// Brokers that do not come up are not an error here. The reason was printed, and the resolver
     /// that was granted one runs without it and answers for its own credential, where stopping would
-    /// leave the others unanswered.
+    /// leave the others unanswered. What `told` says of one is not printed.
     pub(crate) fn new<'a>(
         cfg: &crate::config::Resolved,
         project_root: &Path,
+        told: &BTreeMap<String, String>,
         chains: impl IntoIterator<Item = (&'a [SecretSource], Brokered)>,
     ) -> Result<Self, ExitCode> {
         let mut probe = Self {
@@ -84,6 +106,7 @@ impl CredentialProbe {
                 bwrap: &probe.bwrap,
                 quiet: true,
                 needles: None,
+                told: Some(told),
             };
             probe.brokers = broker_plugins(&host, None).ok();
         }
