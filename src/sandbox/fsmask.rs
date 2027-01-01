@@ -1390,7 +1390,7 @@ fn repo_carrier(
     git_configured_paths(reach, repo, masks, warnings, refused);
     let found = worktree_dirs(reach, &repo.common);
     masks.extend(git_worktree_files(reach, repo, &found, refused));
-    let trees = other_work_trees(reach, repo, &found, masks, refused);
+    let trees = other_work_trees(reach, repo, &found, masks, warnings, refused);
     let mut carried = Carried {
         worktrees: trees.len(),
         looked,
@@ -3513,12 +3513,13 @@ fn worktree_entries(worktrees: &Path) -> io::Result<(Vec<PathBuf>, bool)> {
 /// and each linked worktree `found` lists whose `.git` file names its directory back
 /// ([`linked_work_tree`]), that file held where the cage writes it, and its `commondir` checked
 /// there ([`linked_common_dir_refusal`]). None is listed past the bound [`git_worktree_files`]
-/// refuses on.
+/// refuses on. The ones that are not where git lists them are warned about ([`absent_trees`]).
 fn other_work_trees(
     reach: &Reach,
     repo: &GitRepo,
     found: &WorktreeDirs,
     masks: &mut Vec<Masked>,
+    warnings: &mut Vec<String>,
     refused: &mut Option<String>,
 ) -> Vec<GitRepo> {
     let mut trees: Vec<GitRepo> = match main_work_tree(repo) {
@@ -3531,8 +3532,9 @@ fn other_work_trees(
     if found.more {
         return trees;
     }
+    let mut absent = Vec::new();
     for dir in found.dirs.iter().filter(|dir| **dir != repo.dir) {
-        match linked_work_tree(reach, dir) {
+        match linked_work_tree(reach, dir, &mut absent) {
             Ok(Some(work_tree)) => {
                 if let Some(reason) = linked_common_dir_refusal(reach, repo, dir) {
                     refused.get_or_insert(reason);
@@ -3550,7 +3552,31 @@ fn other_work_trees(
             }
         }
     }
+    warnings.extend(absent_trees(&absent));
     trees
+}
+
+/// The warning the work trees that are not where git lists them earn, as [`linked_work_tree`]
+/// gathers them, or `None` when there is none.
+///
+/// git goes on working in one that was moved by hand, whose `.git` file still names the repository,
+/// and nothing records where that is. One that was removed looks the same from here, which is why
+/// this is a warning, and one line for all of them.
+fn absent_trees(absent: &[(PathBuf, PathBuf)]) -> Option<String> {
+    let (dir, listed) = absent.first()?;
+    let others = match absent.len() - 1 {
+        0 => String::new(),
+        others => format!(" ({others} more like it)"),
+    };
+    Some(visible(&format!(
+        "`{}` lists a worktree at `{}`, where there is none{others}. sbx protects a worktree where \
+         git lists it: one you moved by hand to a place the cage writes is not protected, neither \
+         its `.git` file nor the hooks a relative `core.hooksPath` names in it. If it was moved, \
+         `git worktree repair <its new path>` has git list it there; if it is gone, `git worktree \
+         prune` drops the entry",
+        dir.join("gitdir").display(),
+        listed.display()
+    )))
 }
 
 /// The refusal the `commondir` of the linked worktree whose directory under `repo`'s `worktrees` is
@@ -3619,8 +3645,13 @@ fn main_work_tree(repo: &GitRepo) -> Result<Option<GitRepo>, String> {
 /// in it that meets a link the cage writes refuses wherever the `.git` is, as one that climbs out
 /// of such a directory does ([`read_held_git_path`]). Where
 /// the cage does not write it, or where there is no `.git`, git reads no work tree of this
-/// repository there.
-fn linked_work_tree(reach: &Reach, dir: &Path) -> Result<Option<PathBuf>, String> {
+/// repository there; where the cage writes the listing, the second adds `dir` and that path to
+/// `absent`, since the work tree may have been moved ([`absent_trees`]).
+fn linked_work_tree(
+    reach: &Reach,
+    dir: &Path,
+    absent: &mut Vec<(PathBuf, PathBuf)>,
+) -> Result<Option<PathBuf>, String> {
     let read = match read_held_git_path(reach, &dir.join("gitdir"), GitPointer::WorkTree) {
         Ok(Some(Err(climbed))) => {
             return Err(git_climb_refusal(
@@ -3647,7 +3678,12 @@ fn linked_work_tree(reach: &Reach, dir: &Path) -> Result<Option<PathBuf>, String
     let work_tree = crate::trust::canonicalize_existing_prefix(&listed);
     let dot_git = work_tree.join(".git");
     let (named, is_dir) = match std::fs::symlink_metadata(&dot_git) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if reach.writes(dir) {
+                absent.push((dir.to_path_buf(), work_tree));
+            }
+            return Ok(None);
+        }
         Err(e) => (Err(git_unreadable("look at", &dot_git, &e)), false),
         Ok(meta) if meta.is_file() => match held_gitfile_target(reach, &dot_git) {
             Ok(Some(Err(climbed))) => {
@@ -4897,7 +4933,9 @@ impl RepoWatch {
     /// What the launch finds in `repo`, the repository it carried, to compare against at the end.
     fn start(reach: Reach, repo: GitRepo) -> Self {
         let found = worktree_dirs(&reach, &repo.common);
-        let others = other_work_trees(&reach, &repo, &found, &mut Vec::new(), &mut None);
+        // What it warns about and refuses was said by the launch.
+        let (mut masks, mut said) = (Vec::new(), Vec::new());
+        let others = other_work_trees(&reach, &repo, &found, &mut masks, &mut said, &mut None);
         let trees: Vec<GitRepo> = std::iter::once(repo.clone()).chain(others).collect();
         let configs = WorktreeScan::of(&reach, &repo.common).configs;
         let submodules = GitlinkScan::of(&reach, &trees);
@@ -11228,6 +11266,61 @@ mod tests {
             None,
             "not the cage's to write"
         );
+    }
+
+    /// A worktree that is not where git lists it is one sbx protects nowhere, and git still works
+    /// in one that was moved by hand: the launch says so where the cage writes the listing, in one
+    /// line, and says nothing more once git lists the one that was moved and has dropped the one
+    /// that is gone.
+    #[test]
+    fn a_worktree_that_is_not_where_git_lists_it_is_said() {
+        let tmp = TmpDir::new();
+        let Some((main, feat, git)) = linked_worktree(&tmp) else {
+            skip_incapable!("skipping a moved worktree: no git, or a cage mount");
+            return;
+        };
+        for name in [".wt/a", ".wt/b"] {
+            assert!(git(&git_args!["worktree", "add", "-q", "--detach", name]));
+        }
+        let look = |root: &Path| {
+            let e = expand(root, &FsPolicy::default(), &[], None);
+            assert!(e.refused.is_none(), "{:?}", e.refused);
+            let missing = |w: &&String| w.contains("where there is none");
+            let said: Vec<_> = e.warnings.iter().filter(missing).cloned().collect();
+            (said, e.readonly)
+        };
+        let shown = |path: &str| crate::diag::visible_path(&main.join(path));
+        assert!(look(&main).0.is_empty(), "both are there");
+
+        std::fs::rename(main.join(".wt/a"), main.join(".wt/moved")).unwrap();
+        let (said, readonly) = look(&main);
+        assert_eq!(said.len(), 1, "{said:#?}");
+        for part in [
+            &format!("`{}`", shown(".git/worktrees/a/gitdir")),
+            &format!("at `{}`, where there is none.", shown(".wt/a")),
+            "git worktree repair",
+            "git worktree prune",
+        ] {
+            assert!(said[0].contains(part), "{part}: {said:#?}");
+        }
+        let moved = main.join(".wt/moved/.git");
+        let held = |readonly: &[Masked]| readonly.iter().any(|m| m.path == moved);
+        assert!(moved.is_file() && !held(&readonly), "{readonly:?}");
+
+        std::fs::remove_dir_all(main.join(".wt/b")).unwrap();
+        let (said, _) = look(&main);
+        assert_eq!(said.len(), 1, "{said:#?}");
+        assert!(
+            said[0].contains("where there is none (1 more like it)."),
+            "{said:#?}"
+        );
+        assert!(look(&feat).0.is_empty(), "not the cage's to write");
+
+        assert!(git(&git_args!["worktree", "repair", ".wt/moved"]));
+        assert!(git(&git_args!["worktree", "prune"]));
+        let (said, readonly) = look(&main);
+        assert!(said.is_empty(), "{said:#?}");
+        assert!(held(&readonly), "{readonly:?}");
     }
 
     /// The end of a session looks at the repository a linked worktree's `.git` file names: a

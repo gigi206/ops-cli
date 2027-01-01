@@ -572,6 +572,11 @@ this way adds a few mounts to the ceiling `[fs]` counts ([prefer a
 directory](#prefer-a-directory)), so a repository with many of them can reach it; the warning
 and the refusal say so, and removing the worktrees you no longer use lowers it.
 
+A worktree you **moved by hand** is not where git lists it, and sbx protects it nowhere, though
+git still works in it. The launch warns when the listing names a place with no worktree: `git
+worktree repair <new path>` has git list one that was moved, and `git worktree prune` drops one
+that is gone (run `git worktree unlock` first if it is locked).
+
 What sbx cannot find is a work tree git records nowhere: the checkout of a repository made with
 `--separate-git-dir`, which git lists as the repository itself, and the top of a work tree that
 `core.worktree` moves, where git then resolves a relative `core.hooksPath`. Nor does it hold the
