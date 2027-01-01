@@ -1,6 +1,6 @@
 # Cage — the run that makes the sandbox suites prove they ran.
 #
-# WHAT PROBLEM THIS SOLVES. `ci.yml`'s green says, in its own words, that 189 tests reported ok
+# WHAT PROBLEM THIS SOLVES. `ci.yml`'s green says, in its own words, how many tests reported ok
 # without running: a hosted runner has no user namespace, no bubblewrap and no nix, so everything
 # that needs a cage returns early, and `cargo test` counts an early return as a pass. The check is
 # therefore green precisely where the coverage is absent, and on the file that exercises the cage it
@@ -8,27 +8,25 @@
 #
 # A hosted runner can in fact provide all three. It has passwordless sudo, so bubblewrap is an
 # apt-get away and the Ubuntu 24.04 apparmor restriction on unprivileged user namespaces is a
-# sysctl; nix is already installed by the publish workflows. What was missing was a workflow that
-# asks for them.
+# sysctl; nix is already installed by the publish workflows. This is the workflow that asks for
+# them.
 #
-# WHAT THE RUN PROVIDES, AND WHY. Arming `SBX_REQUIRE_CAPABLE=1` once turned every capability skip
-# into a failure and so named what this runner was missing: zsh, a Wayland compositor, a PulseAudio
-# socket, and a cgroup delegation root. The steps below provide the first three, because a suite
-# that reports ok without running is coverage that exists only on someone's machine. They also open
-# a real user session -- which is what creates `/run/user/<uid>`, where the compositor and the sound
-# server publish the sockets the GUI and audio suites resolve.
+# WHAT THE RUN PROVIDES, AND WHY. `SBX_REQUIRE_CAPABLE=1` turns every capability skip into a failure
+# and so names what the bare runner is missing: zsh, a Wayland compositor, a PulseAudio socket, and
+# a cgroup delegation root. The steps below provide the first three, because a suite that reports ok
+# without running is coverage that exists only on someone's machine. They also open a real user
+# session -- which is what creates `/run/user/<uid>`, where the compositor and the sound server
+# publish the sockets the GUI and audio suites resolve.
 #
-# THE FOURTH IS NOT PROVIDED, AND WHAT IT UNCOVERED IS FIXED. A hosted job runs under the runner's
-# own system service, so `sbx` finds no `user@<uid>.service` to ask for a capped scope and applies
-# no limits. Placing the suites in a user scope does give it one -- and every launch then went
-# through `systemd-run`, where the older systemd does not undo a dollar-doubling the launch used to
-# rely on: the egress preamble every networked cage carries died on a syntax error, and the skip
-# count went from 14 to 110, all of them reading "host cannot sandbox". The launch no longer
-# doubles; it asks for no substitution at all. The scope is still not taken here, because a run
-# placing its own processes in one measures a host this runner is not, and the four resource-limit
-# tests skip for a reason that is true of it. What the disagreement produced is kept: the report
-# below measures the dollar behaviour every run, and `--bin sbx` carries the guard that asserts
-# it.
+# THE FOURTH IS NOT PROVIDED. A hosted job runs under the runner's own system service, so `sbx`
+# finds no `user@<uid>.service` to ask for a capped scope and applies no limits. Placing the suites
+# in a user scope would give it one, and every launch would then go through `systemd-run`, where the
+# older systemd does not undo a dollar-doubling: a launch that relied on it would have the egress
+# preamble every networked cage carries die on a syntax error, and its suites skip as "host cannot
+# sandbox". So the launch doubles nothing and asks for no substitution at all. The scope is still
+# not taken here, because a run placing its own processes in one measures a host this runner is not,
+# and the four resource-limit tests skip for a reason that is true of it. The report below measures
+# the dollar behaviour every run, and `--bin sbx` carries the guard that asserts it.
 #
 # It still does not enforce by default. `require-capable` arms it for a run, and arming it as the
 # default is a decision for a run whose skip count below actually reads zero -- read from that
@@ -101,15 +99,14 @@ jobs:
   cage:
     name: exercise the cage (${{ matrix.image }})
     # Both images, pinned, and neither cancels the other. `ubuntu-latest` is not a version: GitHub
-    # migrates the label to the next LTS over a month or two, so a run pinned to nothing would have
-    # moved from 24.04 to 26.04 on its own -- and the dollar-doubling defect below, which shows only
-    # on the older systemd, would have stopped reproducing without anyone deciding it was fixed.
+    # migrates the label to the next LTS over a month or two, so a run pinned to nothing would move
+    # from 24.04 to 26.04 on its own -- and the dollar-doubling defect below, which shows only on
+    # the older systemd, would stop reproducing without anyone deciding it is fixed.
     #
-    # 24.04 is the witness: it is where a launch through `systemd-run` breaks, and it is what an LTS
-    # user runs. 26.04 is the host this repository is developed on. Running both is what makes a
-    # disagreement between them a standing measurement rather than an accident someone stumbles on,
-    # which is exactly how this one was found. `fail-fast: false` so the red arm never hides the
-    # other's report.
+    # 24.04 is the witness: it is where a doubled dollar through `systemd-run` breaks a launch, and
+    # it is what an LTS user runs. 26.04 is the host this repository is developed on. Running both
+    # is what makes a disagreement between them a standing measurement rather than an accident
+    # someone stumbles on. `fail-fast: false` so the red arm never hides the other's report.
     strategy:
       fail-fast: false
       matrix:
@@ -292,14 +289,14 @@ jobs:
           # deliberate addition. Kept in step with `mise run test-cage`, which runs the same list.
           # NOT run inside a user scope, deliberately. Placing the suites under
           # `user@<uid>.service` gives `sbx` the delegation root it looks for, so every launch would
-          # then go through `systemd-run`. That path is no longer broken -- the launch asks for no
-          # variable substitution rather than escaping for one -- but a run that puts its own
-          # processes in a scope measures a host this runner is not. The behaviour that mattered is
-          # asserted instead by `a_dollar_argument_reaches_the_program_verbatim` in `--bin sbx`,
-          # which raises a throwaway scope of its own and needs no delegation root to do it: tying
-          # it to one made it skip here, on a runner where a scope creates fine, and a skip reads as
-          # a pass. The dollar report above keeps measuring the same thing without asserting it, so
-          # the day a systemd default moves again, this says so either way.
+          # then go through `systemd-run`. That path works -- the launch asks for no variable
+          # substitution rather than escaping for one -- but a run that puts its own processes in a
+          # scope measures a host this runner is not. The behaviour that matters is asserted instead
+          # by `a_dollar_argument_reaches_the_program_verbatim` in `--bin sbx`, which raises a
+          # throwaway scope of its own and needs no delegation root to do it: tying it to one would
+          # make it skip here, on a runner where a scope creates fine, and a skip reads as a pass.
+          # The dollar report above keeps measuring the same thing without asserting it, so the day
+          # a systemd default moves, this says so either way.
           rc=0
           for suite in app attach completion config detach doctor fs netns plugins proc projects run sessions shell stop storage upgrade web; do
             cargo test --test "$suite" --no-fail-fast || rc=$?

@@ -149,22 +149,22 @@ jobs:
           else
             # The base is the last commit this workflow actually went green on, not the previous
             # push. `cancel-in-progress` above stops a run mid-flight whenever a second push lands,
-            # and with the previous push as the base the next run diffs against a commit nothing
-            # ever measured: a change under `src/` then reads as "no core change" and reaches a
-            # green check having never met the suite. That happened here, to the commit that split
-            # `scope_wrapper`. Standing on the last green instead means a cancelled run leaves the
-            # base where it was, and its delta is picked up by whichever run follows.
+            # and with the previous push as the base the next run would diff against a commit
+            # nothing ever measured: a change under `src/` would then read as "no core change" and
+            # reach a green check having never met the suite. Standing on the last green instead
+            # means a cancelled run leaves the base where it is, and its delta is picked up by
+            # whichever run follows.
             BASE=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs" \
               -f branch="$GITHUB_REF_NAME" -f status=success -F per_page=1 \
               --jq '.workflow_runs[0].head_sha' 2>/dev/null || true)
           fi
 
-          # A selection that cannot see the diff must widen, never narrow. The old form ended the
-          # pipeline with `|| true`, so a BASE this clone does not carry — a force-push rewrote it
-          # away — left the list empty and ran the unit tests alone, reporting a green
-          # indistinguishable from a full run. Every way of not knowing means the full suite, and
-          # having nothing green to stand on is one: on a new branch, or when the API did not
-          # answer, the previous push may itself be a commit no run has measured.
+          # A selection that cannot see the diff must widen, never narrow. A pipeline ended with
+          # `|| true` would have a BASE this clone does not carry (a force-push rewrote it away)
+          # leave the list empty and run the unit tests alone, reporting a green indistinguishable
+          # from a full run. Every way of not knowing means the full suite, and having nothing green
+          # to stand on is one: on a new branch, or when the API did not answer, the previous push
+          # may itself be a commit no run has measured.
           CORE_CHANGED=0
           TESTS_CHANGED=()
           CHANGED=()

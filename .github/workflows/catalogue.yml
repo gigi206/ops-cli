@@ -16,11 +16,10 @@
 # finding this exists for is durable by nature — a vendor that stopped publishing stays stopped.
 # Read a red as "go look at the named package", never as "the tree is broken".
 #
-# WHAT IT DOES NOT CATCH. Resolution only. On the day it was written, three of the seven broken apps
-# would have survived it: `deepseek-harness`, `sigit` and `reasonix` resolved their version and
-# failed at *install*; `junie` and `openfox` resolved and installed and failed at *launch*. Catching
-# those means launching 71 apps, which is a different run with a different budget. The module's
-# header carries the same limit, so neither can be read as the wider claim.
+# WHAT IT DOES NOT CATCH. Resolution only. An app can resolve its version and fail at *install*, or
+# resolve and install and fail at *launch*, and this run is green on both. Catching those means
+# launching every app, which is a different run with a different budget. The module's header carries
+# the same limit, so neither can be read as the wider claim.
 #
 # THE MISE IS THE PINNED ONE, NOT A CONVENIENT ONE. `mise:` packages are the largest population
 # here, and what a `mise latest` answers depends on the mise asked: a version that resolves under
