@@ -1375,20 +1375,21 @@ mod tests {
 
     #[test]
     fn a_frame_beyond_the_protocol_limit_is_refused_before_it_is_allocated() {
-        let mut oversized = ((MAX_MESSAGE + 1) as u32).to_be_bytes().to_vec();
-        oversized.push(REQUEST_IDENTITIES);
-        assert!(read_message(&mut &oversized[..]).is_err());
-
-        let empty = 0u32.to_be_bytes().to_vec();
-        assert!(read_message(&mut &empty[..]).is_err());
-
-        // A well-formed frame at the limit's edge still reads.
-        let mut ok = 1u32.to_be_bytes().to_vec();
-        ok.push(REQUEST_IDENTITIES);
-        assert_eq!(
-            read_message(&mut &ok[..]).unwrap(),
-            vec![REQUEST_IDENTITIES]
-        );
+        let frame = |announced: usize, sent: usize| {
+            let mut frame = (announced as u32).to_be_bytes().to_vec();
+            frame.resize(4 + sent, REQUEST_IDENTITIES);
+            read_message(&mut &frame[..])
+        };
+        // Refused for the length announced. The rest never comes, which a reader that had made room
+        // for it would report as a frame cut short.
+        for announced in [MAX_MESSAGE + 1, 0] {
+            let refused = frame(announced, 1).unwrap_err();
+            assert_eq!(refused.kind(), io::ErrorKind::InvalidData, "{announced}");
+        }
+        // The shortest and the longest a frame may be are read whole.
+        for len in [1, MAX_MESSAGE] {
+            assert_eq!(frame(len, len).unwrap(), vec![REQUEST_IDENTITIES; len]);
+        }
     }
 
     /// A throwaway `ssh-agent`, killed when the test ends whatever the outcome.
