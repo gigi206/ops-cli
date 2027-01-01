@@ -193,7 +193,7 @@ pub(crate) fn resolv_conf() -> String {
 /// [`super::netns`] installs a default route through `dummy0` alongside these rules: without the
 /// refusal, a UDP datagram to any port but 53, or any other L4 protocol, would find a route, be
 /// handed to the dummy device and be dropped there — a silent black hole where the routeless cage
-/// answered `ENETUNREACH` on the first packet. Its order is load-bearing too, and it runs at
+/// answers `ENETUNREACH` on the first packet. Its order is load-bearing too, and it runs at
 /// `filter` priority, after the `nat` chain has already rewritten what it captures:
 ///
 /// 1. every packet of a flow the `nat` chain bent to the tap, its answers included. The tap answers
@@ -203,7 +203,8 @@ pub(crate) fn resolv_conf() -> String {
 ///    address;
 /// 3. the DNS transports the tap answers;
 /// 4. TCP, whose non-loopback destinations the `nat` chain has already redirected;
-/// 5. everything else, rejected with the same `net-unreachable` the route lookup used to raise.
+/// 5. everything else, rejected: the call that sends it fails with `EPERM`, which is what a packet
+///    refused on its way out gives its sender whatever the ICMP type a rule names.
 ///
 /// `reject` belongs here rather than in the `nat` chain, which nftables does not allow it in.
 pub(crate) fn redirect_ruleset() -> String {

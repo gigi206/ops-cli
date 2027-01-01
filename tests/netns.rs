@@ -132,14 +132,15 @@ fn holder_output(cmd: &mut Command) -> std::process::Output {
         .unwrap_or_else(|| panic!("the holder did not end within 60 s: {cmd:?}"))
 }
 
-/// Run the holder with a shell checker that dumps the two per-netns proc files, returning
-/// `(dev, route)` — the contents of `/proc/net/dev` and `/proc/net/route` as seen *inside* the
-/// configured namespace. `None` means skip, and every one is recorded as one: no bwrap on PATH, a
-/// cage bwrap itself cannot create on this host ([`bwrap_runs`]), or a namespace a setuid bwrap
-/// keeps from the configurer ([`join_refused`]). Those are environment gaps. A holder
-/// that did not run a command bwrap runs here fails the test, and so does a command that ran and
-/// then failed, or whose output lacks the route table: the marker it prints first says it ran.
-fn holder_dump() -> Option<(String, String)> {
+/// Run the holder with a shell checker that dumps the two per-netns proc files, returning `[dev,
+/// route, route6]` — the contents of `/proc/net/dev`, `/proc/net/route` and `/proc/net/ipv6_route`
+/// as seen *inside* the configured namespace. `None` means skip, and every one is recorded as one:
+/// no bwrap on PATH, a cage bwrap itself cannot create on this host ([`bwrap_runs`]), or a
+/// namespace a setuid bwrap keeps from the configurer ([`join_refused`]). Those are environment
+/// gaps. A holder that did not run a command bwrap runs here fails the test, and so does a command
+/// that ran and then failed, or whose output lacks the route table: the marker it prints first says
+/// it ran.
+fn holder_dump() -> Option<[String; 3]> {
     let Some(bwrap) = common::bwrap_on_path() else {
         skip_incapable!("skipping netns holder e2e: no bwrap on PATH to create the namespace");
         return None;
@@ -147,7 +148,8 @@ fn holder_dump() -> Option<(String, String)> {
     let cmd = [
         "/bin/sh",
         "-c",
-        "echo ---DEV---; cat /proc/net/dev; echo ---ROUTE---; cat /proc/net/route",
+        "echo ---DEV---; cat /proc/net/dev; echo ---ROUTE---; cat /proc/net/route; \
+         echo ---ROUTE6---; cat /proc/net/ipv6_route 2>/dev/null || :",
     ]
     .map(OsString::from);
     let out = holder_output(
@@ -181,10 +183,13 @@ fn holder_dump() -> Option<(String, String)> {
         "the command ran and failed ({}): {stdout}{stderr}",
         out.status
     );
-    let (dev, route) = ran
+    let (dev, routes) = ran
         .split_once("---ROUTE---")
         .unwrap_or_else(|| panic!("the command's output has no route table: {stdout}{stderr}"));
-    Some((dev.to_string(), route.to_string()))
+    let (route, route6) = routes
+        .split_once("---ROUTE6---")
+        .unwrap_or_else(|| panic!("the command's output has no IPv6 table: {stdout}{stderr}"));
+    Some([dev, route, route6].map(str::to_string))
 }
 
 /// Whether this kernel has the `dummy` driver once the holder has asked it for a `dummy` link:
@@ -395,7 +400,7 @@ fn the_report_stand_in_gives_up_on_a_bwrap_that_never_starts() {
 
 #[test]
 fn the_holder_configures_a_black_hole_dummy_via_rtnetlink() {
-    let Some((dev, route)) = holder_dump() else {
+    let Some([dev, route, route6]) = holder_dump() else {
         return;
     };
 
@@ -443,6 +448,26 @@ fn the_holder_configures_a_black_hole_dummy_via_rtnetlink() {
         !default_route,
         "a default route exists — the dummy must never open an egress path:\n{route}"
     );
+    // The same of IPv6, whose table has no header and names the interface last. A namespace has a
+    // default entry of its own there, on `lo`, which refuses what reaches it.
+    let default_route6 = route6.lines().any(|l| {
+        let fields: Vec<&str> = l.split_whitespace().collect();
+        fields.starts_with(&["00000000000000000000000000000000", "00"])
+            && fields.last() != Some(&"lo")
+    });
+    assert!(!default_route6, "an IPv6 default route exists:\n{route6}");
+
+    // Nothing else is there, but for the tunnel devices a kernel puts in every namespace once their
+    // driver is loaded: they are down and carry no address.
+    const OF_THE_KERNEL: [&str; 9] = [
+        "tunl0", "sit0", "gre0", "gretap0", "erspan0", "ip_vti0", "ip6tnl0", "ip6gre0", "ip6_vti0",
+    ];
+    let others: Vec<&str> = dev
+        .lines()
+        .filter_map(|l| Some(l.split_once(':')?.0.trim()))
+        .filter(|name| !["lo", "dummy0"].contains(name) && !OF_THE_KERNEL.contains(name))
+        .collect();
+    assert!(others.is_empty(), "{others:?} are in the namespace:\n{dev}");
 }
 
 /// How many seccomp filters the calling thread runs under, its status's `Seccomp_filters`. A process
@@ -536,7 +561,7 @@ fn the_tap_answers_a_query_to_the_cages_resolver_over_udp() {
         })
     };
     let query = r#"
-import os, socket, struct, sys, time
+import errno, os, socket, struct, sys, time
 print("ran", flush=True)
 q = struct.pack(">HHHHHH", 0x5b5b, 0x0100, 1, 0, 0, 0) + b"\x07example\x03com\x00" + struct.pack(">HH", 1, 1)
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -607,6 +632,21 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as served:
         print("own udp reached")
     except OSError as e:
         print("own udp", e)
+# What the tap does not carry, and what no route leads to.
+def sends(family, kind, to):
+    try:
+        with socket.socket(family, kind) as out:
+            out.settimeout(3)
+            out.connect(to)
+            out.send(b"x")
+            out.recv(8)
+            return "answered"
+    except OSError as e:
+        return errno.errorcode.get(e.errno, str(e))
+print("other udp", sends(socket.AF_INET, socket.SOCK_DGRAM, ("192.0.2.1", 443)))
+print("resolver udp", sends(socket.AF_INET, socket.SOCK_DGRAM, ("198.19.255.254", 5353)))
+print("ipv6 tcp", sends(socket.AF_INET6, socket.SOCK_STREAM, ("2001:db8::1", 443)))
+print("ipv6 udp", sends(socket.AF_INET6, socket.SOCK_DGRAM, ("2001:db8::1", 53)))
 if tap is not None:
     os.kill(int(tap), 9)
     time.sleep(4)
@@ -757,6 +797,20 @@ if tap is not None:
         assert!(
             stdout.lines().any(|l| l == own),
             "a service of the cage's answers at the cage's own address: {stdout}"
+        );
+    }
+    // Refused by the rules, at once: the route alone would hand the datagram to `dummy0`, which
+    // drops it without a word and leaves its sender to wait out a timeout. The guide names the
+    // error.
+    for refused in ["other udp EPERM", "resolver udp EPERM"] {
+        assert!(stdout.lines().any(|l| l == refused), "{refused}: {stdout}");
+    }
+    // The rules are of IPv4 alone: of the other, nothing leaves for want of a route, or of IPv6.
+    for plane in ["ipv6 tcp ", "ipv6 udp "] {
+        let told = stdout.lines().find_map(|l| l.strip_prefix(plane));
+        assert!(
+            told.is_some_and(|error| error.starts_with('E')),
+            "{plane}is refused at once: {stdout}"
         );
     }
     assert!(

@@ -47,7 +47,7 @@ It also gives the cage's network namespace a black-hole `dummy0` interface, so t
 reports itself online (Chromium decides `navigator.onLine` from a non-loopback interface
 being present, not from real reachability). No egress is opened: the dummy has no route, or,
 when the [capture tap](network#clients-that-ignore-the-proxy-variables) is wired, a default route
-through it whose uncaptured packets are rejected with `net-unreachable`. All traffic still goes
+through it whose uncaptured packets are refused as they are sent. All traffic still goes
 through the proxy on loopback. A host where `sbx` cannot join the namespace `bwrap` creates (a
 setuid `bwrap` on a host that restricts unprivileged user namespaces) gets the cage without the `dummy0`, so the engine may report itself offline, and
 the launch says so;
