@@ -2137,7 +2137,7 @@ pub(crate) fn sockets_dir(data_dir: &std::path::Path, pid: u32) -> std::path::Pa
 }
 
 /// Where one broker's host socket lives, inside its launch's own directory.
-fn host_socket(data_dir: &std::path::Path, name: &str, pid: u32) -> std::path::PathBuf {
+pub(super) fn host_socket(data_dir: &std::path::Path, name: &str, pid: u32) -> std::path::PathBuf {
     sockets_dir(data_dir, pid).join(format!("{name}.sock"))
 }
 

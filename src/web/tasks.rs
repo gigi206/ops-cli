@@ -72,7 +72,7 @@ impl<'a> Planes<'a> {
         Ok(Planes {
             data_dir,
             session,
-            inventory: task_control::task_dir(data_dir, pid).join("control.sock"),
+            inventory: task_control::cage_socket(data_dir, pid),
             host: task_control::log_socket(data_dir, pid),
         })
     }

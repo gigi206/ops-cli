@@ -782,6 +782,11 @@ pub(crate) fn shim_path(data_dir: &Path, pid: u32) -> PathBuf {
     task_dir(data_dir, pid).join("task-client")
 }
 
+/// The socket that crosses into the cage of a session pid: what lists its tasks and invokes them.
+pub(crate) fn cage_socket(data_dir: &Path, pid: u32) -> PathBuf {
+    task_dir(data_dir, pid).join("control.sock")
+}
+
 /// The host-only socket for a session pid: its invocation log, what it is running, and the stop.
 /// Never bound into a cage — that is what keeps those three host-side.
 pub(crate) fn log_socket(data_dir: &Path, pid: u32) -> PathBuf {
@@ -862,7 +867,7 @@ pub(crate) fn start(
     let dir = claim_task_dir(data_dir, pid)?;
     // The guard comes first, so whatever fails below takes back what the plane put on disk.
     let mut plane = TaskPlane {
-        cage_socket: dir.join("control.sock"),
+        cage_socket: cage_socket(data_dir, pid),
         log_socket: log_socket(data_dir, pid),
         shim: shim_path(data_dir, pid),
         dir,
@@ -1235,9 +1240,7 @@ fn admit_quota(
         .is_err()
     {
         let reason = "this session's task quota is exhausted".to_string();
-        // Id `0`: nothing was admitted, so there is no invocation for an id to name. It is also what
-        // keeps the id inside the width the socket paths were sized against — the quota is the bound
-        // on how many are ever drawn.
+        // Id `0`: nothing was admitted, so there is no invocation for an id to name.
         log.push_refusal_once(refusal(0, name, &reason));
         writeln!(writer, "err {reason}")?;
         return Ok(None);

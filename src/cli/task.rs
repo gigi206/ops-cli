@@ -185,7 +185,7 @@ fn env_plane(id: Option<&str>, verb: &str) -> Result<Option<Plane>, ExitCode> {
 }
 
 fn one_plane(layout: &store::Layout, pid: u32, side: Side) -> Plane {
-    let inventory = sandbox::task_control::task_dir(layout.data_dir(), pid).join("control.sock");
+    let inventory = sandbox::task_control::cage_socket(layout.data_dir(), pid);
     let host = sandbox::task_control::log_socket(layout.data_dir(), pid);
     Plane {
         socket: match side {

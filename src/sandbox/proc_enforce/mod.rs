@@ -381,7 +381,7 @@ pub(crate) fn start_for_task(
         open,
         notifier,
         StartOpts {
-            instance: &format!(".t{invocation}"),
+            instance: &crate::sandbox::task::instance(invocation),
             control: false,
             // A task declares the programs it may run, so there is nothing about it to discover.
             learn: false,
@@ -391,6 +391,13 @@ pub(crate) fn start_for_task(
             record: None,
         },
     )
+}
+
+/// The socket the shim of a cage hands its listener over on. `instance` tells the supervisors of
+/// the process `pid` apart: nothing for the session's own, and [`crate::sandbox::task::instance`]
+/// for the one of a task.
+pub(super) fn notif_socket(data_dir: &Path, pid: u32, instance: &str) -> PathBuf {
+    super::proc_control::proc_control_dir(data_dir).join(format!("notif-{pid}{instance}.sock"))
 }
 
 /// What one supervisor is stood up for, beside the policy it enforces: which instance of a session's
@@ -461,7 +468,7 @@ fn start_inner(
         }
     };
 
-    let notif_socket = dir.join(format!("notif-{}{instance}.sock", std::process::id()));
+    let notif_socket = notif_socket(data_dir, std::process::id(), instance);
     let _ = std::fs::remove_file(&notif_socket);
     // The guard comes before the socket and the thread, so one of them refused takes back both
     // sockets.

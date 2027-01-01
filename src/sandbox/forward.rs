@@ -199,7 +199,7 @@ pub(crate) fn start(
         return Err(io::Error::new(io::ErrorKind::InvalidInput, why));
     }
 
-    let parent = layout.data_dir().join("forward");
+    let parent = forward_dir(layout.data_dir());
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -230,7 +230,7 @@ pub(crate) fn start(
         // binds it through the shared dir, and the host connects to the same inode. Named by the
         // **cage** port, which is what identifies a forward — so two entries can never name one
         // socket, and the name matches the `TCP-CONNECT` the in-cage `socat` is given.
-        let host_sock = dir.join(format!("p-{}.sock", fwd.cage));
+        let host_sock = dir.join(socket_name(fwd.cage));
 
         // v4 loopback is mandatory — `127.0.0.1`, never the wildcard, so the port is never exposed
         // on an external interface. Fail-closed on any bind error, naming the port and both likely
@@ -312,6 +312,16 @@ fn no_ipv6_loopback(e: &io::Error) -> bool {
         e.raw_os_error(),
         Some(libc::EADDRNOTAVAIL | libc::EAFNOSUPPORT)
     )
+}
+
+/// The directory the forward directory of each launch is made in.
+pub(super) fn forward_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("forward")
+}
+
+/// The name of the socket of the forward of `cage_port`, in the directory of its launch.
+pub(super) fn socket_name(cage_port: u16) -> String {
+    format!("p-{cage_port}.sock")
 }
 
 /// The name of the forward directory of the process `pid`: `fwd-<pid>`.

@@ -81,19 +81,24 @@ const TASK_OUT_LOCKS: &str = "task-out.locks";
 /// It starts at **1** so that no invocation is ever id `0` — the log reserves that for an entry no
 /// invocation stands behind (a request refused before it was admitted at all).
 ///
-/// It reaches a socket path, which the kernel caps at `SUN_LEN` (108), so its width is worth
-/// knowing rather than assuming: a session's call quota bounds how many are ever drawn, making the
-/// suffix five bytes (`.t500`) at its widest. Measured against a deliberately long install path
-/// (`/home/<32 chars>/.local/share/sbx`) with a seven-digit pid, the full control-socket path is 84
-/// bytes — the suffix spends five of roughly thirty spare, so the width is not what would break
-/// first even if a process somehow drew past the quota.
+/// It reaches a socket path, which the kernel bounds, so its width counts: the cap on the data
+/// directory leaves room for five digits ([`crate::store::Layout`]). A session draws no more than
+/// its call quota, and an `sbx upgrade` gives each cage it rolls in one process a quota of its own.
+/// Past five digits, under the longest data directory there may be, an invocation's sockets cannot
+/// be bound and it is refused.
 ///
 /// It opens with a **dot**, not a dash, and that is load-bearing rather than cosmetic: the runtime
-/// sweep reads a launcher pid as the digits up to the first `.`, so `control-<pid>.t3.sock` is
-/// collected with the session that made it while `control-<pid>-t3.sock` would be a name the sweep
+/// sweep reads a launcher pid as the digits up to the first `.`, so `proxy-<pid>.t3.sock` is
+/// collected with the session that made it while `proxy-<pid>-t3.sock` would be a name the sweep
 /// cannot parse and therefore never removes. A per-invocation CA is ~460 KB; leaving those
 /// unsweepable is how a data directory grows without bound.
 static TASK_INVOCATION: AtomicU64 = AtomicU64::new(1);
+
+/// What tells the host-side files of `invocation` from those of its session and of the others,
+/// after the pid of the launcher in their names.
+pub(super) fn instance(invocation: u64) -> String {
+    format!(".t{invocation}")
+}
 
 /// Draw the next invocation id. Taken by the caller that admits the invocation rather than by the
 /// engine, so that a request refused *after* admission still carries the id its refusal is recorded
@@ -957,8 +962,8 @@ impl TaskEngine {
         } else {
             // Built from the task's own list and left at `EgressPolicy::new`'s default, which is
             // `Deny`: a task's egress is what its declaration allows and nothing else. That this
-            // plane never *asks* is what makes its control socket's name harmless. The name carries
-            // the invocation (`control-<pid>.t<n>.sock`) while every reader globs for a bare pid, so
+            // plane never *asks* is what makes its control socket's name harmless. The name is one
+            // no reader looks for ([`super::egress::sockets`]), so
             // `sbx net pending` neither lists this plane nor could answer it — and a parked request
             // here would wait on an operator who cannot see it, under the indefinite default. A
             // later change that let a task ask has to give these requests a route out first.
@@ -973,7 +978,7 @@ impl TaskEngine {
                 None,
                 false,
                 self.ca_bundle.as_deref(),
-                &format!(".t{invocation}"),
+                &instance(invocation),
                 // A task's refusals reach the session's notifier, whose needle set this proxy's own
                 // resolved credentials are added to.
                 self.notify.as_deref(),
@@ -1173,10 +1178,11 @@ impl TaskEngine {
     /// `<kind>-<pid>.t<invocation>`. The pid leads up to the first `.`, which is how `sbx gc` reads
     /// a dead session's entries before it sweeps them.
     fn invocation_file(&self, kind: &str, invocation: u64) -> PathBuf {
-        self.layout
-            .data_dir()
-            .join("egress")
-            .join(format!("{kind}-{}.t{invocation}", std::process::id()))
+        self.layout.data_dir().join("egress").join(format!(
+            "{kind}-{}{}",
+            std::process::id(),
+            instance(invocation)
+        ))
     }
 
     /// The files `build_spec` may write for `invocation`, removed when the guard drops.

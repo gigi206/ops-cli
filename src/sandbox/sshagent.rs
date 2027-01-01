@@ -985,7 +985,7 @@ pub(crate) fn start(
 
     // Keyed by the launcher pid, like the egress and forward sockets, so a crashed predecessor's
     // residue is identifiable — and cleared here, since a stale file would block the bind.
-    let host_uds = dir.join(format!("agent-{}.sock", std::process::id()));
+    let host_uds = super::sshagent_control::agent_socket(layout.data_dir(), std::process::id());
     let _ = std::fs::remove_file(&host_uds);
     let listener = UnixListener::bind(&host_uds)?;
 

@@ -2861,8 +2861,7 @@ fn task_socket(prep: &Prepared, extra_binds: &mut Vec<binds::ExtraBind>) -> Task
     // recorded party cannot read.
     let task_socket = (!prep.cfg.tasks.is_empty()).then(|| {
         let path =
-            crate::sandbox::task_control::task_dir(prep.layout.data_dir(), std::process::id())
-                .join("control.sock");
+            crate::sandbox::task_control::cage_socket(prep.layout.data_dir(), std::process::id());
         extra_binds.push(binds::ExtraBind {
             src: path.clone(),
             // Writable so a connect is never refused on a permission subtlety; the *file* is bound,

@@ -489,20 +489,19 @@ pub(crate) const SUN_PATH_MAX: usize = 107;
 
 /// The longest socket name any feature appends to the data directory. Every feature that binds
 /// an `AF_UNIX` socket under the data directory contributes one; the widest is what the cap must
-/// reserve for. With a 7-digit pid and a 5-digit port:
-///   `/egress/proxy-<pid>.sock`         (26)  egress proxy, bound into the cage
-///   `/egress/control-<pid>.sock`       (28)  egress live control
-///   `/fs/control-<pid>.sock`           (24)  filesystem-observation control
-///   `/web/control-<pid>.sock`          (25)  a web console's own socket
-///   `/broker/<pid>/<name>.sock`        (33)  a broker plugin's host socket, one per declared
-///                                            `[broker.<name>]`, in a per-launch subdir — the only
-///                                            family whose width depends on a user-chosen name,
-///                                            which is why that name is capped
-///                                            ([`BROKER_NAME_MAX`])
-///   `/forward/fwd-<pid>/p-<port>.sock` (33)  port forwarding — a per-launch subdir holding one
-///                                            socket per forwarded port
+/// reserve for. Three are as wide as the sample below, with a 7-digit pid, a 5-digit port and a
+/// 5-digit number of invocation:
+///   `/egress/proxy-<pid>.t<n>.sock`    the proxy of one invocation of a task, numbered in the
+///                                      process that launched it
+///   `/broker/<pid>/<name>.sock`        a broker plugin's host socket, one per declared
+///                                      `[broker.<name>]`, in a per-launch subdir — the only
+///                                      family whose width depends on a user-chosen name, which is
+///                                      why that name is capped ([`BROKER_NAME_MAX`])
+///   `/forward/fwd-<pid>/p-<port>.sock` port forwarding — a per-launch subdir holding one socket
+///                                      per forwarded port
 /// A new feature whose host socket path is wider than this must widen the sample below, or a
 /// data directory the cap accepts would still overrun `sun_path` at that feature's first launch.
+/// Each one is listed where a test measures it (`sockets_under`, in the sandbox module).
 const LONGEST_SOCKET_SUFFIX: usize = "/forward/fwd-1234567/p-65535.sock".len();
 
 /// The most a broker name may measure, so `<data>/broker/<pid>/<name>.sock` stays inside
@@ -950,40 +949,20 @@ mod tests {
         let pid = 4_194_304u32; // kernel.pid_max's documented ceiling: 7 digits
         assert_eq!(pid.to_string().len(), 7);
 
-        // The broker family, built by the function a launch actually calls, with the longest name
-        // the config layer now admits.
-        let name = "b".repeat(crate::store::BROKER_NAME_MAX);
-        let broker = data
-            .join("broker")
-            .join(pid.to_string())
-            .join(format!("{name}.sock"));
-        assert!(
-            broker.as_os_str().len() <= SUN_PATH_MAX,
-            "a broker socket at the cap overruns sun_path: {} > {SUN_PATH_MAX} ({})",
-            broker.as_os_str().len(),
-            broker.display()
-        );
+        // Each built by the function that names it where it is bound, with the longest name of a
+        // broker the config layer admits.
+        let over = |name: &str| {
+            let sockets = crate::sandbox::sockets_under(&data, pid, name);
+            let over = |socket: &PathBuf| socket.as_os_str().len() > SUN_PATH_MAX;
+            sockets.into_iter().filter(over).collect::<Vec<_>>()
+        };
+        let name = "b".repeat(BROKER_NAME_MAX);
+        assert_eq!(over(&name), [""; 0].map(PathBuf::from));
 
         // One character more does not fit, so the cap is the real boundary rather than slack.
-        let over = data
-            .join("broker")
-            .join(pid.to_string())
-            .join(format!("{name}b.sock"));
-        assert!(
-            over.as_os_str().len() > SUN_PATH_MAX,
-            "the name cap is looser than sun_path requires"
-        );
-
-        // The forward family, the other per-launch subdir, against its widest port.
-        let forward = data
-            .join("forward")
-            .join(format!("fwd-{pid}"))
-            .join("p-65535.sock");
-        assert!(
-            forward.as_os_str().len() <= SUN_PATH_MAX,
-            "a forward socket at the cap overruns sun_path: {}",
-            forward.as_os_str().len()
-        );
+        let longer = format!("{name}b");
+        let named = format!("broker/{pid}/{longer}.sock");
+        assert_eq!(over(&longer), [data.join(named)]);
     }
 
     #[test]

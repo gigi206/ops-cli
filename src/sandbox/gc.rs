@@ -3592,7 +3592,7 @@ fn prune_rev_dirs(dir: &Path, live: &BTreeSet<String>, prune: bool, removed: &mu
 const RUNTIME_DIRS: &[(&str, &[&str])] = &[
     (
         "egress",
-        &["ca-", "proxy-", "control-", "hosts-", "sshcfg-"],
+        &["ca-", "proxy-", "control-", "ctl-", "hosts-", "sshcfg-"],
     ),
     ("ssh-agent", &["agent-", "control-"]),
     // The broker plugins' record socket, and the per-launch directory their own sockets live in
@@ -5608,14 +5608,10 @@ mod tests {
     fn a_per_invocation_proxys_files_are_swept_with_their_session() {
         let egress = prefixes_of("egress");
         assert_eq!(runtime_entry_pid("ca-1234.t0.pem", egress), Some(1234));
-        assert_eq!(
-            runtime_entry_pid("control-1234.t17.sock", egress),
-            Some(1234)
-        );
-        assert_eq!(
-            runtime_entry_pid("proxy-1234.t499.sock", egress),
-            Some(1234)
-        );
+        for socket in crate::sandbox::egress::sockets(Path::new("/d"), 1234, ".t499") {
+            let name = socket.file_name().unwrap().to_str().unwrap();
+            assert_eq!(runtime_entry_pid(name, egress), Some(1234), "{name}");
+        }
         // The session's own proxy carries no suffix at all, and still reads the same.
         assert_eq!(runtime_entry_pid("ca-1234.pem", egress), Some(1234));
 

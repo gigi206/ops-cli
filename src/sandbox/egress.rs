@@ -868,6 +868,21 @@ fn relay_on_host(layout: &Layout, relay: &Path) -> PathBuf {
         .join(relay.strip_prefix("/").unwrap_or(relay))
 }
 
+/// The socket a proxy of the process `pid` is reached at, and the one its control plane answers on.
+/// `instance` tells the proxies of one process apart: nothing for the session's own, and
+/// [`super::task::instance`] for the one of a task.
+///
+/// Nothing looks for the second one of a task, whose name is short instead: it leaves room for the
+/// number of the invocation under the length a socket's path may have.
+pub(super) fn sockets(data_dir: &Path, pid: u32, instance: &str) -> [PathBuf; 2] {
+    let dir = super::control::control_dir(data_dir);
+    let control = match instance {
+        "" => super::control::control_socket(data_dir, pid),
+        _ => dir.join(format!("ctl-{pid}{instance}.sock")),
+    };
+    [dir.join(format!("proxy-{pid}{instance}.sock")), control]
+}
+
 /// Whether a launch holds anything for named programs, which is what needs the supervisor to name
 /// the program behind a connection: a credential declared with `by`, or a destination reserved
 /// under `[network.reserve]`.
@@ -1016,7 +1031,7 @@ pub(crate) fn start(
         "an instance is part of a file name: {instance:?}"
     );
     let pid = std::process::id();
-    let host_uds = dir.join(format!("proxy-{pid}{instance}.sock"));
+    let [host_uds, control_uds] = sockets(layout.data_dir(), pid, instance);
     let ca_file = dir.join(format!("ca-{pid}{instance}.pem"));
     let _ = std::fs::remove_file(&host_uds);
 
@@ -1156,7 +1171,6 @@ pub(crate) fn start(
         let _ = std::fs::remove_file(&host_uds);
         e
     };
-    let control_uds = dir.join(format!("control-{pid}{instance}.sock"));
     let _ = std::fs::remove_file(&control_uds);
     let pending = Arc::new(super::control::PendingState::new());
     let manual = Arc::new(super::control::ManualRules::new());
@@ -3720,6 +3734,21 @@ mod tests {
         );
     }
 
+    /// Each proxy of a process has sockets of its own, two invocations of a task being able to run
+    /// at once. The session's are the ones its readers look for.
+    #[test]
+    fn each_proxy_of_a_process_has_sockets_of_its_own() {
+        let data = Path::new("/d");
+        let instance = super::super::task::instance;
+        let instances = [String::new(), instance(1), instance(2)];
+        let named: Vec<PathBuf> = (instances.iter())
+            .flat_map(|instance| sockets(data, 7, instance))
+            .collect();
+        let distinct: std::collections::BTreeSet<&PathBuf> = named.iter().collect();
+        assert_eq!(distinct.len(), 6, "{named:?}");
+        assert_eq!(named[1], super::super::control::control_socket(data, 7));
+    }
+
     /// The load-bearing security property of the `ask` posture: the control socket — over which a
     /// request is answered — is created host-side but **never** bound into the cage. In Mode B the
     /// in-cage agent is the adversary; if it could reach this socket it could answer its own asks.
@@ -3759,13 +3788,8 @@ mod tests {
             .clone()
             .expect("ask mode must bind a control socket");
         assert!(control.exists(), "the control socket must be bound");
-        assert!(
-            control
-                .file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with("control-")
-        );
+        let [_, named] = sockets(layout.data_dir(), std::process::id(), "-2");
+        assert_eq!(control, named);
 
         // ...but it is NEVER among the cage's binds — the proxy socket and the CA are all that cross
         // in, so the in-cage agent cannot reach the control plane to answer its own asks.

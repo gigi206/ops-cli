@@ -221,6 +221,11 @@ pub(crate) fn agent_control_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("ssh-agent")
 }
 
+/// The agent socket of a session pid, which its cage is given in place of the user's own.
+pub(crate) fn agent_socket(data_dir: &Path, pid: u32) -> PathBuf {
+    agent_control_dir(data_dir).join(format!("agent-{pid}.sock"))
+}
+
 /// The control socket path for a session pid, under the broker's own runtime directory — the same
 /// `0700` directory its agent socket is bound in, and never a path inside any cage.
 pub(crate) fn agent_control_socket(data_dir: &Path, pid: u32) -> PathBuf {

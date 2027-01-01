@@ -235,6 +235,40 @@ pub(crate) use projects::{
 pub(crate) use projectstore::PROJECT_MARKER;
 #[cfg(test)]
 pub(crate) use projectstore::hold_project_store;
+
+/// Every socket sbx names under `data_dir` for the process `pid`, each by the function that names
+/// it where it is bound, at its widest: with a broker named `broker`, the last port there is, and
+/// the last invocation of a task written in five digits. The data directory is capped for them
+/// ([`crate::store::Layout`]). The bus of a portal is its daemon's to bind, under a shorter name.
+#[cfg(test)]
+pub(crate) fn sockets_under(
+    data_dir: &std::path::Path,
+    pid: u32,
+    broker: &str,
+) -> Vec<std::path::PathBuf> {
+    let last = task::instance(99_999);
+    let forwards = forward::forward_dir(data_dir).join(forward::dir_name(pid));
+    let mut all = vec![
+        proc_enforce::notif_socket(data_dir, pid, ""),
+        proc_enforce::notif_socket(data_dir, pid, &last),
+        proc_control::proc_control_socket(data_dir, pid),
+        fs_control::fs_control_socket(data_dir, pid),
+        broker::host_socket(data_dir, broker, pid),
+        broker_control::broker_control_socket(data_dir, pid),
+        signer_control::signer_control_socket(data_dir, pid),
+        sshagent_control::agent_socket(data_dir, pid),
+        sshagent_control::agent_control_socket(data_dir, pid),
+        lens::control_socket(&console_control::console_control_dir(data_dir), pid),
+        task_control::cage_socket(data_dir, pid),
+        task_control::log_socket(data_dir, pid),
+        forwards.join(forward::socket_name(u16::MAX)),
+    ];
+    for instance in ["", &last] {
+        all.extend(egress::sockets(data_dir, pid, instance));
+    }
+    all
+}
+
 /// The lock a launch still setting up, an `sbx upgrade` step or a collection holds under a data
 /// directory, for `sbx storage`, which moves the whole of it.
 pub(crate) use projectstore::lock_in_use;
