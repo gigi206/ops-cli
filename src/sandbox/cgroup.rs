@@ -770,6 +770,11 @@ const SUBTREE_CGROUP_CAP: usize = 4096;
 /// caller deciding to reclaim can refuse an incomplete view while a teardown still acts on the
 /// processes it did find.
 pub(crate) fn subtree_procs(scope: &Path) -> Option<(String, bool)> {
+    subtree_procs_within(scope, SUBTREE_CGROUP_CAP)
+}
+
+/// [`subtree_procs`], stopped at `cap` directories.
+fn subtree_procs_within(scope: &Path, cap: usize) -> Option<(String, bool)> {
     let mut procs = std::fs::read_to_string(scope.join("cgroup.procs")).ok()?;
     let mut complete = true;
     let mut stack = vec![scope.to_path_buf()];
@@ -783,7 +788,7 @@ pub(crate) fn subtree_procs(scope: &Path) -> Option<(String, bool)> {
             if !entry.file_type().is_ok_and(|t| t.is_dir()) {
                 continue;
             }
-            if read == SUBTREE_CGROUP_CAP {
+            if read == cap {
                 return Some((procs, false));
             }
             read += 1;
@@ -1235,6 +1240,10 @@ mod tests {
     fn the_properties_the_contract_names_are_the_ones_a_launch_would_carry() {
         let limits = Limits::default();
         let named = Scope::decide(&limits, None).properties().to_vec();
+        if named.is_empty() {
+            skip_incapable!("no limit is applied on this host: there is none to name");
+            return;
+        }
         let asked: Vec<String> = profile(&limits).into_iter().map(|(_, p)| p).collect();
         for prop in &named {
             assert!(
@@ -1987,6 +1996,7 @@ mod tests {
                 "/dev",
                 "--unshare-pid",
                 "--unshare-user",
+                "--die-with-parent",
                 "--",
                 "sleep",
                 "30",
@@ -2066,30 +2076,56 @@ mod tests {
         );
     }
 
+    /// A scope is a leaf of the walk: one a cage made below its own, under a name it chose, is not
+    /// listed beside it. A directory that cannot be read hides what it holds and no more.
     #[test]
-    fn the_cgroup_walk_yields_only_cage_scopes() {
-        // Exercises the real walk against this host's cgroup tree. Finding nothing is a legitimate
-        // outcome (no cage is running); what is asserted is that whatever it does find is a cage
-        // scope, since the sweep acts on the result.
-        for dir in cage_scope_dirs() {
-            let name = dir
-                .file_name()
-                .and_then(|n| n.to_str())
-                .expect("a cage scope directory has a utf-8 name");
-            assert!(
-                scope_launcher_pid(name).is_some(),
-                "the walk yielded a directory that is not a cage scope: {name}"
+    fn the_scope_walk_stops_at_a_scope_and_passes_over_what_it_cannot_read() {
+        use std::os::unix::fs::PermissionsExt as _;
+        // Each of the two is the closed one in turn: the order they are walked in is the
+        // filesystem's.
+        for (open, closed) in [("a.slice", "b.slice"), ("b.slice", "a.slice")] {
+            let tmp = TmpDir::new();
+            let root = tmp.join("user-1000.slice");
+            let mine = root.join(open).join("sbx-web-0-4711.scope");
+            let closed = root.join(closed);
+            for dir in [&mine.join("sbx-web-0-4712.scope"), &closed] {
+                std::fs::create_dir_all(dir).unwrap();
+            }
+            let shut = |mode| {
+                std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(mode)).unwrap();
+            };
+            shut(0o000);
+            let (found, passes) = (
+                cage_scope_dirs_under(&root),
+                std::fs::read_dir(&closed).is_ok(),
             );
-            // The tree is live, and a scope this walk listed can reach its terminal state before
-            // the next line runs: systemd then collects the unit and the whole directory goes with
-            // it. So the absence of the file is only a finding while the directory is still there,
-            // asked in that order. A scope that vanished is the disappearance every consumer of the
-            // walk already answers for, by reading an unreadable cgroup as one still in use.
-            assert!(
-                dir.join("cgroup.procs").exists() || !dir.exists(),
-                "a cage scope carries a cgroup.procs: {}",
-                dir.display()
-            );
+            shut(0o700);
+            assert_eq!(found, [mine]);
+            if passes {
+                skip_incapable!("skipping: this process reads a directory without a read bit");
+                return;
+            }
+        }
+    }
+
+    /// A tree of more cgroups than are read is said to be read in part, whatever its shape: the
+    /// reclaim decision keeps the scope of one it did not see whole.
+    #[test]
+    fn a_tree_of_more_cgroups_than_are_read_is_not_read_whole() {
+        for shape in [["a", "b", "c"], ["a", "a/b", "a/b/c"]] {
+            let tmp = TmpDir::new();
+            std::fs::write(tmp.join("cgroup.procs"), "1\n").unwrap();
+            for (n, below) in shape.into_iter().enumerate() {
+                let dir = tmp.join(below);
+                std::fs::create_dir(&dir).unwrap();
+                std::fs::write(dir.join("cgroup.procs"), format!("{}\n", n + 2)).unwrap();
+            }
+            let read = |cap| {
+                let (procs, whole) = subtree_procs_within(tmp.path(), cap).unwrap();
+                (procs.split_whitespace().count(), whole)
+            };
+            assert_eq!(read(3), (4, true), "{shape:?}");
+            assert_eq!(read(2), (3, false), "{shape:?}");
         }
     }
 
@@ -2356,6 +2392,15 @@ mod tests {
         cmd.args(["--", "bash", "-c", script]);
         let out = cmd.output().expect("run a transient scope");
         if !out.status.success() {
+            // A scope of no property tells a host that makes none from a property refused.
+            let bare = Command::new(&systemd_run)
+                .args(["--user", "--scope", "-q", "--collect", "--", "true"])
+                .status();
+            assert!(
+                !bare.is_ok_and(|status| status.success()),
+                "systemd refuses {props:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
             skip_incapable!("skipping cgroup landing test: scope did not launch");
             return;
         }

@@ -992,13 +992,13 @@ mod tests {
     /// The bound on what is hashed holds on the read itself, not only on the length seen before it.
     #[test]
     fn a_hash_stops_past_its_bound() {
-        let path = std::env::temp_dir().join(format!("sbx-caller-hash-{}", std::process::id()));
+        let tmp = crate::testutil::TmpDir::new();
+        let path = tmp.join("program");
         std::fs::write(&path, b"0123456789").unwrap();
         let open = || std::fs::File::open(&path).unwrap();
         let whole = sha256_read(open(), 10).unwrap();
         assert_eq!(whole, Some(Sha256::digest(b"0123456789").into()));
         assert_eq!(sha256_read(open(), 9).unwrap(), None);
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -1092,10 +1092,8 @@ mod tests {
 
     /// A file to point a child's stdout at, unlinked so it leaves nothing behind.
     fn tempfile_stdout() -> std::fs::File {
-        let path = std::env::temp_dir().join(format!("sbx-caller-{}", std::process::id()));
-        let file = std::fs::File::create(&path).unwrap();
-        let _ = std::fs::remove_file(&path);
-        file
+        let tmp = crate::testutil::TmpDir::new();
+        std::fs::File::create(tmp.join("stdout")).unwrap()
     }
 
     /// The walk end to end, with this test process as the relay and a `sleep` as the client: the

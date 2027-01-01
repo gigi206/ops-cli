@@ -98,6 +98,16 @@ pub(crate) fn serve(
     beside: Option<&Path>,
     open: impl Fn(Option<&str>) + Send + Sync + 'static,
 ) -> io::Result<()> {
+    serve_by(Instant::now, data_dir, beside, open)
+}
+
+/// [`serve`], the time between two pages read on the clock `now`.
+fn serve_by(
+    now: impl Fn() -> Instant + Send + Sync + 'static,
+    data_dir: &Path,
+    beside: Option<&Path>,
+    open: impl Fn(Option<&str>) + Send + Sync + 'static,
+) -> io::Result<()> {
     let named = lens::control_socket(&ready_dir(data_dir)?, std::process::id());
     let opened: Mutex<Option<Instant>> = Mutex::new(None);
     let answer = move |line: &str| {
@@ -108,8 +118,9 @@ pub(crate) fn serve(
             return "err bad-request\n".to_string();
         };
         let mut opened = locked(&opened);
-        if opened.is_none_or(|at| at.elapsed() >= OPENS_EVERY) {
-            *opened = Some(Instant::now());
+        let now = now();
+        if opened.is_none_or(|at| now.saturating_duration_since(at) >= OPENS_EVERY) {
+            *opened = Some(now);
             open(token.strip_prefix(TOKEN).filter(|token| is_token(token)));
         }
         "ok\n".to_string()
@@ -208,10 +219,18 @@ mod tests {
         assert!(!one_runs(data.path()));
         assert!(!open_requests(data.path(), None));
 
-        let opened = console(data.path());
+        // Its clock is the test's, so that no time passes between two clicks but what is said to.
+        let (opened, later) = (Opened::default(), Arc::new(Mutex::new(Duration::ZERO)));
+        let (noted, clock, start) = (Arc::clone(&opened), Arc::clone(&later), Instant::now());
+        let now = move || start + *locked(&clock);
+        serve_by(now, data.path(), None, move |token| {
+            locked(&noted).push(token.map(str::to_string));
+        })
+        .expect("the socket is bound");
         assert!(one_runs(data.path()));
         assert_eq!(*locked(&opened), [], "asking whether it runs opens nothing");
         assert!(open_requests(data.path(), Some("a token_TIME7")));
+        *locked(&later) = OPENS_EVERY - Duration::from_nanos(1);
         assert!(open_requests(data.path(), None));
         assert_eq!(*locked(&opened), [Some("a token_TIME7".to_string())]);
 
@@ -220,7 +239,7 @@ mod tests {
         let socket_of = |pid| lens::control_socket(&dir, pid);
         drop(UnixListener::bind(socket_of(u32::MAX)).unwrap());
         let stopped = UnixListener::bind(socket_of(u32::MAX - 1)).unwrap();
-        std::thread::sleep(OPENS_EVERY);
+        *locked(&later) = OPENS_EVERY;
         assert!(open_requests(data.path(), None));
         assert_eq!(locked(&opened)[1..], [None]);
 
@@ -235,12 +254,14 @@ mod tests {
         });
         assert!(!one_runs(data.path()));
 
-        // Several that are stopped do not add up.
+        // Several that are stopped do not add up: each takes the time it is given to answer, and
+        // the last of more than that time allows is not asked.
         let more = |n| UnixListener::bind(socket_of(u32::MAX - n)).unwrap();
-        let _more: Vec<_> = (2..8).map(more).collect();
-        let started = Instant::now();
+        let more: Vec<_> = (2..8).map(more).collect();
         assert!(!one_runs(data.path()));
-        assert!(started.elapsed() < ASKED_WITHIN + 2 * ANSWERS_WITHIN);
+        let last = more.last().unwrap();
+        last.set_nonblocking(true).unwrap();
+        assert!(last.accept().is_err(), "the time for the consoles is over");
     }
 
     /// The sockets of the consoles that are gone are cleared by the next one, and no other is.
