@@ -1051,7 +1051,7 @@ fn render_result(
         for refusal in &result.refused.named {
             match refusal.caller.is_empty() {
                 true => errln!("  {}", refusal.target),
-                false => errln!("  {}  →  {}", refusal.caller, refusal.target),
+                false => errln!("  {}  ->  {}", refusal.caller, refusal.target),
             }
         }
         if result.refused.more {
@@ -2642,7 +2642,7 @@ mod tests {
         assert!(ran.ended_well(), "{}{}", ran.stdout, ran.stderr);
         let told: Vec<&str> = ran.stderr.lines().map(str::trim).collect();
         let said = |line: &str| told.iter().filter(|told| **told == line).count();
-        assert_eq!(said("/bin/psql  →  /bin/sh"), 2, "{}", ran.stderr);
+        assert_eq!(said("/bin/psql  ->  /bin/sh"), 2, "{}", ran.stderr);
         assert_eq!(said("/bin/base64"), 2, "{}", ran.stderr);
         let others = sandbox::task_control::refused_more();
         assert_eq!(said(&others), 1, "by one of the two: {}", ran.stderr);
