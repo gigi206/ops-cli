@@ -2281,6 +2281,49 @@ pub(super) fn opens_of_each_kind(dir: &std::path::Path) -> std::fs::File {
     held
 }
 
+/// A `python3 -c` program that opens a file, a file it creates and a pipe of the directory
+/// `argv[1]` names, each with and without `O_CLOEXEC`, and says whether the descriptor it was given
+/// closes at the next program. By the call itself, since Python's own always asks for it.
+const OPENS_THAT_CLOSE_OR_NOT: &str = "import ctypes, fcntl, os, signal, sys\n\
+     signal.alarm(10)\n\
+     openat = ctypes.CDLL(None, use_errno=True).openat\n\
+     for name, flags in (('plain', os.O_RDONLY), ('new', os.O_CREAT | os.O_WRONLY),\n\
+     \x20                   ('pipe', os.O_RDONLY)):\n\
+     \x20   for asked in (0, os.O_CLOEXEC):\n\
+     \x20       path = os.path.join(sys.argv[1], name)\n\
+     \x20       if name == 'new' and os.path.exists(path): os.unlink(path)\n\
+     \x20       fd = openat(-100, path.encode(), flags | asked, 0o600)\n\
+     \x20       closes = fcntl.fcntl(fd, fcntl.F_GETFD) if fd >= 0 else ctypes.get_errno()\n\
+     \x20       print(name, bool(asked), closes, flush=True)\n\
+     \x20       if fd >= 0: os.close(fd)\n";
+
+/// A file handed to a program closes at the next one it runs when it asked for that, and stays open
+/// when it did not, as the kernel would have it: one kept open against its wish reaches programs it
+/// was not for, and one closed against it is lost on the way to the program it was opened for.
+#[test]
+fn a_file_handed_over_closes_at_the_next_program_only_when_asked_to() {
+    let Some(python) = ["/usr/bin/python3", "/bin/python3"]
+        .into_iter()
+        .find(|p| std::path::Path::new(p).exists())
+    else {
+        skip_incapable!("HANDED-CLOEXEC: skipping, no python3 on this host");
+        return;
+    };
+    let dir = TmpDir::new();
+    let _pipe = opens_of_each_kind(dir.path());
+    let root = dir.path().to_str().expect("a utf-8 fixture path");
+    let payload = [python, "-I", "-c", OPENS_THAT_CLOSE_OR_NOT, root];
+    let asked = "plain False 0\nplain True 1\nnew False 0\nnew True 1\n\
+                 pipe False 0\npipe True 1\n";
+    let alone = std::process::Command::new(python)
+        .args(&payload[1..])
+        .output()
+        .expect("run the interpreter");
+    assert_eq!(String::from_utf8_lossy(&alone.stdout), asked, "{alone:?}");
+    let (code, out) = run_with_open_lens(&payload, &[r"sk-[A-Za-z0-9]{12,}"], dir.path());
+    assert_eq!(out, asked, "{code:?}");
+}
+
 /// An open whose caller has no number left for a descriptor is told so, whatever it opens, and is
 /// not left to the kernel, which would walk its path a second time once a thread of the caller has
 /// closed another one.
@@ -4597,6 +4640,59 @@ impl Recorder {
         );
         (notifier, seen)
     }
+}
+
+/// Under a policy by caller, what may run is read off the program that asks, whatever ran it: a
+/// program admitted for the one between is not for the one above it.
+#[test]
+fn a_program_runs_what_it_may_and_not_what_one_it_runs_may() {
+    need_host_programs!("/bin/sh", "/usr/bin/env", "/bin/true");
+    let dir = TmpDir::new();
+    let shim = materialized_shim(&dir);
+    let sock_path = dir.join("notif.sock");
+    let listener = UnixListener::bind(&sock_path).expect("bind the handoff socket");
+    // A caller is the file it runs, every link followed; a target is the path that was asked for.
+    let runs = |program: &std::path::Path| {
+        let program = std::fs::canonicalize(program).expect("a program of this host");
+        program
+            .into_os_string()
+            .into_string()
+            .expect("a UTF-8 path")
+    };
+    let sh = runs("/bin/sh".as_ref());
+    let callers = [
+        (runs(&shim), "/bin/sh"),
+        (sh.clone(), "/usr/bin/env"),
+        (runs("/usr/bin/env".as_ref()), "/bin/true"),
+    ];
+    let node =
+        |(caller, may): (String, &str)| (caller, vec![crate::proc_policy::ProcRule::new(may)]);
+    let policy = ProcPolicy::confined(crate::proc_policy::CallerGraph {
+        callers: callers.map(node).into(),
+    });
+    let mut cmd = std::process::Command::new(&shim);
+    cmd.arg(&sock_path).args(["--", "/bin/sh", "-c"]).arg(
+        "/usr/bin/env /bin/true; through=$?; /bin/true 2>/dev/null; \
+         [ \"$through $?\" = '0 126' ] && exit 3",
+    );
+    let (code, ring) = serve_under_supervisor(
+        &mut cmd,
+        &listener,
+        &policy,
+        &ProcOverlay::new(),
+        4,
+        &crate::sandbox::notify_sink::Notifier::disabled(),
+        &[],
+    )
+    .unwrap_or_else(|why| panic!("{why}"));
+    let events = ring.snapshot(None).events;
+    assert_eq!(code, Some(3), "{events:?}");
+    let refused: Vec<_> = events
+        .iter()
+        .filter(|e| e.verdict == "deny")
+        .map(|e| (e.caller.as_str(), e.command.as_str()))
+        .collect();
+    assert_eq!(refused, [(sh.as_str(), "/bin/true")], "{events:?}");
 }
 
 /// The announcement of a refused program quotes the one that asked for it only when the policy

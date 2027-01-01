@@ -13284,6 +13284,57 @@ fn a_task_reads_the_key_its_own_unmask_names_and_nothing_else() {
     assert!(codes.contains("[7]") && codes.contains("[125]"), "{codes}");
 }
 
+/// A task that declares `spawn` runs what the list names and nothing else, and the program it was
+/// refused is reported by name, with the one that asked for it; the same task without the list runs
+/// both.
+#[test]
+fn a_task_runs_what_its_spawn_names_and_reports_what_it_was_refused() {
+    let project = TmpDir::prefixed("r", "spawn-proj");
+    let data = TmpDir::prefixed("r", "spawn-data");
+    let state = TmpDir::prefixed("r", "spawn-state");
+    let p = project.path();
+    std::fs::write(p.join("word.txt"), b"THE-WORD\n").unwrap();
+    let cmd = "cmd = [\"sh\", \"-c\", \"cat word.txt; ls word.txt; true\"]";
+    std::fs::write(
+        p.join(".sbx.toml"),
+        format!("[task.listed]\n{cmd}\nspawn = [\"cat\"]\n\n[task.open]\n{cmd}\n"),
+    )
+    .unwrap();
+    probe_or_skip!("a task's `spawn`", run_in(p, data.path(), &["true"]));
+    let in_sbx = |args: &[&str]| {
+        let out = sbx_in(p, data.path(), state.path(), args);
+        let said = [out.stdout, out.stderr].map(|s| String::from_utf8_lossy(&s).into_owned());
+        assert!(out.status.success(), "{args:?}: {}", said.concat());
+        said[0].clone()
+    };
+    in_sbx(&["trust", "--yes", ".sbx.toml"]);
+    let ran = |task: &str| {
+        let script = format!("sbx task run {task} 2>&1");
+        in_sbx(&["run", "--", "sh", "-c", &script])
+    };
+
+    let refusal = "the operation was not allowed to run:";
+    let listed = ran("listed");
+    assert!(listed.contains("THE-WORD"), "{listed}");
+    assert!(!listed.lines().any(|line| line == "word.txt"), "{listed}");
+    // Every program refused is told as `<caller>  ->  <target>`.
+    let (_, told) = listed.split_once(refusal).expect("the refusal is reported");
+    let refused: Vec<_> = told
+        .lines()
+        .filter_map(|line| line.trim().split_once("  ->  "))
+        .collect();
+    assert!(!refused.is_empty(), "{listed}");
+    for (caller, target) in refused {
+        assert!(caller.ends_with("/bin/bash"), "{listed}");
+        assert!(target.ends_with("/bin/ls"), "{listed}");
+    }
+
+    let open = ran("open");
+    assert!(open.contains("THE-WORD"), "{open}");
+    assert!(open.lines().any(|line| line == "word.txt"), "{open}");
+    assert!(!open.contains(refusal), "{open}");
+}
+
 /// A file `[fs] scan` closes to the agent is closed to a task as well, whether or not the task
 /// declares `spawn`: what a task reads comes back to the agent in its output. The key a task's own
 /// `unmask` names is read whatever it holds, by that task alone, and the agent can put no other

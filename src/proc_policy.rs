@@ -1154,6 +1154,21 @@ mod tests {
         }
     }
 
+    /// Of a caller given as a chain of programs, the last one is the one that asks: what the one
+    /// above it may run is no answer for it, and neither is a path rule only that one holds.
+    #[test]
+    fn the_last_program_of_a_chain_is_the_one_that_decides() {
+        let node = |caller: &str, may: &str| (caller.to_string(), vec![ProcRule::new(may)]);
+        let policy = ProcPolicy::confined(CallerGraph {
+            callers: [node("/bin/make", "/bin/sh"), node("/bin/sh", "/bin/cc")].into(),
+        });
+        let chain = ["/bin/make", "/bin/sh"].map(String::from);
+        assert_eq!(policy.decide(&chain, "/bin/cc"), Verdict::Allow);
+        assert_eq!(policy.decide(&chain, "/bin/sh"), Verdict::Deny);
+        let left = |program: &str| policy.left_out(&chain, program).len();
+        assert_eq!((left("cc"), left("sh")), (1, 0));
+    }
+
     /// What a name alone is not compared with is named where it could change the verdict, and there
     /// only: not a rule about another program, nor one whose answer a rule compared already gives.
     #[test]
