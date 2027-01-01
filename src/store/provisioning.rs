@@ -1561,8 +1561,9 @@ mod provision_tests {
         }
         let base = TmpDir::new();
         let layout = Layout::under(&base.join("sbx"));
-        let Ok(nixpkgs) = LockTarget::global(&layout, None).resolve(&nix, &layout) else {
-            skip_incapable!("skipping provision_expr: cannot resolve nixpkgs (offline?)");
+        let Some(nixpkgs) = crate::testutil::provisioned("provision_expr's nixpkgs", || {
+            LockTarget::global(&layout, None).resolve(&nix, &layout)
+        }) else {
             return;
         };
         let system = format!("{}-linux", std::env::consts::ARCH);

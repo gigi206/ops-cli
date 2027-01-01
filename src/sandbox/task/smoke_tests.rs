@@ -1,6 +1,6 @@
 use super::*;
 use crate::config::{Encoding, OutputDisposition, ParamBound, TaskParam, TaskSecret};
-use crate::testutil::{EnvVar, TmpDir, env_lock};
+use crate::testutil::{EnvVar, TmpDir, env_lock, provisioned};
 
 /// A stream of an outcome as text, to search or to show in a failure; a hidden one reads as empty.
 fn text(stream: Option<&[u8]>) -> String {
@@ -53,9 +53,10 @@ fn engine_for(
 /// is the hermetic userland.
 ///
 /// `None` once the skip is recorded under `slug`, with the error it stopped on, and each reason
-/// keeps its own class. A host without bwrap, a capability-bearing user namespace or nix, and a
-/// base channel or userland that did not provision, are what `skip_incapable!` covers, so a host
-/// armed to be capable fails on them. A declared image is skipped as unreachable only when the
+/// keeps its own class. A host without bwrap, a capability-bearing user namespace or nix is what
+/// `skip_incapable!` covers, so a host armed to be capable fails on it. A base channel or userland
+/// that did not provision is skipped as unreachable while the binary cache is out of reach, and
+/// fails the test otherwise ([`provisioned`]). A declared image is skipped so only when the
 /// registry gave no verdict. Whatever else its provisioning fails on is sbx's to answer for, as the
 /// cage's own assembly is, and fails the test.
 fn engine_on(
@@ -76,21 +77,12 @@ fn engine_on(
     };
     let data = TmpDir::new();
     let layout = crate::store::Layout::under(data.path());
-    let nixpkgs = match crate::store::LockTarget::global(&layout, None).resolve(&nix, &layout) {
-        Ok(nixpkgs) => nixpkgs,
-        Err(e) => {
-            skip_incapable!("skipping {slug}: the base channel did not resolve: {e}");
-            return None;
-        }
-    };
-    let mut userland = match super::super::fhs::resolve_userland(&nix, &layout, &nixpkgs, &nixpkgs)
-    {
-        Ok(userland) => userland,
-        Err(e) => {
-            skip_incapable!("skipping {slug}: the userland did not provision: {e}");
-            return None;
-        }
-    };
+    let nixpkgs = provisioned(&format!("the base channel of {slug}"), || {
+        crate::store::LockTarget::global(&layout, None).resolve(&nix, &layout)
+    })?;
+    let mut userland = provisioned(&format!("the base userland of {slug}"), || {
+        super::super::fhs::resolve_userland(&nix, &layout, &nixpkgs, &nixpkgs)
+    })?;
     if let Some(locator) = distro {
         let lock = data.path().join("distro.lock");
         match crate::sandbox::distro::store::provision(

@@ -2665,7 +2665,14 @@ pub(crate) const NAMES_NIX_DOES_NOT_READ_BARE: [&str; 13] = [
 fn an_off_host_skip_is_never_written_with_the_enforceable_macro() {
     // Built at runtime, so this file does not match its own needle.
     let needle = format!("skip_{}!(", "incapable");
-    const OFF_HOST: [&str; 3] = ["is unreachable", "download fault", "flake upstream"];
+    const OFF_HOST: [&str; 6] = [
+        "is unreachable",
+        "download fault",
+        "flake upstream",
+        "offline",
+        "did not resolve",
+        "did not provision",
+    ];
     let mut offenders = Vec::new();
     let mut scanned = 0;
     for (rel, text) in crate_and_test_sources() {
