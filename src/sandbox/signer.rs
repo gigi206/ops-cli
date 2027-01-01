@@ -975,7 +975,8 @@ mod tests {
 
     /// A line sbx must buffer before it can bound what is inside it. Without a ceiling, a plugin
     /// that never writes a newline takes host memory for as long as the session lives. The reader
-    /// is shared with the broker; what this pins is that the *signer* passes its own ceiling to it.
+    /// is shared with the broker; that the signer gives it its own ceiling is
+    /// [`a_plugin_that_never_ends_its_line_is_refused_at_its_ceiling`]'s.
     #[test]
     fn a_line_that_never_ends_is_refused_rather_than_buffered() {
         use super::super::broker::read_bounded_line;
@@ -994,6 +995,104 @@ mod tests {
             read_bounded_line(&mut reader, MAX_LINE_BYTES).expect("second"),
             "second\n"
         );
+    }
+
+    /// The conversation of the plugin behind `plugin`: each line it is sent is answered with what
+    /// `said` gives for it, until the other end is gone. Joined, it says how many lines there were.
+    fn answers_each_line(
+        plugin: std::os::unix::net::UnixStream,
+        said: impl Fn(usize) -> Vec<u8> + Send + 'static,
+    ) -> std::thread::JoinHandle<usize> {
+        // Bounded: a program another test is starting holds a copy of every descriptor until its
+        // own `exec`, which can keep the other end open past its drop.
+        let limit = Some(std::time::Duration::from_secs(5));
+        plugin.set_read_timeout(limit).unwrap();
+        plugin.set_write_timeout(limit).unwrap();
+        std::thread::spawn(move || {
+            let mut lines = 0;
+            for line in io::BufRead::lines(io::BufReader::new(&plugin)) {
+                if line.is_err() {
+                    break;
+                }
+                let _ = (&plugin).write_all(&said(lines));
+                lines += 1;
+            }
+            lines
+        })
+    }
+
+    /// The request the tests below ask a signature for.
+    fn a_request() -> SignRequest<'static> {
+        SignRequest {
+            method: "GET",
+            host: "api.example.com",
+            port: 443,
+            target: "/",
+            headers: Vec::new(),
+            body: None,
+        }
+    }
+
+    /// A plugin that writes without ending its line is refused once it passes the signer's ceiling,
+    /// and not at the end of the time it has: at its handshake, and in the place of an answer.
+    #[test]
+    fn a_plugin_that_never_ends_its_line_is_refused_at_its_ceiling() {
+        let flood = |_| vec![b'x'; MAX_LINE_BYTES as usize + 1];
+        let past = format!("more than {MAX_LINE_BYTES} bytes without ending its line");
+        // Of the refusal alone: what ends the plugin's side may wait for a copy of it.
+        let at_once = |started: std::time::Instant| {
+            assert!(started.elapsed() < SIGN_DEADLINE, "{:?}", started.elapsed());
+        };
+
+        let (mut process, plugin) = SignerProcess::stand_in(&["Authorization"]);
+        let serving = answers_each_line(plugin, flood);
+        let reader_side = process.channel.try_clone().unwrap();
+        let credential = Credential::Plaintext("the-key".to_string());
+        let started = std::time::Instant::now();
+        let refused = process
+            .handshake(&demo_plugin(), "api.example.com", credential, reader_side)
+            .unwrap_err();
+        at_once(started);
+        assert!(refused.to_string().contains(&past), "{refused}");
+        drop(process);
+        serving.join().unwrap();
+
+        let (process, plugin) = SignerProcess::stand_in(&["Authorization"]);
+        let serving = answers_each_line(plugin, flood);
+        let mut channel = SignerChannel::new(process.handoff().unwrap(), sets());
+        let started = std::time::Instant::now();
+        let refused = channel.sign(&a_request()).unwrap_err();
+        at_once(started);
+        assert!(refused.contains(&past), "{refused}");
+        drop((channel, process));
+        serving.join().unwrap();
+    }
+
+    /// A plugin that answered another question than the one asked is asked nothing more, and the
+    /// next request is refused with what it did. One that answered its question badly is asked the
+    /// next.
+    #[test]
+    fn a_plugin_that_lost_its_place_is_asked_nothing_more() {
+        let asked = |said: &'static str| {
+            let (process, plugin) = SignerProcess::stand_in(&["Authorization"]);
+            let serving = answers_each_line(plugin, move |_| said.as_bytes().to_vec());
+            let mut channel = SignerChannel::new(process.handoff().unwrap(), sets());
+            let refused = [(); 2].map(|()| channel.sign(&a_request()).unwrap_err());
+            drop((channel, process));
+            (refused, serving.join().unwrap())
+        };
+        let lost = "{\"seq\":5,\"headers\":{\"Authorization\":\"v\"}}\n";
+        let (refused, questions) = asked(lost);
+        assert!(
+            refused[0].contains("answered request 5 while 0 was asked"),
+            "{refused:?}"
+        );
+        assert_eq!(refused[0], refused[1]);
+        assert_eq!(questions, 1);
+
+        let (refused, questions) = asked("not json at all\n");
+        assert!(refused[0].contains("unreadable answer"), "{refused:?}");
+        assert_eq!(questions, 2);
     }
 
     /// A key nothing reads would leave a plugin author believing they had answered something.
