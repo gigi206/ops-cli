@@ -3822,7 +3822,7 @@ mod tests {
     /// Every type refuses the tables it does not read, in both directions: a table nothing reads
     /// leaves an author believing they declared something they did not.
     #[test]
-    fn a_signer_table_is_refused_on_every_other_type() {
+    fn a_table_of_another_type_is_refused() {
         let root = crate::testutil::TmpDir::new();
         write_plugin(
             root.path(),
@@ -3841,13 +3841,22 @@ mod tests {
             "signing-broker",
             &broker_manifest("\n[signer]\nsets_headers = [\"Authorization\"]"),
         );
+        write_plugin(
+            root.path(),
+            "brokering-signer",
+            &signer_manifest("\n[broker]\ncage_env = [\"X_SOCK\"]\nframing = \"line\""),
+        );
         let (reg, warnings) = load(root.path());
-        assert!(reg.resolver("sgn").is_none() && reg.broker("gpg-agent").is_none());
-        for who in ["signing-resolver", "signing-broker"] {
+        assert!(reg.is_empty(), "{warnings:?}");
+        for (who, table) in [
+            ("signing-resolver", "`[signer]` table"),
+            ("signing-broker", "`[signer]` table"),
+            ("brokering-signer", "`[broker]` table"),
+        ] {
             assert!(
                 warnings
                     .iter()
-                    .any(|w| w.contains(who) && w.contains("`[signer]` table")),
+                    .any(|w| w.contains(who) && w.contains(table)),
                 "{who}: {warnings:?}"
             );
         }
@@ -4748,6 +4757,10 @@ mod tests {
             "type=\"resolver\"\nscheme=\"pass\"\nexec=\"resolve\"\n\
              version=\"0.1.0\"\ndescription=\"read from pass\"\n",
         );
+        for scheme in ["vault", "aws"] {
+            let manifest = format!("type=\"resolver\"\nscheme=\"{scheme}\"\nexec=\"resolve\"\n");
+            write_plugin(root.path(), scheme, &manifest);
+        }
         let (reg, _w) = load(root.path());
         assert!(!reg.is_empty());
         let p = reg.resolver("pass").unwrap();
@@ -4755,7 +4768,7 @@ mod tests {
         assert_eq!(p.description.as_deref(), Some("read from pass"));
         // resolvers() iterates the installed set, ordered by scheme
         let schemes: Vec<&str> = reg.resolvers().map(|p| p.scheme.as_str()).collect();
-        assert_eq!(schemes, vec!["pass"]);
+        assert_eq!(schemes, ["aws", "pass", "vault"]);
         // the reserved namespace is what a plugin can never claim
         assert_eq!(builtin_schemes(), &["env", "file", "sops"]);
     }
@@ -4867,6 +4880,23 @@ mod tests {
             err.contains('\n'),
             "the parser's own lines are kept: {err:?}"
         );
+    }
+
+    /// A source whose program belongs to another user is not copied in, whatever its mode: that
+    /// user chooses what it holds. The shell of the host is one, for a user that is not root.
+    #[test]
+    fn a_source_program_of_another_user_is_refused() {
+        let shell = fs::canonicalize("/bin/sh").expect("the host has a shell");
+        // SAFETY: a call that takes nothing and cannot fail.
+        let own = unsafe { libc::geteuid() };
+        let owner = std::os::unix::fs::MetadataExt::uid(&fs::metadata(&shell).unwrap());
+        if owner == own {
+            skip_incapable!("skipping: the host's shell belongs to the user of this test");
+            return;
+        }
+        let refused = verdict_source(shell.parent().unwrap(), &shell).unwrap_err();
+        let said = format!("is owned by uid {owner}, expected {own}");
+        assert!(refused.contains(&said), "{refused}");
     }
 
     #[test]
@@ -6464,8 +6494,14 @@ mod tests {
         let state = state_dir_in(layout.data_dir(), OsStr::new("oauth"));
         fs::create_dir_all(&state).unwrap();
         fs::write(state.join("token"), b"refresh-token-live").unwrap();
+        // The link that keeps a program built for it in the store, which is filed outside its tree.
+        let built = programs::gcroot_dir(&layout, "oauth");
+        fs::create_dir_all(&built).unwrap();
+        std::os::unix::fs::symlink("/nix/store/x-helper", built.join("helper")).unwrap();
 
         remove(&layout, "oauth").expect("remove");
+
+        assert!(!built.exists(), "the plugin's programs are still rooted");
 
         assert!(
             !state.exists(),

@@ -3093,7 +3093,7 @@ mod tests {
         use crate::testutil::{TmpDir, result_past_etxtbsy, write_script};
         let dir = TmpDir::new();
         let hangs = dir.join("hangs");
-        write_script(&hangs, "sleep 10");
+        write_script(&hangs, "exec sleep 10");
         let started = std::time::Instant::now();
         let err = result_past_etxtbsy("the hanging nix", || {
             nix_version_within(&hangs, std::time::Duration::from_millis(300))

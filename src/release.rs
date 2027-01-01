@@ -222,8 +222,19 @@ mod tests {
             assert!(!is_hex(commit, 40), "accepted the commit {commit:?}");
         }
         // And the stamp holds every value to them, not only the predicates.
-        let caught = std::panic::catch_unwind(|| stamp(Some(".."), Some(COMMIT), Some("a/b")));
-        assert!(caught.is_err(), "a stamp with a malformed tag was accepted");
+        for (tag, commit, repo, fault) in [
+            ("..", COMMIT, "a/b", "SBX_RELEASE_TAG"),
+            ("latest", "0a9ad1c7", "a/b", "SBX_RELEASE_COMMIT"),
+            ("latest", COMMIT, "a", "SBX_RELEASE_REPO"),
+        ] {
+            let caught = std::panic::catch_unwind(|| stamp(Some(tag), Some(commit), Some(repo)));
+            let said = caught.expect_err("a stamp with a malformed value was accepted");
+            let said = said.downcast_ref::<&str>().expect("a panic that says why");
+            assert!(said.starts_with(fault), "{said}");
+        }
+        // A commit of a repository whose hashes are SHA-256.
+        let long = "0a9ad1c73748cfa9b09d1994ece8a2aaa4ed8fe50a9ad1c73748cfa9b09d1994";
+        assert!(stamp(Some("latest"), Some(long), Some("a/b")).is_some());
     }
 
     #[test]
@@ -272,6 +283,14 @@ mod tests {
 
     #[test]
     fn the_version_line_names_the_release_only_when_there_is_one() {
+        let release = Release {
+            tag: "latest",
+            commit: COMMIT,
+            repo: "gigi206/ops-cli",
+        };
+        let published = line_of("0.1.0", Some(release));
+        assert_eq!(published, "sbx 0.1.0 (latest, 0a9ad1c)");
+        assert_eq!(line_of("0.1.0", None), "sbx 0.1.0");
         let line = version_line();
         let version = env!("CARGO_PKG_VERSION");
         match PUBLISHED {

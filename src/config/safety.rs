@@ -197,20 +197,15 @@ mod tests {
     #[test]
     fn read_safe_bytes_refuses_a_fifo_without_hanging() {
         // A writer-less FIFO must be refused as a non-regular file, not hang the open — the whole
-        // point of the non-blocking open. (Were the open blocking, this test would deadlock.)
-        use std::ffi::CString;
+        // point of the non-blocking open.
         let tmp = TmpDir::new();
         let p = tmp.join("cfg");
-        let c = {
-            use std::os::unix::ffi::OsStrExt as _;
-            CString::new(p.as_os_str().as_bytes()).unwrap()
-        };
-        assert_eq!(
-            unsafe { libc::mkfifo(c.as_ptr(), 0o600) },
-            0,
-            "mkfifo({p:?}) failed"
-        );
-        let err = read_safe_bytes(&p).expect_err("a FIFO must be refused, not read");
+        crate::testutil::make_fifo(&p);
+        let limit = std::time::Duration::from_secs(20);
+        let read = crate::testutil::returns_within(limit, "the read of a FIFO", move || {
+            read_safe_bytes(&p)
+        });
+        let err = read.expect_err("a FIFO must be refused, not read");
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         assert!(err.to_string().contains("not a regular file"));
     }

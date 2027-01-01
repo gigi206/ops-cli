@@ -2074,9 +2074,16 @@ mod tests {
         let source = include_str!("stores.rs");
         let production = crate::testutil::production_half(source);
         let calls = production.matches("read_repo_pubkey(").count() - 1; // minus the definition
+        let (above, _) = production.split_once("\nconst REPO_PUBKEY").unwrap();
+        let doc = above
+            .lines()
+            .rev()
+            .take_while(|line| line.starts_with("///"));
+        let readers = doc.filter(|line| line.starts_with("/// - ")).count();
+        assert!(calls > 1, "{calls}");
         assert_eq!(
-            calls, 4,
-            "the `REPO_PUBKEY` doc names four readers — a reader added or removed has to be added \
+            calls, readers,
+            "the `REPO_PUBKEY` doc names each reader — a reader added or removed has to be added \
              to or removed from that list, not left for the next audit to find"
         );
     }
@@ -2894,12 +2901,19 @@ mod tests {
     fn a_verb_that_changes_a_store_waits_for_the_one_that_holds_them() {
         let Some(git) = git_or_skip() else { return };
         type Verb = fn(&crate::store::Layout, &str, [u8; 32], &Path);
-        let verbs: [(&str, Verb); 4] = [
+        let verbs: [(&str, Verb); 5] = [
             ("add", |layout, url, key, git| {
                 add(layout, "other", url, key, git).expect("add");
             }),
             ("update", |layout, _, _, git| {
                 update(layout, "mine", git).expect("update");
+            }),
+            ("rekey", |layout, url, _, git| {
+                let repo = Path::new(url.strip_prefix("file://").unwrap_or(url));
+                let pubkey = build_signed_store(repo, 2);
+                commit_all(git, repo, "rotated");
+                let trust = TrustChoice::Pinned(pubkey);
+                rekey(layout, "mine", &trust, git).expect("rekey");
             }),
             ("verify", |layout, _, key, _| {
                 verify_key(layout, "mine", key).expect("verify");
@@ -2967,7 +2981,8 @@ mod tests {
             let data = crate::testutil::TmpDir::new();
             let layout = crate::store::Layout::under(data.path());
             let mut wrong = Vec::new();
-            for url in ["https://h.invalid/x", "u@h.invalid:x/r"] {
+            // The port nothing answers on of this machine: no name is asked for, nor sent out.
+            for url in ["https://127.0.0.1:1/x", "u@h.invalid:x/r"] {
                 if !Path::new(url).join(CATALOGUE).exists() {
                     wrong.push(format!("{url}: the fixture is not there"));
                 }
@@ -2998,7 +3013,7 @@ mod tests {
     fn a_directory_spelled_as_a_url_is_not_the_store_it_names() {
         let Some(git) = git_or_skip() else { return };
         let dir = crate::testutil::TmpDir::new();
-        for spelled in ["https:/h.invalid/x", "u@h.invalid:x/r"] {
+        for spelled in ["https:/127.0.0.1:1/x", "u@h.invalid:x/r"] {
             let repo = dir.path().join(spelled);
             std::fs::create_dir_all(&repo).unwrap();
             let key = build_signed_store(&repo, 1);

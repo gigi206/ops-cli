@@ -333,6 +333,37 @@ mod tests {
         Layout::under(&base.join("sbx"))
     }
 
+    /// The same build is the same tree of the same store: another tree under that store's name, the
+    /// same tree from another store, a record with no digest or one of no store are all another.
+    #[test]
+    fn a_store_build_is_the_same_by_its_store_and_its_digest() {
+        let build = |store: &str, sha256: Option<&str>, url: &str| Origin::Store {
+            store: store.into(),
+            url: Some(url.into()),
+            key: Some("k".into()),
+            sha256: sha256.map(Into::into),
+        };
+        let held = build("mine", Some("a"), "u");
+        let local = Origin::Local {
+            path: Some("/src".into()),
+            sha256: Some("a".into()),
+        };
+        for (now, same) in [
+            (build("mine", Some("a"), "u"), true),
+            (build("mine", Some("a"), "elsewhere"), true),
+            (build("mine", Some("b"), "u"), false),
+            (build("other", Some("a"), "u"), false),
+            (build("mine", None, "u"), false),
+            (local, false),
+            (Origin::Unknown, false),
+        ] {
+            assert_eq!(now.same_store_build(&held), same, "{now:?}");
+            assert_eq!(held.same_store_build(&now), same, "{now:?}");
+        }
+        let none = build("mine", None, "u");
+        assert!(!none.same_store_build(&none.clone()), "no build is named");
+    }
+
     #[test]
     fn a_recorded_origin_reads_back_in_full() {
         let tmp = crate::testutil::TmpDir::new();

@@ -200,10 +200,13 @@ pub(crate) fn emit_bytes(bytes: &[u8]) {
 /// Unlike [`emit`], a failure here is not dropped: an answer read after a question nobody saw is
 /// no answer to it, so a caller that gets `false` takes it as a no. The text is written as given.
 pub(crate) fn prompt(question: &str) -> bool {
-    use std::io::Write as _;
-    let mut err = std::io::stderr().lock();
-    err.write_all(question.as_bytes())
-        .and_then(|()| err.flush())
+    put(&mut std::io::stderr().lock(), question)
+}
+
+/// Write `question` to `out` and flush it; whether both were done.
+fn put(out: &mut impl std::io::Write, question: &str) -> bool {
+    out.write_all(question.as_bytes())
+        .and_then(|()| out.flush())
         .is_ok()
 }
 
@@ -357,6 +360,41 @@ fn highlight(msg: &str, pal: &Palette) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A question that could not be written, or that stays in a buffer, was seen by nobody.
+    #[test]
+    fn a_question_that_was_not_written_is_said_not_to_be() {
+        struct Out {
+            takes: bool,
+            flushes: bool,
+            held: Vec<u8>,
+        }
+        impl std::io::Write for Out {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if !self.takes {
+                    return Err(std::io::ErrorKind::BrokenPipe.into());
+                }
+                self.held.extend(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                if !self.flushes {
+                    return Err(std::io::ErrorKind::BrokenPipe.into());
+                }
+                Ok(())
+            }
+        }
+        for (takes, flushes) in [(true, true), (true, false), (false, true)] {
+            let mut out = Out {
+                takes,
+                flushes,
+                held: Vec::new(),
+            };
+            let put = put(&mut out, "sure? [y/N] ");
+            assert_eq!(put, takes && flushes, "{takes} {flushes}");
+            assert_eq!(out.held == b"sure? [y/N] ", takes, "{takes} {flushes}");
+        }
+    }
 
     #[test]
     fn names_are_listed_up_to_a_count_and_counted_past_it() {

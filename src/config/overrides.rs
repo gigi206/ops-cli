@@ -284,6 +284,25 @@ pub(crate) fn collect(cli: &CliOverrides) -> Result<Override, String> {
     collect_from(cli, &scan_ambient()?)
 }
 
+/// The variables [`scan_ambient`] reads by their exact name.
+#[cfg(test)]
+pub(crate) const VARIABLES: [&str; 14] = [
+    SBX_CONFIG,
+    "SBX_NET",
+    "SBX_GUI",
+    "SBX_PROC",
+    "SBX_NOTIFY",
+    "SBX_NIXPKGS",
+    "SBX_GPU",
+    "SBX_AUDIO",
+    "SBX_DBUS",
+    "SBX_BIND",
+    "SBX_FORWARD",
+    "SBX_SECCOMP",
+    "SBX_DEVICE",
+    "SBX_FS",
+];
+
 /// Read the ambient `SBX_*` override variables from the environment. Exact names first, then the
 /// per-key prefixes; the two never collide (`SBX_NET` is not an `SBX_ENV_*`). One that is not text
 /// is an `Err`, as the flag of the same value is refused: read as absent, it would launch under a
@@ -3864,27 +3883,13 @@ mod tests {
     #[test]
     fn an_override_variable_that_is_not_text_is_refused_by_name() {
         use std::os::unix::ffi::OsStringExt as _;
+        let scan = crate::testutil::function_body(include_str!("overrides.rs"), "fn scan_ambient(");
+        let read = scan.unwrap().matches("env_nonempty(").count();
+        assert_eq!(read, VARIABLES.len(), "the variables listed are those read");
         let _lock = crate::testutil::env_lock();
         let raw = || std::ffi::OsString::from_vec(b"caf\xe9".to_vec());
-        for name in [
-            SBX_CONFIG,
-            "SBX_NET",
-            "SBX_GUI",
-            "SBX_PROC",
-            "SBX_NOTIFY",
-            "SBX_NIXPKGS",
-            "SBX_GPU",
-            "SBX_AUDIO",
-            "SBX_DBUS",
-            "SBX_BIND",
-            "SBX_FORWARD",
-            "SBX_SECCOMP",
-            "SBX_DEVICE",
-            "SBX_FS",
-            "SBX_ENV_X",
-            "SBX_LIMIT_TASKS_MAX",
-            "SBX_PACKAGE_jq",
-        ] {
+        let prefixed = ["SBX_ENV_X", "SBX_LIMIT_TASKS_MAX", "SBX_PACKAGE_jq"];
+        for name in VARIABLES.into_iter().chain(prefixed) {
             let _set = crate::testutil::EnvVar::set(name, raw());
             let refused = collect(&CliOverrides::default()).err().unwrap_or_default();
             assert!(

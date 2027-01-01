@@ -79,6 +79,8 @@ mod tests {
         let tmp = TmpDir::new();
         let _home = EnvVar::set("XDG_CONFIG_HOME", tmp.path());
         let _state = EnvVar::set("XDG_STATE_HOME", tmp.path().join("state"));
+        // The flags alone are asked about, not what whoever runs the suite has exported.
+        let _ambient = crate::config::overrides::VARIABLES.map(EnvVar::unset);
         let apps = tmp.path().join("sbx/apps");
         std::fs::create_dir_all(&apps).unwrap();
         std::fs::write(apps.join("demo.toml"), body).unwrap();

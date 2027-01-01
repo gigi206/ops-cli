@@ -1272,7 +1272,8 @@ mod tests {
     /// characters.
     ///
     /// The alphabet holds `*` and `?` in the text as well as in the pattern: a cage names its files,
-    /// and one named with a `*` must not slip past a rule whose own `*` covers it.
+    /// and one named with a `*` must not slip past a rule whose own `*` covers it. It holds a
+    /// character of two bytes, which a `*` takes whole.
     #[test]
     fn a_match_agrees_with_the_definition_whatever_the_name_holds() {
         fn defined(pattern: &[char], text: &[char]) -> bool {
@@ -1293,7 +1294,7 @@ mod tests {
             for _ in 0..longest {
                 last = last
                     .iter()
-                    .flat_map(|w| ['a', '*', '?'].map(|c| format!("{w}{c}")))
+                    .flat_map(|w| ['a', 'é', '*', '?'].map(|c| format!("{w}{c}")))
                     .collect();
                 all.extend(last.iter().cloned());
             }
@@ -1920,6 +1921,8 @@ mod tests {
             assert_eq!(ProcMode::parse(m.as_str()), Some(m));
         }
         assert_eq!(ProcMode::parse("bogus"), None);
+        // A mode only a declaration reaches, which a config may not ask for.
+        assert_eq!(ProcMode::parse(ProcMode::Confine.as_str()), None);
     }
 
     #[test]
@@ -1951,5 +1954,17 @@ mod tests {
             ask.decide_chain(&[], "/bin/node", &one("node"), &[]),
             Verdict::Allow
         );
+        // Under a graph of callers only the caller's own node allows: a session's `deny` still cuts
+        // what it allows, and a session's `allow` opens nothing it does not.
+        let confine = ProcPolicy::confined(CallerGraph {
+            callers: std::collections::BTreeMap::from([("/bin/make".to_string(), one("cc"))]),
+        });
+        let caller = ["/bin/make".to_string()];
+        let asks = |target: &str, allow: &[ProcRule], deny: &[ProcRule]| {
+            confine.decide_chain(&caller, target, allow, deny)
+        };
+        assert_eq!(asks("/bin/cc", &[], &[]), Verdict::Allow);
+        assert_eq!(asks("/bin/cc", &[], &one("cc")), Verdict::Deny);
+        assert_eq!(asks("/bin/ld", &one("ld"), &[]), Verdict::Deny);
     }
 }

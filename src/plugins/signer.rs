@@ -505,6 +505,7 @@ mod tests {
             "Transfer-Encoding",
             "Trailer",
             "Connection",
+            "Keep-Alive",
             "Upgrade",
             "TE",
             "Expect",
@@ -519,6 +520,9 @@ mod tests {
             )
             .expect_err("a header that moves or reframes the request is not a signer's to set");
             assert!(err.contains(header), "the refusal must name it: {err}");
+        }
+        for listed in NEVER_SET {
+            assert!(is_never_set(listed), "{listed}");
         }
     }
 

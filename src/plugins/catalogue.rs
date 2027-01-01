@@ -1387,8 +1387,13 @@ mod tests {
 
     #[test]
     fn a_path_escaping_the_repository_is_refused() {
-        assert!(Catalogue::parse(one_entry("path", "../etc").as_bytes()).is_err());
-        assert!(Catalogue::parse(one_entry("path", "/etc/passwd").as_bytes()).is_err());
+        for path in ["../etc", "/etc/passwd", "a/../../x", "a/..", "./x", "."] {
+            let refused = Catalogue::parse(one_entry("path", path).as_bytes()).err();
+            let refused = refused.expect("a path that is not a plain one is refused");
+            assert!(refused.contains(&format!("`path` `{path}`")), "{refused}");
+        }
+        let refused = Catalogue::parse(one_entry("path", "").as_bytes()).err();
+        assert!(refused.unwrap().contains("`path` is empty"));
     }
 
     #[test]

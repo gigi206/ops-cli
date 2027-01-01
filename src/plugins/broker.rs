@@ -659,6 +659,10 @@ mod tests {
             "{long}"
         );
         assert!(named(87, true).is_ok(), "sbx chooses no directory for it");
+        // At its resource's address the name alone is bounded.
+        assert!(named(MAX_SOCKET_NAME, true).is_ok());
+        let long = named(MAX_SOCKET_NAME + 1, true).expect_err("no directory is left room for");
+        assert!(long.contains("above the 100 a socket path"), "{long}");
         let spec = validate(
             RawBroker {
                 socket_name: Some("S.gpg-agent".to_string()),

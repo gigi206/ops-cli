@@ -663,18 +663,16 @@ mod tests {
     fn each_event_occupies_its_own_slot() {
         // A duplicated `index()` would make two events share a mode — one would silently follow the
         // other's setting.
-        let mut policy = NotifyPolicy::uniform(NotifyMode::Off);
-        for e in NotifyEvent::ALL {
-            policy = policy.with_event(e, NotifyMode::Always);
-        }
-        for e in NotifyEvent::ALL {
-            assert_eq!(policy.mode_for(e), NotifyMode::Always);
-        }
-        let one =
-            NotifyPolicy::uniform(NotifyMode::Off).with_event(NotifyEvent::Proc, NotifyMode::Once);
-        assert_eq!(one.mode_for(NotifyEvent::Proc), NotifyMode::Once);
-        for e in NotifyEvent::ALL.iter().filter(|e| **e != NotifyEvent::Proc) {
-            assert_eq!(one.mode_for(*e), NotifyMode::Off, "{e:?} must be untouched");
+        for on in NotifyEvent::ALL {
+            let policy = NotifyPolicy::uniform(NotifyMode::Off).with_event(on, NotifyMode::Once);
+            for e in NotifyEvent::ALL {
+                let mode = if e == on {
+                    NotifyMode::Once
+                } else {
+                    NotifyMode::Off
+                };
+                assert_eq!(policy.mode_for(e), mode, "{e:?}, with {on:?} alone set");
+            }
         }
     }
 

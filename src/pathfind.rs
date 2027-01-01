@@ -535,11 +535,23 @@ mod tests {
     }
 
     #[test]
-    fn is_executable_reads_mode_bits() {
+    fn is_executable_is_a_regular_file_this_process_may_run() {
         let dir = TmpDir::new();
         let exe = dir.join("runme");
         write_exec(&exe);
         assert!(is_executable(&exe));
+
+        let folder = dir.join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        assert!(!is_executable(&folder), "a directory is no program");
+
+        // SAFETY: a call that takes nothing and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            skip_incapable!("skipping: root may run what any user may");
+        } else {
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o611)).unwrap();
+            assert!(!is_executable(&exe), "its owner may not run it");
+        }
 
         let plain = dir.join("data");
         std::fs::write(&plain, b"x").unwrap();
