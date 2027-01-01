@@ -659,7 +659,7 @@ impl NetworkView {
             capture_max_kb: None,
             websocket_secret: "warn".to_string(),
             pool: true,
-            ca_roots: false,
+            ca_roots: true,
             dns_cache_ttl: None,
             idle_timeout: None,
             max_connections: None,

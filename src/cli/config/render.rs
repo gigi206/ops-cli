@@ -10,7 +10,7 @@ use crate::{net_mode_word, short_rev};
 use super::format::{
     bind_mode_tag, capture_line, channel_text, fresh_releases_line, opt_provenance_tag,
     package_line, provenance_parts, provenance_tag, service_line, visible_list,
-    websocket_secret_line, write_net_posture_head, write_notify, write_tasks,
+    websocket_secret_line, write_net_posture_head, write_net_transport, write_notify, write_tasks,
 };
 
 /// The layered environment, after the trust gate. Shown even when empty: a reader looking for a
@@ -1156,7 +1156,18 @@ fn app_row_network(
                 http2,
                 reserve,
                 builtin,
-                ..
+                // Said below, in both forms of the row.
+                capture: _,
+                capture_max_kb: _,
+                websocket_secret: _,
+                shared_credential: _,
+                // Said by `write_net_transport`.
+                pool: _,
+                ca_roots: _,
+                dns_cache_ttl: _,
+                idle_timeout: _,
+                max_connections: _,
+                body_max_mb: _,
             } if details => {
                 let _ = writeln!(
                     o,
@@ -1169,6 +1180,9 @@ fn app_row_network(
                 if matches!(ask_notice, Some(false)) {
                     let _ = writeln!(o, "        {dim}ask notice: off{r}");
                 }
+                // The row says what the app's own posture is, so a setting at its default is left
+                // to the view of that app alone.
+                write_net_transport(o, net, "        ", false, pal);
                 for rule in allow {
                     let _ = writeln!(o, "        allow {n}{rule}{r}");
                 }
@@ -3051,6 +3065,69 @@ mod tests {
             "        http2 grpc.example.com",
         ] {
             assert!(expanded.contains(line), "{line}: {expanded}");
+        }
+    }
+
+    /// Each setting of how an app's requests are carried that is off its default is listed under
+    /// `--details` with what the app sets, and one at its default is not.
+    #[test]
+    fn an_app_overlays_transport_is_listed_with_its_rules() {
+        use config::view::*;
+        let shown = |change: fn(&mut NetworkView), details| {
+            let mut network =
+                NetworkView::test_allowlist(NetDefaultView::Deny, &["api.example.com"], &[], &[]);
+            change(&mut network);
+            let view = ConfigView {
+                apps: vec![AppView {
+                    network: Some(network),
+                    ..blank_app_view("demo-app")
+                }],
+                ..blank_config_view()
+            };
+            render_config(&view, &style::Palette::plain(), details)
+        };
+        let of_defaults = shown(|_| (), true);
+        type Change = fn(&mut NetworkView);
+        let settings: [(&str, Change); 6] = [
+            ("connection reuse: off", |net| {
+                if let NetworkView::Allowlist { pool, .. } = net {
+                    *pool = false;
+                }
+            }),
+            ("cage ca: session CA only", |net| {
+                if let NetworkView::Allowlist { ca_roots, .. } = net {
+                    *ca_roots = false;
+                }
+            }),
+            ("dns cache: 30s", |net| {
+                if let NetworkView::Allowlist { dns_cache_ttl, .. } = net {
+                    *dns_cache_ttl = Some(30);
+                }
+            }),
+            ("idle timeout: 45s", |net| {
+                if let NetworkView::Allowlist { idle_timeout, .. } = net {
+                    *idle_timeout = Some(45);
+                }
+            }),
+            ("max connections: 4", |net| {
+                if let NetworkView::Allowlist {
+                    max_connections, ..
+                } = net
+                {
+                    *max_connections = Some(4);
+                }
+            }),
+            ("body ceiling: 8 MiB", |net| {
+                if let NetworkView::Allowlist { body_max_mb, .. } = net {
+                    *body_max_mb = Some(8);
+                }
+            }),
+        ];
+        for (line, change) in settings {
+            let (name, _) = line.split_once(':').unwrap();
+            assert!(!of_defaults.contains(name), "{line}: {of_defaults}");
+            let out = shown(change, true);
+            assert!(out.contains(&format!("\n        {line}")), "{line}: {out}");
         }
     }
 

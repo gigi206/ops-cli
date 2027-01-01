@@ -87,52 +87,49 @@ pub(super) fn bind_mode_tag(writable: bool, pal: &style::Palette) -> String {
     }
 }
 
-/// The transport settings of a filtering launch: how a permitted request is *carried*, none of them
-/// a verdict. Grouped rather than passed one by one because they are reported together and grow
-/// together.
-struct NetTransport {
-    pool: bool,
-    ca_roots: bool,
-    dns_cache_ttl: Option<u64>,
-    idle_timeout: Option<u64>,
-    max_connections: Option<usize>,
-    body_max_mb: Option<u64>,
-}
-
-/// The two `[network]` settings that decide how a permitted request is carried rather than whether
-/// it is carried: connection reuse and the resolver cache.
+/// The settings of a filtering launch that decide how a permitted request is carried rather than
+/// whether it is, each on a line of its own behind `indent`. Any other posture carries none.
 ///
-/// They earn their line for a sharper reason than the other transport settings do. The whole table
-/// is trusted/global-only, and neither is observable from inside the cage: a client cannot see that
-/// its connection was reused, nor how old the address it reached was. `sbx config` is where a
-/// project learns that a trusted layer set them.
+/// The whole `[network]` table is trusted/global-only, and none of these is observable from inside
+/// the cage: a client cannot see that its connection was reused, nor how old the address it reached
+/// was. `sbx config` is where a project learns that a trusted layer set them.
 ///
-/// The baseline view names only what a layer moved off its default, in the same spirit as the
-/// capture line — never a silent property of a launch, never noise for the common posture.
+/// Only what a layer moved off its default is named, in the same spirit as the capture line — never
+/// a silent property of a launch, never noise for the common posture.
 ///
-/// `--details` names the **effective** posture instead, defaults included, because the baseline's
-/// silence is ambiguous to a reader who does not already know the product defaults: nothing printed
-/// means "reuse is on and the cache is the built-in one", which is exactly what someone asking for
-/// details wants spelled out. Only the resolver cache can say *which* of the two it is, because the
-/// view keeps its unset state (`None`) while `pool` arrives already collapsed to a `bool`.
-fn write_net_transport(o: &mut String, t: &NetTransport, details: bool, pal: &style::Palette) {
+/// `defaults` names the **effective** posture instead, because that silence is ambiguous to a
+/// reader who does not already know the product defaults: nothing printed means "reuse is on and
+/// the cache is the built-in one", which is what someone asking for the details of a launch wants
+/// spelled out. Only the settings the view keeps unset (`None`) can say *which* of the two they
+/// are; `pool` and `ca_roots` arrive already collapsed to a `bool`.
+pub(super) fn write_net_transport(
+    o: &mut String,
+    network: &config::view::NetworkView,
+    indent: &str,
+    defaults: bool,
+    pal: &style::Palette,
+) {
     use std::fmt::Write as _;
-    let &NetTransport {
+    let &config::view::NetworkView::Allowlist {
         pool,
         ca_roots,
         dns_cache_ttl,
         idle_timeout,
         max_connections,
         body_max_mb,
-    } = t;
+        ..
+    } = network
+    else {
+        return;
+    };
     let mut line = |s: &str| {
-        let _ = writeln!(o, "    {}", style::dim_prose(s, pal));
+        let _ = writeln!(o, "{indent}{}", style::dim_prose(s, pal));
     };
     if !pool {
         line(
             "connection reuse: off (every request opens and validates its own upstream connection)",
         );
-    } else if details {
+    } else if defaults {
         line(
             "connection reuse: on (a request may ride an upstream connection an earlier one left behind)",
         );
@@ -143,7 +140,7 @@ fn write_net_transport(o: &mut String, t: &NetTransport, details: bool, pal: &st
         line(
             "cage ca: session CA only (no public roots; a tool that checks the store's shape may refuse it)",
         );
-    } else if details {
+    } else if defaults {
         line("cage ca: session CA + public roots (an ordinary, full trust store)");
     }
     match dns_cache_ttl {
@@ -151,7 +148,7 @@ fn write_net_transport(o: &mut String, t: &NetTransport, details: bool, pal: &st
         Some(secs) => line(&format!(
             "dns cache: {secs}s (a resolved address stands for that long)"
         )),
-        None if details => line(&format!(
+        None if defaults => line(&format!(
             "dns cache: {}s (built-in default; a resolved address stands for that long)",
             crate::allowlist::DEFAULT_DNS_CACHE_TTL.as_secs()
         )),
@@ -164,7 +161,7 @@ fn write_net_transport(o: &mut String, t: &NetTransport, details: bool, pal: &st
             Some(secs) => line(&format!(
                 "idle timeout: {secs}s (a connection with nothing to carry is closed after that)"
             )),
-            None if details => line(&format!(
+            None if defaults => line(&format!(
                 "idle timeout: {}s (built-in default; a connection with nothing to carry is \
                  closed after that)",
                 crate::allowlist::DEFAULT_IDLE_TIMEOUT.as_secs()
@@ -176,7 +173,7 @@ fn write_net_transport(o: &mut String, t: &NetTransport, details: bool, pal: &st
         Some(max) => line(&format!(
             "max connections: {max} (one beyond it is refused `connection-cap`, not queued)"
         )),
-        None if details => line(&format!(
+        None if defaults => line(&format!(
             "max connections: {} (built-in default; one beyond it is refused `connection-cap`, \
              not queued)",
             crate::allowlist::DEFAULT_MAX_CONNECTIONS
@@ -188,7 +185,7 @@ fn write_net_transport(o: &mut String, t: &NetTransport, details: bool, pal: &st
             "body ceiling: {mb} MiB (the most of one request body held; a larger streamed upload \
              is refused)"
         )),
-        None if details => line(&format!(
+        None if defaults => line(&format!(
             "body ceiling: {} MiB (built-in default; the most of one request body held; a larger \
              streamed upload is refused)",
             crate::allowlist::DEFAULT_BODY_MAX / (1024 * 1024)
@@ -343,12 +340,6 @@ pub(super) fn write_net_posture_head(
             capture,
             capture_max_kb,
             websocket_secret,
-            pool,
-            ca_roots,
-            dns_cache_ttl,
-            idle_timeout,
-            max_connections,
-            body_max_mb,
             ..
         } => {
             let _ = writeln!(
@@ -381,19 +372,7 @@ pub(super) fn write_net_posture_head(
             if let Some(line) = websocket_secret_line(websocket_secret) {
                 let _ = writeln!(o, "    {}", style::dim_prose(line, pal));
             }
-            write_net_transport(
-                o,
-                &NetTransport {
-                    pool: *pool,
-                    ca_roots: *ca_roots,
-                    dns_cache_ttl: *dns_cache_ttl,
-                    idle_timeout: *idle_timeout,
-                    max_connections: *max_connections,
-                    body_max_mb: *body_max_mb,
-                },
-                details,
-                pal,
-            );
+            write_net_transport(o, network, "    ", details, pal);
         }
     }
 }
