@@ -1573,6 +1573,122 @@ mod tests {
         assert!(said.contains("the secret `API [2K TOKEN`"), "{said}");
     }
 
+    /// It is said once however often the proxy repeats it: the line goes to the standard error of
+    /// the person's own terminal, which a proxy must not be able to fill.
+    #[test]
+    fn a_sighting_the_log_cannot_show_is_not_repeated() {
+        let ran = crate::testutil::run_alone(concat!(module_path!(), "::sightings_no_log_shows"));
+        assert!(ran.ended_well(), "{}{}", ran.stdout, ran.stderr);
+        let said = ran.stderr.matches("no longer lists").count();
+        assert_eq!(said, 1, "{}", ran.stderr);
+    }
+
+    /// Three sightings of a tunnel the log never held, for the test above to count what is said.
+    #[test]
+    #[ignore = "run alone, by the test that reads its standard error"]
+    fn sightings_no_log_shows() {
+        crate::testutil::when_run_alone(|_| {
+            let (mut applier, _) = applying_to(LOG_RING_CAP);
+            for name in ["API_TOKEN", "API_TOKEN", "OTHER"] {
+                applier.apply(ProxyEvent::SecretSeen {
+                    id: 7,
+                    name: name.into(),
+                    way: SecretWay::Out,
+                });
+            }
+            Ok(())
+        });
+    }
+
+    /// An applier over a log of `cap` decisions, and that log.
+    fn applying_to(cap: usize) -> (Applier, Arc<LogRing>) {
+        let ring = Arc::new(LogRing::new(cap));
+        let sinks = Sinks {
+            log: Some(Arc::clone(&ring)),
+            ..Sinks::default()
+        };
+        (Applier::new(sinks), ring)
+    }
+
+    /// A decision to `host` the proxy numbered `id`.
+    fn logged(id: u64, host: &str) -> ProxyEvent {
+        let entry = entry(host, LogVerdict::Allow, false);
+        ProxyEvent::Logged { id, entry }
+    }
+
+    /// A decision whose number does not grow is recorded and gets no entry, so what amends it
+    /// later reaches the one that took the number first, and never another.
+    #[test]
+    fn a_number_that_does_not_grow_names_the_decision_that_took_it() {
+        let (mut applier, ring) = applying_to(LOG_RING_CAP);
+        for (id, host) in [(5, "first"), (5, "again"), (3, "before"), (6, "after")] {
+            applier.apply(logged(id, host));
+        }
+        for (id, status) in [(3, 203), (5, 205), (6, 206)] {
+            applier.apply(ProxyEvent::Status { id, status });
+        }
+        let kept = ring.snapshot(None, None, false).events;
+        let told: Vec<_> = kept.iter().map(|e| (e.host.as_str(), e.status)).collect();
+        assert_eq!(
+            told,
+            [
+                ("first", Some(205)),
+                ("again", None),
+                ("before", None),
+                ("after", Some(206))
+            ]
+        );
+        let entries: Vec<_> = applier.ids.iter().map(|entry| entry.id).collect();
+        assert_eq!(entries, [5, 6]);
+    }
+
+    /// The WebSockets kept past the log's own reach are the last ones, up to the bound the log
+    /// keeps, however many the proxy opens; a request that opened none is not among them.
+    #[test]
+    fn the_tunnels_kept_for_a_late_sighting_are_bounded() {
+        let (mut applier, _) = applying_to(1);
+        let last = TUNNELS_KEPT as u64 + 3;
+        for id in 1..=last {
+            let mut entry = entry("ws.example.com", LogVerdict::Allow, false);
+            entry.method = Some("WS".into());
+            applier.apply(ProxyEvent::Logged { id, entry });
+        }
+        applier.apply(logged(last + 1, "api.example.com"));
+        applier.apply(logged(last + 2, "api.example.com"));
+        let kept: Vec<_> = applier.tunnels.iter().map(|entry| entry.id).collect();
+        assert_eq!(kept, (4..=last).collect::<Vec<_>>());
+    }
+
+    /// The program a request came from and the secret seen crossing a tunnel are noted on their
+    /// decision, and one longer than any the proxy can have read is noted nowhere.
+    #[test]
+    fn a_caller_and_a_sighting_are_noted_up_to_what_a_field_holds() {
+        let (mut applier, ring) = applying_to(LOG_RING_CAP);
+        applier.apply(logged(1, "api.example.com"));
+        let noted = || {
+            let event = ring.snapshot(None, None, false).events.remove(0);
+            let names = event.secrets_seen.into_iter().map(|seen| seen.name);
+            (event.caller, names.collect::<Vec<_>>())
+        };
+        let mut told = |field: &str| {
+            applier.apply(ProxyEvent::Caller {
+                id: 1,
+                exe: field.into(),
+            });
+            applier.apply(ProxyEvent::SecretSeen {
+                id: 1,
+                name: field.into(),
+                way: SecretWay::Out,
+            });
+        };
+        told(&"x".repeat(MAX_FIELD + 1));
+        assert_eq!(noted(), (None, vec![]));
+        let longest = "x".repeat(MAX_FIELD);
+        told(&longest);
+        let shown = crate::sandbox::sanitize(&longest);
+        assert_eq!(noted(), (Some(shown.clone()), vec![shown]));
+    }
+
     /// A decision whose field no request the proxy read can have produced is dropped on arrival.
     #[test]
     fn a_logged_field_longer_than_any_head_is_dropped() {
