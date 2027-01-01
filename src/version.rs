@@ -15,15 +15,22 @@
 use std::cmp::Ordering;
 
 /// Order two version strings when — and only when — both are plainly ordered: dot-separated
-/// numbers with an optional pre-release suffix after a `-`. A manifest's `version` is free-form,
-/// and a store's is whatever it published, so anything else (a git describe, a letter, an
-/// overflowing component) yields `None` and the caller says "differs" instead of inventing a
-/// direction. Guessing here would be the one failure mode that matters: telling a user they are
-/// up to date when they are not.
+/// numbers with an optional pre-release suffix after a `-`, and optional build metadata after a
+/// `+`. The metadata ranks nothing: two builds of one version are two, and neither is the later. A
+/// manifest's `version` is free-form, and a store's is whatever it published, so anything else (a
+/// git describe, a letter, an overflowing component) yields `None` and the caller says "differs"
+/// instead of inventing a direction. Guessing here would be the one failure mode that matters:
+/// telling a user they are up to date when they are not.
 pub(crate) fn version_order(a: &str, b: &str) -> Option<Ordering> {
-    /// `(numeric components, pre-release)`, or `None` when the core is not plainly numeric.
-    fn split(v: &str) -> Option<(Vec<u64>, Option<&str>)> {
+    /// `(numeric components, pre-release, build)`, or `None` when the core is not plainly numeric.
+    fn split(v: &str) -> Option<(Vec<u64>, Option<&str>, Option<&str>)> {
         let v = v.trim().strip_prefix('v').unwrap_or(v.trim());
+        // First, since the metadata may hold a `-` of its own.
+        let (v, build) = match v.split_once('+') {
+            Some((v, build)) if !build.is_empty() => (v, Some(build)),
+            Some(_) => return None,
+            None => (v, None),
+        };
         let (core, pre) = match v.split_once('-') {
             Some((core, pre)) if !pre.is_empty() => (core, Some(pre)),
             Some(_) => return None,
@@ -34,10 +41,10 @@ pub(crate) fn version_order(a: &str, b: &str) -> Option<Ordering> {
         }
         // `core` is not empty, so `split` yields at least one component and `nums` is never empty.
         let nums: Option<Vec<u64>> = core.split('.').map(|c| c.parse::<u64>().ok()).collect();
-        nums.map(|n| (n, pre))
+        nums.map(|n| (n, pre, build))
     }
-    let (a_nums, a_pre) = split(a)?;
-    let (b_nums, b_pre) = split(b)?;
+    let (a_nums, a_pre, a_build) = split(a)?;
+    let (b_nums, b_pre, b_build) = split(b)?;
     // `1.8` against `1.8.2`: a missing component is zero, so the shorter one sorts first.
     for i in 0..a_nums.len().max(b_nums.len()) {
         let (x, y) = (
@@ -49,6 +56,7 @@ pub(crate) fn version_order(a: &str, b: &str) -> Option<Ordering> {
         }
     }
     match (a_pre, b_pre) {
+        (x, y) if x == y && a_build != b_build => None,
         // A release outranks a pre-release of the same core (`1.2.0` over `1.2.0-rc1`).
         (None, None) => Some(Ordering::Equal),
         (None, Some(_)) => Some(Ordering::Greater),
@@ -104,18 +112,19 @@ impl Regression {
     }
 }
 
-/// The part of a version that identifies its release line: everything before the first `-`, read
-/// the way [`version_order`] reads a version, its leading `v` set aside.
+/// The part of a version that identifies its release line: everything before the first `-` or `+`,
+/// read the way [`version_order`] reads a version, its leading `v` set aside.
 ///
-/// The pre-release suffix is the free-form half [`version_order`] already declines to rank, and
-/// `rc2` against `beta` is churn inside one line rather than a move to another one. Comparing
-/// shapes past the dash would report that churn as a line change and bury the case worth seeing
-/// under it. The `v` is set aside for the same reason: the ranking already reads `v1.2.3` as
-/// `1.2.3`, and a publisher that starts or stops writing it has not moved to another line.
+/// The pre-release suffix and the build metadata are the free-form part [`version_order`] already
+/// declines to rank, and `rc2` against `beta` is churn inside one line rather than a move to
+/// another one. Comparing shapes past the separator would report that churn as a line change and
+/// bury the case worth seeing under it. The `v` is set aside for the same reason: the ranking
+/// already reads `v1.2.3` as `1.2.3`, and a publisher that starts or stops writing it has not moved
+/// to another line.
 fn release_line(v: &str) -> &str {
     let v = v.trim();
     let v = v.strip_prefix('v').unwrap_or(v);
-    v.split_once('-').map_or(v, |(core, _)| core)
+    v.split_once(['-', '+']).map_or(v, |(core, _)| core)
 }
 
 /// Classify a `<old>` → `<new>` step, naming only the two shapes a roll must not present as a
@@ -155,6 +164,19 @@ mod tests {
             Some(Ordering::Equal)
         );
         assert_eq!(version_order("1.2.0-rc2", "1.2.0-beta"), None);
+        // Build metadata ranks nothing, whatever it holds: two builds of one version have no order,
+        // and a version and its pre-release keep theirs.
+        for (a, b, order) in [
+            ("1.2.3+a", "1.2.4+b-c", Some(Ordering::Less)),
+            ("1.2.3+a-9", "1.2.3+a-9", Some(Ordering::Equal)),
+            ("1.2.3+a", "1.2.3+b", None),
+            ("1.2.3+a", "1.2.3", None),
+            ("1.2.3-rc1+a", "1.2.3-rc1+b", None),
+            ("1.2.3+a", "1.2.3-rc1+b", Some(Ordering::Greater)),
+            ("1.2.3+", "1.2.4", None),
+        ] {
+            assert_eq!(version_order(a, b), order, "{a} against {b}");
+        }
         // Free-form strings: a manifest's `version` is not constrained, so these must not be
         // ranked. Claiming "up to date" from a bad guess is the failure that matters.
         assert_eq!(version_order("2026-08-01", "2026-08-02"), None);
@@ -182,6 +204,18 @@ mod tests {
             regression("7.4.17", "jetbrains/v7.1.2"),
             Some(Regression::ChangedLine)
         );
+        // What follows a `+` hides neither a step back nor the line, and makes no step of its own.
+        assert_eq!(
+            regression("1.3.0+a1", "1.2.0+a2"),
+            Some(Regression::Backward)
+        );
+        for (old, new) in [
+            ("1.2.3+abc", "1.2.4+def"),
+            ("1.2.3+abc", "1.2.3+4.x"),
+            ("2026-08-01+a", "2026-08-02+b.c"),
+        ] {
+            assert_eq!(regression(old, new), None, "{old} → {new}");
+        }
         // Ordinary rolls, ranked or not, stay silent.
         assert_eq!(regression("1.1.8", "1.1.22"), None);
         assert_eq!(regression("0.preview.70", "0.preview.91"), None);

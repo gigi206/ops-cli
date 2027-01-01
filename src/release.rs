@@ -235,6 +235,7 @@ mod tests {
         };
         assert_eq!(release("v1.9.0").channel(), Channel::Stable);
         assert_eq!(release("v2.0.0-rc1").channel(), Channel::Stable);
+        assert_eq!(release("v2.0.0+b1").channel(), Channel::Stable);
         assert_eq!(release("latest").channel(), Channel::Rolling("latest"));
         assert_eq!(release("nightly").channel(), Channel::Rolling("nightly"));
     }
