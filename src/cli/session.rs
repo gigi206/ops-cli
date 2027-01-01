@@ -196,6 +196,9 @@ fn attach_cmd(args: &[OsString]) -> ExitCode {
     if dashdash.is_some() && cmd.is_empty() {
         return usage();
     }
+    if let Err(code) = crate::cli::reject_option_as_name(&["session", "attach"], head.first()) {
+        return code;
+    }
     if let Some(extra) = head.get(1) {
         diag::error(&format!(
             "sbx: session attach: {}",

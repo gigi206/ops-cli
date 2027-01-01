@@ -727,6 +727,15 @@ fn a_token_a_parser_refuses_is_written_out() {
         (&["plugins", "store", "rekey", flag], "unexpected argument"),
         (&["plugins", "store", "list", flag], "unexpected argument"),
         (&["plugins", "rm", flag], "plugins rm: unknown option"),
+        (&["plugins", "info", flag], "plugins info takes no option"),
+        (
+            &["plugins", "info", flag, "vault"],
+            "plugins info takes no option '--x",
+        ),
+        (
+            &["session", "attach", flag, "1234"],
+            "session attach takes no option '--x",
+        ),
         (&["completion", word], "unsupported shell"),
         (&["upgrade", word], "unknown upgrade target"),
         (&["help", word], "no help for"),

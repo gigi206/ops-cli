@@ -2253,6 +2253,100 @@ fn serve_task_socket(data: &Path, pid: u32, socket: &str, answer: fn(&str) -> St
     });
 }
 
+/// Across several sessions, `task show` of a name none of them knows passes over one that has ended
+/// since, names each that could not be read, and exits 1 only for those; where none was heard at
+/// all, the ones that ended are what it names. An unknown name is answered with the operations
+/// declared, each named once however many sessions declare it, and a `KEY=VALUE` that is not text
+/// is refused as that.
+#[test]
+fn a_name_no_task_session_knows_is_told_from_a_session_that_was_not_heard() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt as _;
+    let knows_nothing: fn(&str) -> String = |command| match command.starts_with("INFO ") {
+        true => "err nothing here is called that\n".into(),
+        false => "ok\n".into(),
+    };
+    let knows_any: fn(&str) -> String = |_| "field command\tmake\nok\n".into();
+    let cut_off: fn(&str) -> String = |_| "field command\tmake\n".into();
+    let declares: fn(&str) -> String = |_| "task deploy\tship it\ntask build\tcompile\nok\n".into();
+    // What each session answers on its host socket, `None` for one that has ended since and left
+    // its socket behind; the exit; and the sessions named as not read.
+    type Host = Option<fn(&str) -> String>;
+    let cases: [(&[Host], i32, &[usize]); 5] = [
+        (&[Some(knows_nothing), None], 2, &[]),
+        (&[Some(knows_any), None], 0, &[]),
+        (&[Some(knows_nothing), Some(cut_off), None], 1, &[1]),
+        (
+            &[Some(cut_off), Some(knows_nothing), Some(cut_off)],
+            1,
+            &[0, 2],
+        ),
+        (&[None, None], 1, &[0, 1]),
+    ];
+    for (at, (hosts, code, named)) in cases.iter().enumerate() {
+        let dir = TmpDir::new("l");
+        let data = dir.path();
+        let standins: Vec<Standin> = hosts.iter().map(|_| Standin::new()).collect();
+        for (standin, host) in standins.iter().zip(*hosts) {
+            serve_task_socket(data, standin.pid(), "control.sock", declares);
+            match host {
+                Some(host) => serve_task_socket(data, standin.pid(), "log.sock", *host),
+                None => {
+                    let plane = data.join("sbx/tasks").join(standin.pid().to_string());
+                    drop(UnixListener::bind(plane.join("log.sock")).expect("bind a socket"));
+                }
+            }
+        }
+        let run = |args: &[&OsStr]| {
+            let out = run_view(
+                common::isolated_sbx("")
+                    .arg("task")
+                    .args(args)
+                    .env("XDG_DATA_HOME", data)
+                    .env_remove("SBX_TASK_SOCKET"),
+            );
+            let err = String::from_utf8_lossy(&out.stderr).into_owned();
+            (out.status.code(), err)
+        };
+        let (exit, err) = run(&["show".as_ref(), "x".as_ref()]);
+        assert_eq!(exit, Some(*code), "case {at}: {err}");
+        for (session, standin) in standins.iter().enumerate() {
+            let said = err.lines().any(|line| {
+                line.contains("could not be read") && line.contains(&standin.pid().to_string())
+            });
+            assert_eq!(
+                said,
+                named.contains(&session),
+                "case {at}, {session}: {err}"
+            );
+        }
+
+        let (exit, err) = run(&["list".as_ref(), "x".as_ref()]);
+        assert_eq!(exit, Some(2), "case {at}: {err}");
+        assert!(
+            err.contains("declared here: build, deploy\n"),
+            "case {at}: {err}"
+        );
+    }
+
+    let not_text = OsStr::from_bytes(b"k=\xff");
+    for flag in ["--param", "--env"] {
+        let out = common::isolated_sbx("")
+            .args(["task", "run", "build", flag])
+            .arg(not_text)
+            .output()
+            .expect("spawn sbx");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{err}");
+        assert!(
+            err.contains(&format!(
+                "`{flag}` takes text, and \"k=\\xFF\" is not UTF-8"
+            )),
+            "{err}"
+        );
+    }
+}
+
 /// What a task verb names on stderr is written out. An operation, an invocation id, a session id
 /// and a `KEY=VALUE` are what the caller typed, and a line break in one would start a line of its
 /// own that reads as sbx's.

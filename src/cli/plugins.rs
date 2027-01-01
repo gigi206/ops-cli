@@ -34,7 +34,9 @@ pub(crate) fn plugins_cmd(args: &[OsString]) -> ExitCode {
         }
         Some("info") => {
             let (json, rest) = crate::split_json_flag(&args[1..]);
-            match crate::cli::reject_extra(&["plugins", "info"], rest.get(1..).unwrap_or(&[])) {
+            match crate::cli::reject_option_as_name(&["plugins", "info"], rest.first()).and_then(
+                |()| crate::cli::reject_extra(&["plugins", "info"], rest.get(1..).unwrap_or(&[])),
+            ) {
                 Err(code) => code,
                 Ok(()) => plugins_info(rest.first().and_then(|a| a.to_str()), json),
             }

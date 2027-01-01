@@ -446,8 +446,7 @@ fn task_list(args: &[OsString]) -> ExitCode {
                 if !unread.is_empty() {
                     return not_known_declared(&unread, "list", name);
                 }
-                let known: Vec<String> = all.iter().map(|(_, r)| r.name.clone()).collect();
-                return no_match("list", name, &known);
+                return no_match("list", name, all.into_iter().map(|(_, r)| r.name));
             }
             kept
         }
@@ -1367,7 +1366,7 @@ fn task_show(args: &[OsString]) -> ExitCode {
     // Every plane that knows the target is asked before any of them is rendered: whether the first
     // answer may stand depends on how many others there are, and for an id it may not.
     let mut answers: Vec<(&Plane, Vec<(String, String)>)> = Vec::new();
-    let mut unread: Vec<(&Plane, std::io::Error)> = Vec::new();
+    let mut unread: Unread = Vec::new();
     for plane in &planes {
         match sandbox::task_control::read_info(&plane.socket, &target) {
             Ok(Some(fields)) => answers.push((plane, fields)),
@@ -1375,12 +1374,27 @@ fn task_show(args: &[OsString]) -> ExitCode {
             Err(e) => unread.push((plane, e)),
         }
     }
+    // A session gone since it was resolved holds nothing any more, and is passed over where another
+    // one was heard.
+    if unread.len() < planes.len() {
+        unread.retain(|(_, e)| !sandbox::control::session_gone(e));
+    }
     // A session that could not be asked is not one that holds nothing by that name: with no
-    // answer anywhere, that is a failure to read rather than a name that names nothing.
-    if answers.is_empty()
-        && let Some((_, e)) = unread.first()
-    {
-        return unreachable_plane(e);
+    // answer anywhere, that is a failure to read rather than a name that names nothing. Each is
+    // named where there is more than one session it could be.
+    if answers.is_empty() && !unread.is_empty() {
+        if let ([_], [(_, e)]) = (&planes[..], &unread[..]) {
+            return unreachable_plane(e);
+        }
+        for (plane, e) in &unread {
+            diag::warn(&format!(
+                "task show: session {} could not be read ({e}), so whether it holds `{}` is not \
+                 known",
+                plane.describe(),
+                diag::visible(&target)
+            ));
+        }
+        return ExitCode::FAILURE;
     }
     for (plane, e) in &unread {
         diag::warn(&format!(
@@ -1794,14 +1808,17 @@ fn listing_args(args: &[OsString], verb: &str) -> Result<Listing, ExitCode> {
 /// or is it not running?" is the list, and a bare "no match" leaves the reader to go and ask.
 ///
 /// A usage error (2), the exit every verb gives a name that names nothing: an operation no session
-/// declares is a typo or a wrong session, never a run that failed.
-fn no_match(verb: &str, operation: &str, known: &[String]) -> ExitCode {
+/// declares is a typo or a wrong session, never a run that failed. `known` is given as the sessions
+/// declare it: several sessions of a project declare the same operations, and each is named once.
+fn no_match(verb: &str, operation: &str, known: impl IntoIterator<Item = String>) -> ExitCode {
+    let known: std::collections::BTreeSet<String> = known.into_iter().collect();
     diag::error(&format!(
         "sbx: task {verb}: no operation `{}` here",
         diag::visible(operation)
     ));
     if !known.is_empty() {
-        diag::hint(&format!("       this session offers: {}", known.join(", ")));
+        let known: Vec<String> = known.into_iter().collect();
+        diag::hint(&format!("       declared here: {}", known.join(", ")));
     }
     ExitCode::from(2)
 }
@@ -1970,9 +1987,7 @@ fn refuse_undeclared(planes: &[Plane], verb: &str, operation: &str) -> Option<Ex
     if !unread.is_empty() {
         return Some(not_known_declared(&unread, verb, operation));
     }
-    known.sort();
-    known.dedup();
-    (!known.is_empty()).then(|| no_match(verb, operation, &known))
+    (!known.is_empty()).then(|| no_match(verb, operation, known))
 }
 
 /// Name each of the planes that could not list what it declares, so that `operation`, which the
@@ -1996,8 +2011,14 @@ fn not_known_declared(unread: &Unread, verb: &str, operation: &str) -> ExitCode 
 /// Split a `KEY=VALUE` argument. A missing `=` is an error rather than an empty value: a parameter a
 /// caller believes it set must never silently become nothing.
 fn pair(arg: Option<&OsString>, flag: &str) -> Result<(String, String), ExitCode> {
-    let Some(raw) = arg.and_then(|a| a.to_str()) else {
+    let Some(arg) = arg else {
         diag::error(&format!("sbx: task run: `{flag}` needs KEY=VALUE"));
+        return Err(ExitCode::from(2));
+    };
+    let Some(raw) = arg.to_str() else {
+        diag::error(&format!(
+            "sbx: task run: `{flag}` takes text, and {arg:?} is not UTF-8"
+        ));
         return Err(ExitCode::from(2));
     };
     match raw.split_once('=') {

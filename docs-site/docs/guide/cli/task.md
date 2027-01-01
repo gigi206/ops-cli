@@ -25,8 +25,10 @@ it, down to the `<operation>` filter: `sbx task list build` narrows the listing 
 a name nothing declares is refused on either side with the names that are declared, at exit 2 like
 any [name that names nothing](../reference/exit-codes#a-name-that-names-nothing-exits-2), and so is
 a `--session` no live session answers to. A session that could not be asked is not such a name:
-`sbx task show <name>` exits 1 when no session answered and one could not be read, its socket
-gone, its answer cut off before its end, or nothing heard from it for ten seconds. Nor is a session that could not say what it declares:
+`sbx task show <name>` exits 1 when no session knows the name and one could not be read, its answer
+cut off before its end or nothing heard from it for ten seconds, and names it; a session that has
+ended since is passed over, unless no other was heard. Nor is a session that could not say what it
+declares:
 `sbx task list`, `secrets`, `status`, `logs` and `stop` name it and exit 1 rather than refuse an
 operation it may declare, and pass over a session that has ended since. Across several sessions,
 `list`, `secrets`, `status` and `logs` name one that did not answer on standard error and show what
