@@ -1,0 +1,132 @@
+# `open-design` — the Open Design studio: the install step its source checkout needs, plus the hosts it reaches.
+#
+#   sbx bundle import examples/bundle/open-design.toml
+#   # then in an app profile, with the coding agent it renders through:
+#   #   use = ["opencode", "open-design"]
+#
+# Name it LAST. A later bundle wins over an earlier one on a package both declare, and the bundle of
+# a coding agent may bring a `nodejs` newer than the one this step needs, which ships no Corepack.
+#
+#   REQUIRES egress groups — import them once (they are shared, not per-agent):
+#     sbx net groups import examples/net-groups/npm-registry.toml
+#     sbx net groups import examples/net-groups/npm-audit.toml
+#     sbx net groups import examples/net-groups/npm-jsr.toml
+#
+# Derived from `examples/app/open-design.toml`, whose namesake profile names this bundle in `use`
+# (thin profile): the bundle is the single source of truth for what the studio needs, while the
+# profile keeps its own command, posture and choice of engine. A test pins the two artifacts
+# together, so they cannot drift apart.
+#
+# It names NO ENGINE. Open Design renders through a coding agent, and which one is the consuming
+# app's choice: name that agent's own bundle beside this one.
+#
+# It carries no `cmd` and no posture: the consuming app keeps its own command, network mode,
+# `gui`/`gpu`/`audio`/`dbus`, limits and home scope.
+#
+# FIELD ORDER MATTERS. The arrays come BEFORE the sub-tables: TOML reads a key after a
+# `[table]` header as belonging to that table, so an `allow` written below `[packages]` would be
+# `packages.allow`, which is refused, and the whole bundle with it.
+
+# The install step: Open Design publishes no Linux asset in its releases, so what "installed" means
+# here is a clone of its source, the package manager that source pins, and its dependencies.
+#
+# sbx runs a `provision` on every launch and does not remember that one succeeded, so the guard is
+# the step's own. It is keyed on the CHECKED-OUT COMMIT: a launch whose checkout did not move
+# installs nothing, and a refresh that moves it installs again by construction.
+provision = [
+    "bash",
+    "-c",
+    '''
+set -eu
+ROOT="$HOME/.local/share/open-design"
+
+# The clone takes its name once it is complete, so one cut short is started again at the next launch
+# instead of standing for the checkout. Nothing here removes a checkout that has its name: the
+# studio keeps its database, its settings and the rendered artifacts in `.od`, inside it.
+if [ ! -d "$ROOT" ]; then
+    echo "sbx: cloning Open Design into the app home (first launch only)" >&2
+    mkdir -p "$(dirname "$ROOT")"
+    rm -rf "$ROOT.part"
+    git clone --depth=1 https://github.com/nexu-io/open-design.git "$ROOT.part"
+    mv "$ROOT.part" "$ROOT"
+fi
+cd "$ROOT"
+
+# No lock holds a source checkout, so no lock rewrite can roll it: it stays at the commit of the
+# first launch. What advances it is running this install again, which is what raises SBX_UPGRADE for
+# this app's install step:
+#     sbx app upgrade open-design
+# For one launch only, the app-specific ask does the same:
+#     sbx app run open-design --env OPEN_DESIGN_SBX_UPDATE=1
+# `reset --hard` discards the edits of tracked files and leaves the rest alone, `.od` among it. Both
+# names are read WITH A DEFAULT: an ordinary launch sets neither, and under `set -u` an undefended
+# read of an unset name ends the launch.
+if [ -n "${SBX_UPGRADE:-}${OPEN_DESIGN_SBX_UPDATE:-}" ]; then
+    echo "sbx: refreshing the Open Design checkout …" >&2
+    git fetch --depth=1 origin main
+    git reset --hard FETCH_HEAD
+fi
+
+# The repository pins its pnpm through `packageManager`, which Corepack reads. The shims go in the
+# writable app home, not next to the read-only Nix Node binary. Cheap and offline (it writes shims;
+# the pinned pnpm itself is downloaded on first use), so nothing guards it.
+mkdir -p "$HOME/.local/bin"
+# A shim is a SYMLINK INTO THE NIX STORE, so reclaiming the revision that provided Corepack leaves
+# it dangling. Corepack rewrites a stale `pnpm` shim by itself, but for `yarn` and `yarnpkg` it
+# resolves the link before it compares targets, which fails on a dangling one and takes the whole
+# `enable` down with it; the offending shim survives that failure, so every later launch fails the
+# same way. Drop what no longer resolves and let Corepack write it fresh.
+dropped=""
+for shim in "$HOME/.local/bin"/*; do
+    if [ -L "$shim" ] && [ ! -e "$shim" ]; then
+        dropped="$dropped $(basename "$shim")"
+        rm -f "$shim"
+    fi
+done
+# Said rather than repaired in silence: a reclaimed revision is an event this step is the only thing
+# in a position to report.
+if [ -n "$dropped" ]; then
+    echo "sbx: dropped the Corepack shims$dropped, which pointed into a store path that has been reclaimed; they are written again below" >&2
+fi
+corepack enable --install-directory "$HOME/.local/bin"
+export PATH="$HOME/.local/bin:$PATH"
+
+rev="$(git rev-parse HEAD)"
+stamp="$ROOT/.sbx-installed-rev"
+if [ "$(cat "$stamp" 2>/dev/null)" != "$rev" ]; then
+    echo "sbx: installing Open Design dependencies for $rev (first launch or after an update) …" >&2
+    pnpm install --frozen-lockfile
+    printf '%s\n' "$rev" > "$stamp"
+fi
+''',
+]
+allow = [
+    # The clone over smart HTTP: github.com is already readable through sbx's built-in set, so only
+    # the upload-pack POST is authorized, as the EXACT URL.
+    "{POST} https://github.com/nexu-io/open-design.git/git-upload-pack",
+    # The pnpm release Corepack fetches, and the packages the lockfile pins.
+    "@npm-registry",
+]
+mute = [
+    "@npm-audit",  # npm's audit POST during the install
+    "@npm-jsr",  # the JSR mirror probed during the same install
+]
+
+[packages]
+# Open Design's package.json declares `engines.node = "~24"` and drives pnpm through Corepack. The
+# attribute is PINNED to 24 on purpose, and both halves matter: the unversioned `nix:nodejs` may be
+# a newer line, which that range refuses, and Node stopped shipping Corepack in v25 (nixpkgs mirrors
+# that: `bundlesCorepack = !lib.versionAtLeast version "25.0.0"`), so `corepack enable` above would
+# fail command-not-found and end the launch under `set -eu`. To move off 24, add
+# `corepack = "nix:corepack"` as well.
+nodejs = "nix:nodejs_24"
+git = "nix:git"  # clones and refreshes the source
+# `better-sqlite3` may build from source: node-gyp's toolchain.
+python3 = "nix:python3"
+gnumake = "nix:gnumake"
+gcc = "nix:gcc"
+
+[env]
+# Node 24's built-in fetch (used by Corepack) ignores HTTPS_PROXY unless this opt-in is set. Without
+# it, its DNS lookup bypasses sbx's loopback egress proxy and fails in the empty network namespace.
+NODE_USE_ENV_PROXY = "1"

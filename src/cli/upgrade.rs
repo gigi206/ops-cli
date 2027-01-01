@@ -1020,31 +1020,20 @@ fn provision_dry_run_summary(
 ///
 /// **Reserve, structural**: an app that installs from its own `cmd` rather than from a bundle's
 /// install step cannot be named here, because it declares no step to select on. The shipped
-/// catalogue has **two**: `open-design`, which clones and installs on every launch, and `aionui`,
-/// which stages a runtime out of the store into its home. Neither is left broken — the work runs
-/// inside the `cmd`, so it repairs itself exactly as a step does; what they lose is the notice.
-/// And they lose all of it, not a name in a list: both consume the `opencode` bundle, which carries
-/// no step, so their `provisions` is empty and this function returns `None` for a project holding
-/// only them. In a project that also declares one of the bundles that *do* carry a step, the note
-/// prints, names those, and omits these two; in a project that declares neither, the roll closes in
-/// silence. The second outcome is the sharper statement of the same gap and the one to weigh
-/// against the cost of closing it. What bounds that cost is per app, not shared: `aionui`'s guard
-/// runs the staged binary, so a store move trips it and the restage announces itself on stderr,
-/// leaving only the advance notice missing; `open-design`'s install is keyed on the checked-out
-/// commit, which a store move does not change, and that key is right for what it guards, because
-/// the tree it installs holds no store path of its own. What its home does hold is Corepack's
-/// shims, which are symlinks into the store, and its `cmd` rewrites those on every launch after
-/// dropping any the reclaimed revision left resolving nowhere. So on a store move it re-installs
-/// nothing, repairs the one thing that moved, and says nothing about either.
+/// catalogue has **one**: `aionui`, which stages a runtime out of the store into its home. It is
+/// not left broken: the work runs inside its `cmd`, so it repairs itself exactly as a step does.
+/// What it loses is the notice, and all of it rather than a name in a list: it consumes the
+/// `opencode` bundle, which carries no step, so its `provisions` is empty and this function returns
+/// `None` for a project holding only it. In a project that also declares one of the bundles that
+/// *do* carry a step, the note prints, names those, and omits this one. What bounds that cost is
+/// the guard in its `cmd`, which runs the staged binary: a store move trips it, and the restage
+/// announces itself on stderr, leaving only the advance notice missing. A guard that asked whether
+/// the staged tree is *there* rather than whether it *runs* would skip the repair for as long as
+/// the tree exists.
 ///
-/// That self-repair is a property of the guard each one writes, not of the shape: `aionui`'s guard
-/// tested that the staged tree was *there* rather than that it *ran*, and skipped the repair for as
-/// long as the tree existed. Widening this note to cover them would mean detecting staging inside a
-/// shell string, which the config cannot do; what closes the gap is a declarative signal, not a
-/// better guess. Both signals that would work move something a caller cannot: a field an app sets
-/// to declare that its home holds store content, or a bundle of its own to host the step — which in
-/// this catalogue means the namesake shape (a bundle's profile is thin and names only it, pinned in
-/// `src/config/tests.rs`) that a consumer profile is precisely not.
+/// Widening this note to cover such an app would mean detecting staging inside a shell string,
+/// which the config cannot do; what closes the gap is a declarative signal, not a better guess: a
+/// bundle of the app's own to host the step, named beside the agent's, as `open-design` does.
 fn store_moved_note(cfg: &config::Resolved, only: Option<&str>, moved: Moved) -> Option<String> {
     let reaches_them_all = moved.base_reaches_the_apps() || moved.project_tools;
     let apps: Vec<&str> = apps_with_install_steps(cfg)

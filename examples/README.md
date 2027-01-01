@@ -45,7 +45,7 @@ without its bundle the app does not launch, and without a group it reaches less 
 here. It also writes one file per bundle and one per group beside your global config, chosen by the
 profile rather than named by you, which is why it is a flag: an unresolvable reference makes it refuse and write nothing at all.
 
-All 76 shipped profiles name a bundle, so this is the shape everywhere. The seven that name
+All 76 shipped profiles name a bundle, so this is the shape everywhere. The six that name
 **another** agent's bundle rather than their own are the orchestrators listed below.
 
 ## App profiles (`app/`)
@@ -102,21 +102,21 @@ no such table gets a warning rather than an invented one, because inventing one 
 posture.
 
 **A bundle publishes what another profile can consume**, and that is the rule. Every shipped tool
-now has one — 69 bundles for 76 profiles — with a single exception: a profile that consumes another
-agent's engine publishes nothing of its own. `t3code` names `claude-code`; `aionui`,
-`opencode-web`, `open-design` and `orca-desktop` name `opencode`; `hermes-web` and `hermes-webui`
+now has one — 70 bundles for 76 profiles — with a single exception: a profile that only consumes
+another agent's engine publishes nothing of its own. `t3code` names `claude-code`; `aionui`,
+`opencode-web` and `orca-desktop` name `opencode`; `hermes-web` and `hermes-webui`
 name `hermes`. Nothing would ever compose one of *those*, so a bundle for them would be an artifact
-with no consumer and a second file to keep in step. The two roles are exclusive by construction:
-the test above requires a namesake profile to name its own bundle **and only it**, so a profile
-cannot both publish and consume. If an app ever needs both, that assertion is the one line to
-change.
+with no consumer and a second file to keep in step. The test above requires a namesake profile to
+name its own bundle **and only it**, with `open-design` the one exception it lists: a source
+checkout that has to be installed, and that renders through `opencode`. It names the engine's bundle
+first and its own last, since a later bundle wins on a package both name.
 
 **When the install is a command, the bundle carries it too.** Some tools are not finished by
 unpacking a package: a vendor postinstall mise's `--ignore-scripts` skips (`junie`), a native addon
 whose prebuilt binary a skipped install script would have fetched (`openfox`), a source checkout that
-has to be cloned and built (`odysseus`, `trae`), a vendor installer script that is the only thing
-the vendor publishes (`muse`, `prime-agent`), or a preference the agent reads at startup (`kiro`,
-`hermes-desktop`). Those bundles declare that one-time step as
+has to be cloned and built (`odysseus`, `open-design`, `trae`), a vendor installer script that is
+the only thing the vendor publishes (`muse`, `prime-agent`), or a preference the agent reads at
+startup (`kiro`, `hermes-desktop`). Those bundles declare that one-time step as
 [`provision`](../docs-site/docs/guide/configuration/bundles.md), and sbx runs it in the consuming
 app's own cage, before that app's command and never in its place. So the bundle is complete: name
 it and you get the agent, not a package that cannot start.
@@ -127,9 +127,7 @@ self-healing: delete what it produced and the next launch puts it back.
 
 Five profiles left this shape entirely once their artifact was measured rather than assumed:
 `cursor-agent`, `devin`, `pool` and `warp` moved to `tarball:resolve`, and `rovo` to the nixpkgs
-attribute that now exists. One keeps a `cmd` that installs: `open-design`, a source checkout whose
-profile consumes the `opencode` bundle rather than publishing one of its own, so there is no
-bundle to carry the step. Its header says so.
+attribute that now exists.
 
 A related discriminator is worth keeping in mind: "is a postinstall skipped" is not the question —
 **can the tool still find what that postinstall would have placed** is. An agent that looks its
@@ -313,8 +311,8 @@ upgrade, never on an sbx binary update.
 A few profiles install their tool from inside the cage instead, because upstream ships no artifact
 any backend can consume: a vendor `curl … | sh` bootstrap, or a source checkout. Those have no lock
 to roll. The install step is their bundle's `provision`, which `sbx upgrade provision` (or `sbx app
-upgrade <name>`) re-runs; `open-design`, which has no bundle of its own, installs from its `cmd`.
-Each also takes an explicit, one-launch refresh through a one-shot env override:
+upgrade <name>`) re-runs. Each also takes an explicit, one-launch refresh through a one-shot env
+override:
 
 | Profile | Refresh |
 | ------- | ------- |

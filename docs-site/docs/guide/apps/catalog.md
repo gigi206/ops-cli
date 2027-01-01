@@ -16,10 +16,11 @@ sbx app run claude-code
 
 **Every profile below takes at least two imports.** All 76 name a bundle in `use`: the bundle holds
 the agent's package, environment and egress and follows upstream, the profile holds what
-you configure. 69 of the 76 name their own bundle, shipped as `examples/bundle/<name>.toml`
-beside `examples/app/<name>.toml`; the other 7 name another agent's (`t3code` names
-`claude-code`; `aionui`, `opencode-web`, `open-design` and `orca-desktop` name `opencode`;
-`hermes-web` and `hermes-webui` name `hermes`). Either order works, and nothing runs until
+you configure. 70 of the 76 name their own bundle, shipped as `examples/bundle/<name>.toml`
+beside `examples/app/<name>.toml`; the other 6 name another agent's (`t3code` names
+`claude-code`; `aionui`, `opencode-web` and `orca-desktop` name `opencode`;
+`hermes-web` and `hermes-webui` name `hermes`), and `open-design` names `opencode` besides its
+own. Either order works, and nothing runs until
 you launch. Most profiles (61 of the 76) also need one or more shared
 [egress groups](../networking/) from `examples/net-groups/`; their own header names them, and so
 does the import when a group is undefined. Each profile's `Provider / egress` cell below tells you what it will reach.
@@ -158,7 +159,7 @@ default (`home_scope = "global"`).
 ## Bundles: the shared pieces
 
 Beyond the app profiles, `examples/bundle/`
-ships **69 reusable tool bundles**: a named set of packages and egress rules that
+ships **70 reusable tool bundles**: a named set of packages and egress rules that
 profiles pull in with `use = [...]` instead of restating it: the namesake profile
 names its own bundle, so the two cannot drift apart. Shared egress lanes (npm and
 GitHub installs, the models catalogue, the identity providers, Chromium's spellcheck

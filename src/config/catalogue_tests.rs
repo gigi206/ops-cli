@@ -640,128 +640,6 @@ fn a_runtime_staged_out_of_the_store_is_restaged_once_it_stops_running() {
 }
 
 #[test]
-fn a_launch_that_installs_from_its_own_command_survives_an_absent_override_and_a_reclaimed_shim() {
-    // `open-design` is the shipped profile that installs from its own `cmd` instead of a bundle's
-    // step, so everything a launch repairs is written in that script and nothing else selects it.
-    // Two of its properties are pinned here by RUNNING the shipped script, unmodified:
-    //
-    //   1. The refresh override is read with a default. The script runs under `set -u`, and the
-    //      variable that arms the refresh is set by nothing but the `--env` of the launch that asks
-    //      for it, so an undefended read aborts an ordinary launch before its first line of work.
-    //   2. Corepack's shims are symlinks into the store, so reclaiming the revision that wrote them
-    //      leaves them dangling. Corepack resolves a `yarn` shim before it compares targets, which
-    //      fails on a dangling one and takes the whole `enable` down; the shim survives that
-    //      failure, so the next launch fails identically. The script must hand Corepack a directory
-    //      holding no dangling shim.
-    //
-    // `git`, `corepack` and `pnpm` are stood in for, because the launch otherwise clones from the
-    // network and walks a workspace. The Corepack stand-in REPORTS what it was handed rather than
-    // reproducing the upstream failure, so the assertion is on the state the script produces.
-    // The subject is the shipped script, and the script is bash plus the coreutils it calls. A
-    // userland carrying neither runs nothing to observe, so the prerequisite is named here rather
-    // than surfacing as `mkdir: command not found` inside an assertion about a launch — the same
-    // rule the rest of the suite follows for bwrap and nix.
-    for program in ["bash", "mkdir"] {
-        if crate::pathfind::find_on_path(program).is_none() {
-            skip_incapable!("skipping: no `{program}` on PATH to run the shipped script with");
-            return;
-        }
-    }
-
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let profile = root.join("examples/app/open-design.toml");
-    let raw = schema::parse_app(&std::fs::read(&profile).expect("read the profile")).unwrap();
-    let argv = raw.cmd.expect("open-design ships a command").into_argv();
-    let script = argv.last().expect("the wrapper script").clone();
-    assert!(
-        script.contains("corepack enable"),
-        "`examples/app/open-design.toml` no longer installs Corepack's shims; this guard now \
-         asserts nothing and must be retargeted or removed"
-    );
-
-    let tmp = TmpDir::new();
-    let (home, bin) = (tmp.path().join("home"), tmp.path().join("bin"));
-    let shims = home.join(".local/bin");
-    // The checkout the script would otherwise clone. Its `.git` is what makes the clone branch skip.
-    std::fs::create_dir_all(home.join(".local/share/open-design/.git")).unwrap();
-    std::fs::create_dir_all(&shims).unwrap();
-    std::fs::create_dir_all(&bin).unwrap();
-    let stub = |name: &str, body: &str| crate::testutil::write_executable(&bin.join(name), body);
-    stub(
-        "git",
-        "#!/bin/sh\ncase \"$1 $2\" in \"rev-parse HEAD\") echo 1111111111111111111111111111111111111111 ;; esac\nexit 0\n",
-    );
-    stub("pnpm", "#!/bin/sh\nexit 0\n");
-    stub(
-        "corepack",
-        "#!/bin/sh\n: > \"$HOME/corepack-saw\"\nfor e in \"$3\"/*; do\n    if [ -L \"$e\" ] && [ ! -e \"$e\" ]; then basename \"$e\" >> \"$HOME/corepack-saw\"; fi\ndone\nexit 0\n",
-    );
-
-    // A shim left by a launch whose Corepack has since been reclaimed: a symlink that resolves
-    // nowhere, which is the state `sbx gc --prune` produces and the one Corepack cannot repair.
-    for name in ["pnpm", "pnpx", "yarn", "yarnpkg"] {
-        std::os::unix::fs::symlink(
-            format!("/nix/store/0000000000000000-reclaimed/corepack/dist/{name}.js"),
-            shims.join(name),
-        )
-        .unwrap();
-    }
-    assert!(
-        !shims.join("yarn").exists() && shims.join("yarn").is_symlink(),
-        "the dangling-shim state was not reproduced"
-    );
-
-    let launch = || {
-        let out = crate::testutil::run_within(
-            // An ordinary launch: `OPEN_DESIGN_SBX_UPDATE`, which a refresh one sets, is absent.
-            &mut shipped_script(
-                &script,
-                &home,
-                &std::env::join_paths([bin.as_path(), "/usr/bin".as_ref(), "/bin".as_ref()])
-                    .unwrap(),
-            ),
-            "the shipped wrapper",
-        );
-        let err = out.stderr;
-        assert!(out.status.success(), "an ordinary launch failed: {err}");
-        let saw = std::fs::read_to_string(home.join("corepack-saw"))
-            .expect("the wrapper did not reach Corepack at all");
-        assert!(
-            saw.is_empty(),
-            "Corepack was handed shims that resolve nowhere: {saw}"
-        );
-        err
-    };
-
-    // Reclaimed: the launch repairs, and says so. A repair the user cannot see is one they cannot
-    // tell from their PATH changing under them for no reason.
-    let spoke = launch();
-    assert!(
-        spoke.contains("reclaimed"),
-        "the repair was silent: {spoke}"
-    );
-    assert!(
-        spoke.contains("yarn"),
-        "the repair did not name what it dropped: {spoke}"
-    );
-
-    // Healthy: the same launch says nothing, which is what makes the sentence above a report of an
-    // event rather than a line printed on every launch.
-    for name in ["pnpm", "pnpx", "yarn", "yarnpkg"] {
-        std::os::unix::fs::symlink(bin.join("pnpm"), shims.join(name)).unwrap();
-    }
-    assert!(
-        shims.join("yarn").exists(),
-        "the healthy state was not set up"
-    );
-    let quiet = launch();
-    assert!(
-        !quiet.contains("reclaimed"),
-        "a launch with nothing to repair still announced one: {quiet}"
-    );
-}
-
-#[test]
 fn every_shipped_bundle_matches_the_agent_profile_it_was_derived_from() {
     // The shipped bundles under `examples/bundle/` are the single source of truth for what each
     // agent needs: the namesake profile under `examples/app/` restates none of it — it names the
@@ -775,7 +653,9 @@ fn every_shipped_bundle_matches_the_agent_profile_it_was_derived_from() {
     // Containment (bundle ⊆ profile) is not what is asked: the profile declares none of the
     // bundle's packages, env or egress, so it would compare against empty lists and prove nothing.
     // Three invariants are pinned instead, against the real artifacts:
-    //   1. The namesake profile names THIS bundle — `use = ["<name>"]`, nothing else.
+    //   1. The namesake profile names THIS bundle — `use = ["<name>"]`, nothing else, save a tool
+    //      that renders through another agent, which names that agent's bundle before its own: a
+    //      later bundle wins on a package both name, so what the tool pins for itself holds.
     //   2. No duplication: the profile carries no package, env key or egress rule the bundle
     //      provides. (It may carry things the bundle does not — hermes keeps the in-cage
     //      chromium/agent-browser for its web variants, openfox a wider npm rule — but a second
@@ -783,6 +663,7 @@ fn every_shipped_bundle_matches_the_agent_profile_it_was_derived_from() {
     //   3. Every `@group` reference — from a bundle or its namesake profile — resolves to a shipped
     //      fragment under `examples/net-groups/`, so a header's REQUIRES block (and an app's allow
     //      list) can never point at a fragment that does not exist.
+    const ENGINES: [(&str, &str); 1] = [("open-design", "opencode")];
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let shipped_groups = shipped_groups();
 
@@ -803,11 +684,17 @@ fn every_shipped_bundle_matches_the_agent_profile_it_was_derived_from() {
         )
         .unwrap();
 
-        // Invariant 1: the namesake profile is thin and names this bundle, and only it.
+        // Invariant 1: the namesake profile is thin and names this bundle, after its engine's if it
+        // has one.
+        let engine = ENGINES.iter().find(|(tool, _)| *tool == name);
+        let named: Vec<&str> = engine
+            .map(|(_, engine)| *engine)
+            .into_iter()
+            .chain([name.as_str()])
+            .collect();
         assert_eq!(
-            profile.uses,
-            vec![name.clone()],
-            "bundle `{name}` must be named by `use = [\"{name}\"]` in `examples/app/{name}.toml` — \
+            profile.uses, named,
+            "bundle `{name}` must be named by `use = {named:?}` in `examples/app/{name}.toml` — \
              the namesake profile is thin and names its bundle"
         );
 
@@ -2008,16 +1895,29 @@ impl InstallStep {
 
     /// One launch: whether the step succeeded, and what the programs wrote in `$CALLS` meanwhile.
     fn runs(&self, upgrade: bool) -> (bool, String) {
+        self.runs_with(if upgrade {
+            &[("SBX_UPGRADE", "1")]
+        } else {
+            &[]
+        })
+    }
+
+    /// [`InstallStep::runs`] of a launch whose environment holds `set` besides.
+    fn runs_with(&self, set: &[(&str, &str)]) -> (bool, String) {
+        let (ran, calls, _) = self.runs_and_says(set);
+        (ran, calls)
+    }
+
+    /// [`InstallStep::runs_with`], and what the step said on stderr.
+    fn runs_and_says(&self, set: &[(&str, &str)]) -> (bool, String, String) {
         let calls = self.tmp.path().join("calls");
         std::fs::write(&calls, "").unwrap();
         let path = before_host_path(&self.tmp.path().join("programs"));
         let mut run = shipped_script(&self.script, &self.home(""), &path);
-        run.env("SBX_UPGRADE", if upgrade { "1" } else { "" });
+        run.envs(set.iter().copied());
         let out = crate::testutil::run_within(&mut run, "the shipped step");
-        (
-            out.status.success(),
-            std::fs::read_to_string(&calls).unwrap(),
-        )
+        let calls = std::fs::read_to_string(&calls).unwrap();
+        (out.status.success(), calls, out.stderr)
     }
 }
 
@@ -2078,6 +1978,184 @@ fn the_junie_install_step_takes_up_an_install_that_was_cut_short() {
     std::fs::remove_dir_all(&asked).unwrap();
     std::fs::create_dir(&asked).unwrap();
     assert_eq!(step.runs(false), again, "the version asked for is empty");
+}
+
+/// Answers for the programs the open-design step calls: a `git` that clones a checkout at the
+/// commit `first` and moves it on a fetch to the one the file `upstream` of the home names, a
+/// `pnpm`, and a `corepack` that reports the shims it is handed that resolve nowhere.
+fn open_design_step() -> InstallStep {
+    let step = InstallStep::of("open-design");
+    step.answers(
+        "git",
+        "case \"$1\" in\n\
+         clone) echo clone >> \"$CALLS\"; for d; do :; done; mkdir -p \"$d/.git\"\n\
+         [ -e \"$HOME/cut\" ] && exit 1; echo first > \"$d/.git/at\" ;;\n\
+         fetch) echo fetch >> \"$CALLS\"; cat \"$HOME/upstream\" > .git/fetched ;;\n\
+         reset) echo \"$2 $3\" >> \"$CALLS\"; mv .git/fetched .git/at ;;\n\
+         rev-parse) cat .git/at ;;\n\
+         esac",
+    );
+    step.answers(
+        "pnpm",
+        "echo \"pnpm $*\" >> \"$CALLS\"; [ ! -e \"$HOME/cut\" ]",
+    );
+    step.answers(
+        "corepack",
+        "for e in \"$3\"/*; do\n\
+         if [ -L \"$e\" ] && [ ! -e \"$e\" ]; then echo \"dangling ${e##*/}\" >> \"$CALLS\"; fi\n\
+         done",
+    );
+    step
+}
+
+/// A clone cut short does not stand for the checkout, nor an install cut short for an install; a
+/// checkout that did not move is left alone; and a refresh, whichever way it is asked for, installs
+/// again when the commit moved and keeps what the studio wrote in the checkout.
+///
+/// The step runs under `set -u`, and an ordinary launch sets neither name that asks for a refresh,
+/// so each is read with a default.
+#[test]
+fn the_open_design_install_step_follows_the_checkout() {
+    const INSTALL: &str = "pnpm install --frozen-lockfile\n";
+    const REFRESH: &str = "fetch\n--hard FETCH_HEAD\n";
+    let step = open_design_step();
+    let root = ".local/share/open-design";
+
+    step.has("cut");
+    assert_eq!(step.runs(false), (false, "clone\n".to_string()));
+    assert!(!step.home(root).exists(), "a cut clone took the name");
+    std::fs::remove_file(step.home("cut")).unwrap();
+    step.has(&format!("{root}.part/left-by-the-cut-clone"));
+    assert_eq!(step.runs(false), (true, format!("clone\n{INSTALL}")));
+    assert!(!step.home(&format!("{root}/left-by-the-cut-clone")).exists());
+    assert_eq!(step.runs(false), (true, String::new()), "nothing moved");
+
+    step.has(&format!("{root}/.od/app-config.json"));
+    std::fs::write(step.home("upstream"), "second\n").unwrap();
+    step.has("cut");
+    assert_eq!(step.runs(true), (false, format!("{REFRESH}{INSTALL}")));
+    std::fs::remove_file(step.home("cut")).unwrap();
+    assert_eq!(
+        step.runs(false),
+        (true, INSTALL.to_string()),
+        "an install that was cut short stood for one"
+    );
+    assert_eq!(
+        step.runs(true),
+        (true, REFRESH.to_string()),
+        "a refresh that moved nothing installed again"
+    );
+
+    std::fs::write(step.home("upstream"), "third\n").unwrap();
+    assert_eq!(
+        step.runs_with(&[("OPEN_DESIGN_SBX_UPDATE", "1")]),
+        (true, format!("{REFRESH}{INSTALL}"))
+    );
+    assert!(step.home(&format!("{root}/.od/app-config.json")).exists());
+}
+
+/// Corepack's shims are symlinks into the store, so reclaiming the revision that wrote them leaves
+/// them dangling. Corepack resolves a `yarn` shim before it compares targets, which fails on a
+/// dangling one and takes the whole `enable` down, and the shim survives that failure. The step
+/// hands Corepack a directory holding no dangling shim, and names what it dropped; a sound one it
+/// keeps, without a word.
+#[test]
+fn the_open_design_install_step_drops_the_shims_of_a_reclaimed_revision() {
+    let step = open_design_step();
+    let shims = step.home(".local/bin");
+    std::fs::create_dir_all(&shims).unwrap();
+    let sound = step.answers("sound", "");
+    let links = |to: &std::path::Path| {
+        for name in ["pnpm", "pnpx", "yarn", "yarnpkg"] {
+            let _ = std::fs::remove_file(shims.join(name));
+            std::os::unix::fs::symlink(to, shims.join(name)).unwrap();
+        }
+    };
+
+    links(&step.home("reclaimed"));
+    let (ran, calls, said) = step.runs_and_says(&[]);
+    assert!(ran, "{said}");
+    assert!(!calls.contains("dangling"), "{calls}");
+    assert!(
+        said.contains("dropped the Corepack shims pnpm pnpx yarn yarnpkg,"),
+        "{said}"
+    );
+
+    links(&sound);
+    let (ran, _, said) = step.runs_and_says(&[]);
+    assert!(ran, "{said}");
+    assert!(!said.contains("dropped"), "{said}");
+    assert!(shims.join("yarn").exists(), "a sound shim was dropped");
+}
+
+/// The bundle of a coding agent may bring a Node of its own, newer than the one the studio's
+/// install step needs, which ships no Corepack. The profile names its own bundle last, so the
+/// studio's Node is the one its cage holds whichever of those agents takes the place of its engine.
+#[test]
+fn the_open_design_profile_keeps_its_node_beside_any_engine() {
+    // One engine for each Node the catalogue declares.
+    let mut engines = std::collections::BTreeMap::new();
+    for path in shipped_files("examples/bundle") {
+        let name = path.file_stem().unwrap().to_str().unwrap().to_string();
+        if name != "open-design"
+            && let Some(node) = shipped_bundle(&path).packages.get("nodejs")
+        {
+            engines.insert(node.clone(), name);
+        }
+    }
+    assert!(engines.contains_key("nix:nodejs"), "{engines:?}");
+    for (node, engine) in engines {
+        let resolved = shipped_apps_as(|name, text| match name {
+            "open-design" => text.replace("\"opencode\"", &format!("\"{engine}\"")),
+            _ => text,
+        });
+        let app = &resolved.apps["open-design"];
+        let held: Vec<_> = app.packages.iter().filter(|p| p.name == "nodejs").collect();
+        assert_eq!(held.len(), 1, "{engine}");
+        assert_eq!(
+            held[0].backend,
+            super::Backend::Nix("nodejs_24".to_string()),
+            "{engine} brings {node}"
+        );
+    }
+}
+
+/// The command of `open-design` starts what its bundle's step installed: the pnpm of Corepack's
+/// shims, in the checkout, with the arguments it was given.
+#[test]
+fn the_open_design_command_starts_the_checkout_its_install_step_left() {
+    let step = InstallStep::of("open-design");
+    let root = step.home(".local/share/open-design");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(step.home(".local/bin")).unwrap();
+    let pnpm = step.answers("pnpm", "echo \"$PWD $OD_DATA_DIR $*\" >> \"$CALLS\"");
+    std::fs::rename(pnpm, step.home(".local/bin/pnpm")).unwrap();
+    let profile =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/app/open-design.toml");
+    let raw = schema::parse_app(&std::fs::read(&profile).expect("read the profile")).unwrap();
+    let argv = raw.cmd.expect("open-design ships a command").into_argv();
+
+    let home = step.tmp.path().join("home");
+    let config = root.join(".od/app-config.json");
+    let starts = || {
+        let mut run = shipped_script(argv.last().unwrap(), &home, &host_path());
+        run.args(["sbx", "--verbose"]);
+        let out = crate::testutil::run_within(&mut run, "the shipped command");
+        assert!(out.status.success(), "{}", out.stderr);
+        std::fs::read_to_string(&config).unwrap()
+    };
+    assert_eq!(starts(), "{\"agentId\":\"opencode\"}\n");
+    let calls = std::fs::read_to_string(step.tmp.path().join("calls")).unwrap();
+    let root = root.display();
+    assert_eq!(
+        calls,
+        format!(
+            "{root} {root}/.od tools-dev run web --daemon-port 17456 --web-port 17573 --verbose\n"
+        )
+    );
+    // The engine is seeded once: one chosen in the studio's settings since is kept.
+    std::fs::write(&config, "{\"agentId\":\"codex\"}\n").unwrap();
+    assert_eq!(starts(), "{\"agentId\":\"codex\"}\n");
 }
 
 /// A clone cut short does not stand for the checkout, a venv cut short does not stand for a venv,

@@ -201,27 +201,20 @@ repair is pending; whether the repair actually happens is decided here, by the g
 
 One shape stays outside the channel, and outside that announcement: an app that installs
 itself from its own `cmd`. A `provision` is a bundle's field, so hosting one means owning a
-bundle, and here a bundle belongs to the agent it packages; a profile that consumes
-**another** agent's bundle has nowhere of its own to put a step. Two shipped profiles are in
-that position, and both consume `opencode`, which carries no step at all: `open-design`,
-which clones its own source, and `aionui`, which stages a read-only runtime out of the store
-into its home.
+bundle, and a profile that only consumes **another** agent's has nowhere of its own to put a step.
+One shipped profile is in that position: `aionui`, which stages a read-only runtime out of the
+store into its home, and consumes `opencode`, a bundle that carries no step.
 
-For those two `sbx upgrade provision` has nothing to run, and what a roll that moved the store
-says depends on the rest of the project. Declare one of the eight bundles that do carry a step
-and the note prints, names those apps, and leaves these two out; declare neither and it does
-not print at all, so the roll closes without a word.
+For it `sbx upgrade provision` has nothing to run, and what a roll that moved the store
+says depends on the rest of the project. Declare one of the nine bundles that do carry a step
+and the note prints, names those apps, and leaves this one out; declare none and it does
+not print at all, so the roll closes without a word. It repairs itself all the same, from the guard
+in its own `cmd`, which runs the staged binary: a store move trips it, and it says on stderr that
+it is restaging. Read the announcement above as bounded by what a step declares.
 
-Each repairs itself from the guard in its own `cmd`, but only one of them tells you. `aionui`'s
-guard runs the staged binary, so a store move trips it and it says on stderr that it is restaging.
-`open-design`'s install is keyed on the checked-out commit, which a store move does not change, and
-that key fits what it guards: the workspace it installs carries no store path of its own. What its
-home does carry is Corepack's shims, which are symlinks into the store, and its launch rewrites
-those every time, first dropping any that the reclaimed revision left resolving nowhere. So on a
-store move it re-installs nothing, repairs the one thing that moved, and says nothing about either.
-Read the announcement above as bounded by what a step declares.
-`open-design` also advances deliberately, with
-`sbx app run open-design --env OPEN_DESIGN_SBX_UPDATE=1`.
+An app that needs both, a step of its own and another agent's engine, names two bundles, as the
+shipped `open-design` does: `use = ["opencode", "open-design"]`. Its own comes last, because
+[a later bundle wins](#precedence) on a package both name.
 
 `task` folds like the rest: a tool that ships a brokered operation (a fixed command
 run with a credential the caller never holds, see [`[task.<name>]`](task)) carries
@@ -353,7 +346,7 @@ A bundle may itself reference shared egress groups with `@name` (its header then
 `examples/net-groups/`,
 with `sbx net groups import`.
 
-The 69 shipped bundles, and what each carries:
+The 70 shipped bundles, and what each carries:
 
 | Bundle | Packages | Also carries | Requires groups |
 |---|---|---|---|
@@ -401,6 +394,7 @@ The 69 shipped bundles, and what each carries:
 | `nova` | 2 (`mise:`, `nix:`) | 5 egress entries | `npm-audit`, `npm-jsr`, `npm-registry` |
 | `odysseus` | 6 (`nix:`) | 7 egress entries, 3 env vars, an install step, a background service | `huggingface-hub`, `npm-audit`, `npm-jsr`, `npm-registry`, `pypi` |
 | `omp` | 1 (`mise:`) | 1 egress entry | none |
+| `open-design` | 5 (`nix:`) | 4 egress entries, 1 env var, an install step | `npm-audit`, `npm-jsr`, `npm-registry` |
 | `openclaude` | 2 (`mise:`, `nix:`) | 3 egress entries | `npm-audit`, `npm-jsr`, `npm-registry` |
 | `openclaw` | 2 (`mise:`, `nix:`) | 4 egress entries, 1 env var | `npm-audit`, `npm-jsr`, `npm-registry` |
 | `opencode` | 1 (`tarball:`) | 5 egress entries, a `tarball:` resolver | `models-catalog`, `npm-audit`, `npm-jsr`, `npm-registry` |
@@ -431,15 +425,16 @@ None of them carries a `cmd` or a posture (`network` mode, `gui`, `gpu`, …): a
 what a tool *needs*, and the consuming app keeps its own command and its own posture. See
 [What a bundle may carry](#what-a-bundle-may-carry-and-what-it-may-not).
 
-Every shipped profile names a bundle with `use`: 69 of the 76 name their own, and the
-other 7 consume **another** agent's, because nothing would ever compose them in turn:
-`t3code` names `claude-code`; `aionui`, `opencode-web`, `open-design` and `orca-desktop`
-name `opencode`; `hermes-web` and `hermes-webui` name `hermes`. No shipped profile is a
+Every shipped profile names a bundle with `use`: 70 of the 76 name their own, and the
+other 6 consume **another** agent's, because nothing would ever compose them in turn:
+`t3code` names `claude-code`; `aionui`, `opencode-web` and `orca-desktop`
+name `opencode`; `hermes-web` and `hermes-webui` name `hermes`. `open-design` does both: it names
+the `opencode` engine it renders through, then its own. No shipped profile is a
 one-step import: importing one alone leaves its bundle (and any group that bundle
 REQUIRES) undeclared, and the launch is refused.
 
-Eight bundles carry an **install step** (`provision`), because their agent is finished by a command
-rather than by unpacking: `junie`, `odysseus`, `openfox` and `trae` build or
+Nine bundles carry an **install step** (`provision`), because their agent is finished by a command
+rather than by unpacking: `junie`, `odysseus`, `open-design`, `openfox` and `trae` build or
 extend what a backend delivered; `muse` and `prime-agent` are vendor bootstraps
 whose installer script is the only way the agent arrives at all, which is why `muse` is the one
 bundle that names no package; and `kiro` and `hermes-desktop` state in the app's home a preference
