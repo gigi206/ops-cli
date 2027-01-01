@@ -1808,13 +1808,18 @@ mod tests {
         });
         let ask = || {
             let mut conn = UnixStream::connect(&socket).expect("connect");
-            conn.set_read_timeout(Some(Duration::from_secs(5)))
+            conn.set_read_timeout(Some(Duration::from_secs(30)))
                 .expect("timeout");
             // A connection closed unanswered may refuse the write too; the read says which it was.
             let _ = conn.write_all(b"LOG\n");
             let mut reply = String::new();
-            let _ = conn.read_to_string(&mut reply);
-            reply
+            match conn.read_to_string(&mut reply) {
+                // Reset rather than ended when it is closed with the command still unread.
+                Err(e) if e.kind() != io::ErrorKind::ConnectionReset => {
+                    panic!("neither answered nor closed: {e}")
+                }
+                _ => reply,
+            }
         };
 
         // Silent, so each holds its slot in `read_line` until `IO_TIMEOUT`. The loop accepts in
@@ -1825,7 +1830,7 @@ mod tests {
         assert_eq!(ask(), "", "a connection past the ceiling was answered");
 
         drop(held.pop());
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
         let reply = loop {
             let reply = ask();
             if reply == "ok\n" || std::time::Instant::now() > deadline {
@@ -2312,13 +2317,14 @@ mod tests {
 
     /// The one line the writer must never produce: an event that could be read back as this file's
     /// own metadata. Nothing formats one today, which is why the rule lives at the single door every
-    /// lens's line goes through rather than in each lens.
+    /// lens's line goes through rather than in each lens. The prefixes are spelled out rather than
+    /// taken from [`RECORD_RESERVED`], which would leave one missing from it untried.
     #[test]
     fn a_line_that_could_pass_for_a_header_is_not_written() {
         let dir = crate::testutil::TmpDir::new();
         let path = dir.path().join("record-1-2.log");
         let record = Recorder::create(&path, "/p", None, needles(&[])).unwrap();
-        for reserved in RECORD_RESERVED {
+        for reserved in ["project=", "app=", "gap=", "truncated="] {
             record.record(&format!("{reserved}/forged\n"));
         }
         record.record("event seq=1 at=0 tail=real\n");

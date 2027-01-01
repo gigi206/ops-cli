@@ -1334,6 +1334,16 @@ mod run_tests {
     use super::*;
     use crate::testutil::TmpDir;
 
+    /// The nixpkgs the global channel resolves to, and the mise built from it into `layout`'s own
+    /// store; `None` once the skip is recorded, when the binary cache is out of reach.
+    fn engine_in(layout: &Layout, nix: &Path) -> Option<(String, PathBuf)> {
+        crate::testutil::provisioned("the mise engine", || {
+            let nixpkgs = store::LockTarget::global(layout, None).resolve(nix, layout)?;
+            let engine = provision_engine(nix, layout, &nixpkgs)?;
+            Ok((nixpkgs, bin(&engine)))
+        })
+    }
+
     #[test]
     fn runs_mise_from_sbx_store_hermetically_and_writes_only_into_sbx_data() {
         let Some(nix) = store::resolve_nix(None) else {
@@ -1351,12 +1361,10 @@ mod run_tests {
 
         let base = TmpDir::new();
         let layout = Layout::under(&base.join("sbx"));
-        let nixpkgs = store::LockTarget::global(&layout, None)
-            .resolve(&nix, &layout)
-            .expect("resolve the global channel");
-
         // the engine is provisioned into sbx's own store, never the host's mise
-        let mise_bin = bin(&provision_engine(&nix, &layout, &nixpkgs).expect("provision mise"));
+        let Some((nixpkgs, mise_bin)) = engine_in(&layout, &nix) else {
+            return;
+        };
         assert!(
             mise_bin.starts_with("/nix/store") && mise_bin.ends_with("bin/mise"),
             "not a logical mise path: {}",
@@ -1441,10 +1449,9 @@ mod run_tests {
 
         let base = TmpDir::new();
         let layout = Layout::under(&base.join("sbx"));
-        let nixpkgs = store::LockTarget::global(&layout, None)
-            .resolve(&nix, &layout)
-            .expect("resolve the global channel");
-        let mise_bin = bin(&provision_engine(&nix, &layout, &nixpkgs).expect("provision mise"));
+        let Some((_, mise_bin)) = engine_in(&layout, &nix) else {
+            return;
+        };
 
         // a project whose authorized same-directory files declare `[env]`: the
         // canonical `.mise.toml` and the local override `mise.local.toml` (both in the

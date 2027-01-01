@@ -4274,6 +4274,16 @@ mod tests {
         assert_eq!(left, ["config.toml"], "no temp is left beside it");
     }
 
+    /// Raises its flag when dropped, so that a panic beside a thread that runs until the flag is up
+    /// ends that thread too: the scope holding both waits for it.
+    struct Raised<'a>(&'a std::sync::atomic::AtomicBool);
+
+    impl Drop for Raised<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     /// The cage writes `.config/mise/`. A thread plays it, exchanging that directory with a link to
     /// a directory of the host in a loop while the prune rewrites the config: the host's file is
     /// never written, whichever name the directory holds when the write happens.
@@ -4302,6 +4312,7 @@ mod tests {
 
             let stop = AtomicBool::new(false);
             std::thread::scope(|s| {
+                let _stopped = Raised(&stop);
                 s.spawn(|| {
                     while !stop.load(Ordering::Relaxed) {
                         // SAFETY: the raw `renameat2` is given its documented argument list, two
@@ -4323,7 +4334,6 @@ mod tests {
                     }
                 });
                 prune_app_tools(&home, &["keep-me"], true, &mut Swept::default());
-                stop.store(true, Ordering::Relaxed);
             });
 
             assert_eq!(
@@ -7003,6 +7013,7 @@ done"#,
                 std::fs::write(dir.join(name), b"").unwrap();
             }
             std::fs::write(dir.join("store.lock"), b"").unwrap();
+            list_a_file_before(dir, &["store.lock"]);
             let unlinked = unlinked_in_order(dir, || {
                 let (dead, markerless) = (i == 0, i == 1);
                 reap_dead_projects(
@@ -7470,6 +7481,41 @@ done"#,
         names
     }
 
+    /// Add files to `dir` until the first file it lists is none of `names`.
+    ///
+    /// A removal takes a directory's entries from the end of its listing, so a file listed before
+    /// every other entry goes last with nothing asking for it, and a test of the order then passes
+    /// whatever the removal does. A directory listed first does not do: the removal renames it, and
+    /// its new name may be listed anywhere.
+    ///
+    /// A filesystem lists by a hash of the name, or by age from either end, so each pass adds a
+    /// file and then gives `names` their names again.
+    fn list_a_file_before(dir: &Path, names: &[&str]) {
+        let first_is_named = || {
+            let first = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap())
+                .find(|entry| entry.file_type().unwrap().is_file())
+                .expect("a directory with a file");
+            names.iter().any(|name| first.file_name() == *name)
+        };
+        for filler in 0..8192 {
+            if !first_is_named() {
+                return;
+            }
+            std::fs::write(dir.join(format!("filler-{filler}")), b"").unwrap();
+            if !first_is_named() {
+                return;
+            }
+            for name in names {
+                let (at, aside) = (dir.join(name), dir.join(format!("{name}.aside")));
+                std::fs::rename(&at, &aside).unwrap();
+                std::fs::rename(&aside, &at).unwrap();
+            }
+        }
+        panic!("{} lists one of {names:?} before every file", dir.display());
+    }
+
     /// A named tree's store lock is the last entry its removal takes. A launch that opens the lock
     /// file while the rest of the tree goes meets the removal's hold on it and waits, where a lock
     /// file already unlinked would be created afresh at its name and granted at once, to a launch
@@ -7490,6 +7536,8 @@ done"#,
         ] {
             std::fs::write(tree.join(name), b"").unwrap();
         }
+        list_a_file_before(&tree, &["project", "store.lock"]);
+        let held = std::fs::read_dir(&tree).unwrap().count();
         let unlinked = unlinked_in_order(&tree, || {
             let out = reap_one(
                 &projects,
@@ -7505,7 +7553,7 @@ done"#,
         });
         assert_eq!(
             unlinked.len(),
-            8,
+            held,
             "every entry of the tree is reported: {unlinked:?}"
         );
         assert!(
@@ -7800,6 +7848,7 @@ done"#,
             let stop = AtomicBool::new(false);
             let before = exchanged.load(Ordering::Relaxed);
             std::thread::scope(|s| {
+                let _stopped = Raised(&stop);
                 s.spawn(|| {
                     while !stop.load(Ordering::Relaxed) {
                         // SAFETY: the raw `renameat2` is given its documented argument list, two
@@ -7827,7 +7876,6 @@ done"#,
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
                 while exchanged.load(Ordering::Relaxed) == before {
                     if std::time::Instant::now() > deadline {
-                        stop.store(true, Ordering::Relaxed);
                         let errno = refused.load(Ordering::Relaxed);
                         assert_ne!(
                             errno,
@@ -7841,7 +7889,6 @@ done"#,
                     std::thread::yield_now();
                 }
                 let _ = force_remove_dir_all(&root);
-                stop.store(true, Ordering::Relaxed);
             });
 
             let kept = (0..FILES)
@@ -7980,24 +8027,32 @@ done"#,
         use std::os::unix::fs::PermissionsExt as _;
         let base = TmpDir::new();
         let gcroots = base.join("gcroots");
-        let shut = gcroots.join("base/rev");
-        std::fs::create_dir_all(&shut).unwrap();
-        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o000)).unwrap();
         let ran = base.join("ran");
         let store = StoreAt::Host {
             nix_store: &ran,
             store_dir: &base.join("store"),
         };
-        let refused = collect_shared(&store, &gcroots, true).map(|report| report.paths);
-        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o700)).unwrap();
-        // Root reads a directory no mode opens to it.
-        if unsafe { libc::geteuid() } != 0 {
-            let why = refused.expect_err("nothing to collect on").to_string();
-            assert!(
-                why.starts_with("cannot read ") && why.contains("base/rev"),
-                "{why}"
-            );
+        let refused_over = |at: &Path| {
+            let collected = collect_shared(&store, &gcroots, true).map(|report| report.paths);
+            let why = collected.expect_err("nothing to collect on").to_string();
+            let named = format!("cannot read {}: ", at.display());
+            assert!(why.starts_with(&named), "{why}");
+        };
+        // A file where the directory is meant to be: a listing that fails for every uid.
+        std::fs::write(&gcroots, b"").unwrap();
+        refused_over(&gcroots);
+
+        std::fs::remove_file(&gcroots).unwrap();
+        let shut = gcroots.join("base/rev");
+        std::fs::create_dir_all(&shut).unwrap();
+        // SAFETY: `geteuid` always succeeds and dereferences no pointer.
+        if unsafe { libc::geteuid() } == 0 {
+            skip_incapable!("running as root, which reads a directory its mode refuses");
+            return;
         }
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o000)).unwrap();
+        refused_over(&shut);
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     #[test]
@@ -8119,21 +8174,7 @@ done"#,
             std::fs::create_dir_all(tree.join(name).parent().unwrap()).unwrap();
             std::fs::write(tree.join(name), b"").unwrap();
         }
-        // The removal takes a directory's entries from the end of its listing, so the entry listed
-        // first goes last when nothing reorders them: entries are added until another one is.
-        let listed_first = || {
-            std::fs::read_dir(&tree)
-                .unwrap()
-                .next()
-                .unwrap()
-                .unwrap()
-                .file_name()
-        };
-        let mut fillers = 0;
-        while listed_first() == "nixpkgs.lock.write-lock" {
-            std::fs::write(tree.join(format!("state-{fillers}")), b"").unwrap();
-            fillers += 1;
-        }
+        list_a_file_before(&tree, &["nixpkgs.lock.write-lock"]);
         let unlinked = unlinked_in_order(&tree, || {
             let report = purge_app_homes(data.path(), "demo-app", &|_| {}, &whole_locks());
             assert_eq!(report.removed.len(), 1, "the app's home was not removed");
@@ -8181,32 +8222,24 @@ done"#,
     /// neither made again to take the guard in, nor reported removed by this purge.
     #[test]
     fn a_home_gone_while_the_purge_waited_for_its_guard_is_passed_over() {
-        use std::time::Duration;
         let data = TmpDir::new();
         let tree = data.path().join("apps").join("demo-app");
         std::fs::create_dir_all(tree.join("home")).unwrap();
         let layout = crate::store::Layout::under(data.path());
         let first = crate::store::hold_lock_for_write(&layout, &tree.join("nixpkgs.lock"), &|_| {})
             .unwrap();
-        let root = data.path().to_path_buf();
-        let (said, waiting) = std::sync::mpsc::channel();
-        let purge = std::thread::spawn(move || {
-            purge_app_homes(
-                &root,
-                "demo-app",
-                &|_| said.send(()).unwrap(),
-                &whole_locks(),
-            )
-        });
-        assert!(
-            waiting.recv_timeout(Duration::from_secs(2)).is_ok(),
-            "the purge did not wait for the writer"
+        let mut report = None;
+        let waited = crate::testutil::waits_for_the_lock_at(
+            &tree.join("nixpkgs.lock.write-lock"),
+            first,
+            || std::fs::remove_dir_all(&tree).unwrap(),
+            || {
+                let purged = purge_app_homes(data.path(), "demo-app", &|_| {}, &whole_locks());
+                report = Some(purged);
+            },
         );
-        // Given the time to block in `flock` on the guard about to be removed.
-        std::thread::sleep(Duration::from_millis(200));
-        std::fs::remove_dir_all(&tree).unwrap();
-        drop(first);
-        let report = purge.join().unwrap();
+        assert!(waited, "the purge did not wait for the writer");
+        let report = report.expect("the purge ended");
         assert!(
             !tree.exists(),
             "the purge made the home again to take its guard"
@@ -8223,41 +8256,39 @@ done"#,
     /// than be granted a guard made anew at that name while the first holds the one removed.
     #[test]
     fn a_purge_leaves_the_channel_lock_writers_taking_turns() {
-        use std::time::Duration;
         let data = TmpDir::new();
         let tree = data.path().join("apps").join("demo-app");
         std::fs::create_dir_all(tree.join("home")).unwrap();
         let lock = tree.join("nixpkgs.lock");
         let layout = crate::store::Layout::under(data.path());
         let first = crate::store::hold_lock_for_write(&layout, &lock, &|_| {}).unwrap();
-        let root = data.path().to_path_buf();
-        let (said, waiting) = std::sync::mpsc::channel();
-        let purge = std::thread::spawn(move || {
-            purge_app_homes(
-                &root,
-                "demo-app",
-                &|held| said.send(held.to_path_buf()).unwrap(),
-                &whole_locks(),
-            )
-        });
         let guard = tree.join("nixpkgs.lock.write-lock");
-        assert_eq!(
-            waiting.recv_timeout(Duration::from_secs(2)).ok(),
-            Some(guard.clone()),
-            "the purge did not wait for the writer, naming its guard"
+        let mut purged = None;
+        let waited = crate::testutil::waits_for_the_lock_at(
+            &guard,
+            first,
+            || {
+                assert!(
+                    tree.join("home").is_dir(),
+                    "the purge removed the tree under the writer"
+                );
+                assert!(
+                    super::super::projectstore::try_flock_at(&guard, true)
+                        .unwrap()
+                        .is_none(),
+                    "a second writer was granted the guard while the first held it"
+                );
+            },
+            || {
+                let named = std::cell::RefCell::new(Vec::new());
+                let naming = |held: &Path| named.borrow_mut().push(held.to_path_buf());
+                let report = purge_app_homes(data.path(), "demo-app", &naming, &whole_locks());
+                purged = Some((report, named.into_inner()));
+            },
         );
-        assert!(
-            tree.join("home").is_dir(),
-            "the purge removed the tree under the writer"
-        );
-        assert!(
-            super::super::projectstore::try_flock_at(&guard, true)
-                .unwrap()
-                .is_none(),
-            "a second writer was granted the guard while the first held it"
-        );
-        drop(first);
-        let report = purge.join().unwrap();
+        assert!(waited, "the purge did not wait for the writer");
+        let (report, named) = purged.expect("the purge ended");
+        assert_eq!(named, [guard], "the wait names the writer's guard");
         assert!(
             !tree.exists(),
             "the purge did not go on once the writer let go"
@@ -9205,20 +9236,15 @@ done"#,
             .join("distro")
             .join(distro_store::MOUNTPOINTS_LOCK);
         let adding = crate::sandbox::projectstore::flock_at(&lock, true, None).unwrap();
-        let (done, swept) = std::sync::mpsc::channel();
-        let root = data.path().to_path_buf();
-        let sweep = std::thread::spawn(move || {
-            let freed = sweep_distro_trees(&root, &BTreeSet::new(), true);
-            done.send(freed.len()).unwrap();
-        });
-        assert!(
-            swept.recv_timeout(Duration::from_millis(400)).is_err() && orphan.is_dir(),
-            "the sweep waits for the launch"
+        let mut freed = Vec::new();
+        let waited = crate::testutil::waits_for_the_lock_while(
+            adding,
+            || assert!(orphan.is_dir(), "the tree went under the launch"),
+            || freed = sweep_distro_trees(data.path(), &BTreeSet::new(), true),
         );
-        drop(adding);
-        assert_eq!(swept.recv_timeout(Duration::from_secs(20)), Ok(1));
+        assert!(waited, "the sweep did not wait for the launch");
+        assert_eq!(freed.len(), 1, "{freed:?}");
         assert!(!orphan.exists());
-        sweep.join().unwrap();
     }
 
     /// A lock that cannot be read, or that is not the shape sbx writes, says nothing about which
@@ -9910,7 +9936,11 @@ done"#,
             err(locked_distro_digests(&listed).map(|_| ())),
         ];
         // An entry a listed directory does not let be read: refused for every uid but root's.
-        if unsafe { libc::geteuid() } != 0 {
+        //
+        // SAFETY: `geteuid` always succeeds and dereferences no pointer.
+        if unsafe { libc::geteuid() } == 0 {
+            skip_incapable!("running as root, which reads a directory its mode refuses");
+        } else {
             let shut = data("shut");
             let tree = shut.join("projects/id2");
             std::fs::create_dir_all(&tree).unwrap();

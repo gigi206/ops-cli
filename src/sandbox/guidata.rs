@@ -180,16 +180,31 @@ mod tests {
     }
 
     /// The build step, run under `bash` over three package directories of its own and a stand-in
-    /// `glib-compile-schemas`: a complete set builds, and a set missing any piece the cage depends
-    /// on fails rather than ships. Each shape takes away one piece of the complete set.
+    /// `glib-compile-schemas`: a complete set builds, one without the dark theme too, and a set
+    /// missing any piece the cage depends on fails, naming it, rather than ships. Each shape takes
+    /// away one piece of the complete set.
     #[test]
     fn the_build_step_fails_rather_than_ship_a_set_missing_a_piece() {
         use crate::testutil::{TmpDir, write_script};
-        for missing in [
-            None,
-            Some("the desktop schemas"),
-            Some("the file chooser schema"),
-            Some("the compiled schemas"),
+        for (missing, refusal) in [
+            ("nothing", None),
+            ("the dark theme", None),
+            (
+                "the desktop schemas",
+                Some("no GSettings schemas under @/schemas"),
+            ),
+            (
+                "the interface schema",
+                Some("the org.gnome.desktop.interface schema is missing"),
+            ),
+            (
+                "the file chooser schema",
+                Some("the org.gtk.Settings.FileChooser schema is missing"),
+            ),
+            (
+                "the compiled schemas",
+                Some("the schemas compiled to nothing"),
+            ),
         ] {
             let tmp = TmpDir::new();
             let root = tmp.path();
@@ -197,21 +212,27 @@ mod tests {
             let gtk = root.join("gtk/share/gsettings-schemas/g/glib-2.0/schemas");
             let themes = root.join("themes/share/themes");
             std::fs::create_dir_all(&gtk).unwrap();
-            if missing != Some("the desktop schemas") {
+            if missing != "the desktop schemas" {
                 std::fs::create_dir_all(&schemas).unwrap();
-                std::fs::write(schemas.join("org.gnome.desktop.interface.gschema.xml"), "x")
-                    .unwrap();
+                std::fs::write(schemas.join("org.gnome.desktop.a11y.gschema.xml"), "x").unwrap();
+                if missing != "the interface schema" {
+                    std::fs::write(schemas.join("org.gnome.desktop.interface.gschema.xml"), "x")
+                        .unwrap();
+                }
             }
-            if missing != Some("the file chooser schema") {
+            if missing != "the file chooser schema" {
                 std::fs::write(gtk.join("org.gtk.Settings.FileChooser.gschema.xml"), "x").unwrap();
             }
-            std::fs::create_dir_all(themes.join("Adwaita-dark")).unwrap();
+            std::fs::create_dir_all(&themes).unwrap();
+            if missing != "the dark theme" {
+                std::fs::create_dir(themes.join("Adwaita-dark")).unwrap();
+            }
             let bin = root.join("bin");
             std::fs::create_dir_all(&bin).unwrap();
             let compile = bin.join("glib-compile-schemas");
             write_script(
                 &compile,
-                if missing == Some("the compiled schemas") {
+                if missing == "the compiled schemas" {
                     ":"
                 } else {
                     "printf 'compiled' > \"$1/gschemas.compiled\""
@@ -238,24 +259,35 @@ mod tests {
                     .env("PATH", format!("{}:/usr/bin:/bin", bin.display())),
                 "the gui data build step",
             );
-            match missing {
+            match refusal {
                 None => {
                     assert!(
                         ran.status.success(),
-                        "the complete set builds: {}",
+                        "a set missing {missing} builds: {}",
                         ran.stderr
                     );
                     assert!(
                         out.join("share/glib-2.0/schemas/gschemas.compiled")
                             .is_file()
                     );
-                    assert!(out.join("share/themes/Adwaita-dark").is_dir());
+                    assert_eq!(
+                        out.join("share/themes/Adwaita-dark").is_dir(),
+                        missing != "the dark theme"
+                    );
                 }
-                Some(piece) => assert!(
-                    !ran.status.success(),
-                    "a set without {piece} must fail its build: {}",
-                    ran.stderr
-                ),
+                Some(refusal) => {
+                    assert!(
+                        !ran.status.success(),
+                        "a set missing {missing} must fail its build"
+                    );
+                    let refusal = refusal.replace('@', &root.display().to_string());
+                    let said = ran.stderr.lines().last();
+                    assert_eq!(
+                        said,
+                        Some(&*format!("sbx-gui-data: {refusal}")),
+                        "{missing}"
+                    );
+                }
             }
         }
     }

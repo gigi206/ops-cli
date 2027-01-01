@@ -208,6 +208,8 @@ mod tests {
         let long = "x".repeat(80);
         let s = sanitize_label(&long);
         assert_eq!(s.len(), MAX_SLUG);
+        // The longest label a host name may carry.
+        assert!(cage_hostname(&s).len() <= 63);
         // A slug truncated right after a separator must not keep the dangling '-'.
         let sep_at_boundary = format!("{}-tail", "a".repeat(MAX_SLUG - 1));
         let s2 = sanitize_label(&sep_at_boundary);

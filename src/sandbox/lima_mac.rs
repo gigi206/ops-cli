@@ -113,8 +113,12 @@ pub(crate) fn mounted_channels(mountinfo: &str) -> Vec<&'static str> {
 /// Whether `path` is a virtiofs mount point on this host. A `/proc` that cannot be read answers
 /// `false`, which keeps both channels shut rather than opening them on a guess.
 pub(crate) fn mounted(path: &str) -> bool {
-    std::fs::read_to_string("/proc/self/mountinfo")
-        .is_ok_and(|mountinfo| is_virtiofs_mount(&mountinfo, path))
+    mounted_in(Path::new("/proc/self/mountinfo"), path)
+}
+
+/// [`mounted`], over the mount table in the file `table`.
+fn mounted_in(table: &Path, path: &str) -> bool {
+    std::fs::read_to_string(table).is_ok_and(|mountinfo| is_virtiofs_mount(&mountinfo, path))
 }
 
 /// The keyfile value the Mac's word means. Pure.
@@ -615,14 +619,15 @@ mod tests {
         assert!(mounted_channels("").is_empty());
     }
 
-    /// The reader agrees with the predicate over this host's own mount table, whichever host it is.
+    /// A channel is mounted when the table says so, and a table that cannot be read has none.
     #[test]
-    fn the_reader_agrees_with_the_predicate_over_this_host() {
-        let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
-        assert_eq!(
-            mounted(THEME_MOUNT),
-            is_virtiofs_mount(&mountinfo, THEME_MOUNT)
-        );
+    fn a_channel_is_mounted_as_the_table_says_and_not_when_it_cannot_be_read() {
+        let dir = TmpDir::new();
+        let table = dir.join("mountinfo");
+        assert!(!mounted_in(&table, THEME_MOUNT), "no table to read");
+        std::fs::write(&table, MOUNTINFO).unwrap();
+        assert!(mounted_in(&table, THEME_MOUNT));
+        assert!(!mounted_in(&table, "/mnt/elsewhere"));
     }
 
     /// The agent's two words, and nothing else.

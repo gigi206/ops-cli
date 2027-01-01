@@ -343,21 +343,42 @@ mod tests {
         });
     }
 
-    /// Each exec sbx writes by hand calls [`super::default_signals_across_exec`] first. The three
-    /// sites are pinned against their source: an exec that skipped it fails nothing else, since the
-    /// cage still starts, with `SIGPIPE` ignored.
+    /// Each exec sbx writes by hand calls [`super::default_signals_across_exec`] first. The sites
+    /// are looked for in every source and counted: an exec that skipped the call fails nothing
+    /// else, since the cage still starts, with `SIGPIPE` ignored.
     #[test]
     fn every_hand_written_exec_resets_the_signal_state() {
-        for (file, source) in [
-            ("launch/cage.rs", include_str!("launch/cage.rs")),
-            ("netns.rs", include_str!("netns.rs")),
-            ("attach.rs", include_str!("attach.rs")),
-        ] {
-            assert!(
-                crate::testutil::production_half(source).contains("default_signals_across_exec();"),
-                "`{file}` execs by hand and must reset the signal state first"
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let tests = crate::testutil::test_only_sources();
+        let mut by_hand = Vec::new();
+        for path in crate::testutil::crate_sources() {
+            if crate::testutil::is_test_only_source(&path) || tests.contains(&path) {
+                continue;
+            }
+            let Some(source) = crate::testutil::read_listed(&path) else {
+                continue;
+            };
+            let shipped = crate::testutil::production_half(&source);
+            let execs = shipped.matches("libc::exec").count();
+            if execs == 0 {
+                continue;
+            }
+            let file = path.strip_prefix(&src).unwrap().display().to_string();
+            assert_eq!(
+                shipped.matches("default_signals_across_exec();").count(),
+                execs,
+                "`{file}` execs by hand and must reset the signal state before each exec"
             );
+            by_hand.push(file);
         }
+        assert_eq!(
+            by_hand,
+            [
+                "sandbox/attach.rs",
+                "sandbox/launch/cage.rs",
+                "sandbox/netns.rs"
+            ]
+        );
     }
 
     /// A program exec'd by hand starts from the default signal state: `SIGPIPE` no longer ignored,

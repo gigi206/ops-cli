@@ -186,7 +186,7 @@ mod tests {
         ]
         .map(listens);
         let _datagrams = UnixDatagram::bind(root.join("b/notify")).unwrap();
-        drop(listens("b/left.sock"));
+        crate::testutil::leave_stale_socket(&root.join("b/left.sock"));
         let _taken = UnixStream::connect(root.join("b/engine.sock")).unwrap();
         let _shut = listens("b/shut.sock");
         let shut = std::fs::Permissions::from_mode(0o000);
