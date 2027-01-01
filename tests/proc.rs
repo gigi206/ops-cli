@@ -1791,9 +1791,8 @@ fn proc_deny_session_with_no_live_session_is_reported() {
 fn deny_session_loads_a_rule_into_a_running_enforcing_cage() {
     // The `--session` headline: a rule injected through the real binary reaches a *running* enforcing
     // cage's live overlay. A trusted `[proc] mode = "enforce"` detached cage stays alive; injecting a
-    // `--session deny` must load into that one session. The decide-reflects-the-overlay property is
-    // unit-tested; this proves the CLI → session enumeration → proc control socket → overlay chain
-    // end to end. Skipped, not failed, where the host cannot sandbox.
+    // `--session deny` must load into that one session, and the program it names then stops being
+    // run there, until the rule is taken back. Skipped, not failed, where the host cannot sandbox.
     //
     // A second rule carries a character that reorders a line, which the exec-rule grammar admits:
     // the line reporting its load and the `proc rules` listing of the overlay both name it escaped.
@@ -1826,8 +1825,13 @@ fn deny_session_loads_a_rule_into_a_running_enforcing_cage() {
     // cage's. Two minutes outlast the injections and bound what a test binary killed outright,
     // which runs no sweep, leaves behind.
     let _sweep = common::procs::FingerprintCleanup(vec!["120.364"]);
+    // Beside it, a loop runs `awk` each time it is asked to through a file of the project, and
+    // writes what came of it in another: the status it ends with, or the shell's own for a program
+    // it could not execute.
+    let script = "n=0; while :; do if [ -e ask-$n ]; then awk 'BEGIN { exit 3 }' 2>/dev/null; \
+                  echo $? > said-$n; n=$((n + 1)); fi; sleep 0.1; done & exec sleep 120.364";
     let launched = sbx_isolated()
-        .args(["run", "--detach", "--", "sleep", "120.364"])
+        .args(["run", "--detach", "--", "sh", "-c", script])
         .current_dir(project.path())
         .env("XDG_DATA_HOME", data.path())
         .env("XDG_STATE_HOME", data.path())
@@ -1874,6 +1878,21 @@ fn deny_session_loads_a_rule_into_a_running_enforcing_cage() {
             .output()
             .expect("sbx proc")
     };
+    let awk_ends = |n: u8| {
+        let file = |name: &str| project.path().join(format!("{name}-{n}"));
+        std::fs::write(file("ask"), "").unwrap();
+        let mut said = String::new();
+        common::procs::wait_until(Instant::now() + Duration::from_secs(30), || {
+            said = std::fs::read_to_string(file("said")).unwrap_or_default();
+            said.ends_with('\n')
+        });
+        said.trim().to_string()
+    };
+    let before = awk_ends(0);
+    let awk_denied = in_project(&["proc", "deny", "awk", "--session"]);
+    let under_it = awk_ends(1);
+    let awk_back = in_project(&["proc", "undeny", "awk", "--session"]);
+    let after = awk_ends(2);
     let reordering = in_project(&["proc", "deny", "cu\u{202e}rl", "--session"]);
     let listing = in_project(&["proc", "rules"]);
     let taken_back = in_project(&["proc", "undeny", "curl", "--session"]);
@@ -1893,6 +1912,8 @@ fn deny_session_loads_a_rule_into_a_running_enforcing_cage() {
         "the --session deny did not load into the live cage: {last}"
     );
     for (out, expected) in [
+        (&awk_denied, "loaded deny rule `awk` into 1"),
+        (&awk_back, "took deny rule `awk` back from 1"),
         (&reordering, "loaded deny rule `cu\\u{202e}rl` into 1"),
         (&listing, "deny  cu\\u{202e}rl"),
         (&taken_back, "took deny rule `curl` back from 1"),
@@ -1910,6 +1931,11 @@ fn deny_session_loads_a_rule_into_a_running_enforcing_cage() {
     assert!(
         !left.contains("deny  curl"),
         "the rule taken back is listed no more: {left}"
+    );
+    assert_eq!(
+        [&*before, &*under_it, &*after],
+        ["3", "126", "3"],
+        "`awk` runs, is refused under the rule, and runs again once it is taken back"
     );
 }
 
