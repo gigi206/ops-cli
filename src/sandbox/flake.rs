@@ -1212,6 +1212,76 @@ mod tests {
         );
     }
 
+    /// A reference that cannot be resolved keeps the pin it has, which the outcome names, and holds
+    /// back none of the others: a launch goes on building the revision an upgrade last chose.
+    #[test]
+    fn a_reference_that_fails_keeps_its_pin_and_the_others_roll() {
+        let data = TmpDir::new();
+        let layout = Layout::under(data.path());
+        let project = TmpDir::new();
+        let id = super::super::binds::project_runtime_id(project.path()).expect("project id");
+        const ROLLED: &str = "22707dc2f618dd54ca8739b309ec4fc024de578b";
+        let pin = |name: &str, rev: &str| FlakePin {
+            rev: rev.to_string(),
+            locked_ref: format!("github:o/{name}/{rev}#x"),
+        };
+        let (down, up) = ("github:o/down#x", "github:o/up#x");
+        let before = [(down, pin("down", REV)), (up, pin("up", REV))];
+        let before = before.map(|(reference, pin)| (reference.to_string(), pin));
+        write_pins(&layout, &id, &BTreeMap::from(before)).unwrap();
+        let cfg = resolved(
+            vec![
+                flake_pkg("down", down, true),
+                flake_pkg("new", "github:o/down#y", true),
+                flake_pkg("up", up, true),
+            ],
+            vec![],
+        );
+        let nix = data.path().join("nix");
+        crate::testutil::write_script(
+            &nix,
+            &format!(
+                "for flake; do :; done\n\
+                 if [ \"$flake\" != github:o/up ]; then echo unreachable >&2; exit 1; fi\n\
+                 printf '{{\"revision\":\"{ROLLED}\",\"url\":\"github:o/up/{ROLLED}\"}}'"
+            ),
+        );
+        let roll = |mode| {
+            crate::testutil::result_past_etxtbsy("nix", || {
+                upgrade(&nix, &layout, project.path(), &cfg, None, mode)
+            })
+            .expect("the roll reports what failed and goes on")
+        };
+        for mode in [
+            crate::sandbox::RollMode::DryRun,
+            crate::sandbox::RollMode::Apply,
+        ] {
+            let outcomes = roll(mode);
+            let [
+                FlakeUpgrade::Failed {
+                    reference: failed,
+                    error,
+                    kept: Some(kept),
+                },
+                FlakeUpgrade::Failed { kept: None, .. },
+                FlakeUpgrade::Rolled {
+                    reference: rolled,
+                    from,
+                    to,
+                },
+            ] = outcomes.as_slice()
+            else {
+                panic!("one failed, a new one failed, one rolled");
+            };
+            assert!(error.contains("unreachable"), "{error}");
+            assert_eq!([&**failed, &**kept], [down, REV]);
+            assert_eq!([&**rolled, &**from, &**to], [up, REV, ROLLED]);
+        }
+        let after = [(down, pin("down", REV)), (up, pin("up", ROLLED))];
+        let after = after.map(|(reference, pin)| (reference.to_string(), pin));
+        assert_eq!(pins(&layout, &id).ok(), Some(BTreeMap::from(after)));
+    }
+
     /// A lock line whose declared reference is not one field is dropped on the read, as `write_pins`
     /// refuses it on the write: kept, a roll narrowed to one app, which prunes nothing, carried the
     /// line it read back to the write and failed on it whenever it had something to write.
