@@ -2532,6 +2532,26 @@ fn a_cleartext_request_needs_an_explicit_http_rule() {
     );
 }
 
+/// The command a cleartext refusal offers opens what was refused: the scheme, the port where it is
+/// not the scheme's own, and the app the launch runs. Read whole in the body the client has, so the
+/// port the refusal passes on is held, and not only the function that spells the rule.
+#[test]
+fn a_cleartext_refusal_offers_the_rule_for_the_port_it_was_refused_on() {
+    for (at, rule) in [
+        ("upstream.test", "http://upstream.test"),
+        ("upstream.test:8080", "http://upstream.test:8080"),
+    ] {
+        let ctx = ProxyCtx::new(Arc::new(Ca::ephemeral().unwrap()), policy(&[]))
+            .unwrap()
+            .with_app(Some("demo".into()));
+        let request =
+            format!("GET http://{at}/x HTTP/1.1\r\nHost: {at}\r\nConnection: close\r\n\r\n");
+        let resp = through_cleartext(Arc::new(ctx), request.as_bytes()).unwrap();
+        let offered = format!("Allow it: sbx net allow {rule} --app demo");
+        assert!(resp.trim_end().ends_with(&offered), "{resp}");
+    }
+}
+
 #[test]
 fn a_cleartext_request_is_denied_by_a_layer_agnostic_deny() {
     // Deny wins across layers: an `http://` allow plus a bare (L7) deny on the same host:port →
