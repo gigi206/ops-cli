@@ -145,7 +145,7 @@ silent one. It is shown, not just warned about:
 ```
 $ sbx plugins list
 built-in schemes (always resolve, never a plugin): env, file, sops
-installed resolver plugins: (none resolving — see the scheme conflicts below)
+installed resolver plugins: (none resolving — see the conflicts below)
 scheme conflicts (every claimant below is disabled):
   vault://  claimed by 2 plugins
     vault-a  from: local directory /home/u/src/vault-a

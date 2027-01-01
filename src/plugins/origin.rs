@@ -275,7 +275,7 @@ fn parse(text: &str) -> Origin {
             sha256: clean(raw.sha256),
         },
         Some("store") => match raw.store {
-            Some(store) if crate::plugins::validate_install_name(&store).is_ok() => Origin::Store {
+            Some(store) if crate::plugins::validate_store_name(&store).is_ok() => Origin::Store {
                 store,
                 url: clean(raw.url),
                 key: clean(raw.key),

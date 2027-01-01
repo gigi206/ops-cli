@@ -145,6 +145,7 @@ pub(crate) enum Anchor<'a> {
 /// are given.
 pub(crate) fn plugin_args(ask: Ask<'_>) -> Result<Vec<OsString>, String> {
     let named = |name: &'_ str| plugins::validate_install_name(name).map(|()| name.to_string());
+    let from = |store: &'_ str| plugins::validate_store_name(store).map(|()| store.to_string());
     let written = |key: &str| {
         let key = key.trim();
         if key.starts_with('@') {
@@ -163,7 +164,7 @@ pub(crate) fn plugin_args(ask: Ask<'_>) -> Result<Vec<OsString>, String> {
         }
         Ask::Take { store, plugin } => {
             line.extend(["store".into(), "install".into()]);
-            line.extend([named(store)?, named(plugin)?]);
+            line.extend([from(store)?, named(plugin)?]);
         }
         Ask::Remove(plugin) => line.extend(["rm".into(), named(plugin)?]),
         Ask::Upgrade(plugin) => {
@@ -175,7 +176,7 @@ pub(crate) fn plugin_args(ask: Ask<'_>) -> Result<Vec<OsString>, String> {
             if url.starts_with('-') {
                 return Err("the store URL begins with a dash".to_string());
             }
-            line.extend(["store".into(), "add".into(), "--name".into(), named(name)?]);
+            line.extend(["store".into(), "add".into(), "--name".into(), from(name)?]);
             line.extend(["--url".into(), url.into()]);
             match trust {
                 Anchor::None => {}
@@ -185,17 +186,17 @@ pub(crate) fn plugin_args(ask: Ask<'_>) -> Result<Vec<OsString>, String> {
         }
         Ask::UpdateStore(store) => {
             line.extend(["store".into(), "update".into()]);
-            line.extend(store.map(named).transpose()?);
+            line.extend(store.map(from).transpose()?);
         }
         Ask::ConfirmKey { store, key } => {
-            line.extend(["store".into(), "verify".into(), named(store)?]);
+            line.extend(["store".into(), "verify".into(), from(store)?]);
             line.extend(["--key".into(), written(key)?]);
         }
         Ask::ChangeKey { store, key } => {
-            line.extend(["store".into(), "rekey".into(), named(store)?]);
+            line.extend(["store".into(), "rekey".into(), from(store)?]);
             line.extend(["--key".into(), written(key)?, "--yes".into()]);
         }
-        Ask::RemoveStore(store) => line.extend(["store".into(), "rm".into(), named(store)?]),
+        Ask::RemoveStore(store) => line.extend(["store".into(), "rm".into(), from(store)?]),
         Ask::Publish { dir, key_file, rev } => {
             line.extend(["store".into(), "publish".into()]);
             line.push(full(dir, "the directory of a store")?);
@@ -296,6 +297,35 @@ fn move_verb(have: &str, listed: &str) -> &'static str {
         Some(std::cmp::Ordering::Greater) => "downgraded",
         _ => "upgraded",
     }
+}
+
+/// What an upgrade did, as its line says it: the verb, then between what and what.
+///
+/// `have` is the version of the build that was replaced and `placed` that of the one in its place,
+/// each read from its own manifest: the listing the comparison read may have changed by the time
+/// the build is placed. `restores` says that comparison found the listed build to be the installed
+/// one, whose files had changed.
+fn moved_by_an_upgrade(
+    have: &str,
+    placed: &str,
+    restores: bool,
+    store: &str,
+) -> (&'static str, String) {
+    if restores && have == placed {
+        return ("put back", format!("the build store '{store}' lists"));
+    }
+    let between = if have.is_empty() || placed.is_empty() {
+        format!("from store '{store}'")
+    } else if have == placed {
+        format!("to a new build of v{}", plugins::shown_version(placed))
+    } else {
+        format!(
+            "v{} → v{}",
+            plugins::shown_version(have),
+            plugins::shown_version(placed)
+        )
+    };
+    (move_verb(have, placed), between)
 }
 
 /// One installed plugin, as a store listing needs it: where it came from, the version its own
@@ -745,36 +775,38 @@ fn plugins_list(json: bool) -> ExitCode {
             "builtin_schemes": plugins::builtin_schemes(),
             "resolvers": registry
                 .resolvers()
-                .map(|p| with_record(&layout, p.dir_name(), serde_json::json!({
+                .map(|p| with_record(&layout, p.dir_name(), p.check_exec(), serde_json::json!({
                     "name": p.name,
                     "scheme": p.scheme,
                     "version": p.version.as_deref().map(plugins::shown_version),
                     "description": p.description.as_deref().map(plugins::shown_description),
                     "network": p.sandbox.network,
-                    "healthy": p.check_exec().is_ok(),
                 })))
                 .collect::<Vec<_>>(),
             "brokers": registry
                 .brokers()
-                .map(|p| with_record(&layout, p.dir_name(), serde_json::json!({
+                .map(|p| with_record(&layout, p.dir_name(), p.check_exec(), serde_json::json!({
                     "name": p.name,
                     "version": p.version.as_deref().map(plugins::shown_version),
                     "description": p.description.as_deref().map(plugins::shown_description),
                     "framing": p.broker.framing.token(),
                     "max_frame": p.broker.max_frame,
                     "inspect_replies": p.broker.inspect_replies,
+                    "at_host_path": p.broker.at_host_path,
+                    "cage_env": p.broker.cage_env,
+                    "cage_env_dir": p.broker.cage_env_dir,
                     "network": p.sandbox.network,
-                    "healthy": p.check_exec().is_ok(),
                 })))
                 .collect::<Vec<_>>(),
             "signers": registry
                 .signers()
-                .map(|p| with_record(&layout, p.dir_name(), serde_json::json!({
+                .map(|p| with_record(&layout, p.dir_name(), p.check_exec(), serde_json::json!({
                     "name": p.name,
                     "version": p.version.as_deref().map(plugins::shown_version),
                     "description": p.description.as_deref().map(plugins::shown_description),
+                    "sets_headers": p.signer.sets_headers,
+                    "reads_secret": p.signer.reads_secret,
                     "network": p.sandbox.network,
-                    "healthy": p.check_exec().is_ok(),
                 })))
                 .collect::<Vec<_>>(),
             // A conflict is why an installed plugin does not resolve, so it belongs in the document
@@ -808,8 +840,10 @@ fn plugins_list(json: bool) -> ExitCode {
         // disabled, so point at the section that accounts for it rather than imply an empty tree.
         // Deliberately not a claim about *every* plugin present — one may have been dropped as
         // malformed, which is a different reason reported on a different stream.
-        let why = if registry.conflicts().next().is_some() {
-            " (none resolving — see the scheme conflicts below)"
+        let contested =
+            registry.conflicts().next().is_some() || registry.name_conflicts().next().is_some();
+        let why = if contested {
+            " (none resolving — see the conflicts below)"
         } else if !registry.all_read() {
             " (cannot be told: not every plugin directory could be read)"
         } else {
@@ -1121,41 +1155,64 @@ fn provisioned_line(plugin_name: &str, one: &plugins::programs::Provisioned) -> 
 /// is there, and what could not be built is named so the user can fix the attribute and build it
 /// again. Reporting success over a program the plugin cannot start would only move the failure to
 /// the first secret.
+///
+/// A plugin whose scheme or name another one claims too, or whose manifest can no longer be read,
+/// is not in use, and declares no program a build could answer for. Where one is configured for it,
+/// that is a failure too, said rather than passed over.
 fn provision_configured_programs(layout: &store::Layout, dir_name: &str) -> ExitCode {
     let mut load_warnings = Vec::new();
     let registry = plugins::PluginRegistry::load_quiet(&layout.plugins_dir(), &mut load_warnings);
     // Looked up by directory, which is what the verbs take and what the programs are filed under. The
     // name the manifest declares, the key `[plugin.<name>]` answers under, may differ in a tree
     // placed by hand. Every kind runs a program, so every kind is searched.
-    let Some((plugin_name, programs, dir)) = registry
+    let served = registry
         .resolvers()
         .find(|p| p.dir_name() == dir_name)
-        .map(|p| (p.name.as_str(), &p.sandbox.programs, p.dir.as_path()))
+        .map(|p| (p.name.as_str(), &p.sandbox.programs))
         .or_else(|| {
             registry
                 .brokers()
                 .find(|p| p.dir_name() == dir_name)
-                .map(|p| (p.name.as_str(), &p.sandbox.programs, p.dir.as_path()))
+                .map(|p| (p.name.as_str(), &p.sandbox.programs))
         })
         .or_else(|| {
             registry
                 .signers()
                 .find(|p| p.dir_name() == dir_name)
-                .map(|p| (p.name.as_str(), &p.sandbox.programs, p.dir.as_path()))
-        })
-    else {
-        return ExitCode::SUCCESS;
+                .map(|p| (p.name.as_str(), &p.sandbox.programs))
+        });
+    // One that is not served is configured under the name it contests, or else under its
+    // directory's, which an install gives it.
+    let contested = || {
+        let mut conflicts = registry.name_conflicts();
+        conflicts.find(|(_, claimants)| claimants.iter().any(|one| one == dir_name))
+    };
+    let plugin_name = match served {
+        Some((name, _)) => name,
+        None => contested().map_or(dir_name, |(name, _)| name),
     };
     let Some(resolved) = config_here(&format!(
         "`{} programs` is not read, so nothing it names is built: if it names a program the plugin \
          runs, build it {}, from a readable current directory",
         crate::config::table_header("plugin", plugin_name),
-        plugins::rebuild_remedy(dir)
+        plugins::rebuild_remedy(&layout.plugins_dir().join(dir_name))
     )) else {
         return ExitCode::SUCCESS;
     };
     let Some(raw) = resolved.plugin.get(plugin_name) else {
         return ExitCode::SUCCESS;
+    };
+    let Some((_, programs)) = served else {
+        if raw.programs.is_empty() {
+            return ExitCode::SUCCESS;
+        }
+        diag::error(&format!(
+            "sbx: nothing `{} programs` names was built: the plugin installed as `{}` is not in \
+             use, and `sbx plugins list` says why",
+            crate::config::table_header("plugin", plugin_name),
+            diag::visible(dir_name)
+        ));
+        return ExitCode::FAILURE;
     };
     let mut warnings = Vec::new();
     let wanted =
@@ -2917,25 +2974,8 @@ fn plugins_upgrade(args: &[OsString]) -> ExitCode {
             // Past tense needs its own sentence: the pending wording ("update available: …") reads
             // as a thing still to do once it has been done.
             Ok(placed) => {
-                let listed = v.listed_version.trim();
-                let moved = if v.current {
-                    format!("the build store '{}' lists", v.store)
-                } else if have.is_empty() || listed.is_empty() {
-                    format!("from store '{}'", v.store)
-                } else if have == listed {
-                    format!("to a new build of v{}", plugins::shown_version(listed))
-                } else {
-                    format!(
-                        "v{} → v{}",
-                        plugins::shown_version(have),
-                        plugins::shown_version(listed)
-                    )
-                };
-                let verb = if v.current {
-                    "put back"
-                } else {
-                    move_verb(have, listed)
-                };
+                let now = placed.version.as_deref().unwrap_or("").trim();
+                let (verb, moved) = moved_by_an_upgrade(have, now, v.current, &v.store);
                 outln!("  {n}{dir_name}{r}  {ok}{verb}{r} {dim}({moved}){r}");
                 if *changed {
                     outln!(
@@ -3158,7 +3198,7 @@ fn plugins_info(key: Option<&str>, json: bool) -> ExitCode {
     };
     tell_unplaced(&registry, p.dir_name());
     if json {
-        return print_info_json(&layout, p.dir_name(), resolver_document(p));
+        return print_info_json(&layout, p.dir_name(), p.check_exec(), resolver_document(p));
     }
     let (h, n, err, r) = (pal.head, pal.name, pal.err, pal.reset);
     outln!("{h}resolver plugin:{r} {n}{}{r}", p.name);
@@ -3204,7 +3244,7 @@ fn info_of_a_name(
     if let Some(b) = registry.broker(name) {
         tell_unplaced(registry, b.dir_name());
         return Some(if json {
-            print_info_json(layout, b.dir_name(), broker_document(b))
+            print_info_json(layout, b.dir_name(), b.check_exec(), broker_document(b))
         } else {
             info_broker(layout, b, pal)
         });
@@ -3212,7 +3252,7 @@ fn info_of_a_name(
     if let Some(s) = registry.signer(name) {
         tell_unplaced(registry, s.dir_name());
         return Some(if json {
-            print_info_json(layout, s.dir_name(), signer_document(s))
+            print_info_json(layout, s.dir_name(), s.check_exec(), signer_document(s))
         } else {
             info_signer(layout, s, pal)
         });
@@ -3280,13 +3320,17 @@ fn print_conflict_json(claimed: &str, key: &str, claimants: &[String]) -> Result
     crate::print_json("plugins info", &doc)
 }
 
-/// `doc` with what the data directory holds of the plugin it is about: the name `rm` takes, where it
-/// came from, and whether it still matches what was installed.
+/// `doc` with what the data directory holds of the plugin it is about: whether its program is one
+/// sbx runs (`runnable`) and why not, the name `rm` takes, where it came from, and whether it still
+/// matches what was installed.
 fn with_record(
     layout: &store::Layout,
     dir_name: &str,
+    runnable: Result<(), String>,
     mut doc: serde_json::Value,
 ) -> serde_json::Value {
+    doc["healthy"] = runnable.is_ok().into();
+    doc["unhealthy_why"] = runnable.err().into();
     doc["dir"] = dir_name.into();
     doc["origin"] = plugins::origin::read(layout, dir_name).document();
     doc["integrity"] = plugins::integrity(layout, dir_name).token().into();
@@ -3294,8 +3338,14 @@ fn with_record(
 }
 
 /// Print the document of one installed plugin.
-fn print_info_json(layout: &store::Layout, dir_name: &str, doc: serde_json::Value) -> ExitCode {
-    match crate::print_json("plugins info", &with_record(layout, dir_name, doc)) {
+fn print_info_json(
+    layout: &store::Layout,
+    dir_name: &str,
+    runnable: Result<(), String>,
+    doc: serde_json::Value,
+) -> ExitCode {
+    let doc = with_record(layout, dir_name, runnable, doc);
+    match crate::print_json("plugins info", &doc) {
         Ok(()) => ExitCode::SUCCESS,
         Err(code) => code,
     }
@@ -3335,7 +3385,6 @@ fn resolver_document(p: &plugins::ResolverPlugin) -> serde_json::Value {
         "version": p.version.as_deref().map(plugins::shown_version),
         "description": p.description.as_deref().map(plugins::shown_description),
         "exec": p.exec.display().to_string(),
-        "healthy": p.check_exec().is_ok(),
         "grant": grant_document(&p.sandbox, state_dir),
     })
 }
@@ -3355,7 +3404,6 @@ fn broker_document(p: &plugins::broker::BrokerPlugin) -> serde_json::Value {
         "version": p.version.as_deref().map(plugins::shown_version),
         "description": p.description.as_deref().map(plugins::shown_description),
         "exec": p.exec.display().to_string(),
-        "healthy": p.check_exec().is_ok(),
         "grant": grant_document(&p.sandbox, None),
         "broker": {
             "framing": p.broker.framing.token(),
@@ -3382,7 +3430,6 @@ fn signer_document(p: &plugins::signer::SignerPlugin) -> serde_json::Value {
         "version": p.version.as_deref().map(plugins::shown_version),
         "description": p.description.as_deref().map(plugins::shown_description),
         "exec": p.exec.display().to_string(),
-        "healthy": p.check_exec().is_ok(),
         "grant": grant_document(&p.sandbox, None),
         "signer": {
             "sets_headers": p.signer.sets_headers,
@@ -4410,6 +4457,26 @@ mod tests {
         for (at, built) in refused.iter().enumerate() {
             assert!(built.is_err(), "{at}: {built:?}");
         }
+        // The name of a store is refused as one.
+        let key = &"00".repeat(32);
+        for ask in [
+            Ask::Take {
+                store: "-x",
+                plugin: "kp",
+            },
+            Ask::AddStore {
+                name: "-x",
+                url,
+                trust: Anchor::None,
+            },
+            Ask::UpdateStore(Some("-x")),
+            Ask::ConfirmKey { store: "-x", key },
+            Ask::ChangeKey { store: "-x", key },
+            Ask::RemoveStore("-x"),
+        ] {
+            let why = plugin_args(ask).unwrap_err();
+            assert!(why.starts_with("store name `-x` "), "{why}");
+        }
     }
 
     /// A consumer of the JSON listing goes by the word, and the person by what stands beside it.
@@ -4612,6 +4679,25 @@ mod tests {
         assert_eq!(move_verb("1.0.0", ""), "upgraded");
         assert_eq!(move_verb("latest", "1.0.0"), "upgraded");
         assert_eq!(move_verb("1.0", "1.0.0"), "upgraded");
+    }
+
+    /// The line of an upgrade names the version that was placed, and says "put back" only where
+    /// that is the version that was there.
+    #[test]
+    fn an_upgrade_is_told_by_the_build_it_placed() {
+        for (have, placed, restores, said) in [
+            ("1.0", "2.0", false, "upgraded v1.0 → v2.0"),
+            ("2.0", "1.0", false, "downgraded v2.0 → v1.0"),
+            ("1.0", "1.0", false, "upgraded to a new build of v1.0"),
+            ("", "2.0", false, "upgraded from store 'mine'"),
+            ("1.0", "", false, "upgraded from store 'mine'"),
+            ("1.0", "1.0", true, "put back the build store 'mine' lists"),
+            ("", "", true, "put back the build store 'mine' lists"),
+            ("1.0", "2.0", true, "upgraded v1.0 → v2.0"),
+        ] {
+            let (verb, between) = moved_by_an_upgrade(have, placed, restores, "mine");
+            assert_eq!(format!("{verb} {between}"), said);
+        }
     }
 
     /// An entry a listing leaves unmarked is one it says can be installed, so the marker has to

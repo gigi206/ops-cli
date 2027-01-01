@@ -4266,7 +4266,9 @@ pub(super) const PAGES: &[Page] = &[
             ("<plugin>", "the plugin it lists, by name"),
         ],
         details: "The cached, verified catalogue pins the plugin's content by hash; the install\n\
-            verifies that hash and places it exactly as a local install would. No network.",
+            verifies that hash and places it exactly as a local install would. Nothing is fetched\n\
+            for the plugin itself; a program its `[plugin.<name>]` configuration names is then\n\
+            built, as any install does, which may fetch it.",
     },
     Page {
         path: &["plugins", "store", "verify"],

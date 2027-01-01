@@ -131,7 +131,7 @@ fn add_inner(
 ) -> Result<Added, String> {
     // The name becomes a directory under the data dir, so it is held to the same safe
     // single-component rule as an installed plugin's name.
-    crate::plugins::validate_install_name(name)?;
+    crate::plugins::validate_store_name(name)?;
     let url = &recorded_url(url)?;
 
     let dest = layout.store_path(name);
@@ -943,7 +943,7 @@ struct RawStoreToml {
 /// Whether a store is configured under `name`: the question [`read_configured`] and [`remove`] ask
 /// first, answered alone so a caller can tell a name that names no store from a store that failed.
 pub(crate) fn is_configured(layout: &crate::store::Layout, name: &str) -> bool {
-    crate::plugins::validate_install_name(name).is_ok() && is_there(layout, name)
+    crate::plugins::validate_store_name(name).is_ok() && is_there(layout, name)
 }
 
 /// Whether something is kept under the store `name`. A directory of stores that cannot be searched
@@ -965,7 +965,7 @@ pub(crate) fn read_configured(
     layout: &crate::store::Layout,
     name: &str,
 ) -> Result<Configured, String> {
-    crate::plugins::validate_install_name(name)?;
+    crate::plugins::validate_store_name(name)?;
     let dir = layout.store_path(name);
     if !is_there(layout, name) {
         return Err(format!("no store named `{name}` is configured"));
@@ -1016,7 +1016,7 @@ pub(crate) fn read_configured(
 ///
 /// Any other failure to read the stores directory is an error, because "none is configured" is an
 /// answer only a directory that was read can give. A name that is not UTF-8 is skipped rather than
-/// rendered lossily: `validate_install_name` holds a store's name to ASCII, so it names no store.
+/// rendered lossily: `validate_store_name` holds a store's name to ASCII, so it names no store.
 pub(crate) fn list(layout: &crate::store::Layout) -> Result<Vec<String>, String> {
     let dir = layout.stores_dir();
     let unreadable =
@@ -1049,7 +1049,7 @@ pub(crate) fn cached_catalogue(
     layout: &crate::store::Layout,
     name: &str,
 ) -> Result<crate::plugins::catalogue::Catalogue, String> {
-    crate::plugins::validate_install_name(name)?;
+    crate::plugins::validate_store_name(name)?;
     let path = layout.store_path(name).join(CHECKOUT).join(CATALOGUE);
     let bytes = std::fs::read(&path)
         .map_err(|e| format!("cannot read the cached catalogue of store `{name}`: {e}"))?;
@@ -1174,7 +1174,7 @@ fn verified_entry(
     store_name: &str,
     plugin_name: &str,
 ) -> Result<(crate::plugins::catalogue::CatalogueEntry, PathBuf), String> {
-    crate::plugins::validate_install_name(store_name)?;
+    crate::plugins::validate_store_name(store_name)?;
     if !is_there(layout, store_name) {
         return Err(format!(
             "no store named `{store_name}` is configured \
@@ -1488,7 +1488,7 @@ fn replace_store(
 /// rename(2) replaces one. A per-process counter would not tell the two processes apart, since it
 /// restarts at the same value in every process.
 pub(crate) fn remove(layout: &crate::store::Layout, name: &str) -> Result<(), String> {
-    crate::plugins::validate_install_name(name)?;
+    crate::plugins::validate_store_name(name)?;
     let dir = layout.store_path(name);
     if !is_there(layout, name) {
         return Err(format!("no store named `{name}` is configured"));
@@ -1541,7 +1541,7 @@ pub(super) fn tomb_pid(name: &str) -> Option<u32> {
     decimal::<u32>(attempt)?;
     let (rest, pid) = rest.rsplit_once('.')?;
     let store = rest.strip_suffix(".removing")?.strip_prefix('.')?;
-    super::validate_install_name(store).ok()?;
+    super::validate_store_name(store).ok()?;
     decimal(pid)
 }
 
@@ -2509,6 +2509,32 @@ mod tests {
         ] {
             let refused = add(&layout, name, "file:///x", [0u8; 32], &git).unwrap_err();
             assert!(refused.contains(reason), "{refused}");
+        }
+    }
+
+    /// Every way in that takes a store's name refuses one no store can have, as a store's name.
+    #[test]
+    fn a_name_no_store_can_have_is_refused_as_a_stores() {
+        let data = crate::testutil::TmpDir::new();
+        let layout = crate::store::Layout::under(data.path());
+        let git = PathBuf::from("/nonexistent/git");
+        for name in ["../x", "-x", "a/b"] {
+            for (asked, refused) in [
+                (
+                    "add",
+                    add(&layout, name, "file:///x", [0u8; 32], &git).map(drop),
+                ),
+                ("read", read_configured(&layout, name).map(drop)),
+                ("catalogue", cached_catalogue(&layout, name).map(drop)),
+                ("install", install_plugin(&layout, name, "kp").map(drop)),
+                ("remove", remove(&layout, name)),
+            ] {
+                let why = refused.expect_err(asked);
+                assert!(
+                    why.starts_with(&format!("store name `{name}` ")),
+                    "{asked}: {why}"
+                );
+            }
         }
     }
 

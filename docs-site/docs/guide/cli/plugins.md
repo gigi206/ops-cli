@@ -65,7 +65,8 @@ line or a line separator, in the `exec` path, a grant path, a `[broker.<name>] a
 one array per kind rather than flattening them, because the distinction is load-bearing: a
 `scheme://` reaches a resolver and never a broker. `info` carries the sandbox grant whole, which is
 the reason that verb exists, and for a broker or a signer what its own page adds, under `broker` or
-`signer`. Both say of each plugin the directory it is installed in (`dir`, the name `rm` takes), its
+`signer`. Both say of each plugin whether its program can run (`healthy`, with the reason in
+`unhealthy_why` when it cannot), the directory it is installed in (`dir`, the name `rm` takes), its
 `origin`, and its `integrity`: `unchanged` or `modified` since the install, `unrecorded` when no
 digest was kept, `unreadable` when the tree cannot be hashed. In the document of `list`, `all_read`
 is false when a plugin directory could not be read, and `warnings` holds what the listing writes to

@@ -1860,6 +1860,54 @@ fn an_upgrade_builds_the_programs_configured_for_the_plugin() {
         "{code}: {out}{err}"
     );
     assert_eq!(std::fs::read_to_string(&token).unwrap(), "kept");
+
+    // One no launch uses, its scheme or its name claimed by another placed by hand or its manifest
+    // no longer read, declares nothing to build: said when a program is configured for it.
+    let placed = home.path().join("sbx/plugins");
+    let other = |scheme: &str, name: &str| {
+        versioned_plugin(&placed, "other", scheme, "1.0.0", "x");
+        let manifest = placed.join("other/plugin.toml");
+        let text = std::fs::read_to_string(&manifest).unwrap();
+        std::fs::write(
+            &manifest,
+            text.replace("name=\"other\"", &format!("name=\"{name}\"")),
+        )
+        .unwrap();
+    };
+    let unused = "nothing `[plugin.kp] programs` names was built: the plugin installed as ";
+    for (scheme, name, asked) in [
+        ("kp", "other", "kp"),
+        ("free", "kp", "kp"),
+        ("free", "kp", "other"),
+    ] {
+        other(scheme, name);
+        let (code, out, err) = upgrade(&nix, &[asked]);
+        assert!(
+            code == 1 && err.contains(&format!("{unused}`{asked}` is not in use")),
+            "{scheme} {name} {asked}: {code}: {out}{err}"
+        );
+    }
+    let configured = |text: &str| std::fs::write(home.path().join("sbx/sbx.toml"), text).unwrap();
+    // With none configured, there is nothing that was not built.
+    configured("[plugin.kp]\nenv = { A = \"b\" }\n");
+    other("kp", "other");
+    let (code, out, err) = upgrade(&nix, &["kp"]);
+    assert!(
+        code == 0 && !err.contains("is not in use"),
+        "{code}: {out}{err}"
+    );
+    configured("[plugin.other]\nprograms = { sbxnosuchprog = \"nix:hello\" }\n");
+    std::fs::write(placed.join("other/plugin.toml"), "not toml [").unwrap();
+    let (code, out, err) = upgrade(&nix, &["other"]);
+    assert!(
+        code == 1
+            && err.contains("`[plugin.other] programs` names was built: the plugin installed"),
+        "{code}: {out}{err}"
+    );
+    std::fs::remove_dir_all(placed.join("other")).unwrap();
+    configured("[plugin.kp]\nprograms = { sbxnosuchprog = \"nix:hello\" }\n");
+    let (code, out, err) = upgrade(&nix, &["kp"]);
+    assert!(code == 0, "{code}: {out}{err}");
 }
 
 /// `sbx plugins info` counts the store paths a program sbx built needs, which a launch binds as it
@@ -3018,7 +3066,9 @@ fn a_scheme_claimed_twice_disables_every_claimant_until_one_remains() {
     // The listing reports the conflict, names both claimants, and lists neither as resolving.
     let list = run(&["plugins", "list"], home.path());
     assert!(
-        list.contains("scheme conflicts") && list.contains("claimed by 2 plugins"),
+        list.contains("(none resolving — see the conflicts below)")
+            && list.contains("scheme conflicts")
+            && list.contains("claimed by 2 plugins"),
         "{list}"
     );
     assert!(
@@ -3507,6 +3557,10 @@ fn a_signer_installs_under_its_name_and_states_the_auth_point_it_holds() {
 
     let listing = run(&["plugins", "list"], home.path());
     assert!(
+        listing.contains("(none resolving — see the conflicts below)"),
+        "the listing does not pass for an empty one:\n{listing}"
+    );
+    assert!(
         listing.contains("name conflicts") && listing.contains("claimed by 2 plugins"),
         "the listing reports the conflict as the state it is:\n{listing}"
     );
@@ -3732,6 +3786,7 @@ fn info_answers_a_document_for_every_kind_of_plugin() {
         assert_eq!(told["kind"], kind, "{told:#}");
         assert_eq!(told["dir"], name, "{told:#}");
         assert_eq!(told["healthy"], true, "{told:#}");
+        assert_eq!(told["unhealthy_why"], serde_json::Value::Null, "{told:#}");
         assert_eq!(told["origin"]["kind"], "local", "{told:#}");
         assert_eq!(told["integrity"], "unchanged", "{told:#}");
         assert_eq!(told["grant"]["network"], false, "{told:#}");
@@ -3747,6 +3802,35 @@ fn info_answers_a_document_for_every_kind_of_plugin() {
     assert_eq!(broker["grant"]["allow_env"][0], "DEMO_HOME");
     let signer = document(&["plugins", "info", "stamp", "--json"], home.path());
     assert_eq!(signer["signer"]["sets_headers"][0], "authorization");
+
+    // What the listing writes of each kind is in its document too, and so is the reason one cannot
+    // run.
+    let listed = document(&["plugins", "list", "--json"], home.path());
+    let (broker, signer) = (&listed["brokers"][0], &listed["signers"][0]);
+    assert_eq!(broker["cage_env"], serde_json::json!(["DEMO_SOCK"]));
+    assert_eq!(broker["cage_env_dir"], serde_json::json!([]));
+    assert_eq!(broker["at_host_path"], false);
+    assert_eq!(signer["sets_headers"], serde_json::json!(["authorization"]));
+    assert_eq!(signer["reads_secret"], false);
+    let placed = home.path().join("sbx/plugins");
+    for (key, program, kind) in [
+        ("kp", "vault/resolve", "resolvers"),
+        ("agent", "agent/broker", "brokers"),
+        ("stamp", "stamp/sign", "signers"),
+    ] {
+        use std::os::unix::fs::PermissionsExt as _;
+        let writable = std::fs::Permissions::from_mode(0o775);
+        std::fs::set_permissions(placed.join(program), writable).unwrap();
+        let listed = document(&["plugins", "list", "--json"], home.path());
+        for told in [
+            &listed[kind][0],
+            &document(&["plugins", "info", key, "--json"], home.path()),
+        ] {
+            assert_eq!(told["healthy"], false, "{told:#}");
+            let why = told["unhealthy_why"].as_str().unwrap_or_default();
+            assert!(why.contains("writable by group or other"), "{told:#}");
+        }
+    }
     let builtin = document(&["plugins", "info", "env", "--json"], home.path());
     assert_eq!(
         builtin,

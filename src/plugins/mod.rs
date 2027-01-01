@@ -1273,6 +1273,15 @@ impl Plugin {
         }
     }
 
+    /// The version its manifest declares.
+    fn version(&self) -> Option<&str> {
+        match self {
+            Plugin::Resolver(p) => p.version.as_deref(),
+            Plugin::Broker(p) => p.version.as_deref(),
+            Plugin::Signer(p) => p.version.as_deref(),
+        }
+    }
+
     /// The scheme this plugin claims, or `None` for the types reached by name, which claim none.
     fn scheme(&self) -> Option<&str> {
         match self {
@@ -1847,6 +1856,9 @@ pub(crate) struct Installed {
     /// What was installed. Carried rather than inferred from the absence of a scheme: with more
     /// than one scheme-less kind, "no scheme" no longer names a type.
     pub(crate) kind: PluginKind,
+    /// The version its manifest declares, when it declares one: that of the build that was placed,
+    /// whatever a listing read earlier said.
+    pub(crate) version: Option<String>,
     /// What it may do that the build it replaced could not, each as a clause that follows "it may".
     /// All it may do where it replaced none, or one whose manifest can no longer be read.
     pub(crate) gains: Vec<String>,
@@ -2361,6 +2373,7 @@ fn install_inner(
         name,
         scheme: probe.scheme().map(str::to_string),
         kind: probe.kind(),
+        version: probe.version().map(str::to_string),
         gains,
     })
 }
@@ -2727,18 +2740,29 @@ fn installed_or_left(layout: &crate::store::Layout, name: &str) -> Result<bool, 
 /// an option, so a plugin installed under it could never be named on the command line again, not
 /// even to remove it.
 pub(crate) fn validate_install_name(name: &str) -> Result<(), String> {
+    validate_directory_name("plugin", name)
+}
+
+/// [`validate_install_name`] for the name of a store, which is a directory under the data dir and
+/// an argument of the same verbs too.
+pub(crate) fn validate_store_name(name: &str) -> Result<(), String> {
+    validate_directory_name("store", name)
+}
+
+/// The rule of [`validate_install_name`], in the words of `what` bears the name.
+fn validate_directory_name(what: &str, name: &str) -> Result<(), String> {
     if name.is_empty() {
-        return Err("the plugin name is empty".to_string());
+        return Err(format!("the {what} name is empty"));
     }
     if name.starts_with('.') {
         return Err(format!(
-            "plugin name `{}` must not start with a dot",
+            "{what} name `{}` must not start with a dot",
             crate::diag::visible(name)
         ));
     }
     if name.starts_with('-') {
         return Err(format!(
-            "plugin name `{}` must not start with `-`, which every `sbx plugins` verb reads as an \
+            "{what} name `{}` must not start with `-`, which every `sbx plugins` verb reads as an \
              option",
             crate::diag::visible(name)
         ));
@@ -2748,7 +2772,7 @@ pub(crate) fn validate_install_name(name: &str) -> Result<(), String> {
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
     {
         return Err(format!(
-            "plugin name `{}` may only contain letters, digits, `.`, `_`, `-`",
+            "{what} name `{}` may only contain letters, digits, `.`, `_`, `-`",
             crate::diag::visible(name)
         ));
     }
@@ -5850,6 +5874,16 @@ mod tests {
     fn an_install_name_that_opens_on_a_dash_is_refused() {
         let why = validate_install_name("-x").unwrap_err();
         assert!(why.contains("must not start with `-`"), "{why}");
+        for (name, says) in [
+            ("", "the store name is empty"),
+            (".x", "store name `.x` must not start with a dot"),
+            ("-x", "store name `-x` must not start with `-`"),
+            ("a/b", "store name `a/b` may only contain letters"),
+        ] {
+            let why = validate_store_name(name).unwrap_err();
+            assert!(why.starts_with(says), "{why}");
+        }
+        assert_eq!(validate_store_name("a-b"), Ok(()));
         assert_eq!(validate_install_name("x-"), Ok(()));
         assert_eq!(validate_install_name("a-b"), Ok(()));
         let data = crate::testutil::TmpDir::new();

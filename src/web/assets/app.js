@@ -5859,7 +5859,7 @@ function drawDetail(plugin, about, said, offered) {
   return [
     about.description && h("p", {}, about.description),
     PLUGIN_CHANGED[about.integrity] && h("div", { class: "notice bad" }, h("p", {}, about.integrity === "modified" ? `Its files are not the ones that were installed.${offered ? "" : " Unless you changed them yourself, remove it and install it again."}` : "Its files cannot all be read, so nothing tells whether they are the ones that were installed.")),
-    !about.healthy && h("div", { class: "notice bad" }, h("p", {}, "Its program cannot run as it is. ", h("code", {}, `sbx plugins info ${quoted(pluginKey(plugin))}`), " tells why.")),
+    !about.healthy && h("div", { class: "notice bad" }, h("p", {}, "Its program cannot run as it is: ", coded(about.unhealthy_why), ".")),
     said.length > 0 && h("div", { class: "notice waits" }, said.map((line) => h("p", {}, coded(line)))),
     h("dl", { class: "facts reach" },
       row("Version", about.version), row("From", from),

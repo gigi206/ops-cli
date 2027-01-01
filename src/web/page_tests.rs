@@ -5101,11 +5101,11 @@ esac"#;
     assert_eq!(page.wrong(), Vec::<String>::new());
 }
 
-/// A resolver is asked for by its scheme written as one, and the command the page names for it is
-/// that one too: a signer or a broker may have the same word for its name.
+/// A resolver is asked for by its scheme written as one, since a signer or a broker may have the
+/// same word for its name, and the page says why its program cannot run.
 #[test]
 fn a_resolver_is_asked_for_by_its_scheme() {
-    const SCRIPT: &str = r#"about='"name": "store", "version": null, "description": null, "dir": "store", "healthy": false, "integrity": "unchanged", "origin": {"kind": "unknown"}'
+    const SCRIPT: &str = r#"about='"name": "store", "version": null, "description": null, "dir": "store", "healthy": false, "unhealthy_why": "its mode is 0775", "integrity": "unchanged", "origin": {"kind": "unknown"}'
 case "$*" in
   "list --json") echo "{\"resolvers\": [{$about, \"scheme\": \"pass\"}], \"brokers\": [], \"signers\": [], \"conflicts\": [], \"name_conflicts\": [], \"warnings\": [], \"all_read\": true}" ;;
   "store list --json") echo '{"stores": []}' ;;
@@ -5120,8 +5120,7 @@ esac"#;
     let page = &mut stage.browser;
     page.goes("#/plugins");
     page.clicks("document.querySelector('.page .entries summary')");
-    page.reads("Its program cannot run as it is");
-    page.reads("sbx plugins info pass:// tells why.");
+    page.reads("Its program cannot run as it is: its mode is 0775.");
     assert_eq!(page.wrong(), Vec::<String>::new());
 }
 
