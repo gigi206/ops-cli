@@ -344,8 +344,8 @@ mod tests {
         assert!(out.contains("` tick"));
     }
     /// `sbx session ls`'s six-column shape, rendered here rather than by a per-verb width
-    /// calculation. It had its own, which measured a cell in bytes and so mis-padded a non-ASCII
-    /// app label; this pins the layout the shared renderer gives it, non-ASCII cell included.
+    /// calculation, which could measure a cell in bytes and mis-pad a non-ASCII app label; this
+    /// pins the layout the shared renderer gives it, non-ASCII cell included.
     #[test]
     fn a_session_listing_aligns_on_a_non_ascii_name_like_every_other_listing() {
         let rows = vec![

@@ -237,8 +237,8 @@ fn load_layers(cwd: &Path, source: Source, layer: ProjectLayer<'_>) -> Resolved 
     // the layers below, which are not what it wrote: it may be what closed its paths or narrowed
     // its network, the reason a file that cannot be read stops a launch. A covered file the cage
     // can create (a mise file absent at launch), or make unsafe to hash, makes it changed as well,
-    // so running on would let a session widen the next one. A launch stops instead; the read-only verbs still answer, and
-    // the warning is what tells them a launch would not.
+    // so running on would let a session widen the next one. A launch stops instead; the read-only
+    // verbs still answer, and the warning is what tells them a launch would not.
     if let Some((_, TrustState::Changed, _)) = &project {
         warnings.push(format!(
             "{PROJECT_CONFIG}, or a file its trust covers, changed since it was trusted: a launch \
@@ -4664,8 +4664,8 @@ mod tests {
     }
 
     /// A shadowed *operation* is said out loud, unlike a shadowed package. A task is a command sbx
-    /// runs on a caller's behalf with a credential attached — the config layers already warn when
-    /// one replaces another, and the bundle fold was the one place that did not.
+    /// runs on a caller's behalf with a credential attached — the config layers warn when one
+    /// replaces another, and the bundle fold does too.
     #[test]
     fn an_operation_a_bundle_loses_to_something_else_is_reported() {
         let with_task = |marker: &str| {
@@ -5167,9 +5167,9 @@ mod tests {
 
     #[test]
     fn a_bundle_never_moves_an_apps_network_posture() {
-        // Three postures, one property: the fold adds rules to a table that exists and otherwise
-        // leaves the posture exactly as authored. The `None` case is the sharp one — synthesizing
-        // a mode-less table there would fall back to `deny` under a `shared` baseline, narrowing a
+        // Two postures, one property: the fold adds rules to a table that exists and otherwise
+        // leaves the posture exactly as authored. The `None` case is the sharp one — synthesizing a
+        // mode-less table there would fall back to `deny` under a `shared` baseline, narrowing a
         // wide-open app, so the entries are dropped and the warning names the fix.
         let mut no_table = app_using(&["a"]);
         no_table.network = None;
@@ -5269,8 +5269,8 @@ mod tests {
         let resolved = super::resolve(global, None, &crate::plugins::PluginRegistry::default());
         // The whole line, written out: the key alone would be satisfied by any message that
         // happened to quote it, and the half worth pinning is the *file* named on the left. A
-        // profile file is where the key actually is; `sbx.toml [app.demo]` — the shape this label
-        // used to take — is a file the reader would open and not find it in.
+        // profile file is where the key actually is; `sbx.toml [app.demo]` would name a file the
+        // reader would open and not find it in.
         assert!(
             resolved.apps["demo"].warnings.contains(
                 &"apps/demo.toml: ignoring unknown key `timezone` — sbx does not know this field \
@@ -5590,10 +5590,10 @@ mod tests {
         assert!(apps.is_empty() && warnings.is_empty());
     }
 
-    /// A bundle and a group are read from their own directories, each entry named by its file, and
-    /// the same three refusals apply to both: a file that is not `*.toml` is not one of them, a
-    /// stem no reference could resolve is dropped with a warning, and a key the shape does not have
-    /// is named rather than left to make the entry look empty.
+    /// A bundle and a group are read from their own directories, each entry named by its
+    /// file. Among the bundles, a file that is not `*.toml` is not one of them, and a stem no
+    /// reference could resolve is dropped with a warning. Among the groups, a key the shape does
+    /// not have is named rather than left to make the entry look empty.
     #[test]
     fn a_bundle_and_a_group_are_named_by_their_file_and_refuse_what_no_reference_resolves() {
         let dir = TmpDir::new();
@@ -5739,7 +5739,7 @@ mod tests {
             &roots,
             &mut warnings
         ));
-        // A descendant of the root (aiming straight at a trust marker) → forced read-only.
+        // A descendant of the root (the directory the app profiles live in) → forced read-only.
         assert!(!control_plane_mode(
             Path::new("/home/u/.config/sbx/apps"),
             true,
@@ -5807,11 +5807,9 @@ mod tests {
 
         // The state base is the one under test. The others are pinned only to keep the root set out
         // of the environment the suite happens to run in: all are elsewhere, and none is created or
-        // read here. The data directory is named explicitly (rather than derived from a home)
-        // because an explicit one is also what stops the layout from following a volume pointer,
-        // which would mount a filesystem from inside a unit test; it is short by construction, so
-        // the socket-path bound on that variable cannot refuse it either. The data home is where
-        // that pointer would be looked for.
+        // read here. The data directory is named explicitly (rather than derived from a home), and
+        // it is short by construction, so the socket-path bound on that variable cannot refuse it.
+        // The data home is where a volume pointer would be looked for.
         let _lock = crate::testutil::env_lock();
         let _state_home = crate::testutil::EnvVar::set("XDG_STATE_HOME", &link);
         let _data_dir = crate::testutil::EnvVar::set("SBX_DATA_DIR", "/sbx-roots-fixture/data");
@@ -5834,8 +5832,8 @@ mod tests {
             "the trust store root must be expressed in the namespace binds are compared in, \
              got {roots:?}"
         );
-        // And it is genuinely protected now: a read-write bind over the symlinked parent is seen
-        // to contain it, so the launcher gets a pin for it.
+        // And it is genuinely protected: a read-write bind over the symlinked parent is seen to
+        // contain it, so the launcher gets a pin for it.
         let bind = Bind {
             path: real.canonicalize().unwrap(),
             writable: true,
@@ -6275,9 +6273,10 @@ mod tests {
         }
     }
 
-    /// The order holds whatever order the binds were declared in. A bind deeper in the tree,
-    /// declared before one that contains it, pinned its root first, and the directories the outer
-    /// bind pinned afterwards covered that root: shown as it is on the host and free to be renamed.
+    /// The order holds whatever order the binds are declared in. A bind deeper in the tree,
+    /// declared before one that contains it, must not pin its root first: the directories the outer
+    /// bind pins afterwards would cover that root, leaving it shown as it is on the host and free
+    /// to be renamed.
     #[test]
     fn control_plane_pins_put_parents_first_whatever_the_binds_order() {
         let roots = vec![
@@ -6305,8 +6304,8 @@ mod tests {
 
     /// No read-write intermediate lands where a read-only bind closed the tree. The pins are laid
     /// after the binds, each bound from its own path, so a read-write one over `~/.local` declared
-    /// read-only inside a read-write home reopened it for writing. Declared the other way round,
-    /// the home covers `~/.local` and the intermediates are needed again.
+    /// read-only inside a read-write home would reopen it for writing. Declared the other way
+    /// round, the home covers `~/.local` and the intermediates are needed again.
     #[test]
     fn control_plane_pins_lay_no_read_write_intermediate_over_a_read_only_bind() {
         let roots = vec![
@@ -6351,9 +6350,10 @@ mod tests {
     fn control_plane_pins_keeps_a_root_that_contains_another_read_only() {
         // The root set is not disjoint: each root is placed by the environment, and
         // `XDG_STATE_HOME` set to the config home puts the trust store under the global-config
-        // directory. The containing root must still get its own read-only pin — reached first as
-        // an intermediate on the way to the inner root, it was recorded read-write and then
-        // skipped as already seen, leaving the layer sbx trusts by location writable from the cage.
+        // directory. The containing root must still get its own read-only pin — recorded read-write
+        // when it is reached first as an intermediate on the way to the inner root, and then
+        // skipped as already seen, it would leave the layer sbx trusts by location writable from
+        // the cage.
         let roots = vec![
             PathBuf::from("/home/u/.local/share/sbx"),
             PathBuf::from("/home/u/.config/sbx/trusted"),
@@ -6701,9 +6701,9 @@ mod tests {
     }
 
     /// A read-only bind that contains a root pins the root alone, read-only, for the launcher to
-    /// bind from the decoy: mounted read-only, the root still showed what it holds, the control
-    /// sockets of every session among it. Nothing under a read-only bind can be renamed, so it
-    /// pins no intermediate.
+    /// bind from the decoy: mounted read-only, the root would still show what it holds, the control
+    /// sockets of every session among it. Nothing under a read-only bind can be renamed, so it pins
+    /// no intermediate.
     #[test]
     fn a_read_only_bind_pins_its_roots_alone() {
         let roots = vec![

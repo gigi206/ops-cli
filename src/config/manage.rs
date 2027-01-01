@@ -7019,9 +7019,10 @@ mod tests {
     /// separate two writers in one process rather than to be unguessable — and `write_restricted`'s
     /// own doc names "a project tree" as a directory it writes into. A project tree is bound
     /// **read-write into the cage**, so untrusted in-cage code can pre-create that name, and the
-    /// space of pids and small sequence numbers is one an attacker can simply cover. Following a symlink there sent the config sbx was about to
-    /// write — which can carry a token — to whatever it pointed at, and the `rename` afterwards
-    /// installed the link itself at the real config path.
+    /// space of pids and small sequence numbers is one an attacker can simply cover. Following a
+    /// symlink there would send the config sbx is about to write — which can carry a token — to
+    /// whatever it points at, and the `rename` afterwards would install the link itself at the real
+    /// config path.
     #[test]
     fn a_symlink_at_the_temp_name_is_replaced_rather_than_written_through() {
         let dir = crate::testutil::TmpDir::new();
@@ -7245,8 +7246,9 @@ mod tests {
 
     #[test]
     fn the_keys_offered_spell_no_more_than_a_config_file_holds() {
-        // Each key repeats the names of the tables above it: a 129 KB file of one long table name
-        // over ten thousand keys spelled 500 MB of them, held at once before the first was shown.
+        // Each key repeats the names of the tables above it, so one long table name over thousands
+        // of keys would be spelled out far past the size of the file, all of it held at once before
+        // the first key is shown.
         let tmp = crate::testutil::TmpDir::new();
         let long = "a".repeat(64 * 1024);
         let mut body = format!("[bb]\nk = 1\n[{long}]\n");
@@ -9776,7 +9778,7 @@ mod tests {
     /// holding values, tables or nothing) or an array of tables, and name what it holds. The verb
     /// each refusal recommends is run on the same file with a key of the depth it names, a real
     /// field of the schema: a table of apps or of secrets takes no value directly under it, so a
-    /// refusal sending the user to `set app.<key> <value>` sent them to a refusal of its own.
+    /// refusal sending the user to `set app.<key> <value>` would send them to a refusal of its own.
     #[test]
     fn add_and_rm_refuse_a_key_that_is_not_a_list() {
         let tmp = crate::testutil::TmpDir::new();
@@ -9946,8 +9948,8 @@ mod tests {
     }
 
     /// A key on the way to the leaf that holds a list or an array of tables is named by what it
-    /// holds, for every writing verb: a refusal that called it a single value sent the user to give
-    /// it a table form it cannot take.
+    /// holds, by `set`, `add` and `remove` alike: a refusal that called it a single value would
+    /// send the user to give it a table form it cannot take.
     #[test]
     fn a_parent_holding_a_list_or_tables_is_named_by_what_it_holds() {
         let tmp = crate::testutil::TmpDir::new();
@@ -10042,9 +10044,9 @@ mod tests {
     /// valid there (run on the same file) and the file holds no single value there for `add` to
     /// refuse, to the array form when it does, to the rule verb that owns a rule list, and
     /// otherwise to the editor when a type is at fault, and nowhere when a rule turned down a value
-    /// of the right type or when a table lacks a field; `add`, `unset` and the rule writers never to
-    /// `config add`. A refusal that named `config add` whatever the key sent `config add env zz`
-    /// back to itself.
+    /// of the right type or when a table lacks a field; `add`, `unset` and the rule writers never
+    /// to `config add`. A refusal that named `config add` whatever the key would send
+    /// `config add env zz` back to itself.
     #[test]
     fn a_refused_value_is_sent_to_what_takes_it_and_never_to_its_own_verb() {
         let tmp = crate::testutil::TmpDir::new();
@@ -10322,8 +10324,8 @@ mod tests {
     }
 
     /// `add` aimed at an app's rule list names the rule verb with that app: the verb without `-a`
-    /// writes the baseline's list, so the refusal sent the user to a rule for every app. The verb
-    /// it names is run on the same file and lands under the app.
+    /// writes the baseline's list, so naming that one would send the user to a rule for every app.
+    /// The verb it names is run on the same file and lands under the app.
     #[test]
     fn an_apps_rule_list_is_sent_to_the_rule_verb_with_its_app() {
         let tmp = crate::testutil::TmpDir::new();
@@ -10368,7 +10370,7 @@ mod tests {
     /// only where one does: a bare `network` posture to `sbx net allow`, a bare `proc` mode to
     /// `sbx proc deny`, at the root or under an app, and any other single value to
     /// `sbx config edit`. The promotion a refusal recommends is run on the same file; a refusal
-    /// that named `sbx net allow` for `gpu` or `proc` sent the user to a verb that does not
+    /// that named `sbx net allow` for `gpu` or `proc` would send the user to a verb that does not
     /// write them.
     #[test]
     fn a_single_value_on_the_way_is_sent_to_the_verb_that_promotes_it_if_any() {
@@ -10483,8 +10485,8 @@ mod tests {
     /// learned rule set, `sbx fs deny -a`) refuses an `app` or an `app.<name>` that is no table
     /// under a header by what it holds and the field it was writing, sending the user to the
     /// editor: a refusal that called a single value "not a single value", or that named the verb
-    /// the user had just run, sent them nowhere. A table written inline is no such refusal: see
-    /// [`a_rule_verb_writes_under_an_app_written_inline`].
+    /// the user has just run, would send them nowhere. A table written inline is no such refusal:
+    /// see [`a_rule_verb_writes_under_an_app_written_inline`].
     #[test]
     fn an_app_layer_that_is_no_table_is_named_by_what_it_holds() {
         let tmp = crate::testutil::TmpDir::new();
@@ -10555,9 +10557,9 @@ mod tests {
 
     /// A rule verb aimed at an app declared inline, `[app]` with `foo = { cmd = "x" }` or
     /// `app = { foo = { … } }`, writes its field under it in the inline form, keeping what the app
-    /// held: the loader reads such an app, so refusing it left a declared app no rule verb could
-    /// reach. The rule is listed where it was written, for the completion of the verb that removes
-    /// it, and that verb takes it out, the app kept.
+    /// held: the loader reads such an app, so refusing it would leave a declared app no rule verb
+    /// could reach. The rule is listed where it was written, for the completion of the verb that
+    /// removes it, and that verb takes it out, the app kept.
     #[test]
     fn a_rule_verb_writes_under_an_app_written_inline() {
         let tmp = crate::testutil::TmpDir::new();
@@ -15608,8 +15610,8 @@ mod tests {
             assert!(body.contains(rule), "`{rule}` was written:\n{body}");
         }
 
-        // The same three verbs with nothing inherited keep the old answers: `allow` bootstraps the
-        // deny-by-default posture, and the other two refuse rather than write something inert.
+        // The same three verbs with nothing inherited: `allow` bootstraps the deny-by-default
+        // posture, and the other two refuse rather than write something inert.
         let q = dir.join("other.toml");
         std::fs::write(&q, "packages = {}\n").expect("stage a second project config");
         assert!(matches!(
@@ -16409,7 +16411,7 @@ mod tests {
             add_proc_rule(&p, None, ProcList::Allow, "git"),
             Err(ManageError::ProcAllowNeedsPosture)
         ));
-        // A fresh file must not be created by a refused write.
+        // A refused write leaves the file as `doc_at` created it, empty.
         assert!(!p.exists() || std::fs::read_to_string(&p).unwrap().is_empty());
     }
 
@@ -16590,10 +16592,11 @@ mod tests {
 
     /// A config file is written by a person, and the reason a path is masked is written beside it.
     /// `toml_edit` keeps an array's comments in the decor *prefix* of the element that follows them
-    /// and in the array's trailing decor, so normalising every prefix to `""`/`" "` — which is how a
-    /// list built by repeated `add` was kept readable — deleted every annotation in a hand-written
-    /// list and folded it onto one line. That is the opposite of what this module's header promises,
-    /// and the shipped `examples/net-groups/*.toml` are written in exactly this shape.
+    /// and in the array's trailing decor, so normalising every prefix to `""`/`" "` — which would
+    /// keep a list built by repeated `add` readable — would also delete every annotation in a
+    /// hand-written list and fold it onto one line. That would be the opposite of what this
+    /// module's header promises, and the shipped `examples/net-groups/*.toml` are written in
+    /// exactly this shape.
     ///
     /// What is pinned is that each comment stays beside the entry it documents: a comment on a
     /// non-final entry must survive, and the one written beside the entry that *was* last must not
@@ -16835,9 +16838,9 @@ mod tests {
 
     /// An `AlreadyPresent` add must not touch the file. [`Written`] says so in as many words
     /// ("nothing was written, so what is attested to is the document as read") and
-    /// [`remove_rule_from`] already behaves that way for its own no-op, but the add paths wrote
-    /// unconditionally — so `sbx net allow <rule>` failed with a write error on a config the
-    /// invoker can read but not write, for an operation that had decided to change nothing.
+    /// [`remove_rule_from`] behaves that way for its own no-op. An add that wrote unconditionally
+    /// would make `sbx net allow <rule>` fail with a write error on a config the invoker can read
+    /// but not write, for an operation that has decided to change nothing.
     ///
     /// The write is observable in the **inode**: [`write_doc`] installs a fresh one by rename, so
     /// an unchanged inode is the assertion that no write happened. Comparing the bytes would not
@@ -17208,8 +17211,7 @@ mod tests {
         }
     }
 
-    /// Removing from a file that is a dangling link finds nothing to remove, as it did when the
-    /// absence was asked of the path first.
+    /// Removing from a file that is a dangling link finds nothing to remove.
     #[test]
     fn removing_from_a_dangling_link_finds_nothing() {
         let tmp = crate::testutil::TmpDir::new();
@@ -17459,11 +17461,15 @@ mod tests {
         assert!(lost.is_empty(), "lost {lost:?}");
     }
 
-    /// Every value a config edit refusal quotes is written out: the file is the one a scope or
-    /// `-c` names, the key is typed, and a malformed table is described from the file, so a line
-    /// break in any of them would start a line of its own that reads as sbx's. The detail of a
-    /// value refused is not among them: it may be the parser's drawing, which spans lines on
-    /// purpose and is escaped line by line where it is built.
+    /// A value a config edit refusal quotes is written out: the file is the one a scope or `-c`
+    /// names, the key is typed, and a malformed table is described from the file, so a line break
+    /// in any of them would start a line of its own that reads as sbx's. The detail of a value
+    /// refused is not among them: it may be the parser's drawing, which spans lines on purpose and
+    /// is escaped line by line where it is built.
+    ///
+    /// The list below is written by hand and does not hold every variant that quotes one:
+    /// `GlobalInlineApp`, `InlineBundle`, `UnusableProfileName`, `BadKey` and `Retry::Keys` are not
+    /// in it.
     #[test]
     fn every_value_a_config_edit_refusal_quotes_is_written_out() {
         let forged = "sbx: note: forged";

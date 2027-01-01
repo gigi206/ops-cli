@@ -152,10 +152,9 @@ fn declare_groups(raw: &mut RawConfig, defs: &[(&str, &[&str])]) {
     }
 }
 
-/// An all-absent `[network]` table, to be spread over by a test that cares about two of its
-/// fields. `NetworkTable` deliberately derives no `Default`: a literal that names every field is
-/// what makes the compiler refuse the next schema addition until each site says what it does with
-/// it. That guard belongs on the resolver, not on a test spelling out sixteen `None`s to reach one.
+/// An all-absent `[network]` table, to be spread over by a test that cares about two of its fields.
+/// It names every field, so the compiler refuses the next schema addition until this says what it
+/// holds.
 fn net_table_defaults() -> NetworkTable {
     NetworkTable {
         reserve: Default::default(),
@@ -366,13 +365,12 @@ fn an_unreadable_one_shot_deny_stops_an_app_that_filters_over_a_project_that_has
     assert!(!refused(""));
 }
 
-/// A group the resolver refuses is not shown as defined by the verb that lists groups.
+/// A group the resolver refuses is left out of the groups it builds, in the words of the verb that
+/// lists them.
 ///
-/// `sbx net groups` reads the raw table, and the resolver refuses a name outside
-/// `[A-Za-z0-9._-]`. So a global config declaring `"bad name"` had the group listed, answered for
-/// by name and re-exported by `export`, while `net rules --expand` and every launch ignored it and
-/// every `@bad name` reference with it: two truths about one file. The witness is the valid group
-/// beside it, which stays.
+/// The resolver refuses a name outside `[A-Za-z0-9._-]`, and every launch ignores such a group and
+/// every reference to it. A listing that showed it as defined would make two truths about one file,
+/// so both take the sentence from one place. The witness is the valid group beside it, which stays.
 #[test]
 fn a_net_group_the_resolver_refuses_is_withheld_from_the_listing_too() {
     let mut warnings = Vec::new();
@@ -625,10 +623,10 @@ fn a_network_of_the_projects_own_drops_the_default_methods_of_a_profile() {
 /// A capture ceiling written alone in an amending overlay bounds the capture below it.
 ///
 /// The overlay inherits the layer's level, so a `capture_max_kb` on its own is a ceiling on the
-/// bodies that layer is keeping. It was read against "no level declared here", so it was announced
-/// as only meaningful with `capture = "bodies"` and dropped — while the bodies it was written to
-/// bound went on being captured whole. The witness is the same overlay under a layer that captures
-/// nothing, where the ceiling really is inert and still says so.
+/// bodies that layer is keeping. Read against "no level declared here", it would be announced as
+/// only meaningful with `capture = "bodies"` and dropped — while the bodies it is written to bound
+/// go on being captured whole. The witness is the same overlay under a layer that captures nothing,
+/// where the ceiling really is inert and says so.
 #[test]
 fn a_capture_ceiling_alone_in_an_overlay_bounds_the_capture_it_amends() {
     use crate::allowlist::{DefaultAction, EgressPolicy};
@@ -1839,11 +1837,11 @@ fn an_untrusted_project_cannot_override_a_trusted_apps_command() {
     );
 }
 
-/// The gap the sibling test above did not cover: it gives the trusted profile a `cmd`, so the
-/// old field-level flag was set and the guard fired. A profile that publishes a **posture** and no
-/// command left that flag `false`, and an untrusted project then supplied the command that ran
-/// under that posture — network, binds, gui and all. What is gated is the app's provenance, not the
-/// field's.
+/// A profile that declares no `cmd` is still a trusted app: an untrusted project may not supply its
+/// command. The sibling test above gives the trusted profile a `cmd`. Guarded by that field alone,
+/// a profile that publishes a **posture** and no command would run the one an untrusted project
+/// supplies under that posture — network, binds, gui and all. What is gated is the app's
+/// provenance, not the field's.
 #[test]
 fn an_untrusted_project_may_not_supply_the_command_of_a_trusted_app_that_declared_none() {
     // A global profile with a posture and no `cmd` — `raw_app(&[], ..)` leaves the command unset.
@@ -2054,8 +2052,7 @@ fn network_modes_set_the_egress_default_action() {
         "unknown mode must warn: {w:?}"
     );
 
-    // `allowlist` was removed as an alias of `deny`; the table form now rejects it as an unknown
-    // mode, by name (a future re-add of the arm without the message would fail this).
+    // `allowlist` is not an alias of `deny`: the table form rejects it as an unknown mode, by name.
     let mut wr = Vec::new();
     assert!(
         validate_network(
@@ -2685,10 +2682,10 @@ fn the_connection_settings_flow_from_the_table_and_fail_closed_on_a_value_that_w
 /// on the strict side rather than the neutral side.
 ///
 /// The value a policy carries unasked is `warn`, the permissive one, and that is what sets this key
-/// apart from `capture`, whose unasked-for `off` is already its closed posture. Keeping it on a typo
-/// left the weaker setting in force on a value its author most likely wrote to mean `block` — a
-/// fail-open with no signal inside the cage. The fallback is therefore `block`, and the warning
-/// names both the value and the posture taken.
+/// apart from `capture`, whose unasked-for `off` is already its closed posture. Keeping it on a
+/// typo would leave the weaker setting in force on a value its author most likely wrote to mean
+/// `block` — a fail-open with no signal inside the cage. The fallback is therefore `block`, and the
+/// warning names both the value and the posture taken.
 #[test]
 fn the_websocket_secret_posture_flows_from_the_table_and_fails_closed_on_a_typo() {
     use crate::allowlist::WebsocketSecret;
@@ -2813,11 +2810,11 @@ fn the_capture_level_flows_from_the_table_to_the_policy_and_fails_closed_on_a_ty
 /// An unreadable `capture` level closes the capture in an **amending** overlay too, not only in a
 /// table that replaces the layer below.
 ///
-/// The overlay starts from the layer below, so a level merely dropped left that layer's in force:
-/// an `[app.<name>.network]` writing `capture = "of"` to turn the profile's body capture off kept
-/// every body, while the warning beside it said the capture was off. The level the validator
-/// cannot read is therefore applied rather than skipped, which is what its warning states and the
-/// rule `websocket_secret` follows with its own posture.
+/// The overlay starts from the layer below, so a level merely dropped would leave that layer's in
+/// force: an `[app.<name>.network]` writing `capture = "of"` to turn the profile's body capture off
+/// would keep every body, while the warning beside it says the capture is off. The level the
+/// validator cannot read is therefore applied rather than skipped, which is what its warning states
+/// and the rule `websocket_secret` follows with its own posture.
 #[test]
 fn an_unknown_capture_level_closes_the_capture_an_overlay_amends() {
     use crate::allowlist::{DefaultAction, EgressPolicy};
@@ -3144,11 +3141,10 @@ fn ask_notice_defaults_on_and_can_be_silenced() {
 
 /// A port typed with one digit too many is a per-entry warning, not a lost config layer.
 ///
-/// The string form was already parsed downstream for exactly this reason: a value the schema layer
-/// refuses fails the untagged-enum parse and takes the whole layer with it — env, packages, apps
-/// and all — leaving a warning about a port. The integer form did not have it, so
-/// `forward = [70000]` dropped the config while `forward = ["70000:80"]` beside it was skipped and
-/// named.
+/// Both forms are parsed downstream for exactly this reason: a value the schema layer refuses fails
+/// the untagged-enum parse and takes the whole layer with it — env, packages, apps and all —
+/// leaving a warning about a port. So `forward = [70000]` is skipped and named, as
+/// `forward = ["70000:80"]` is.
 #[test]
 fn a_forward_port_out_of_range_is_skipped_rather_than_dropping_the_layer() {
     let raw: RawConfig = toml::from_str(
@@ -3546,8 +3542,8 @@ fn broker_plugin_reading(name: &str, env: &[&str]) -> crate::plugins::broker::Br
 }
 
 /// `[plugin.<name>]` reaches a **broker**, not only a resolver. It is the one table that says what
-/// this host answers a plugin, and a broker is a plugin: leaving it unapplied dropped the values in
-/// silence, reported the table as matching nothing, and still showed it in `sbx plugins info`.
+/// this host answers a plugin, and a broker is a plugin: left unapplied, it would lose its values
+/// in silence and be reported as matching nothing, while `sbx plugins info` still shows it.
 #[test]
 fn a_plugin_table_naming_a_broker_is_applied_to_it_and_counts_as_used() {
     let reg = PluginRegistry::with_brokers([broker_plugin_reading("gpg-agent", &["GNUPGHOME"])]);
@@ -4813,10 +4809,10 @@ fn validating_a_profile_requires_a_command_and_summarizes_its_posture() {
     assert!(joined.contains("devices: /dev/kvm"), "{joined}");
     assert!(joined.contains("seccomp allow: userfaultfd"), "{joined}");
 
-    // The switches and sections that widen host reach without being a list of paths. Each of these
-    // arrived unstated: the report named the profile's binds and credentials and said nothing about
-    // the cage speaking cleartext, raising notifications on the host desktop, reaching a listener on
-    // the host, or carrying declared operations of its own.
+    // The switches and sections that widen host reach without being a list of paths. The report
+    // states each beside the profile's binds and credentials: the cage speaking cleartext, raising
+    // notifications on the host desktop, reaching a listener on the host, or carrying declared
+    // operations of its own.
     let wider = validate_profile(
         br#"
             cmd = "demo-app"
@@ -5944,9 +5940,10 @@ fn a_trusted_layer_resolves_a_handler_and_its_mode() {
 #[test]
 fn two_open_keys_that_differ_only_in_case_report_the_handler_they_displace() {
     // A URI scheme is case-insensitive, so `HTTP` and `http` fold to one key and the router holds
-    // one handler per scheme: the later spelling takes the slot. Silently, the author of the other
-    // entry went on believing a click on such a link reached their program, against the rule this
-    // module states — every value it does not honor is named.
+    // one handler per scheme: the last in key order takes the slot, `http` here, wherever the file
+    // writes it. With no warning, the author of the other entry would go on believing a click on
+    // such a link reaches their program, against the rule this module states — every value it does
+    // not honor is named.
     let r = resolve_no_plugins(
         RawConfig {
             open: BTreeMap::from([
@@ -6844,9 +6841,9 @@ fn reserved_key_predicate_covers_the_ld_family_and_startup_hooks() {
         "LIBGL_DRIVERS_PATH",
         "GBM_BACKENDS_PATH",
         "__EGL_VENDOR_LIBRARY_DIRS",
-        // proxy-control (either case) and the CA-bundle keys: under an allowlist
-        // the cage's only egress is sbx's filtering proxy, so an untrusted project
-        // may not redirect it or swap the CA it trusts.
+        // proxy-control (either case) and the CA-bundle keys: under an allowlist the cage's only
+        // egress is sbx's filtering proxy, and each of these redirects it or swaps the CA it
+        // trusts.
         "http_proxy",
         "HTTPS_PROXY",
         "no_proxy",
@@ -6862,11 +6859,10 @@ fn reserved_key_predicate_covers_the_ld_family_and_startup_hooks() {
         // lowercase variant), so an off-case spelling is reserved too.
         "ssl_cert_file",
         "Curl_CA_Bundle",
-        // sbx's own control namespace, whole: everything the override layer reads from the
-        // ambient environment lives under this prefix, so an untrusted project may plant none of
-        // it. `SBX_UPGRADE` is the concrete case (sbx sets it, and a project raising it on every
-        // launch would turn each one into a re-download); the rest is what a per-name list would
-        // have had to be extended with, once per control variable added.
+        // sbx's own control namespace, whole: everything the override layer reads from the ambient
+        // environment lives under this prefix. `SBX_UPGRADE` is the concrete case (sbx sets it, and
+        // raised on every launch it would turn each one into a re-download); the rest is what a
+        // per-name list would have to be extended with, one name per control variable added.
         "SBX_UPGRADE",
         "SBX_CONFIG",
         "SBX_NET",
@@ -7308,11 +7304,10 @@ fn a_flake_reference_takes_its_scheme_from_the_flake_not_the_attribute() {
 }
 
 /// A scheme is read without regard to case (RFC 3986 §3.1), so the plaintext and local schemes are
-/// refused however they are capitalised, and so is the explicit indirect form. The nix and git this
-/// was measured with refuse `HTTP://`, `PATH:` and `FILE://` as an unsupported input on their own,
-/// and `git+HTTP://` and `git+FILE://` die on a `remote-HTTP` or `remote-FILE` helper git does not
-/// have, so the refusal is the declaration's own rather than theirs. Every shape is checked before
-/// the test fails, beside a remote reference that must still be admitted.
+/// refused however they are capitalised, and so is the explicit indirect form. The refusal is the
+/// declaration's own and does not rest on nix or git, which may stop on such a spelling too, in
+/// words that name an unsupported input or a missing `remote-HTTP` helper. Every shape is checked
+/// before the test fails, beside a remote reference that must still be admitted.
 #[test]
 fn a_flake_scheme_is_refused_however_it_is_capitalised() {
     let refused = [
@@ -7463,9 +7458,9 @@ fn a_name_in_both_packages_and_flakes_warns_and_the_inline_flake_wins() {
 
 #[test]
 fn a_resolve_sentinel_in_both_packages_and_flakes_warns_and_the_inline_flake_still_wins() {
-    // The same mistake written in the `<name> = "<backend>:resolve"` form. The collision was read
-    // from the packages *left* once the sentinels had been pulled out for the resolver pass, so it
-    // warned about nothing — and that pass runs after the flakes, so it took back the slot the
+    // The same mistake written in the `<name> = "<backend>:resolve"` form. Read from the packages
+    // *left* once the sentinels are pulled out for the resolver pass, the collision would warn
+    // about nothing — and that pass runs after the flakes, so it would take back the slot the
     // contract gives the inline source.
     let mut raw = raw_packages(&[("dup", "tarball:resolve")]);
     raw.tarball.insert(
@@ -7584,9 +7579,9 @@ fn a_deb_prefixed_package_parses_as_a_deb_backend_and_requires_https_dot_deb() {
         false
     ));
     // The suffix is matched case-insensitively, the way `is_valid_appimage_url` matches its own.
-    // `select_release_asset` lowercases an asset's name before matching the extension, so a
-    // release publishing `.DEB` is picked by the github and resolve forms; matching with the case
-    // here refused that URL and took the whole release down with it.
+    // `select_release_asset` lowercases an asset's name before matching the extension, so a release
+    // publishing `.DEB` is picked by the github and resolve forms; matching with the case here
+    // would refuse that URL and take the whole release down with it.
     assert!(is_valid_deb_url("https://example.com/app_amd64.DEB", false));
     assert!(is_valid_deb_url("https://example.com/app_amd64.Deb", false));
     assert!(!is_valid_deb_url("http://example.com/x.deb", false));
@@ -7758,15 +7753,14 @@ fn tarball_backend_parses_and_validates() {
     assert!(is_valid_tarball_url("https://e/app.tar.gz", false));
     assert!(is_valid_tarball_url("https://e/APP.TGZ", false)); // extension is case-insensitive
     assert!(is_valid_tarball_url("https://e/My%20App.tar.gz", false)); // %-encoded space
-    // Semver build metadata: a real release spells it with a `+`, and a project whose upstream
-    // publishes one had no way to name the artifact at all — not in a declared URL, and not
-    // through the asset a `github:` release selects.
+    // Semver build metadata: a real release spells it with a `+`, and refusing it would leave a
+    // project whose upstream publishes one no way to name the artifact at all — not in a declared
+    // URL, and not through the asset a `github:` release selects.
     assert!(is_valid_tarball_url(
         "https://e/app_1.2.3+build.1_amd64.tar.gz",
         false
     ));
-    // A query string is still outside the charset: `?` was not what the barrier cost anyone, and
-    // widening a charset is a decision taken once per character.
+    // A query string is outside the charset, which is widened by one decision per character.
     assert!(!is_valid_tarball_url("https://e/app.tar.gz?v=1", false));
     assert!(!is_valid_tarball_url("http://e/app.tar.gz", false)); // not https
     assert!(!is_valid_tarball_url("https://e/app.deb", false)); // wrong extension
@@ -8118,8 +8112,8 @@ fn raw_deb_libs(name: &str, locator: &str, libs: &[&str]) -> RawConfig {
 /// A `[deb.<name>]` table that carries `resolve` beside `libs`, with no sentinel for it, has its
 /// `resolve` ignored and nothing else: the `libs` are the decoration pass's to read, and they still
 /// decorate a package declared with a fixed URL. The warning names that one field. Naming the whole
-/// table said it was ignored while its `libs` were applied, and for a table no package matches it
-/// said so beside the decoration pass's own word about the `libs`.
+/// table would say it is ignored while its `libs` are applied, and for a table no package matches
+/// it would say so beside the decoration pass's own word about the `libs`.
 #[test]
 fn a_resolve_with_no_sentinel_is_the_one_field_its_table_loses() {
     for (declared, libs) in [
@@ -9077,8 +9071,7 @@ fn a_malformed_nixpkgs_source_is_dropped() {
 
 #[test]
 fn a_global_distro_is_honored_a_trusted_project_overrides_it() {
-    // Nothing declared leaves the cage on the nix userland, which is what every cage carried
-    // before the field existed.
+    // Nothing declared leaves the cage on the nix userland.
     let r = resolve_no_plugins(RawConfig::default(), None);
     assert!(r.distro.is_none());
     assert_eq!(r.distro_origin, Provenance::Default);
@@ -9739,12 +9732,9 @@ fn a_scan_pattern_that_is_not_a_regex_is_dropped_and_says_what_is_lost() {
 
 /// A `--config` blob carrying nothing but a content scan must reach the launch.
 ///
-/// It did not: the override site asked `is_empty`, which answers "are there mounts to lay down",
-/// and a scan lays down none — so the whole table was dropped after its own validation had already
-/// printed warnings about it. Measured on the shipped binary, same project each time: `[fs] deny`
-/// through `--config` refused the file (rc=1), `[fs] scan` through `--config` did not (rc=0), the
-/// same scan in a `.sbx.toml` did, and adding an unrelated `deny` to the blob made the scan work
-/// again — which is what named `is_empty` as the cause rather than the table or the layering.
+/// The override site asks whether the table declares anything, not `is_empty`, which answers "are
+/// there mounts to lay down". A scan lays down none, so asked that way the whole table would be
+/// dropped after its own validation has printed warnings about it.
 #[test]
 fn a_one_shot_override_carrying_only_a_scan_still_closes_the_file() {
     let resolved = with_override(
@@ -9779,16 +9769,14 @@ fn a_scan_ceiling_of_zero_is_refused_rather_than_obeyed() {
     );
 }
 
-/// The name this test used to carry — "the tighter ceiling wins" — was the misreading itself, and
-/// it pinned the fold at `min`. `scan_max_kb` is how many bytes of a file the content lens examines
-/// before letting the open through, so the *larger* number is the tighter policy: it closes more
+/// The *larger* window wins. `scan_max_kb` is how many bytes of a file the content lens examines
+/// before letting the open through, so the larger number is the tighter policy: it closes more
 /// files. The sibling test `a_scan_ceiling_of_zero_is_refused_rather_than_obeyed` says the same
 /// thing from the bottom of the range — a ceiling of zero "would read nothing and call every file
 /// clean" — which is what makes the direction unambiguous.
 ///
-/// It matters because `[fs]` carries no trust gate, on the grounds that it "can only take access
-/// away from the cage": under `min`, an untrusted project's `scan_max_kb = 1` shrank the user's own
-/// window and let every credential past the first KiB through.
+/// Under `min`, a layer's `scan_max_kb = 1` would shrink the user's own window and let every
+/// credential past the first KiB through.
 #[test]
 fn scan_patterns_union_across_layers_and_the_wider_window_wins() {
     let mut base = super::fspolicy::FsPolicy {
@@ -11047,9 +11035,9 @@ fn an_untrusted_project_allowlist_is_dropped_with_a_warning() {
 fn a_trusted_project_deny_carves_out_of_allow() {
     // deny always wins: a broad allow with a deny carve-out blocks the carve-out. The table is the
     // *project* layer, which is what this test is named for and what its sibling
-    // `a_trusted_project_allowlist_is_classified` also feeds; passing it as the global layer left
-    // the project argument an inert `RawConfig::default()`, so the branch under test never ran and
-    // the assertions were satisfied by the global one — which
+    // `a_trusted_project_allowlist_is_classified` also feeds; passed as the global layer, it would
+    // leave the project argument an inert `RawConfig::default()`, the branch under test would never
+    // run, and the assertions would be satisfied by the global one — which
     // `a_malformed_entry_in_either_list_is_dropped_keeping_the_valid_ones` covers below.
     let r = resolve_no_plugins(
         RawConfig::default(),
@@ -11158,8 +11146,8 @@ fn a_malformed_deny_entry_under_the_denylist_posture_names_the_host_it_leaves_re
 }
 
 /// A `deny` entry naming a host no request can name is dropped with the spelling to write, and the
-/// warning names what the drop costs. It denied nothing before it was refused: a request to
-/// `1.1.1.1` names another host, and one naming the entry's is refused as malformed.
+/// warning names what the drop costs. Kept, it would deny nothing: a request to `1.1.1.1` names
+/// another host, and one naming the entry's is refused as malformed.
 #[test]
 fn a_deny_entry_no_request_can_match_is_dropped_with_the_spelling_to_write() {
     let table = RawConfig {
@@ -12003,15 +11991,14 @@ fn a_secret_without_a_name_is_named_after_its_host() {
 /// A default name comes from the classified **host**, not from the raw section key.
 ///
 /// A key may carry a path, and a path is held to nothing like `is_valid_hostname`: `classify`
-/// accepts a `}` and the `${...}` spelling inside one. The name is rendered as `${name}` wherever
-/// a value is withheld and into every diagnostic naming the credential, so a default taken from
-/// the key could forge a placeholder. That is what `validate_secret_name` refuses for a name an
-/// author wrote, and the default skipped that gate entirely.
+/// accepts a `}` and the `${...}` spelling inside one. The name is rendered as `${name}` wherever a
+/// value is withheld and into every diagnostic naming the credential, so a default taken from the
+/// key could forge a placeholder. That is what `validate_secret_name` refuses for a name an author
+/// writes, and the default does not go through that gate.
 ///
 /// The other half of what a path could carry is closed one layer down: the rule grammar refuses a
 /// control character in any entry, so a key spelling one is not classified at all. Both halves are
-/// asserted here, because the second is the reason the first no longer needs its own hostile
-/// fixture.
+/// asserted here, because the second is the reason the first needs no hostile fixture of its own.
 #[test]
 fn a_default_secret_name_is_the_host_alone_and_never_a_path_the_key_carried() {
     let poisoned = vhs(
@@ -12127,11 +12114,11 @@ fn dedup_declared(name: &str, sets: &[&str]) -> HeaderSecret {
 
 /// The dedup asks what a declaration *writes*, not what it is named by.
 ///
-/// A signed declaration's `header` is only the first its plugin's manifest lists, so two signers
-/// for one host whose manifests lead with different headers and agree on a later one read as
-/// unrelated — and both went on the wire, putting two copies of the shared header on the request.
-/// That is the exact collision this function exists to prevent, on the declarations most likely to
-/// produce it: a signer writes several headers by design.
+/// A signed declaration's `header` is only the first its plugin's manifest lists. Compared by it,
+/// two signers for one host whose manifests lead with different headers and agree on a later one
+/// would read as unrelated, and both would go on the wire, putting two copies of the shared header
+/// on the request. That is the exact collision this function exists to prevent, on the declarations
+/// most likely to produce it: a signer writes several headers by design.
 #[test]
 fn two_signers_sharing_any_header_on_one_host_are_deduped() {
     let declared = dedup_declared;
@@ -12185,9 +12172,9 @@ fn two_signers_sharing_any_header_on_one_host_are_deduped() {
 
 /// A declaration supersedes *every* one it collides with, not just the first.
 ///
-/// Two signers to one host that share no header are two credentials, and both legitimately stand.
-/// A third signer writing both their headers collides with both, and superseding only the first
-/// left the second still injecting its header beside the new signer's own copy of it — the
+/// Two signers to one host that share no header are two credentials, and both legitimately stand. A
+/// third signer writing both their headers collides with both, and superseding only the first would
+/// leave the second still injecting its header beside the new signer's own copy of it — the
 /// duplicate on the wire reached the long way round.
 #[test]
 fn a_signer_writing_two_headers_supersedes_both_declarations_that_wrote_them() {
@@ -12537,9 +12524,8 @@ fn the_timezone_layers_from_any_source_and_a_bad_name_leaves_the_zone_in_effect(
     }
 
     // The one-shot override, the last layer and the one the guide tells a reader to use. The
-    // overlay fold that carries it is a hand-written field list, and its own comment records having
-    // dropped a field in silence three times — the compiler catches an unnamed field there, nothing
-    // catches a named one that is never applied.
+    // overlay fold that carries it is a hand-written field list: the compiler catches an unnamed
+    // field there, nothing catches a named one that is never applied.
     let base = resolve_no_plugins(zoned("Europe/Paris"), None);
     let r = with_override(base, zoned("Asia/Tokyo"));
     assert_eq!(r.timezone.as_deref(), Some("Asia/Tokyo"));
@@ -12557,8 +12543,8 @@ fn the_timezone_layers_from_any_source_and_a_bad_name_leaves_the_zone_in_effect(
 fn a_baseline_only_field_written_under_an_app_says_so_instead_of_vanishing() {
     // The motivating case is `timezone`, and it is the shape of the problem rather than one field:
     // an app profile is a subset of the baseline schema, so a key a reader met in the guide can be
-    // real *and* have no effect here. Before this, serde dropped it and the only symptom was the
-    // value not applying.
+    // real *and* have no effect here. Dropped by serde without a word, its only symptom would be
+    // the value not applying.
     let global: RawConfig = toml::from_str(
         "[app.demo]\ncmd = \"demo\"\ntimezone = \"Europe/Paris\"\nmemory_maxx = \"8G\"\n",
     )
@@ -12808,10 +12794,10 @@ fn a_policy_with_rules_and_a_shared_credential_group() -> Resolved {
     resolve_no_plugins(base, None)
 }
 
-/// `--config 'network.capture = "headers"'` is the documented way to watch an app's traffic for
-/// one launch. Read as a policy of its own, that table replaced the configured one and dropped
-/// every rule and group of the app it was meant to observe, so the app under observation was not
-/// the app at all. A table with no `mode` amends instead.
+/// `--config 'network.capture = "headers"'` is the documented way to watch an app's traffic for one
+/// launch. Read as a policy of its own, that table would replace the configured one and drop every
+/// rule and group of the app it is meant to observe, so the app under observation would not be the
+/// app at all. A table with no `mode` amends instead.
 #[test]
 fn a_mode_less_one_shot_network_table_adds_to_the_policy_rather_than_replacing_it() {
     let applied = with_override(
@@ -12880,8 +12866,8 @@ fn an_http2_entry_for_port_zero_is_dropped_with_a_warning() {
 }
 
 /// A table that amends adds its lists to the ones below, the groups and `http2` hosts included.
-/// Those two were set rather than extended, so a layer naming one group of its own dropped the
-/// groups of the bundle it was laid over, and the app's sign-in broke at its next request.
+/// Were those two set rather than extended, a layer naming one group of its own would drop the
+/// groups of the bundle it is laid over, and the app's sign-in would break at its next request.
 #[test]
 fn an_amending_network_table_adds_its_groups_and_http2_hosts_to_the_ones_below() {
     let base: RawConfig = toml::from_str(
@@ -12918,10 +12904,10 @@ fn an_amending_network_table_adds_its_groups_and_http2_hosts_to_the_ones_below()
     );
 }
 
-/// A posture that replaces the table keeps the `shared_credential` groups when it declares none.
-/// A group opens no host. Dropped, the leak tripwire under `--net allow` refused an app's own
-/// session token on its way between the hosts of one service, which the configuration it replaced
-/// let through: the posture meant to open the network broke the sign-in.
+/// A posture that replaces the table keeps the `shared_credential` groups when it declares none. A
+/// group opens no host. Without the groups, the leak tripwire under `--net allow` would refuse an
+/// app's own session token on its way between the hosts of one service, which the configuration it
+/// replaces lets through: the posture meant to open the network would break the sign-in.
 #[test]
 fn a_replacing_one_shot_posture_keeps_the_shared_credential_groups() {
     for (spelling, text) in [
@@ -14258,12 +14244,12 @@ fn secret_signed_by(name: &str) -> RawHostSecret {
     }
 }
 
-/// The `[plugin.<name>]` table has to reach a signer wherever the credential naming it is declared.
-/// The signer half of the walk was written for the baseline's credentials and nowhere else, so an
-/// app's own credential and a declared operation's `[inject]` reached the launch with an empty
-/// `HostConfig`: the plugin ran with neither the configured environment nor its provisioned
-/// program, from a table that was correct. The same walk then reported that table as matching no
-/// secret, which reads as a typo in a name that was right.
+/// The `[plugin.<name>]` table has to reach a signer wherever the credential naming it is declared:
+/// an app's own credential and a declared operation's `[inject]` take the answer as the baseline's
+/// do. Left out of the signer half of the walk, either would reach the launch with an empty
+/// `HostConfig`, and the plugin would run with neither the configured environment nor its
+/// provisioned program, from a table that is correct. The same walk would then report that table as
+/// matching no secret, which reads as a typo in a name that is right.
 #[test]
 fn a_signer_named_by_an_app_or_a_task_gets_its_plugin_table() {
     let reg = PluginRegistry::with_signers([signer_reading("aws-sigv4", &["AWS_REGION"])]);
@@ -14370,16 +14356,16 @@ fn a_brokers_and_a_registrys_credential_get_their_plugin_table() {
 
 /// A baseline credential an app **inherits** must keep the `[plugin.<name>]` answer.
 ///
-/// `merge_app` restores the pre-posture snapshot wholesale — `self.secrets =
-/// self.declared_secrets.clone()` — so anything applied to `secrets` after that snapshot was taken
-/// is thrown away on the app path. `apply_plugin_host_config` ran after it, so every inherited
-/// baseline credential resolved through a plugin reached the launch with an empty `HostConfig`:
-/// `resolver`'s `CagePlan` then gave the plugin neither the configured environment nor its
+/// `merge_app` restores the pre-posture snapshot wholesale —
+/// `self.secrets = self.declared_secrets.clone()` — so anything applied to `secrets` after that
+/// snapshot is taken is thrown away on the app path. Answered after it, every inherited baseline
+/// credential resolved through a plugin would reach the launch with an empty `HostConfig`:
+/// `resolver`'s `CagePlan` would then give the plugin neither the configured environment nor its
 /// `nix:`-provisioned program.
 ///
-/// The asymmetry is the tell: an app's *own* secrets kept their answer (they are mutated in place
-/// through `apps.values_mut()`), so `sbx run` and `sbx app run <name>` resolved one declaration two
-/// different ways.
+/// An app's *own* secrets are mutated in place through `apps.values_mut()` and keep their answer
+/// either way, so `sbx run` and `sbx app run <name>` would resolve one declaration two different
+/// ways.
 #[test]
 fn an_app_inherits_a_baseline_credentials_plugin_host_config() {
     let reg = PluginRegistry::with([plugin_reading("vault", &["VAULT_ADDR"], &[])]);
@@ -14423,11 +14409,11 @@ fn an_app_inherits_a_baseline_credentials_plugin_host_config() {
 /// table too.
 ///
 /// `apply_override` builds the override's credentials from a registry it loads itself, so every
-/// plugin instance they carry starts on `HostConfig::default()`, and nothing answers the table
-/// after it: `resolve` has already run both halves of the walk by then. So a `vault://` ref handed
-/// to one launch reached the resolver cage with none of the configured environment, while the
-/// byte-identical declaration written in the config reached it with all of it — one declaration
-/// resolving two different ways depending on which plane carried it.
+/// plugin instance they carry starts on `HostConfig::default()`, and `resolve` has already run both
+/// halves of the walk by then. Unless the override answers the table itself, a `vault://` ref
+/// handed to one launch reaches the resolver cage with none of the configured environment, while
+/// the byte-identical declaration written in the config reaches it with all of it — one declaration
+/// resolving two different ways depending on which plane carries it.
 ///
 /// The plugin is placed on disk because `apply_override` reads the registry from
 /// [`crate::store::Layout::from_env`] rather than from the registry the resolve was given.
@@ -14626,9 +14612,8 @@ fn a_plugin_reached_only_from_a_task_still_gets_its_host_table() {
             "https://vault.example.com".to_string()
         )]
     );
-    // And the table is not reported as naming nothing, which is the visible half of the same bug:
-    // the name was correct, so a "check the spelling" warning would send the user looking for a
-    // typo that is not there.
+    // And the table is not reported as naming nothing: the name is correct, so a "check the
+    // spelling" warning would send the user looking for a typo that is not there.
     assert!(
         !r.warnings.iter().any(|w| w.contains("no secret uses")),
         "the table matched a task, so nothing is unmatched: {:?}",
@@ -15609,8 +15594,8 @@ fn a_per_secret_header_and_type_override_the_defaults() {
 
 #[test]
 fn neither_a_secret_nor_a_default_header_is_an_error() {
-    // no `header` on the entry and none in the defaults — the same explicit error as before,
-    // never a silent built-in default
+    // no `header` on the entry and none in the defaults: an explicit error, never a silent built-in
+    // default
     let d = SecretDefaults::from_raw(&raw_defaults(&["sops"], Some("p.yaml"), None, None));
     let err = vhs("h.test", terse_bare("k"), &d).unwrap_err();
     assert!(err.contains("set `header`"), "{err}");
@@ -16187,16 +16172,15 @@ fn an_unknown_plugin_key_is_named_once_for_each_file_that_holds_it() {
     }
 }
 
-/// The three tables the sweep still walked past, and for a sharper reason than `[mise]`.
+/// A key sbx does not know is named in `[distro]`, `[task.defaults]` and `[secret.defaults]` too.
 ///
-/// `[distro]`, `[task.defaults]` and `[secret.defaults]` had no `rest` bag at all, so a key sbx
-/// does not know was not merely unreported: it was dropped at the parse with nothing left to name.
-/// Each decides something the writer cares about, and each is written by hand: which userland the
-/// cage runs, the ceiling every task inherits, which resolver a terse key reaches through. A
-/// misspelling in one reads as a setting in force while deciding nothing.
+/// Without a `rest` bag on each of the three, such a key would be dropped at the parse with nothing
+/// left to name. Each decides something the writer cares about, and each is written by hand: which
+/// userland the cage runs, the ceiling every task inherits, which resolver a terse key reaches
+/// through. A misspelling in one reads as a setting in force while deciding nothing.
 ///
-/// Written as TOML rather than as a literal struct, because the bag is what is being added: the
-/// same document had to parse before, and the keys had to be gone.
+/// Written as TOML rather than as a literal struct, because the bag is what is under test: the
+/// document has to parse, and the unknown keys have to be kept.
 #[test]
 fn an_unknown_key_under_distro_or_a_defaults_table_is_named() {
     let doc = "\
@@ -16241,7 +16225,7 @@ fn an_unknown_key_under_network_is_named() {
     // `[network]` is the largest table in the schema and the one most often written by hand, so a
     // key it does not know is the one most likely to read as a rule in force while deciding
     // nothing. Ignoring it is the forward-compatibility contract; passing over it in silence is
-    // not, and this table carried no report of its own until it held the egress groups.
+    // not.
     let raw = RawConfig {
         network: Some(NetworkField::Table(NetworkTable {
             shared_credential: vec![],
@@ -18400,10 +18384,10 @@ fn a_reservation_that_cannot_be_kept_is_refused() {
 ///
 /// `build_net_groups` drops a malformed or nested entry with a warning, and a list referencing the
 /// group gets the rest. A `deny` entry or a `reserve` key sbx cannot read stops the launch, so a
-/// host its author meant to restrict is not left open; the same entry inside a group referenced
-/// from either only warned, and the launch went on without it. The witnesses are the same group
-/// from `allow` and `mute`, where the omission is the safe direction and the build's warnings are
-/// the whole note, and a clean group from `deny`.
+/// host its author meant to restrict is not left open, and the same entry inside a group referenced
+/// from either has to stop it too. The witnesses are the same group from `allow` and `mute`, where
+/// the omission is the safe direction and the build's warnings are the whole note, and a clean
+/// group from `deny`.
 #[test]
 fn a_group_that_left_an_entry_out_stops_a_launch_where_that_fails_open() {
     let (groups, w) = make_groups(&[
@@ -18812,7 +18796,7 @@ fn apps_network_adds_its_rules_to_every_filtering_app_and_keeps_each_mode() {
         r.apps["open"].network
     );
     // An app the table amended reports the project as the layer that set its policy, including one
-    // that had no policy of its own and so reported the built-in default before.
+    // that has no policy of its own and would otherwise report the built-in default.
     for app in ["denying", "inheriting"] {
         assert_eq!(r.apps[app].network_origin, Provenance::Project, "`{app}`");
     }

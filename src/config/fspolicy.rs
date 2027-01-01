@@ -109,12 +109,11 @@ impl FsPolicy {
         // reads nothing would pass every file", and the supervisor's own warning says a file past
         // the ceiling "is open to the cage on the strength of its start alone".
         //
-        // Taking the minimum therefore let a layer widen what another had narrowed — the exact
-        // thing the rule beside it forbids, and the thing this whole table's exemption from the
-        // trust gate rests on ("it can only take access away from the cage"). `[fs]` is honoured
-        // from an untrusted project, so `scan_max_kb = 1` in a cloned repo's `.sbx.toml` used to
-        // shrink the user's own `[fs] scan` window to one KiB and let every credential past the
-        // first line through.
+        // Taking the minimum would let a layer widen what another narrowed — the exact thing the
+        // rule beside it forbids: `scan_max_kb = 1` in a project's `.sbx.toml` would shrink the
+        // user's own `[fs] scan` window to one KiB and let every credential past the first line
+        // through. An untrusted project's value is dropped before it gets here; the rule is for the
+        // layers that are honoured.
         //
         // The cost of the other direction is bounded and falls on the project that asked for it: a
         // larger window is more bytes read per open in its own cage, never access granted.
@@ -460,15 +459,15 @@ mod tests {
         assert!(FsPolicy::default().is_empty());
     }
 
-    /// A mask entry is a pattern from any layer, including a project nobody approved, and the
-    /// `[fs]` is the one table with no trust gate, and the reason given is that "it can only take
-    /// access away from the cage". `scan_max_kb` is the field where the fold decided whether that
-    /// stays true: it is how many bytes of a file the content lens examines before letting the open
-    /// through, so a *larger* number closes more files and a smaller one closes fewer.
+    /// An `[fs]` mask needs no trust gate, since a mask can only take access away from the cage.
+    /// `scan_max_kb` is not a mask: it is how many bytes of a file the content lens examines before
+    /// letting the open through, so a *larger* number closes more files and a smaller one closes
+    /// fewer. It is gated, and dropped from an untrusted project; this is the rule for the layers
+    /// that are honoured.
     ///
-    /// Folding by `min` therefore let a layer widen what another had narrowed — and since the table
-    /// is honoured from an untrusted project, `scan_max_kb = 1` in a cloned repo's `.sbx.toml`
-    /// shrank the user's own window to one KiB and let every credential past the first line through.
+    /// Folded by `min`, it would let a layer widen what another narrowed: `scan_max_kb = 1` in one
+    /// layer would shrink the user's own window to one KiB and let every credential past the first
+    /// line through.
     #[test]
     fn a_union_can_only_ever_widen_the_scan_window_never_shrink_it() {
         let with_ceiling = |kb: Option<u64>| FsPolicy {

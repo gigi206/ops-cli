@@ -256,11 +256,10 @@ fn a_wildcard_domain_matches_its_apex_and_below_but_never_a_bare_suffix() {
 
 #[test]
 fn the_default_policy_is_the_constructor_and_keeps_connection_reuse() {
-    // The regression this replaced a `derive(Default)` for: a derived default fills each field
-    // with its *type's* default, so `pool` came out `false` while `new` sets it `true`. It was
-    // invisible while the built-in posture was `shared` (this policy was never the one a launch
-    // used); the day the default posture became an allowlist, every unconfigured cage lost
-    // connection reuse and paid a fresh upstream handshake per request, silently.
+    // Not a `derive(Default)`: a derived default fills each field with its *type's* default, so
+    // `pool` would come out `false` while `new` sets it `true`. The default posture is an
+    // allowlist, so every unconfigured cage would lose connection reuse and pay a fresh upstream
+    // handshake per request, silently.
     assert_eq!(
         EgressPolicy::default(),
         EgressPolicy::new(Vec::new(), Vec::new())
@@ -1594,9 +1593,9 @@ fn canonical_segments_normalizes_the_path() {
 
 #[test]
 fn a_deny_refuses_the_path_spellings_a_server_folds_back_onto_it() {
-    // The finding this closes: `deny host/secret` compared the raw target, so any spelling the
-    // origin folds back onto `/secret` walked past it. The rule and the request are canonicalized
-    // by the same function, so closing it for one closes it for both.
+    // Compared against the raw target, `deny host/secret` would let through any spelling the origin
+    // folds back onto `/secret`. The rule and the request are canonicalized by the same function,
+    // so what holds for one holds for both.
     let p = EgressPolicy::new(vec![rule("api.test")], vec![rule("api.test/secret")]);
     for spelling in [
         "/secret",
@@ -2131,19 +2130,19 @@ fn mute_covers_cleartext_port_80_and_is_transport_agnostic() {
     // :443 (TLS) — muted, as before.
     let p = Some("/service/update2/json");
     assert!(policy.muted("update.googleapis.com", 443, p, Some("POST")));
-    // :80 (cleartext HTTP) — now ALSO muted (the gap this fix closes).
+    // :80 (cleartext HTTP) is muted too.
     assert!(policy.muted("update.googleapis.com", 80, p, Some("POST")));
     // An arbitrary other port too — `mute` names a host, not a port.
     assert!(policy.muted("update.googleapis.com", 8080, Some("/x"), Some("GET")));
     // A different host is still not muted.
     assert!(!policy.muted("api.example.com", 80, Some("/x"), Some("GET")));
-    // A WebSocket upgrade is a transport too, and this test's name has always claimed to cover
-    // one. It did not: the `WS` verb was read through the allow side's opt-in, so the bare-host
-    // mute below silenced every port and scheme and then let the loudest refusal of all through.
+    // A WebSocket upgrade is a transport too, and this test's name claims to cover one. Read
+    // through the allow side's opt-in, the `WS` verb would leave a bare-host mute silencing every
+    // port and scheme and then letting the loudest refusal of all through.
     assert!(policy.muted("update.googleapis.com", 443, Some("/ws"), Some("WS")));
 
-    // Transport-agnostic on the RULE side too: an `http://` mute (an `L7Clear` rule, previously
-    // ignored by `muted`) now silences the host on both schemes.
+    // Transport-agnostic on the RULE side too: an `http://` mute (an `L7Clear` rule) silences the
+    // host on both schemes.
     let clear =
         EgressPolicy::new(vec![], vec![]).with_mute(vec![rule("http://clients2.google.com")]);
     assert!(clear.muted(
@@ -2661,8 +2660,7 @@ fn a_host_level_deny_suppresses_a_splice_deny_wins() {
 fn a_host_level_regex_or_url_deny_suppresses_a_splice() {
     // The deny-wins guarantee reaches the splice path: a deny that matches the path-less CONNECT
     // request (`https://host[:port]/`) suppresses a `tcp://` allow, so `deny host` cannot be
-    // bypassed by raw-splicing the same host. (Ports below are 443, which lies in both the old
-    // {80,443} bare default and the later {443} one, so these stay stable across that change.)
+    // bypassed by raw-splicing the same host. The ports below are 443, the bare default.
 
     // a host-level regex deny (no path) matches the synthetic URL → suppresses the splice, and
     // the decision names the deciding deny (so `sbx test net` can explain why it did not splice).

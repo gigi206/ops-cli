@@ -125,9 +125,9 @@ pub(crate) struct CliOverrides {
     /// `--net <posture|allow=…|deny=…>` — the network posture (last wins).
     pub(crate) net: Vec<String>,
     /// `--fs <deny=<path>|readonly=<path>>` — one filesystem mask for this launch, repeatable and
-    /// **accumulating** rather than last-wins: every other typed flag names one setting, while this
-    /// one names an entry in a list that unions across every layer. A mask only takes access away,
-    /// so two of them never conflict and there is nothing for a later one to win.
+    /// **accumulating** rather than last-wins, since it names an entry in a list that unions across
+    /// every layer. A mask only takes access away, so two of them never conflict and there is
+    /// nothing for a later one to win.
     pub(crate) fs: Vec<String>,
     /// `--gui <none|offscreen|wayland>` — the display posture (last wins).
     pub(crate) gui: Vec<String>,
@@ -509,11 +509,11 @@ fn collect_from(cli: &CliOverrides, ambient: &AmbientOverrides) -> Result<Overri
 /// global-config affordance, and an override shapes *the* launch rather than defining apps. They
 /// are dropped (ignored downstream), so the notice is the only signal.
 ///
-/// The fields [`overlay_into`] drops outright are named too, from [`DROPPED_TABLES`]. They used to
-/// be passed over in silence on the argument that each is declared in a config someone reads rather
-/// than assembled on a command line: true of where they belong, and no help to the author who has
-/// just written one on a command line and is about to watch it govern nothing. A blob that declares
-/// only such a field is an override that changes nothing, and it exited reporting success.
+/// The fields [`overlay_into`] drops outright are named too, from [`DROPPED_TABLES`]. That each is
+/// declared in a config someone reads rather than assembled on a command line is true of where they
+/// belong, and no help to the author who has just written one on a command line and is about to
+/// watch it govern nothing. A blob that declares only such a field is an override that changes
+/// nothing, and without the notice it would exit reporting success.
 ///
 /// `blob_groups` and `dropped` are decided per blob by the caller rather than read off the merged
 /// sides, for the reason an unknown key is: `network` is a **scalar** field, so a later blob's
@@ -558,9 +558,8 @@ fn push_ignored_field_notices(
 ///
 /// One table rather than a branch per field, because the list is the part that goes stale: the fold
 /// names every field of the schema and binds the dropped ones to `_`, so the compiler makes it
-/// complete, and nothing made this list complete. It named `nixpkgs`, which the fold carries, and
-/// omitted `flakes`, `accepts_fresh_releases` and the four package-table backends, which it does
-/// not. The guard below counts the `_` bindings against this table's length.
+/// complete, and nothing makes this list complete: it could name a field the fold carries, or omit
+/// one it does not. The guard below counts the `_` bindings against this table's length.
 ///
 /// The reasons are the fold's own, so an author reads one story whichever side they arrive from.
 #[allow(clippy::type_complexity)]
@@ -811,12 +810,11 @@ fn push_env_source_notices(env_side: &RawConfig, cli_side: &RawConfig, notices: 
 /// precedence sides. `[app.*]` rides along (ignored downstream but noticed).
 fn overlay_into(mut base: RawConfig, higher: RawConfig) -> RawConfig {
     // `higher` is destructured **exhaustively**, and that is the point of writing it this way. This
-    // fold is a hand-written list of fields with nothing above it checking the list is complete, and
-    // it has now dropped a field in silence three times (`limits`, then `[fs]` twice over). Naming
-    // every field makes the compiler refuse the next schema addition until this function says what
-    // becomes of it — the one guard that cannot itself be forgotten, where a test only catches what
-    // someone remembered to write. A field the override deliberately does not carry is bound to `_`
-    // with its reason, never omitted.
+    // fold is a hand-written list of fields, and a list with nothing to check it drops a field in
+    // silence. Naming every field makes the compiler refuse the next schema addition until this
+    // function says what becomes of it — the one guard that cannot itself be forgotten, where a
+    // test only catches what someone remembered to write. A field the override deliberately does
+    // not carry is bound to `_` with its reason, never omitted.
     let RawConfig {
         allow_insecure_http,
         // What every app of the project shares, the install pools it may read and the rules
@@ -2504,9 +2502,9 @@ mod tests {
 
     #[test]
     fn every_launch_field_survives_the_merge_into_the_overlay() {
-        // Regression guard: the fold must copy *every* launch field into the merged overlay — a
-        // field dropped here (as `limits` once was, in the fold and in the repeated-blob merge)
-        // silently defeats its validation and application downstream.
+        // The fold must copy *every* launch field into the merged overlay. A field dropped here, in
+        // the fold or in the repeated-blob merge, would silently defeat its validation and
+        // application downstream.
         let ov = collect_cli(Cli {
             config: &[r#"
                 nixpkgs = "nixos-23.11"
@@ -2547,10 +2545,11 @@ mod tests {
     }
 
     /// `[secret]` is keyed by destination host, exactly as `env`, `packages`, `open` and `service`
-    /// are keyed by name, and those four have always merged. This one replaced the whole table: an
-    /// `SBX_CONFIG` declaring the credential for one host and a `--config` declaring another left
-    /// only the second, with no notice at all. The launch then went out without a credential the
-    /// user had written, and the symptom is a `401` from a host nobody was told had been dropped.
+    /// are keyed by name, and it merges as those four do. Were the whole table replaced, an
+    /// `SBX_CONFIG` declaring the credential for one host and a `--config` declaring another would
+    /// leave only the second, with no notice at all. The launch would then go out without a
+    /// credential the user wrote, and the symptom is a `401` from a host nobody was told had been
+    /// dropped.
     #[test]
     fn two_secret_blobs_keep_both_hosts_and_say_so() {
         let ov = collect_cli(Cli {
@@ -2824,7 +2823,7 @@ mod tests {
         );
     }
 
-    // --- typed flags (increment 2) ---
+    // --- typed flags ---
 
     #[test]
     fn a_typed_net_posture_and_the_allow_deny_dsl_parse() {
@@ -3302,8 +3301,8 @@ mod tests {
 
     #[test]
     fn a_typed_fs_flag_names_the_list_it_writes_and_accumulates() {
-        // Two masks, one per list, from one command line. `--fs` is the only typed flag that is not
-        // last-wins: a mask takes access away, so two of them never conflict.
+        // Several masks, over both lists, from one command line. `--fs` accumulates rather than
+        // taking the last one: a mask takes access away, so two of them never conflict.
         let ov = collect_cli(Cli {
             fs: &["deny=prod.key", "readonly=Cargo.lock", "deny=certs/*.pem"],
             ..Default::default()
@@ -3382,10 +3381,10 @@ mod tests {
 
     #[test]
     fn a_config_blob_seccomp_devices_and_ssh_agent_survive_the_fold() {
-        // Regression guard for a bug this fold has produced twice: `overlay_into` merges field by
-        // field with nothing to check the list is complete, so a table it forgets is dropped in
-        // *silence* — a --config blob's grant simply never reaches apply. Every `allow`-shaped
-        // security table belongs here, and a new one must be added the day it is written.
+        // `overlay_into` merges field by field, and a table it binds without folding both sides is
+        // dropped in *silence* — a --config blob's grant simply never reaches apply. Every
+        // `allow`-shaped security table belongs here, and a new one must be added the day it is
+        // written.
         let ov = collect_cli(Cli {
             config: &["[seccomp]\nallow = [\"ptrace\"]\n\
                  [devices]\nallow = [\"/dev/kvm\"]\n\
@@ -3409,12 +3408,11 @@ mod tests {
 
     #[test]
     fn a_config_blob_fs_mask_survives_every_side_of_the_fold() {
-        // Third occurrence of the bug the test above guards, and the one that got through it: `[fs]`
-        // is not `allow`-shaped, so it was absent from `overlay_into` while `apply_override` read it
-        // — a `--config` mask was dropped in silence, and silence on this table means the path the
-        // invoker asked to close stays READABLE. One blob alone could not catch it (an empty base
-        // takes the higher side wholesale); it takes a second blob, or the ambient side, to expose
-        // which position is thrown away. Both are pinned here.
+        // `[fs]` is not `allow`-shaped, so the test above does not hold it. A `--config` mask
+        // absent from `overlay_into` would be dropped in silence, and silence on this table means
+        // the path the invoker asked to close stays READABLE. One blob alone cannot catch it (an
+        // empty base takes the higher side wholesale); it takes a second blob, or the ambient side,
+        // to expose which position is thrown away. Both are pinned here.
         let repeated = collect_cli(Cli {
             config: &[
                 "[fs]\ndeny = [\".env\"]\nreadonly = [\"Cargo.lock\"]",
@@ -3452,12 +3450,9 @@ mod tests {
             fs.deny
         );
 
-        // `scan` is the field that reproduced this bug a third time: it closes a file by its
-        // CONTENT, so a dropped pattern is a credential the cage keeps reading. Measured on the
-        // shipped binary before the fix, with the same project either way: `[fs] deny` through
-        // `--config` refused the file (rc=1) while `[fs] scan` through `--config` did not (rc=0),
-        // and the same `scan` in a `.sbx.toml` did — the warnings fired on both planes, so the
-        // table looked wired while the launch saw nothing.
+        // `scan` closes a file by its CONTENT, so a dropped pattern is a credential the cage keeps
+        // reading. Its warnings fire whether or not the fold carries it, so a dropped one would
+        // leave the table looking wired while the launch sees nothing.
         let scanned = collect_cli(Cli {
             config: &[
                 "[fs]\nscan = [\"sk-[A-Za-z0-9]{20,}\"]\nscan_max_kb = 512",
@@ -3481,10 +3476,10 @@ mod tests {
         assert_eq!(fs.scan_max_kb, Some(512));
     }
 
-    /// The same union, read from the notice side. `[fs]` was listed among the *replaced* scalars,
-    /// which note a field only when the command line left it unset — but the fold above unions the
-    /// two sides, so a command line carrying any `[fs]` of its own suppressed the notice while the
-    /// ambient mask went on applying. The rule is `forward`'s: a unioned field is named whenever
+    /// The same union, read from the notice side. `[fs]` is not one of the *replaced* scalars,
+    /// which note a field only when the command line left it unset: the fold above unions the two
+    /// sides, so a command line carrying any `[fs]` of its own would suppress the notice while the
+    /// ambient mask goes on applying. The rule is `forward`'s: a unioned field is named whenever
     /// the environment contributed to it.
     #[test]
     fn an_ambient_fs_mask_is_named_even_when_the_command_line_carries_one() {
@@ -4089,9 +4084,9 @@ mod tests {
     /// A blob whose every field the fold drops says so, instead of succeeding at nothing.
     ///
     /// This is the shape the notice exists for: one table on a command line, no file to re-read,
-    /// and a launch that behaves exactly as if the flag had not been typed. `[broker.*]` is the
-    /// case that prompted it, and the ambient blob reaches the same notice, since an `SBX_CONFIG`
-    /// left in a shell is the one nobody is looking at.
+    /// and a launch that behaves exactly as if the flag had not been typed. `[broker.*]` is such a
+    /// table, and the ambient blob reaches the same notice, since an `SBX_CONFIG` left in a shell
+    /// is the one nobody is looking at.
     #[test]
     fn a_blob_that_declares_only_a_dropped_table_is_told_so() {
         let ov = collect_cli(Cli {
@@ -4117,8 +4112,7 @@ mod tests {
             amb.notices()
         );
 
-        // And a field the fold *carries* is not among them: `nixpkgs` was named as dropped by the
-        // prose this replaced, and it is applied.
+        // And a field the fold *carries* is not among them: `nixpkgs` is applied.
         let carried = collect_cli(Cli {
             config: &["nixpkgs = \"nixos-24.05\""],
             ..Default::default()
@@ -4134,10 +4128,9 @@ mod tests {
     /// Every field the fold binds to `_` is one this module names, and no other.
     ///
     /// The fold is exhaustive by construction: adding a field to the schema fails to compile until
-    /// it says what becomes of it. Nothing made the *notice* list complete, and it drifted twice
-    /// over, in both directions at once -- it claimed `nixpkgs`, which the fold carries, and missed
-    /// four package-table backends, which it drops. So the two lists are compared here rather than
-    /// kept in step by hand.
+    /// it says what becomes of it. Nothing makes the *notice* list complete, and it can drift in
+    /// both directions: claim a field the fold carries, or miss one it drops. So the two lists are
+    /// compared here rather than kept in step by hand.
     ///
     /// Two fields are exceptions, and only two. `rest` is the unknown-key bag, reported per blob
     /// against the blob that wrote it before this merge runs at all. `net_group_files` is not a

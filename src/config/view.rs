@@ -2968,12 +2968,6 @@ mod tests {
         }
     }
 
-    /// A `flake:` package's pinned revision surfaces in its view, looked up by the package locator
-    /// — and a floating package (no lock entry) shows none. The lookup key is the declared
-    /// reference, which is byte-identical to the locator; asserting that here guards the silent
-    /// miss the projection would otherwise hide if the two ever diverged. Covers both the baseline
-    /// `packages:` line and an app's compact package list, since a profile may declare its flake
-    /// package in an app overlay rather than the baseline.
     #[test]
     fn a_pinned_deb_hash_surfaces_keyed_by_the_url_locator() {
         use crate::config::Package;
@@ -2996,6 +2990,12 @@ mod tests {
         assert_eq!(package_view(&deb, &BTreeMap::new()).pinned_rev, None);
     }
 
+    /// A `flake:` package's pinned revision surfaces in its view, looked up by the package locator
+    /// — and a floating package (no lock entry) shows none. The lookup key is the declared
+    /// reference, which is byte-identical to the locator; asserting that here guards the silent
+    /// miss the projection would otherwise hide if the two ever diverged. Covers both the baseline
+    /// `packages:` line and an app's compact package list, since a profile may declare its flake
+    /// package in an app overlay rather than the baseline.
     #[test]
     fn a_pinned_flake_revision_surfaces_keyed_by_the_locator() {
         use crate::config::{AppHomeScope, Package, ResolvedApp};
@@ -3087,10 +3087,6 @@ mod tests {
         assert_eq!(view.packages[0].pinned_rev.as_deref(), Some(rev));
     }
 
-    /// The increment's core guard: `app_detail_view` computes the effective network/gui/limits by
-    /// mirroring `merge_app`'s precedence rather than calling it (it needs the per-field "did the
-    /// app set this" the merge discards). Pin the two together — a drift in `merge_app` must fail
-    /// here, not silently make `config show --app` misreport what the app actually launches with.
     /// A minimal HTTP-header credential, for the secret-posture agreement below.
     fn a_header_secret() -> crate::config::HeaderSecret {
         crate::config::HeaderSecret {
@@ -3751,6 +3747,10 @@ mod tests {
         ));
     }
 
+    /// `app_detail_view` reads every value off the configuration `merge_app` produces, and the
+    /// scalars are compared here with the object they are read from. What it works out itself is
+    /// the part of a collection an app inherits, so the counts of binds and credentials must agree
+    /// with the merge: a drift would make `config show --app` misreport what the app launches with.
     #[test]
     fn the_detail_views_effective_scalars_agree_with_merge_app() {
         use crate::config::{AppHomeScope, GuiPolicy, Provenance, ResolvedApp};

@@ -482,11 +482,11 @@ pub(crate) fn is_reserved_env_key(key: &str) -> bool {
         || key == "CI"
 }
 
-/// The proxy-control variables, matched case-insensitively (tools honor both
-/// `http_proxy` and `HTTP_PROXY`). `no_proxy`/`all_proxy` and the WebSocket variants
-/// (`ws_proxy`/`wss_proxy`, which sbx sets so a WS client routes through the proxy too)
-/// are reserved alongside the HTTP ones, so an untrusted project can neither redirect the
-/// cage's egress nor carve a hole around it.
+/// The proxy-control variables, matched case-insensitively (tools honor both `http_proxy` and
+/// `HTTP_PROXY`). `no_proxy`/`all_proxy` and the WebSocket variants (`ws_proxy`/`wss_proxy`, which
+/// sbx sets so a WS client routes through the proxy too) are reserved alongside the HTTP ones,
+/// since each redirects the cage's egress or carves a hole around it. What keeps an untrusted
+/// project from setting one is not this list: its `[env]` is held back whole.
 fn is_proxy_env_key(key: &str) -> bool {
     matches!(
         key.to_ascii_lowercase().as_str(),
@@ -5997,14 +5997,15 @@ pub(crate) fn invalid_net_group_name(name: &str) -> String {
     )
 }
 
-/// Validate and pre-classify the groups of `net-groups/` into a [`NetGroups`] map. Each
-/// group's name is charset-validated (an invalid name is skipped with a warning), and each entry
-/// is classified like an `allow`/`deny` entry — a malformed one is dropped with a warning naming
-/// the group, and how many were dropped, with the keys the file does not have, stays with the group
-/// ([`NetGroup`]) for the list that references it to weigh. A nested reference (`@other` inside a group) is rejected: a group is a flat list of
-/// egress entries in this version, so an unbounded or cyclic expansion is impossible by
-/// construction. Building every defined group here (not only referenced ones) surfaces a typo in
-/// an unused group early rather than only when some app first references it.
+/// Validate and pre-classify the groups of `net-groups/` into a [`NetGroups`] map. Each group's
+/// name is charset-validated (an invalid name is skipped with a warning), and each entry is
+/// classified like an `allow`/`deny` entry — a malformed one is dropped with a warning naming the
+/// group, and how many were dropped, with the keys the file does not have, stays with the group
+/// ([`NetGroup`]) for the list that references it to weigh. A nested reference (`@other` inside a
+/// group) is rejected: a group is a flat list of egress entries in this version, so an unbounded or
+/// cyclic expansion is impossible by construction. Building every defined group here (not only
+/// referenced ones) surfaces a typo in an unused group early rather than only when some app first
+/// references it.
 ///
 /// A group is built **before** anything references it, so which list it will land in is not known
 /// here: entries classify as [`Slot::Allow`], the shape a group is written for (a reusable set of

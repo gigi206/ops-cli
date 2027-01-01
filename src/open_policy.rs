@@ -564,8 +564,9 @@ mod tests {
         assert_eq!(check_list(&[of(MAX_PATTERNS_LEN), of(5)]), Ok(0));
     }
 
-    /// Classes that cover most of Unicode are bounded by what they cost to read, in one pattern as in
-    /// a list of patterns that each may be read: a kilobyte of them took seconds.
+    /// Classes that cover most of Unicode are bounded by what they cost to read, in one pattern as
+    /// in a list of patterns that each may be read, since a short pattern of them would take
+    /// seconds.
     #[test]
     fn patterns_too_wide_to_read_are_refused_before_they_are() {
         let wide = |count: usize| format!("(?i)k{}", r"[\s\S]".repeat(count));

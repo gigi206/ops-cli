@@ -791,19 +791,18 @@ mod tests {
     use super::*;
     use crate::testutil::TmpDir;
 
-    /// "It lists **every directory sbx owns**" is this module's own claim, and the way it broke
-    /// each time was a directory added elsewhere and not added to the table — nothing failed, the
-    /// overview simply stopped being one. Six were missing: the four control-socket directories the
-    /// lenses and the plugin fences bind under, the per-session task directory, and the mise
-    /// engine's staging area.
+    /// "It lists **every directory sbx owns**" is this module's own claim, and what breaks it is a
+    /// directory added elsewhere and not added to the table: nothing else fails, the overview
+    /// simply stops being one. Asked here are the control-socket directories the lenses and the
+    /// plugin fences bind under, the per-session task directory, and the staging root of the inline
+    /// flakes.
     ///
     /// Each is asked of the module that owns it, so this cannot pass by repeating a string: if a
     /// lens moves its directory, the table has to move with it.
     ///
-    /// Binding under is not the only way to own a directory, and reading the name as if it were is
-    /// how the next one was missed: the inline-flake staging root is written to and bound from, and
-    /// it was absent from both the table and this list. What belongs here is any directory sbx
-    /// creates under its data root, whatever it then does with it.
+    /// Binding under is not the only way to own a directory: the inline-flake staging root is
+    /// written to and bound from. What belongs here is any directory sbx creates under its data
+    /// root, whatever it then does with it.
     #[test]
     fn every_directory_a_launch_binds_under_is_in_the_table() {
         let data = Path::new("/data/sbx");
@@ -840,8 +839,8 @@ mod tests {
     }
 
     /// One suffix is stripped, not every trailing one. An app may be named `x.toml`, whose profile
-    /// file is `x.toml.toml`: `trim_end_matches` ate both, so this overview called it `x` while
-    /// every other listing (which reads the file stem) called it `x.toml`.
+    /// file is `x.toml.toml`: `trim_end_matches` would eat both, and this overview would call it
+    /// `x` while every other listing (which reads the file stem) calls it `x.toml`.
     #[test]
     fn a_profile_whose_app_name_ends_in_toml_keeps_it() {
         let data = TmpDir::new();

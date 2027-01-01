@@ -1122,14 +1122,13 @@ fn compile_bound(
 /// A declared pattern in the form the bound is actually decided by: anchored so a match must span
 /// the whole value.
 ///
-/// Anchoring is not the same as asking whether a match *happens* to span the value, which is what
-/// this replaced. `Regex::find` returns the leftmost-**first** match, not the longest one at that
-/// offset — the regex crate documents exactly this, with `sam|samwise` matching `sam` in
-/// `samwise` — so a value was refused by a pattern that plainly admits it whole whenever an
-/// alternation's earlier branch was a prefix of a later one: `match = "prod|prod-eu|staging"`
-/// rejected `prod-eu`. With a `default` written that way the refusal landed at load and took the
-/// whole task out of the list. `\A`/`\z` put the question to the engine, which then considers the
-/// later branch.
+/// Anchoring is not the same as asking whether a match *happens* to span the value. `Regex::find`
+/// returns the leftmost-**first** match, not the longest one at that offset — the regex crate
+/// documents exactly this, with `sam|samwise` matching `sam` in `samwise` — so asking that would
+/// refuse a value the pattern plainly admits whole whenever an alternation's earlier branch is a
+/// prefix of a later one: `match = "prod|prod-eu|staging"` would reject `prod-eu`. With a `default`
+/// written that way the refusal would land at load and take the whole task out of the
+/// list. `\A`/`\z` put the question to the engine, which then considers the later branch.
 ///
 /// The author's pattern goes inside a non-capturing group so a top-level alternation binds to the
 /// whole of it, and no inline flag is added: `(?s:…)` would quietly let the author's `.` match a
@@ -2055,10 +2054,9 @@ mod tests {
     /// A NUL is refused whatever the bound admits, and named as the parameter's.
     ///
     /// A pattern written with `.` admits one, so the bound is not what stops it. Without this the
-    /// value reached `Command::spawn`, which builds a `CString` per argument and fails on the NUL:
-    /// a refusal, but one that named no field and arrived after the caller had been admitted. The
-    /// environment half of the same request already answered here, which is what made the pair
-    /// uneven.
+    /// value would reach `Command::spawn`, which builds a `CString` per argument and fails on the
+    /// NUL: a refusal, but one that names no field and arrives after the caller has been admitted.
+    /// The environment half of the same request answers here too.
     #[test]
     fn a_nul_in_a_parameter_value_is_refused_where_the_env_side_refuses_one() {
         let permissive =
@@ -2139,12 +2137,11 @@ mod tests {
     }
 
     /// The validated parameters come out in the section's **key** order, because `RawTask::params`
-    /// is a `BTreeMap` and the authored order does not survive parsing. `validate_params` and the
-    /// field it fills, [`TaskSpec::params`], both used to promise declaration order, which nothing
-    /// on this path could deliver. Nothing depends on the order — a parameter is addressed by
-    /// name — but a caller reading a task's contract sees it, so the promise and the behaviour are
-    /// pinned together here: giving the section an order-preserving map later is then a deliberate
-    /// change with a failing test attached, not a silent one that leaves the prose wrong again.
+    /// is a `BTreeMap` and the authored order does not survive parsing. Nothing depends on the
+    /// order — a parameter is addressed by name — but a caller reading a task's contract sees it,
+    /// so what [`TaskSpec::params`] promises and the behaviour are pinned together here: giving the
+    /// section an order-preserving map is then a deliberate change with a failing test attached,
+    /// not a silent one that leaves the prose wrong.
     #[test]
     fn the_validated_parameters_come_out_in_key_order_not_in_declaration_order() {
         let mut raw = raw_task();
@@ -2800,8 +2797,8 @@ mod tests {
         assert!(validate(raw).unwrap_err().contains("one name, one source"));
     }
 
-    // `mask` was a real spelling in the design before substitution became unconditional. Silently
-    // treating it as `show` would hand back the whole stream to a caller who asked for less.
+    // `mask` is no disposition, since substitution is unconditional. Silently treating it as `show`
+    // would hand back the whole stream to a caller who asked for less.
     #[test]
     fn the_removed_mask_disposition_is_an_explicit_error() {
         let mut raw = raw_task();
@@ -3032,10 +3029,10 @@ mod tests {
     /// The same dedup, asked about what a declaration *writes* rather than what it is named by.
     ///
     /// A signed declaration's `header` is only the first header its plugin's manifest lists — the
-    /// label the inventory shows. Two signers for one host whose manifests lead with different
-    /// headers and agree on a later one therefore read as unrelated, and both reached the task's
-    /// proxy, which puts two copies of the shared header on the request. `upsert_secret` already
-    /// compares `headers()` for the session path; the task path compared `header`.
+    /// label the inventory shows. Compared by it, two signers for one host whose manifests lead
+    /// with different headers and agree on a later one would read as unrelated, and both would
+    /// reach the task's proxy, which would put two copies of the shared header on the request. The
+    /// task path compares `headers()`, as `upsert_secret` does for the session path.
     #[test]
     fn two_signers_sharing_any_header_on_one_host_are_refused() {
         let signer = |name: &str, sets: &[&str]| crate::plugins::signer::SignerPlugin {
@@ -3145,8 +3142,9 @@ mod tests {
         );
     }
 
-    // The terse credential form accepts both spellings a one-liner plausibly carries: an explicit
-    // resolver ref, and a bare key expanded through `[secret.defaults]`.
+    // The terse credential form accepts an explicit resolver ref. A bare key is the other spelling
+    // a one-liner plausibly carries, expanded through `[secret.defaults]`, and it is refused when
+    // there are none.
     #[test]
     fn the_terse_credential_form_takes_a_ref_or_a_defaults_key() {
         let task = validate(raw_task()).unwrap();
@@ -3162,8 +3160,8 @@ mod tests {
         )]
         .into_iter()
         .collect();
-        // With no `[secret.defaults] order`, a bare key has no resolver to expand through — the
-        // failure names that rather than silently treating the key as a literal value.
+        // With no `[secret.defaults] order`, a bare key has no resolver to expand through, and it
+        // is refused rather than silently treated as a literal value.
         assert!(validate(terse).is_err());
     }
 

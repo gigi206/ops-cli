@@ -340,8 +340,8 @@ mod tests {
     ///
     /// The gate's other checks are on the inode and say nothing about size, so a repository could
     /// ship a `.sbx.toml` of arbitrary length — cheap to clone, one long comment line — and every
-    /// sbx invocation in that directory read it whole before the parser saw a key. The file at
-    /// exactly the ceiling is loaded, so the refusal cannot be satisfied by refusing everything.
+    /// sbx invocation in that directory would read it whole before the parser sees a key. The file
+    /// at exactly the ceiling is loaded, so the refusal cannot be satisfied by refusing everything.
     #[test]
     fn read_safe_bytes_refuses_a_config_over_the_ceiling_and_loads_one_at_it() {
         let dir = TmpDir::new();

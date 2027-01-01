@@ -981,16 +981,16 @@ pub(super) fn is_of_backend(value: &str, label: &str) -> bool {
 /// `nix store prefetch-file` argument.
 ///
 /// **One definition, five validators**, for the reason [`is_valid_attr`] states about its own
-/// charset: two byte-identical copies are how a charset drifts on one path and not the other. It was
-/// written out five times before, once per prebuilt backend, so widening it for one of them would
-/// have been a change no reader of the other four could see.
+/// charset: two byte-identical copies are how a charset drifts on one path and not the
+/// other. Written out once per prebuilt backend, widening it for one of them would be a change no
+/// reader of the other four could see.
 ///
 /// `+` and `=` are in the set for the same reason `%` is: they appear in real release URLs and
-/// neither ends a shell word nor a nix string. A semver build metadata suffix is spelled with a
-/// `+` (`app_1.2.3+build.1_amd64.deb`), so a project whose upstream publishes one had no way to
-/// name the artifact at all — not in a declared URL and not through the asset a `github:` release
-/// selects — and `=` joined it on the same grounds. The store name a `prefetch` derives replaces
-/// whatever is not a store-name character, and `+` is one.
+/// neither ends a shell word nor a nix string. A semver build metadata suffix is spelled with a `+`
+/// (`app_1.2.3+build.1_amd64.deb`), so without it a project whose upstream publishes one would have
+/// no way to name the artifact at all — not in a declared URL and not through the asset a `github:`
+/// release selects — and `=` is there on the same grounds. The store name a `prefetch` derives
+/// replaces whatever is not a store-name character, and `+` is one.
 ///
 /// A query string stays outside, on purpose: `?` is a glob character to a shell, `&` ends a shell
 /// command and `#` opens a comment, and widening the set is a decision taken one character at a

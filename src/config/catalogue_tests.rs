@@ -764,26 +764,25 @@ fn a_launch_that_installs_from_its_own_command_survives_an_absent_override_and_a
 #[test]
 fn every_shipped_bundle_matches_the_agent_profile_it_was_derived_from() {
     // The shipped bundles under `examples/bundle/` are the single source of truth for what each
-    // agent needs: the namesake profile under `examples/app/` no longer restates any of it — it
-    // names the bundle with `use = ["<name>"]` and declares nothing the bundle provides. Two
-    // artifacts describing one tool is the drift risk this whole feature exists to remove — so it
-    // is pinned here, and it is pinnable *because* both are authored in this repo for the same
-    // agent. (The general form — inferring the same obligation between two unrelated profiles — is
-    // NOT sound: a front-end legitimately exposes a smaller surface than the agent it embeds. Here
-    // the obligation is declared by construction, which is the whole difference.)
+    // agent needs: the namesake profile under `examples/app/` restates none of it — it names the
+    // bundle with `use = ["<name>"]` and declares nothing the bundle provides. Two artifacts
+    // describing one tool is the drift risk this whole feature exists to remove — so it is pinned
+    // here, and it is pinnable *because* both are authored in this repo for the same agent. (The
+    // general form — inferring the same obligation between two unrelated profiles — is NOT sound: a
+    // front-end legitimately exposes a smaller surface than the agent it embeds. Here the
+    // obligation is declared by construction, which is the whole difference.)
     //
-    // The old containment direction (bundle ⊆ profile) is gone: after the thin-profile sweep the
-    // profile declares none of the bundle's packages, env or egress, so containment would compare
-    // against empty lists and prove nothing. Three invariants replace it, still pinnable against
-    // the real artifacts:
+    // Containment (bundle ⊆ profile) is not what is asked: the profile declares none of the
+    // bundle's packages, env or egress, so it would compare against empty lists and prove nothing.
+    // Three invariants are pinned instead, against the real artifacts:
     //   1. The namesake profile names THIS bundle — `use = ["<name>"]`, nothing else.
     //   2. No duplication: the profile carries no package, env key or egress rule the bundle
     //      provides. (It may carry things the bundle does not — hermes keeps the in-cage
     //      chromium/agent-browser for its web variants, openfox a wider npm rule — but a second
     //      copy of the same requirement is exactly the drift this feature removes.)
-    //   3. Every `@group` reference — from a bundle or its namesake profile — resolves to a
-    //      shipped fragment under `examples/net-groups/`, so a header's REQUIRES block (and an
-    //      app's allow list) can never point at a fragment that does not exist.
+    //   3. Every `@group` reference — from a bundle or its namesake profile — resolves to a shipped
+    //      fragment under `examples/net-groups/`, so a header's REQUIRES block (and an app's allow
+    //      list) can never point at a fragment that does not exist.
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let shipped_groups = shipped_groups();
 
@@ -1031,8 +1030,8 @@ fn every_shipped_freshness_exemption_is_named_in_the_bundles_table() {
 fn every_shipped_install_step_is_named_in_the_bundles_table() {
     // The bundles table's third column is what a reader consults to know what folding a bundle in
     // will bring, and a `provision` is the one entry there that *runs a command in their cage* —
-    // the item least safe to leave unsaid. Nothing failed when a bundle gained one, so the column
-    // drifted: when this guard was written ten bundles carried a step and five rows named it.
+    // the item least safe to leave unsaid. Without this guard nothing would fail when a bundle
+    // gains one, and the column would drift.
     //
     // A row is required rather than a bare mention. The words "install step" appear in the page's
     // own prose describing the field, so a search over the whole page would pass on a table that
@@ -1080,17 +1079,16 @@ fn every_shipped_install_step_is_named_in_the_bundles_table() {
 #[test]
 fn every_shipped_bundle_declares_the_packages_its_row_names() {
     // The bundles table's FIRST column is what a reader consults to know what folding a bundle in
-    // will install, and nothing held it to the files: the two guards above watch the third column
-    // only, so a row could name a backend its bundle does not use and ship that way. Both errors
-    // this closes were of that kind, and neither is visible from the page alone: a row counting one
-    // `nix:` package for the one bundle that declares none, and a row naming `mise:` for a package
-    // whose bundle explains at length that mise cannot serve it at all.
+    // will install, and this is what holds it to the files: the two guards above watch the third
+    // column only, so a row could name a backend its bundle does not use and ship that way. Neither
+    // kind of error is visible from the page alone: a row counting one `nix:` package for a bundle
+    // that declares none, or a row naming `mise:` for a package whose bundle explains at length
+    // that mise cannot serve it at all.
     //
-    // The cell's form is the table's own, read off the rows that were already right: the number of
-    // packages, then their distinct backend prefixes in sorted order, so two `nix:` packages read
-    // `2 (`nix:`)`. A bundle with no `[packages]` reads `none`, the word the fourth column already
-    // uses for its own empty case, which is what makes it the table's convention rather than one
-    // invented here.
+    // The cell's form is the table's own: the number of packages, then their distinct backend
+    // prefixes in sorted order, so two `nix:` packages read `2 (`nix:`)`. A bundle with no
+    // `[packages]` reads `none`, the word the fourth column already uses for its own empty case,
+    // which is what makes it the table's convention rather than one invented here.
     //
     // Packages are read with sbx's parser rather than grepped, for the reason the sibling guards
     // give: a map written under the wrong sub-table folds into it and never reaches a launch, so
@@ -1144,13 +1142,12 @@ fn every_shipped_bundle_declares_the_packages_its_row_names() {
 
 #[test]
 fn every_shipped_resolver_table_is_named_in_the_bundles_table() {
-    // The third column's last unwatched item. A `[tarball.<name>]`, `[deb.<name>]`,
-    // `[appimage.<name>]` or `[binary.<name>]` table is what makes a prebuilt package rollable:
-    // `sbx upgrade` re-runs its `resolve` command to find the current download URL, so whether a
-    // bundle carries one decides whether folding it in leaves the reader with a pin they must bump
-    // by hand. That is a property of the same kind as the install step beside it, and it drifted
-    // the same way: the guard that recomputes the packages column found `grok` naming `mise:` for
-    // a `binary:resolve` package, and the row had lost the resolver along with the backend.
+    // The third column's last item. A `[tarball.<name>]`, `[deb.<name>]`, `[appimage.<name>]` or
+    // `[binary.<name>]` table is what makes a prebuilt package rollable: `sbx upgrade` re-runs its
+    // `resolve` command to find the current download URL, so whether a bundle carries one decides
+    // whether folding it in leaves the reader with a pin they must bump by hand. That is a property
+    // of the same kind as the install step beside it, and it can drift the same way: a row that
+    // names the wrong backend for a `binary:resolve` package loses the resolver along with it.
     //
     // The rule is an equivalence, not a presence check, which is where it goes further than its
     // two siblings: a row that claims a resolver the bundle does not declare misleads exactly as
@@ -1910,7 +1907,7 @@ fn the_trae_install_step_reinstalls_a_tool_whose_interpreter_is_gone() {
     let venv = home.join(".local/share/uv/tools/trae-agent");
     let interpreter = venv.join("bin/python");
     std::fs::create_dir_all(venv.join("bin")).unwrap();
-    // The entry point stays executable throughout: it is what the step used to judge by.
+    // The entry point stays executable throughout, so the step may not judge by it.
     std::fs::copy(program_on_path("true"), home.join(".local/bin/trae-cli")).unwrap();
     let path = before_host_path(&stubs);
 
@@ -2809,11 +2806,10 @@ const RESTATED_ON_PURPOSE: &[(&str, &str)] = &[
 #[test]
 fn no_shipped_rule_restates_an_entry_of_a_shipped_group() {
     // A rule written into a profile or a bundle when a shipped group already carries it is a second
-    // copy of one decision, and copies drift: the spellcheck dictionary was admitted in five
-    // spellings before `chromium-spellcheck` held it once, and the Google sign-in hosts were copied
-    // entry by entry into five bundles beside the group that names them. The cure is the `@group`
-    // reference. Where taking the whole group would widen what a file reaches, the file keeps its
-    // rule and `RESTATED_ON_PURPOSE` says why.
+    // copy of one decision, and copies drift: the spellcheck dictionary that `chromium-spellcheck`
+    // holds, or the hosts of a Google sign-in, would end up admitted in as many spellings as there
+    // are files. The cure is the `@group` reference. Where taking the whole group would widen what
+    // a file reaches, the file keeps its rule and `RESTATED_ON_PURPOSE` says why.
     //
     // The comparison is textual, on the entry as written. It does not see a rule a wider one
     // already covers, such as a group's `www.gstatic.com` beside a file's `*.gstatic.com`: that is
@@ -2964,10 +2960,10 @@ fn version_named_in(path: &str) -> Option<String> {
 /// something moves it.
 ///
 /// **The question the freshness guard does not ask.** `catalogue_freshness` asks whether a package
-/// can still be *found*; a URL naming a fixed artifact answers yes forever. `aionui` named one and
-/// resolved perfectly for five weeks, to a release five weeks old, while upstream shipped twelve
-/// more. A file cannot say that what it points at has been overtaken — but it can say that nothing
-/// in the declaration will ever point anywhere else, and that is what this reads.
+/// can still be *found*; a URL naming a fixed artifact answers yes forever, however many releases
+/// upstream ships after it. A file cannot say that what it points at has been overtaken — but it
+/// can say that nothing in the declaration will ever point anywhere else, and that is what this
+/// reads.
 ///
 /// **Three shapes freeze.** A `deb:`/`appimage:`/`tarball:`/`binary:` locator that is a URL with a
 /// version in its path (the `github:`, `apt:` and `resolve` forms all ask a vendor at every
@@ -2980,7 +2976,7 @@ fn version_named_in(path: &str) -> Option<String> {
 /// **What it cannot see.** A `resolve` command whose vendor quietly stopped advancing still looks
 /// like it moves, because the declaration does. That case needs the vendor asked, which is
 /// `catalogue_freshness`'s half of the job; this one runs offline and catches the shape at the
-/// moment it is written instead of five weeks later.
+/// moment it is written.
 fn frozen_at_the_version_it_names(locator: &str) -> Option<String> {
     // A version as a vendor tags it, with or without a `v` before it.
     let is_a_version = |name: &str| {
@@ -3097,10 +3093,10 @@ fn the_frozen_declaration_predicate_answers_on_shapes_this_catalogue_has_shipped
 
 /// Every package the catalogue ships can reach a newer version than the one it names.
 ///
-/// An app that can only ever run one hand-pinned version is not shipped, and the rule had been
-/// broken once without anything noticing: the only guard that asks a vendor anything asks whether
-/// the package can still be *found*, and a fixed URL answers yes for as long as the bytes are
-/// served. This one asks whether it can be *left*, which a file can answer on its own.
+/// An app that can only ever run one hand-pinned version is not shipped. The guard that asks a
+/// vendor anything asks whether the package can still be *found*, and a fixed URL answers yes for
+/// as long as the bytes are served. This one asks whether it can be *left*, which a file can answer
+/// on its own.
 #[test]
 fn no_shipped_package_is_frozen_at_the_version_it_names() {
     let mut checked = 0;

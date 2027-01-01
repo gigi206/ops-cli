@@ -3010,40 +3010,40 @@ const MAX_RECOVERED_FIELDS: usize = 4;
 /// say **less** than was written in the direction that matters: it allows more.
 ///
 /// Recovery drops the mistyped value and keeps the rest, which is right for what a field *grants*
-/// (`network.allow` gone is fewer hosts) and wrong for what it *restricts*. Two kinds are listed.
-/// A list or a switch whose absence is its permissive end: a `deny`, `readonly` or `scan` list
-/// falls to empty, `network.reserve` and each entry of it to a destination open to every program,
+/// (`network.allow` gone is fewer hosts) and wrong for what it *restricts*. Two kinds are listed. A
+/// list or a switch whose absence is its permissive end: a `deny`, `readonly` or `scan` list falls
+/// to empty, `network.reserve` and each entry of it to a destination open to every program,
 /// `ssh_agent.confirm` to signing unasked, `network.websocket_secret` to relaying a secret seen
 /// leaving through a WebSocket, a task's `spawn` to no exec supervision at all, its `exec` and each
 /// section of it to a task that runs without any where the section would refuse it, the task
 /// defaults' `nonce` to placeholders a command can forge; a single mistake in
-/// `proc.deny = ["sh", 5]` launched `enforce` with nothing denied. An `[apps.network]` falls to no
-/// `deny` for any app of the project, and an app's `use` to its bundles' `deny` and `reserve` left
-/// out with their tools. And a posture, whose absence
-/// leaves the layer below in force whatever it is: `network` and `proc` with their `mode`, `gui`,
-/// `gpu`, `audio`, `dbus`, `allow_insecure_http` and `fs.git_writable`; a project's `gpu = "no"`
-/// over a global `gpu = true` ran with the render node open, and a project's
-/// `git_writable = "no"` over a global `true` left the cage writing the hooks the host's git runs. The mistyped value does
-/// not say which side it meant, and the layer below may be the wider, as for a posture written with
-/// the right type that sbx does not recognize, which stops a launch too. A project's `[broker.<name>]`
+/// `proc.deny = ["sh", 5]` would launch `enforce` with nothing denied. An `[apps.network]` falls to
+/// no `deny` for any app of the project, and an app's `use` to its bundles' `deny` and `reserve`
+/// left out with their tools. And a posture, whose absence leaves the layer below in force whatever
+/// it is: `network` and `proc` with their `mode`, `gui`, `gpu`, `audio`, `dbus`,
+/// `allow_insecure_http` and `fs.git_writable`; a project's `gpu = "no"` over a global `gpu = true`
+/// would run with the render node open, and a project's `git_writable = "no"` over a global `true`
+/// would leave the cage writing the hooks the host's git runs. The mistyped value does not say
+/// which side it meant, and the layer below may be the wider, as for a posture written with the
+/// right type that sbx does not recognize, which stops a launch too. A project's `[broker.<name>]`
 /// is one, as its `allow` replaces the global one's, and so are `observe.record`, which keeps the
 /// cage's command lines on disk, and `apps.read_project_pool`, granted to a trusted project that
 /// says nothing of it. A broker's `secret` is listed too: without it the broker would start with no
 /// credential, where one that cannot be read keeps it from starting. An app's `network.capture` and
 /// `network.default_methods` amend its profile's, which may keep bodies or open every method. So is
 /// each table that holds one of these beside what it grants: written as a value, or as an array of
-/// tables (`[[proc]]`), it is dropped with all it holds, an `[app.<name>]` with the postures it sets
-/// over the profile's. `binds` may make read-only what a layer below mounts writable, and an entry
-/// whose `mode` alone is mistyped is read-only without it. A `[secret.<host>]` and a `[task.<name>]` are such tables too, dropped with the
-/// `by` or the `stdout` they set over the declaration of the layer below. Such a value costs the
-/// file instead, as two mistakes do, and a file that cannot be read stops a launch, the global
-/// config's and a project's alike.
+/// tables (`[[proc]]`), it is dropped with all it holds, an `[app.<name>]` with the postures it
+/// sets over the profile's. `binds` may make read-only what a layer below mounts writable, and an
+/// entry whose `mode` alone is mistyped is read-only without it. A `[secret.<host>]` and a
+/// `[task.<name>]` are such tables too, dropped with the `by` or the `stdout` they set over the
+/// declaration of the layer below. Such a value costs the file instead, as two mistakes do, and a
+/// file that cannot be read stops a launch, the global config's and a project's alike.
 ///
-/// The `by` of a reservation is not listed: an entry left without one names no program, and a launch
-/// stops on it. A field whose entry can be left out alone is read in any shape instead ([`AnyShape`]),
-/// as the `by` of a credential is. A value that bounds or tunes a posture rather than decides it is not listed either
-/// (a limit falls to the layer below's). One left off this list is recovered as before, so an
-/// omission costs what it always did.
+/// The `by` of a reservation is not listed: an entry left without one names no program, and a
+/// launch stops on it. A field whose entry can be left out alone is read in any shape instead
+/// ([`AnyShape`]), as the `by` of a credential is. A value that bounds or tunes a posture rather
+/// than decides it is not listed either (a limit falls to the layer below's). One left off this
+/// list is dropped alone, as any other value of the wrong type is.
 ///
 /// Each shape is a path of keys, `*` standing for any one key, and applies alike under an app's
 /// own table (`app.<name>.proc.deny`).

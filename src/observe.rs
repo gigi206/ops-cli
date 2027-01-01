@@ -106,14 +106,13 @@ pub(crate) struct ProcTree {
 /// How deep a chain of processes is placed before the walk stops descending.
 ///
 /// The walk is recursive, and its depth is the cage's to choose: a process tree is as deep as the
-/// chain of `fork`s that made it, bounded only by the cgroup's `pids.max` (16384). Measured on this
-/// host, `build_tree` followed by `render_human` and [`document`] overflows between 3000 and 4000 on
-/// the 2 MiB stack a spawned thread gets. A ceiling well under that is what keeps `sbx proc ls` from
-/// being a way for the thing it observes to end it.
+/// chain of `fork`s that made it, bounded only by the cgroup's `pids.max` (16384). Without a
+/// ceiling, a chain that deep would overflow the stack under `build_tree`, `render_human` and
+/// [`document`], and `sbx proc ls` would be a way for the thing it observes to end it.
 ///
 /// 256 is far above any real tree — a shell running `make` running `cc` running `ld` is under ten —
-/// and less than a tenth of the measured limit, so the margin holds on a host with a tighter
-/// `ulimit -s` than this one. What is cut is reported rather than dropped.
+/// and low enough to leave a margin on the 2 MiB stack a spawned thread gets and on a host with a
+/// tight `ulimit -s`. What is cut is reported rather than dropped.
 pub(crate) const MAX_DEPTH: usize = 256;
 
 /// Build the tree rooted at `root` from a flat table. Pure. Children are ordered
@@ -559,13 +558,11 @@ mod tests {
     #[test]
     fn a_chain_deeper_than_the_ceiling_is_cut_and_counted() {
         // The depth of a process tree is the cage's to choose — one `fork` per level, up to the
-        // cgroup's `pids.max` — while the walk that reads it is recursive and runs in sbx. Measured
-        // on this host before the ceiling: 4000 levels overflow an 8 MiB stack and 1500 overflow a
-        // 2 MiB one, so a cage could end `sbx proc ls` by being deep.
+        // cgroup's `pids.max` — while the walk that reads it is recursive and runs in sbx. Without
+        // the ceiling, a cage could overflow the stack and end `sbx proc ls` by being deep.
         //
-        // The fixture is the cgroup's own `pids.max`, which is the deepest chain a cage can build
-        // and the number the measurement above says the walk does not survive. So this is the
-        // remedy under the case it exists for, not a scaled-down stand-in for it.
+        // The fixture is the cgroup's own `pids.max`, which is the deepest chain a cage can build.
+        // So this is the remedy under the case it exists for, not a scaled-down stand-in for it.
         let depth = crate::sandbox::cgroup::TASKS_MAX as usize;
         let rows: Vec<(u32, ProcInfo)> = (1..=depth as u32)
             .map(|pid| (pid, info(pid.saturating_sub(1), "p", &["p"])))

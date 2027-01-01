@@ -327,9 +327,9 @@ mod tests {
     use crate::testutil::TmpDir;
     use std::os::unix::fs::PermissionsExt;
 
-    /// The scenario measured on the engine and the askpass lookups: a `<project>/.venv/bin` an
-    /// activated environment put in front of the system directory holds a planted program, and the
-    /// search takes the system one. An entry that is a link into the project is the project too.
+    /// The scenario of the engine and the askpass lookups: a `<project>/.venv/bin` an activated
+    /// environment puts in front of the system directory holds a planted program, and the search
+    /// takes the system one. An entry that is a link into the project is the project too.
     #[test]
     fn a_path_entry_in_the_project_is_not_searched() {
         let tmp = TmpDir::new();

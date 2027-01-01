@@ -1457,11 +1457,11 @@ fn trust_inner(
     // Written through a temporary and renamed, like every other record this repository keeps: a
     // crash mid-write would otherwise leave a marker carrying its path line and no hash line, which
     // reads as `Changed` — safe, but it makes a trusted config ask for re-approval for a reason the
-    // user cannot see. Staged by [`crate::sandbox::atomicfile`] rather than here: this call site
-    // once named its own temp from the marker alone, which two `sbx trust` runs on the same config
-    // share, and a shared temp is the one thing the rename cannot make atomic — the second writer
-    // truncates the inode the first is still filling. That the marker's torn form reads `Changed`
-    // makes the outcome safe, not correct.
+    // user cannot see. Staged by [`crate::sandbox::atomicfile`] rather than here: a temp named from
+    // the marker alone would be shared by two `sbx trust` runs on the same config, and a shared
+    // temp is the one thing the rename cannot make atomic — the second writer truncates the inode
+    // the first is still filling. That the marker's torn form reads `Changed` makes the outcome
+    // safe, not correct.
     crate::sandbox::atomicfile::write_atomic(&marker, body.as_bytes()).map_err(store_err)?;
     // The record of what was approved, after the marker. The other order has a failure that lies:
     // a record written and a marker that is not leaves the previous approval in force beside a
@@ -1523,13 +1523,13 @@ mod tests {
     /// satisfies it by absence. So every `.rs` under `src/` is read, and each is asked the same
     /// question.
     ///
-    /// No caller hashes the path. `sbx config edit --trust` was the last: sbx composed none of what
-    /// the editor left, so it hashed the file as it found it once the editor exited — and the
-    /// project tree is writable from the cage, so that need not be what the user saved. It now
-    /// prints the contents it is about to grant and asks, as `sbx trust <path>` does, through the
-    /// same code, so the bytes it attests to are the ones it showed: it sits in the second table,
-    /// under `src/cli/trust.rs`. `trust` is left to the tests as a fixture, and the first table
-    /// stays, empty, so a production call put back fails here as well as at the compiler.
+    /// No caller hashes the path, `sbx config edit --trust` included. sbx composes none of what the
+    /// editor leaves, and the project tree is writable from the cage, so the file as found once the
+    /// editor exits need not be what the user saved. The verb therefore prints the contents it is
+    /// about to grant and asks, as `sbx trust <path>` does, through the same code, so the bytes it
+    /// attests to are the ones it showed: it sits in the second table, under `src/cli/trust.rs`.
+    /// `trust` is left to the tests as a fixture, and the first table stays, empty, so a production
+    /// call put back fails here as well as at the compiler.
     ///
     /// The second table is the other half of the same rule: the writers that do attest to their own
     /// text, with how many such calls each holds. It is what catches a verb that drops its re-trust
@@ -2363,10 +2363,10 @@ mod tests {
         // config's final component resolves to. Git records symlinks, so a hostile repository can
         // ship `.sbx.toml` as one pointing at a project the user has already trusted; the safety
         // gate follows it (a symlink's own mode is meaningless on Linux, and the target is a
-        // perfectly ordinary user-owned file), so the bytes read — and therefore the content hash
-        // — are the trusted project's exactly. Resolving the leaf made the key the trusted
-        // project's too, and the verdict came back `Trusted`: another project's secrets, egress
-        // allowances and binds applied to a cage rooted in the hostile tree.
+        // perfectly ordinary user-owned file), so the bytes read — and therefore the content hash —
+        // are the trusted project's exactly. Resolving the leaf would make the key the trusted
+        // project's too, and the verdict would come back `Trusted`: another project's secrets,
+        // egress allowances and binds applied to a cage rooted in the hostile tree.
         let store = TmpDir::new();
         let trusted = TmpDir::new();
         let hostile = TmpDir::new();
@@ -2403,9 +2403,9 @@ mod tests {
 
     #[test]
     fn canonicalize_existing_prefix_resolves_what_exists_and_keeps_what_does_not() {
-        // `canonicalize` is all-or-nothing, so a path naming something not created yet used to come
-        // back in whatever namespace it was written in. Both callers compare their result against
-        // canonicalized paths, so an unresolved one silently matches nothing.
+        // `canonicalize` is all-or-nothing, so on its own it would leave a path naming something
+        // not created yet in whatever namespace it is written in. Both callers compare their result
+        // against canonicalized paths, so an unresolved one silently matches nothing.
         let tmp = TmpDir::new();
         let real = tmp.join("real");
         std::fs::create_dir_all(&real).unwrap();
@@ -3048,7 +3048,7 @@ mod tests {
 
     #[test]
     fn editing_the_idiomatic_or_local_files_re_arms_the_gate() {
-        // The widened set must re-arm trust on an edit just like the canonical
+        // The idiomatic and the local files must re-arm trust on an edit just like the canonical
         // config files do, so a tool pinned in `.tool-versions` or an env override in
         // `mise.local.toml` cannot change unnoticed under a stale marker.
         for name in ["mise.local.toml", ".tool-versions"] {

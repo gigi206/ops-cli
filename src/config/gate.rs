@@ -372,12 +372,13 @@ mod tests {
 
     /// The layering engine names every field a layer can carry.
     ///
-    /// This is the guard this module's header says does not exist. `apply_override`, `overlay_into`
-    /// and `push_env_source_notices` are exhaustive, so the **override** plane cannot forget a
-    /// field: the compiler refuses. The engine next door has no such destructuring — `resolve` and
-    /// `resolve_app` reach their fields by hand-written lines, and `RawApp` is not destructured at
-    /// all — so a field nobody writes a line for is simply never read from a layer, silently, and
-    /// a security field that is never read is one an untrusted layer was never asked about.
+    /// This module's header says that no compiler asks this of the layering engine; this test does.
+    /// `apply_override`, `overlay_into` and `push_env_source_notices` are exhaustive, so the
+    /// **override** plane cannot forget a field: the compiler refuses. The engine next door has no
+    /// such destructuring — `resolve` and `resolve_app` reach their fields by hand-written lines,
+    /// and `RawApp` is not destructured at all — so a field nobody writes a line for is simply
+    /// never read from a layer, silently, and a security field that is never read is one an
+    /// untrusted layer is never asked about.
     ///
     /// What it checks is **presence**, not correctness: that each engine function names the field
     /// somewhere in its body, not that it gates it rightly. A field can only be gated where it is

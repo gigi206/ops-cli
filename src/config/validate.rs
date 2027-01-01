@@ -1986,9 +1986,9 @@ mod tests {
     use super::*;
 
     /// A warning is a sentence someone reads, and its literal is written to be readable in both
-    /// places. This one had been left unbroken and the formatter wrapped it where it stood, so the
-    /// message carried its own source indentation: two ten-space runs, mid-sentence, in the middle
-    /// of the one line a user sees when a rule list is quietly doing nothing.
+    /// places. Left unbroken, the literal would be wrapped by the formatter where it stands, and
+    /// the message would carry its own source indentation: runs of spaces, mid-sentence, in the
+    /// middle of the one line a user sees when a rule list is quietly doing nothing.
     #[test]
     fn the_inert_network_fields_warning_carries_no_stray_whitespace() {
         let table: schema::NetworkTable =
@@ -2024,9 +2024,9 @@ mod tests {
     }
 
     /// `capture_max_kb` bounds a captured *body*, so it is inert under `off` and `headers` exactly
-    /// as it is with no `capture` at all. The guard keyed off the absence of `capture` while its
-    /// message named the level, so two of the three ways to write the mistake passed in silence —
-    /// including `capture = "headers"` beside a ceiling, which reads as bodies being kept.
+    /// as it is with no `capture` at all. A guard keyed off the absence of `capture` while its
+    /// message names the level would let two of the three ways to write the mistake pass in silence
+    /// — including `capture = "headers"` beside a ceiling, which reads as bodies being kept.
     #[test]
     fn a_body_ceiling_is_named_under_every_capture_level_that_ignores_it() {
         let warnings_for = |text: &str| -> Vec<String> {

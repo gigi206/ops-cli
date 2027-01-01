@@ -272,16 +272,16 @@ pub(super) fn validate_host_secret(
         }
     };
     // `header` and `type` may come from the entry or fall back to `[secret.defaults]`; an entry
-    // that names neither (on itself or in the defaults) is the same explicit error as before —
-    // there is no silent built-in default. A signed declaration takes neither: its inventory label
-    // is the first header its plugin declares, and its shape is the plugin.
+    // that names neither (on itself or in the defaults) is an explicit error — there is no silent
+    // built-in default. A signed declaration takes neither: its inventory label is the first header
+    // its plugin declares, and its shape is the plugin.
     let (header, shape) = match &signer {
         // The first header the plugin declares — the declaration's *label*, not what
-        // [`upsert_secret`] dedups on. That distinction is the correction: the dedup asks whether
-        // two declarations to one host write any header in common, so two signers whose manifests
-        // lead with different headers and agree on a later one are the same collision as an
-        // ordinary duplicate and get the same last-wins answer. Reading the first header alone let
-        // that pair through, and both went on the wire.
+        // [`upsert_secret`] dedups on. That distinction matters: the dedup asks whether two
+        // declarations to one host write any header in common, so two signers whose manifests lead
+        // with different headers and agree on a later one are the same collision as an ordinary
+        // duplicate and get the same last-wins answer. Reading the first header alone would let
+        // that pair through, and both would go on the wire.
         Some(plugin) => (
             plugin.signer.sets_headers[0].clone(),
             // Never read for a signed declaration: the plugin forms every value. Spelled as the
@@ -312,18 +312,16 @@ pub(super) fn validate_host_secret(
     let name = match raw.name.as_deref() {
         Some(n) => validate_secret_name(n)?.to_string(),
         // The classified rule's **host**, not the raw section key. A key may carry a path, and a
-        // path is held to nothing like `is_valid_hostname`: measured when this was written,
-        // `classify` accepted a control byte, a newline, an ESC introducer and a `}` inside one,
-        // and it has refused a control character in any entry since. This name is rendered as
-        // `${name}` wherever a value is withheld and into every diagnostic that mentions the
-        // credential, so a default taken from the key could forge a placeholder or drive the
-        // terminal reading it — the two things `validate_secret_name` refuses for a name an author
-        // wrote, and the default skipped that gate entirely. A host cannot carry either: its
-        // labels are letters, digits and hyphens.
+        // path is held to nothing like `is_valid_hostname`: `classify` refuses a control character
+        // in any entry, and lets a path hold a `}`. This name is rendered as `${name}` wherever a
+        // value is withheld and into every diagnostic that mentions the credential, so a default
+        // taken from the key could forge a placeholder, which `validate_secret_name` refuses for a
+        // name an author writes, and the default does not go through that gate. A host cannot carry
+        // either: its labels are letters, digits and hyphens.
         //
-        // Two URL-scoped secrets on one host now default to the same name. That is a case this
-        // file already surfaces — [`upsert_secret`] warns when two secrets share a name and names
-        // both targets — and a label two credentials share is the smaller of the two problems.
+        // Two URL-scoped secrets on one host default to the same name. That is a case this file
+        // surfaces — [`upsert_secret`] warns when two secrets share a name and names both targets —
+        // and a label two credentials share is the smaller of the two problems.
         None => match &to.kind {
             RuleKind::Host(h, _) | RuleKind::Url { host: h, .. } => h.clone(),
             RuleKind::Ip(ip, _) => ip.to_string(),
