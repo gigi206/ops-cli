@@ -624,6 +624,40 @@ fn a_rule_held_until_the_session_ends_is_told_when_it_is_asked_for_a_time() {
     }
 }
 
+/// What an answer asks a session to hold is what was typed, and no more: nothing, the rest of the
+/// session, or a time. One that runs an sbx which reads no time answers the one request, and the
+/// command says that is all it did.
+#[test]
+fn an_answer_asks_the_session_to_hold_what_was_typed() {
+    const ONE: &[u8] = b"ok host=a.test count=1\n";
+    const ALONE: &str = "remembers nothing for a time, so only this request was answered";
+    for (args, reply, asked, warned) in [
+        (&["allow"][..], ONE, "ALLOW 1", false),
+        (&["deny", "--session"], ONE, "DENY 1 session", false),
+        (
+            &["deny", "--session", "--for", "1h"],
+            b"ok host=a.test count=1 for=3600\n",
+            "DENY 1 for=3600",
+            false,
+        ),
+        (
+            &["allow", "--session", "--for", "90s"],
+            ONE,
+            "ALLOW 1 for=90",
+            true,
+        ),
+    ] {
+        let fx = Project::new("net");
+        let pid = std::process::id();
+        let session = StandIn::serve_on(&fx, "egress", pid, &[Reply::Bytes(reply)]);
+        let id = format!("{pid}.1");
+        let out = fx.run_ok(&[&["net", "pending", args[0], &id], &args[1..]].concat());
+        assert_eq!(session.asked(), [asked], "{args:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(err.contains(ALONE), warned, "{args:?}: {err}");
+    }
+}
+
 /// `--session` takes a rule back from the running sessions and touches no file: with none in scope
 /// it fails and leaves the config as it is, and what only fits the other form is refused with it.
 #[test]
@@ -784,7 +818,7 @@ fn net_allow_persists_a_tcp_rule_that_reloads_as_a_splice() {
     // And it decides a raw splice — the reloaded rule drives `l4_decision`, not just display.
     let hit = fx.run_ok(&["test", "net", "tcp://ssh.example.com:22"]);
     assert!(
-        String::from_utf8_lossy(&hit.stdout).contains("SPLICED"),
+        String::from_utf8_lossy(&hit.stdout).contains("\nSPLICED"),
         "the persisted tcp:// rule must splice its host:port:\n{}",
         String::from_utf8_lossy(&hit.stdout)
     );
@@ -806,7 +840,7 @@ fn test_net_names_the_programs_a_reserved_destination_is_held_for() {
             "ALLOWED",
             Some("git-remote-http"),
         ),
-        ("tcp://git.example.com:22", "SPLICED", Some("ssh")),
+        ("tcp://git.example.com:22", "\nSPLICED", Some("ssh")),
         ("https://www.example.com/x", "ALLOWED", None),
     ] {
         let out = fx.run_ok(&["test", "net", target]);
@@ -2598,10 +2632,7 @@ fn net_pending_all_save_global_drains_and_persists_each_host() {
 
     let out = fx.run(&["net", "pending", "allow", "--all", "--save", "--global"]);
     let asked = session.asked();
-    assert!(
-        asked[0].starts_with("ALLOW *"),
-        "expected a bulk drain, got {asked:?}"
-    );
+    assert!(asked == ["ALLOW *"], "expected a bulk drain, got {asked:?}");
     assert!(
         out.status.success(),
         "{}",
@@ -3006,10 +3037,7 @@ fn net_pending_all_save_global_app_writes_the_profile_and_names_it_not_the_globa
         "claude-code",
     ]);
     let asked = session.asked();
-    assert!(
-        asked[0].starts_with("ALLOW *"),
-        "expected a bulk drain, got {asked:?}"
-    );
+    assert!(asked == ["ALLOW *"], "expected a bulk drain, got {asked:?}");
     assert!(
         out.status.success(),
         "{}",
@@ -3076,10 +3104,7 @@ fn net_pending_all_save_local_drains_this_project_and_writes_its_config() {
     // No initial `.sbx.toml` → the precheck passes (absent is fine) and the local save bootstraps it.
     let out = fx.run(&["net", "pending", "allow", "--all", "--save", "--local"]);
     let asked = session.asked();
-    assert!(
-        asked[0].starts_with("ALLOW *"),
-        "expected a bulk drain, got {asked:?}"
-    );
+    assert!(asked == ["ALLOW *"], "expected a bulk drain, got {asked:?}");
     assert!(
         out.status.success(),
         "{}",
@@ -3608,10 +3633,15 @@ fn net_stats_aggregates_a_projects_sessions_and_filters_by_app() {
         s.contains("ALLOW") && s.contains("DENY") && s.contains("BLOCKED"),
         "{s}"
     );
-    assert!(
-        s.contains("cache.nixos.org") && s.contains("evil.test"),
-        "{s}"
-    );
+    let rows: Vec<Vec<&str>> = (s.lines())
+        .map(|line| line.split_whitespace().collect())
+        .collect();
+    for row in [
+        ["cache.nixos.org", "15", "0", "0"],
+        ["evil.test", "0", "3", "1"],
+    ] {
+        assert!(rows.iter().any(|told| told == &row), "{row:?}: {s}");
+    }
     assert!(
         !s.contains("other.test"),
         "another project's hosts must not appear:\n{s}"
@@ -3780,7 +3810,7 @@ fn net_pending_all_drains_a_live_session_through_the_socket() {
     let out = fx.run(&["net", "pending", "allow", "--all"]);
     let asked = session.asked();
     assert!(
-        asked[0].starts_with("ALLOW *"),
+        asked == ["ALLOW *"],
         "the CLI must send a bulk drain, got: {asked:?}"
     );
     assert!(
@@ -3833,7 +3863,7 @@ fn net_pending_all_app_scoped_drains_a_registered_app_session() {
     ]);
     let asked = session.asked();
     assert!(
-        asked[0].starts_with("ALLOW *"),
+        asked == ["ALLOW * session"],
         "expected a bulk drain, got {asked:?}"
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -3917,7 +3947,7 @@ fn net_pending_by_id_accepts_an_app_scope_and_rejects_a_mismatch() {
     ]);
     let asked = session.asked();
     assert!(
-        asked[0].starts_with("ALLOW 1"),
+        asked == ["ALLOW 1 session"],
         "expected the answer to request 1, got {asked:?}"
     );
     assert!(
@@ -4387,7 +4417,7 @@ fn test_net_reports_a_tcp_rule_as_a_raw_splice() {
     let hit = fx.run_ok(&["test", "net", "tcp://ssh.example.com:22"]);
     let h = String::from_utf8_lossy(&hit.stdout);
     assert!(
-        h.contains("SPLICED"),
+        h.contains("\nSPLICED"),
         "the tcp:// rule must splice its host:port:\n{h}"
     );
 
@@ -7838,7 +7868,9 @@ fn a_write_says_what_the_network_it_lays_leaves_behind() {
                 "{at}: {stderr}"
             );
         }
-        let Some((_, kept)) = stderr.split_once("write `mode = \"") else {
+        let kept = stderr.split_once("write `mode = \"").map(|(_, kept)| kept);
+        assert_eq!(kept.is_some(), said.contains(&mode), "{at}: {stderr}");
+        let Some(kept) = kept else {
             continue;
         };
         let kept = kept.split('"').next().unwrap();

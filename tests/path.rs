@@ -30,9 +30,15 @@ fn holds_a_civil_date(line: &str) -> bool {
 #[test]
 fn path_lists_the_three_bases_with_present_absent_markers() {
     let fx = Project::new("path");
-    // The common first-run state: the data root exists (sbx creates it lazily on
-    // a launch, but here nothing has run yet) only if we make it; the overview
-    // must still succeed and mark each entry honestly either way.
+    // Nothing has run yet, so an entry is there only where it is made here.
+    let (data, config) = (
+        fx.data_home.path().join("sbx"),
+        fx.config_home.path().join("sbx"),
+    );
+    std::fs::create_dir_all(data.join("plugins")).unwrap();
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("sbx.toml"), "").unwrap();
+    let made = ["plugins/", "sbx.toml"];
     let out = fx.run(&["path"]);
     assert!(out.status.success(), "sbx path must exit 0");
     let s = String::from_utf8_lossy(&out.stdout);
@@ -66,9 +72,13 @@ fn path_lists_the_three_bases_with_present_absent_markers() {
             .lines()
             .find(|l| l.trim_start().starts_with(entry))
             .unwrap_or_else(|| panic!("entry {entry} listed:\n{s}"));
+        let state = match made.contains(&entry) {
+            true => "(present)",
+            false => "(absent)",
+        };
         assert!(
-            line.contains("(present)") || line.contains("(absent)"),
-            "entry {entry} carries its state: {line:?}\n{s}"
+            line.contains(state),
+            "entry {entry} is {state}: {line:?}\n{s}"
         );
     }
     // The cross-reference to the config-files overview is shown.
