@@ -735,8 +735,8 @@ fn migrate_says_that_it_copies_no_volume() {
 
 /// `sbx storage up` that attached a loop device and then could not mount it, or mounted it where
 /// this process cannot see it, leaves no loop device behind: udisks attaches without autoclear
-/// (measured: `/sys/block/loopN/loop/autoclear` reads 0, and the device stays attached), so a device
-/// nothing releases stays until `down`. A mount this call made is undone first; one it did not make,
+/// (`/sys/block/loopN/loop/autoclear` reads 0, and the device stays attached), so a device nothing
+/// releases stays until `down`. A mount this call made is undone first; one it did not make,
 /// because `mount` failed, is not touched.
 #[test]
 fn an_up_that_cannot_mount_releases_the_loop_device_it_attached() {

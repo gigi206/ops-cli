@@ -569,10 +569,10 @@ fn a_malformed_one_shot_override_is_a_hard_error_and_does_not_launch() {
     );
 
     // The third way a value can be malformed: it is not text at all. `--bind` takes a path and on
-    // Linux a path is bytes, which is why the entry point reads `args_os`; the flag loop read each
-    // whole token as text and simply *ended* on the first one that was not, handing it on as the
-    // command. So `--net=<bytes>` dropped the posture override without a word and launched on the
-    // baseline, which is the outcome the two halves above exist to prevent. Parse-time, so this
+    // Linux a path is bytes, which is why the entry point reads `args_os`. A flag loop that read
+    // each whole token as text, and simply *ended* on the first one that is not, would hand it on
+    // as the command: `--net=<bytes>` would drop the posture override without a word and launch on
+    // the baseline, which is the outcome the two halves above exist to prevent. Parse-time, so this
     // needs no capable host either.
     let mut token = std::ffi::OsString::from("--net=");
     token.push(std::ffi::OsStr::from_bytes(&[0x80]));
@@ -2930,8 +2930,8 @@ fn a_signer_plugin_forms_the_credential_of_every_request_and_its_manifest_bounds
             dir.display(),
             String::from_utf8_lossy(&out.stderr)
         );
-        // The install line names what was installed. A scheme-less plugin used to read as a
-        // broker whatever it was, which is the one thing this line exists to say.
+        // The install line names what was installed. A plugin that claims no scheme is a broker or
+        // a signer, and which of the two is the one thing this line exists to say.
         assert!(
             String::from_utf8_lossy(&out.stdout).contains("(signer)"),
             "the install must name the kind: {}",
@@ -4053,10 +4053,10 @@ fn an_offscreen_gui_posture_provisions_fonts_without_exposing_a_display() {
     );
 
     // The display half is asserted on the BIND, not on `WAYLAND_DISPLAY`: the cage's env
-    // passthrough carries `TERM`/`LANG` only, so the host variable is absent under every posture
-    // and testing it would have no teeth. The compositor socket, when the display hole binds it,
-    // appears in the cage at its own host path — so probing that exact path distinguishes
-    // `offscreen` from `wayland`.
+    // passthrough carries `TERM`, `LANG` and `LC_ALL` only, so the host variable is absent under
+    // every posture and testing it would have no teeth. The compositor socket, when the display
+    // hole binds it, appears in the cage at its own host path — so probing that exact path
+    // distinguishes `offscreen` from `wayland`.
     let host = TmpDir::prefixed("r", "gui-off-host");
     let socket = host.path().join("wayland.sock");
     let _compositor =
@@ -4289,8 +4289,8 @@ fn a_trusted_in_cage_notifications_relay_attaches_and_forwards() {
     // the CPU race to is this cage's own portal/GTK closure being copied from the binary cache: the
     // probe above ran before `sbx trust`, so `gui`/`dbus` were withheld and nothing was fetched for
     // them. A warm-up launch pays that cost with nothing timed, so the poll loop below measures the
-    // relay attaching rather than the store filling. This removes the race instead of widening the
-    // window, which has already been widened once.
+    // relay attaching rather than the store filling. This removes the race, where a wider window
+    // would only make it rarer.
     let warmed = sbx_in(
         project.path(),
         data.path(),
@@ -4350,14 +4350,14 @@ fn a_keyfile_rewrite_makes_the_in_cage_portal_re_emit_setting_changed() {
     // The live-theme relay follows host light/dark switches by rewriting the in-cage GSettings
     // keyfile; the in-cage `xdg-desktop-portal-gtk` watches that file and re-emits its own
     // `Settings.SettingChanged`, which the Chromium/Electron app follows. This test proves that
-    // load-bearing seam — keyfile change -> portal re-emits — end to end through a real in-cage cage:
-    // it activates the portal, subscribes to `SettingChanged` on the private bus (the only one
-    // reachable, `network = "none"`), rewrites the keyfile to both schemes (so at least one differs
-    // from the at-launch seed), and asserts the portal emitted a `color-scheme` `SettingChanged`.
-    // (The relay itself writes this keyfile from the HOST across the home bind — proven live in the
-    // theme-relay spike; here the cage writes the same file, isolating the portal-emits-on-change
-    // half deterministically. `gdbus` comes from the project's own `nix:glib.bin`.) Skips (never
-    // fails) when the host cannot sandbox, has no compositor, or the cache is unreachable.
+    // load-bearing seam — keyfile change -> portal re-emits — end to end through a real in-cage
+    // cage: it activates the portal, subscribes to `SettingChanged` on the private bus (the only
+    // one reachable, `network = "none"`), rewrites the keyfile to both schemes (so at least one
+    // differs from the at-launch seed), and asserts the portal emitted a `color-scheme`
+    // `SettingChanged`. (The relay itself writes this keyfile from the HOST across the home bind;
+    // here the cage writes the same file, isolating the portal-emits-on-change half
+    // deterministically. `gdbus` comes from the project's own `nix:glib.bin`.) Skips (never fails)
+    // when the host cannot sandbox, has no compositor, or the cache is unreachable.
     let project = TmpDir::prefixed("r", "theme-proj");
     let data = TmpDir::prefixed("r", "theme-data");
     let state = TmpDir::prefixed("r", "theme-state");
@@ -4452,14 +4452,14 @@ fn catrust_purges_stale_cas_so_the_nss_db_never_accumulates() {
     // catrust imports the egress MITM CA into the cage's NSS db so a Chromium/Electron GUI app
     // trusts the proxy. Each launch has a distinct per-session CA sharing a FIXED subject DN, so
     // without the purge two launches would leave two same-subject CAs — which collide on the NSS
-    // issuer lookup and make Chromium reject the current cert (ERR_CERT_AUTHORITY_INVALID, the bug
-    // that shipped). The wrap purges every prior `sbx-mitm*` entry before re-adding the current one,
-    // so the persistent app home's db holds exactly ONE. Teeth: two sequential `sbx app` launches
-    // share the app's persistent home; the second reports the `sbx-mitm` count read from the db with
-    // its own `nix:nss.tools` certutil — it must be 1, not 2 (a count of 2 is exactly the pre-fix
-    // accumulation). `gui = "wayland"` + a filtering posture is what gates catrust on (no real
-    // compositor needed — the CA import does not render). Skips when the host cannot sandbox or the
-    // cache is unreachable (nss.tools is provisioned on the first launch).
+    // issuer lookup and make Chromium reject the current cert (ERR_CERT_AUTHORITY_INVALID). The
+    // wrap purges every prior `sbx-mitm*` entry before re-adding the current one, so the persistent
+    // app home's db holds exactly ONE. Teeth: two sequential `sbx app` launches share the app's
+    // persistent home; the second reports the `sbx-mitm` count read from the db with its own
+    // `nix:nss.tools` certutil — it must be 1, not 2 (a count of 2 is exactly that accumulation).
+    // `gui = "wayland"` + a filtering posture is what gates catrust on (no real compositor needed —
+    // the CA import does not render). Skips when the host cannot sandbox or the cache is
+    // unreachable (nss.tools is provisioned on the first launch).
     let project = TmpDir::prefixed("r", "catrust-proj");
     let data = TmpDir::prefixed("r", "catrust-data");
     let state = TmpDir::prefixed("r", "catrust-state");
@@ -4527,12 +4527,12 @@ fn catrust_purges_stale_cas_so_the_nss_db_never_accumulates() {
 /// `sbx app run <name> -- <args>` reaches a `bash -c` profile intact — including the *first*
 /// argument.
 ///
-/// The defect this pins: sbx appends the trailing arguments to the declared `cmd` positionally, and
-/// `<shell> -c <script>` binds the element right after the script to `$0`. A profile that did not
-/// write its own `$0` filler therefore lost one argument silently, with a zero exit — the synopsis
-/// promises `[-- <args>...]` and the launch honoured it one short.
+/// sbx appends the trailing arguments to the declared `cmd` positionally, and `<shell> -c <script>`
+/// binds the element right after the script to `$0`. A profile that does not write its own `$0`
+/// filler would therefore lose one argument silently, with a zero exit, where the synopsis promises
+/// `[-- <args>...]`.
 ///
-/// Both halves are launched, because the fix has to hold in two directions: a profile without a
+/// Both halves are launched, because the rule has to hold in two directions: a profile without a
 /// filler must gain one, and a profile that wrote its own must keep the name it chose. Asserting
 /// `$0` by name is what separates them — a test that only counted arguments would pass with sbx
 /// overwriting the profile's chosen name.
@@ -4609,10 +4609,9 @@ fn a_trailing_argument_reaches_a_shell_profile_without_being_eaten_as_argv0() {
 fn a_cage_carries_the_zone_database_and_the_config_moves_its_clock() {
     // The zone end to end, through the real binary and two real cages.
     //
-    // What makes this discriminating: `date` printing UTC is exactly what the old, database-less
-    // cage did, so the default-path assertions are the *link* and the *database contents* — neither
-    // of which existed before — and the configured-path assertion is a zone name nothing else in
-    // the system produces.
+    // What makes this discriminating: a cage without the database has `date` print UTC as well, so
+    // the default-path assertions are the *link* and the *database contents*, and the
+    // configured-path assertion is a zone name nothing else in the system produces.
     let project = TmpDir::prefixed("r", "tz-proj");
     let data = TmpDir::prefixed("r", "tz-data");
 
@@ -4688,10 +4687,9 @@ fn a_cage_carries_the_zone_database_and_the_config_moves_its_clock() {
         "the fallback must name the zone it could not find: {err}"
     );
 
-    // The other way to name a zone, and the one that used to move only half of it: a `TZ` in the
-    // environment. The clock has always followed it; what this pins is that the link does too, so
-    // an FHS resolver and `date` cannot answer differently. It also outranks the field, because it
-    // is what `TZ` ends up reading.
+    // The other way to name a zone: a `TZ` in the environment. The clock follows it; what this pins
+    // is that the link does too, so an FHS resolver and `date` cannot answer differently. It also
+    // outranks the field, because it is what `TZ` ends up reading.
     std::fs::write(
         project.path().join(".sbx.toml"),
         "timezone = \"Europe/Paris\"\n",
@@ -5312,17 +5310,17 @@ fn a_designated_http2_host_is_man_in_the_middled_as_http2() {
 
 #[test]
 fn a_configured_secret_injects_and_tripwires_on_the_http2_path() {
-    // Increment 2: credential injection + the outbound tripwire + response redaction now work on the
-    // HTTP/2 path, so a configured `[secret]` no longer fail-closes h2 — it is handled exactly like
-    // the HTTP/1.1 path. Two teeth against `cache.nixos.org` (a designated h2 host with a secret):
+    // Credential injection + the outbound tripwire + response redaction work on the HTTP/2 path, so
+    // a configured `[secret]` does not fail-close h2 — it is handled exactly like the HTTP/1.1
+    // path. Two teeth against `cache.nixos.org` (a designated h2 host with a secret):
     //   A. NOT fail-closed + the redaction relay delivers the body intact: a normal request is
-    //      injected + forwarded and returns `200` with the real `nix-cache-info` body (`StoreDir`) —
-    //      cache.nixos.org is an injection target, so this response streams through the *masking*
-    //      relay, proving it does not corrupt an ordinary body. (A regression to the increment-1
-    //      fail-closed gate would refuse this and fail the assertion.)
-    //   B. The outbound tripwire fires: a request that itself carries the secret value verbatim (in a
-    //      client header) is refused `outbound-secret` — a secret must not leave the cage, whatever
-    //      the verdict.
+    //      injected + forwarded and returns `200` with the real `nix-cache-info` body (`StoreDir`)
+    //      — cache.nixos.org is an injection target, so this response streams through the *masking*
+    //      relay, proving it does not corrupt an ordinary body. (A gate that fail-closed h2 under a
+    //      secret would refuse this and fail the assertion.)
+    //   B. The outbound tripwire fires: a request that itself carries the secret value verbatim (in
+    //      a client header) is refused `outbound-secret` — a secret must not leave the cage,
+    //      whatever the verdict.
     let project = TmpDir::prefixed("r", "h2-secret-proj");
     let data = TmpDir::prefixed("r", "h2-secret-data");
     let state = TmpDir::prefixed("r", "h2-secret-state");
@@ -5418,18 +5416,18 @@ fn a_configured_secret_injects_and_tripwires_on_the_http2_path() {
 
 #[test]
 fn a_secret_is_injected_masked_and_stripped_on_the_http2_grpc_path() {
-    // Increment 2's two headline behaviors, guarded through a real gRPC round-trip (the hand-run
-    // grpcb.in proof, promoted to committed teeth — the tripwire e2e above cannot cover these because
-    // cache.nixos.org does not echo the request):
-    //   * INJECTION reaches the upstream: a host-scoped credential is injected host-side (never in the
-    //     cage) and arrives at the server.
+    // Three behaviors, guarded through a real gRPC round-trip with grpcb.in (the tripwire e2e above
+    // cannot cover these because cache.nixos.org does not echo the request):
+    //   * INJECTION reaches the upstream: a host-scoped credential is injected host-side (never in
+    //     the cage) and arrives at the server.
     //   * RESPONSE MASKING: a reflected secret is masked out of the response DATA.
-    //   * STRIP-AND-REPLACE (6.3a): the client also sends a DECOY `x-sbx-test` header; it must be
-    //     dropped and only sbx's value forwarded, so the decoy must be absent from the echo.
-    // `grpcbin.GRPCBin/HeadersUnary` echoes the request metadata into the response body, so a masked
-    // `x-sbx-test` value (an equal-length `*` run) that is neither the real secret nor the decoy
-    // proves injection-reached + masking + no-leak + strip in one shot. Skips (never fails) when the
-    // host cannot sandbox, the cache is unreachable (grpcurl won't provision), or grpcb.in is down.
+    //   * STRIP-AND-REPLACE: the client also sends a DECOY `x-sbx-test` header; it must be dropped
+    //     and only sbx's value forwarded, so the decoy must be absent from the echo.
+    // `grpcbin.GRPCBin/HeadersUnary` echoes the request metadata into the response body, so a
+    // masked `x-sbx-test` value (an equal-length `*` run) that is neither the real secret nor the
+    // decoy proves injection-reached + masking + no-leak + strip in one shot. Skips (never fails)
+    // when the host cannot sandbox, the cache is unreachable (grpcurl won't provision), or grpcb.in
+    // is down.
     let project = TmpDir::prefixed("r", "h2-grpc-proj");
     let data = TmpDir::prefixed("r", "h2-grpc-data");
     let state = TmpDir::prefixed("r", "h2-grpc-state");
@@ -7454,12 +7452,12 @@ fn a_network_allow_mode_serves_filtered_egress_through_the_proxy() {
 
 #[test]
 fn a_gui_wayland_launch_composes_with_a_network_allowlist() {
-    // The real desktop-agent posture: `gui = "wayland"` AND `network = "deny"` open at once,
-    // each stacking its own binds and env into one cage. The display socket (a local Unix socket,
-    // bound read-only), the fonts (seeded + a generated config), and the egress machinery (the
-    // bound proxy socket + the injected CA + the empty netns) must coexist — neither hole displaces
-    // the other. Separately, Slice A proved the display and 6.2d proved the allowlist; the
-    // *composition* is what this asserts, so the teeth are co-located in a SINGLE `sbx run`:
+    // The real desktop-agent posture: `gui = "wayland"` AND `network = "deny"` open at once, each
+    // stacking its own binds and env into one cage. The display socket (a local Unix socket, bound
+    // read-only), the fonts (seeded + a generated config), and the egress machinery (the bound
+    // proxy socket + the injected CA + the empty netns) must coexist — neither hole displaces the
+    // other. The display and the allowlist each have a test of their own; the *composition* is what
+    // this asserts, so the teeth are co-located in a SINGLE `sbx run`:
     //
     //   - `wayland-info` enumerates the compositor  ⇒ the display socket connects *inside the empty
     //     netns* (it has no network route, so a successful connect can only be the bound Unix socket);
@@ -7469,7 +7467,7 @@ fn a_gui_wayland_launch_composes_with_a_network_allowlist() {
     //   - `fc-list` lists the seeded emoji face      ⇒ the font layer is intact, gui open.
     //
     // The compose tooth is the denied-`403` AND the `wl_compositor` enumeration in the *same* run:
-    // split across two launches they would only re-prove Slice A and 6.2d, not coexistence. Skips
+    // split across two launches they would only prove each hole on its own, not coexistence. Skips
     // (never fails) when the host cannot sandbox, has no compositor, or the cache is unreachable
     // (the tools and fonts are provisioned host-side on the first launch).
     let project = TmpDir::prefixed("r", "gui-net-proj");
@@ -8561,13 +8559,12 @@ fn runs_the_equipped_rg(stdout: &str) -> bool {
 
 #[test]
 fn a_fresh_mise_package_app_runs_under_its_own_allowlist() {
-    // The load-bearing proof of the fresh-profiles increment: an app declaring its tool as a
-    // `[packages] mise:` backend (the form the shipped profiles use) equips it *globally* via
-    // `mise use -g` at the `sbx app` launch and runs it fresh, under the app's *own* network
-    // allowlist — claude-code's aqua release fetch rides the built-in allow-set
+    // An app declaring its tool as a `[packages] mise:` backend (the form the shipped profiles use)
+    // equips it *globally* via `mise use -g` at the `sbx app` launch and runs it fresh, under the
+    // app's *own* network allowlist — claude-code's aqua release fetch rides the built-in allow-set
     // (github / *.githubusercontent.com), never a wide-open net. Teeth: `claude --version` prints
     // the upstream version through the empty-netns MITM, proving (1) the global `[packages] mise:`
-    // equip path end-to-end, (2) the nixpkgs unfree blocker is gone (this is an aqua standalone
+    // equip path end-to-end, (2) nixpkgs' unfree gate is not in the way (this is an aqua standalone
     // binary, not nixpkgs), and (3) the app's allowlist permits the release fetch. Short tags keep
     // the egress socket under `SUN_LEN`. Skips (never fails) without sandbox or network.
     let project = TmpDir::prefixed("r", "fmp-proj");
@@ -8631,12 +8628,13 @@ fn a_fresh_mise_package_app_runs_under_its_own_allowlist() {
          own allowlist (the aqua release fetch riding the built-in allow-set): {log}"
     );
 
-    // The mise-split fold has teeth here: Lane-1 `mise use -g` pins the app package's install to the
-    // app-global home pool — where `sbx app show`/`list`/`gc` read — not the ambient per-project
-    // pool. So claude-code's install must land under the app-global home (`<data>/sbx/apps/cc/home`,
-    // since sbx roots its data dir at `$XDG_DATA_HOME/sbx`). If Lane 1 wrote the per-project pool
-    // (the pre-fold behaviour) this dir would be empty/absent, and the housekeeping read-path would
-    // under-report the tool. Discriminating: this assertion fails if the app-global pin did not take.
+    // The mise-pool split has teeth here: Lane-1 `mise use -g` pins the app package's install to
+    // the app-global home pool — where `sbx app show`/`list`/`gc` read — not the ambient
+    // per-project pool. So claude-code's install must land under the app-global home
+    // (`<data>/sbx/apps/cc/home`, since sbx roots its data dir at `$XDG_DATA_HOME/sbx`). If Lane 1
+    // wrote the per-project pool this dir would be empty/absent, and the housekeeping read-path
+    // would under-report the tool. Discriminating: this assertion fails if the app-global pin did
+    // not take.
     let app_global_installs = data
         .path()
         .join("sbx")
@@ -8691,26 +8689,27 @@ fn per_project_app_mise_installs(data: &Path, app: &str) -> Vec<(PathBuf, Vec<St
 
 #[test]
 fn a_global_app_splits_mise_pools_across_two_projects() {
-    // The headline two-project proof of the mise-pool split. A global app (`home_scope` defaults to
-    // global, so its `$HOME` — and mise config — is shared across every project, while its `/nix`
-    // store is per-project) carries two kinds of mise tool:
-    //   * an **agent tool** declared `[packages] mise:` (here `aqua:…/ripgrep`), equipped app-global
-    //     by Lane-1 `mise use -g` so it is installed once and reused everywhere; and
-    //   * a **`nix:` self-equip** the agent performs in-cage (`mise use -g nix:jq`), whose install is
-    //     a pointer into the per-project `/nix` store and so must land in a per-project pool.
+    // The mise-pool split across two projects. A global app (`home_scope` defaults to global, so
+    // its `$HOME` — and mise config — is shared across every project, while its `/nix` store is
+    // per-project) carries two kinds of mise tool:
+    //   * an **agent tool** declared `[packages] mise:` (here `aqua:…/ripgrep`), equipped
+    //     app-global by Lane-1 `mise use -g` so it is installed once and reused everywhere; and
+    //   * a **`nix:` self-equip** the agent performs in-cage (`mise use -g nix:jq`), whose install
+    //     is a pointer into the per-project `/nix` store and so must land in a per-project pool.
     // Launched in project A then project B (same app, same data dir → same app-global home), the
-    // split must route each to the right pool. The discrimination rests on install *location counts*
-    // (a refetch overwrites in place, so inter-launch equality proves nothing; and a missing store
-    // path is substitutable, from a cache the built-in rules allow, so "jq runs in B" is only
-    // corroboration):
+    // split must route each to the right pool. The discrimination rests on install *location
+    // counts* (a refetch overwrites in place, so inter-launch equality proves nothing; and a
+    // missing store path is substitutable, from a cache the built-in rules allow, so "jq runs in B"
+    // is only corroboration):
     //   * app-global `installs/` holds exactly 1 tool (rg) — jq is ABSENT from the app-global pool,
-    //     which is the fix itself: were jq shared app-global, B would resolve it from there → A's
+    //     which is the split itself: were jq shared app-global, B would resolve it from there → A's
     //     store path → absent in B's `/nix` → the "active but absent" failure this split removes.
-    //   * two per-project pools (one per project), each holding exactly 1 tool (jq) with rg ABSENT —
-    //     rg lives only in the shared app-global pool and is not duplicated into either per-project
-    //     pool, so the agent reuses the one app-global copy rather than re-installing rg per project.
-    // Old (single-pool) behaviour would show (app-global 2, per-project pools 0); the split shows
-    // (app-global 1, two pools of 1). Skips (never fails) without a sandbox or the network.
+    //   * two per-project pools (one per project), each holding exactly 1 tool (jq) with rg ABSENT
+    //     — rg lives only in the shared app-global pool and is not duplicated into either
+    //     per-project pool, so the agent reuses the one app-global copy rather than re-installing
+    //     rg per project.
+    // A single pool would show (app-global 2, per-project pools 0); the split shows (app-global 1,
+    // two pools of 1). Skips (never fails) without a sandbox or the network.
     let project_a = TmpDir::prefixed("r", "m2a-proj");
     let project_b = TmpDir::prefixed("r", "m2b-proj");
     let data = TmpDir::prefixed("r", "m2-data");
@@ -8778,8 +8777,8 @@ fn a_global_app_splits_mise_pools_across_two_projects() {
     launch(project_b.path(), "B");
 
     // app-global pool: exactly the one agent tool (rg), pinned there by Lane-1 `mise use -g`. jq's
-    // absence here is the fix — the `nix:` self-equip did not pollute the shared app-global pool with
-    // a store pointer that only resolves in one project's `/nix`.
+    // absence here is the split — the `nix:` self-equip did not pollute the shared app-global pool
+    // with a store pointer that only resolves in one project's `/nix`.
     let app_global_installs = data
         .path()
         .join("sbx")
@@ -8819,12 +8818,12 @@ fn a_global_app_splits_mise_pools_across_two_projects() {
 
 #[test]
 fn a_global_apps_project_mise_tool_lands_in_the_per_project_pool() {
-    // Lane 2 of the mise split: a project's own `mise.toml` `[tools]` non-`nix:` tool auto-equips at
-    // launch under the ambient primary — which, for a global app, is the per-project pool (aligned
-    // with the project's `/nix` store), NOT the app-global home. Teeth: `rg`, declared only in the
-    // project's `mise.toml`, must install into `projects/<id>/apps/ag/mise/installs` and be ABSENT
-    // from the app-global home (which holds only the app's own `[packages]` — here none). This is the
-    // Lane-2 landing check §6 folds into Increment 3. Skips (never fails) without a sandbox or network.
+    // Lane 2 of the mise split: a project's own `mise.toml` `[tools]` non-`nix:` tool auto-equips
+    // at launch under the ambient primary — which, for a global app, is the per-project pool
+    // (aligned with the project's `/nix` store), NOT the app-global home. Teeth: `rg`, declared
+    // only in the project's `mise.toml`, must install into `projects/<id>/apps/ag/mise/installs`
+    // and be ABSENT from the app-global home (which holds only the app's own `[packages]` — here
+    // none). Skips (never fails) without a sandbox or network.
     let project = TmpDir::prefixed("r", "l2-proj");
     let data = TmpDir::prefixed("r", "l2-data");
     let state = TmpDir::prefixed("r", "l2-state");
@@ -8977,8 +8976,7 @@ fn a_shared_pool_lets_the_second_app_reuse_what_the_first_installed() {
     );
 
     // Launched through `sbx_in`, not `app_in`: the trust record above lives under the state dir,
-    // and a launch that does not carry it reads the project as untrusted and refuses the grant --
-    // which the first run of this test did, silently enough that only the second copy showed it.
+    // and a launch that does not carry it reads the project as untrusted and refuses the grant.
     let launch = |name: &str| {
         let out = sbx_in(
             project.path(),
@@ -9229,12 +9227,12 @@ fn sbx_upgrade_mise_rolls_a_global_apps_app_global_tool() {
 #[test]
 fn a_global_apps_npm_tool_rolls_whatever_node_the_projects_mise_file_names() {
     // An app's `[packages] mise:` tool lives in a pool every project shares, so the project's own
-    // mise file must not shape how it installs. A backend with an install dependency took it from
-    // there: with the project naming a `node` the app's egress cannot fetch, every `npm:` tool
-    // failed to equip and to roll (`requires configured install dependency 'node@26'`). Teeth: the
-    // roll succeeds and the tool lands in the app-global pool, which takes both the equip and the
-    // roll running away from the project's mise file. Skips (never fails) without a sandbox or the
-    // network.
+    // mise file must not shape how it installs. A backend with an install dependency would take it
+    // from there: with the project naming a `node` the app's egress cannot fetch, every `npm:` tool
+    // would fail to equip and to roll (`requires configured install dependency 'node@26'`). Teeth:
+    // the roll succeeds and the tool lands in the app-global pool, which takes both the equip and
+    // the roll running away from the project's mise file. Skips (never fails) without a sandbox or
+    // the network.
     let project = TmpDir::prefixed("r", "unp-proj");
     let data = TmpDir::prefixed("r", "unp-data");
     let state = TmpDir::prefixed("r", "unp-state");
@@ -9298,12 +9296,13 @@ fn a_global_apps_npm_tool_rolls_whatever_node_the_projects_mise_file_names() {
 
 #[test]
 fn an_upgrade_leaves_the_projects_own_mise_tools_out_of_every_app_cage() {
-    // A roll cage serves its app's own declarations. It also equipped the non-`nix:` tools of the
-    // mise file of whatever project `sbx upgrade` was started from: every app's cage re-listed that
-    // project's whole toolchain, fetched it under the app's egress, and seeded a per-project pool
+    // A roll cage serves its app's own declarations. If it equipped the non-`nix:` tools of the
+    // mise file of whatever project `sbx upgrade` is started from, every app's cage would re-list
+    // that project's whole toolchain, fetch it under the app's egress, and seed a per-project pool
     // for apps the project never ran. Teeth: the app's egress admits the registry the project's
     // tool comes from, so an equip in the roll cage would succeed and leave the tool in a pool of
-    // the app; the roll must leave it in none. Skips (never fails) without a sandbox or the network.
+    // the app; the roll must leave it in none. Skips (never fails) without a sandbox or the
+    // network.
     let project = TmpDir::prefixed("r", "upl-proj");
     let data = TmpDir::prefixed("r", "upl-data");
     let state = TmpDir::prefixed("r", "upl-state");
@@ -9597,14 +9596,14 @@ fn an_apps_own_copy_of_a_project_tool_is_rolled_with_the_projects() {
 
 #[test]
 fn an_app_finds_the_project_tools_sbx_run_installed_without_fetching_them() {
-    // An app's `[network]` replaces the project's, so a tool the project's mise file declares from a
-    // host only the project allows failed to install at every app launch, and the app never had it.
-    // Under `[apps] read_project_pool` the app reads the pool `sbx run` filled. Teeth: `sbx run`
-    // installs an exact-version `npm:` tool and an `aqua:` one, which mise puts behind a link, under
-    // the project's egress, and the app, whose egress refuses every host, then runs both with no
-    // failed install and no request to the registry. The base userland carries an `rg` of its own,
-    // so the one that answers is told by its path. Skips (never fails) without a sandbox or the
-    // network.
+    // An app's `[network]` replaces the project's, so a tool the project's mise file declares from
+    // a host only the project allows cannot install at an app launch, and the app would never have
+    // it. Under `[apps] read_project_pool` the app reads the pool `sbx run` filled. Teeth:
+    // `sbx run` installs an exact-version `npm:` tool and an `aqua:` one, which mise puts behind a
+    // link, under the project's egress, and the app, whose egress refuses every host, then runs
+    // both with no failed install and no request to the registry. The base userland carries an `rg`
+    // of its own, so the one that answers is told by its path. Skips (never fails) without a
+    // sandbox or the network.
     let project = TmpDir::prefixed("r", "ppl-proj");
     let data = TmpDir::prefixed("r", "ppl-data");
     let state = TmpDir::prefixed("r", "ppl-state");
@@ -9713,11 +9712,11 @@ fn an_app_finds_the_project_tools_sbx_run_installed_without_fetching_them() {
 
 #[test]
 fn a_dry_run_from_a_project_never_launched_creates_no_project() {
-    // `sbx upgrade --dry-run` writes nothing, yet from a directory no cage had used it built a cage
-    // for each app to ask mise, and each cage created that project's runtime tree and filled its
-    // store with the base userland. Teeth: with an app equipped from project A, a dry run from
-    // project B names the app as not checked and leaves the projects tree exactly as it was. Skips
-    // (never fails) without a sandbox or the network.
+    // `sbx upgrade --dry-run` writes nothing, a directory no cage has used included: a cage built
+    // there for each app, to ask mise, would create that project's runtime tree and fill its store
+    // with the base userland. Teeth: with an app equipped from project A, a dry run from project B
+    // names the app as not checked and leaves the projects tree exactly as it was. Skips (never
+    // fails) without a sandbox or the network.
     let proj_a = TmpDir::prefixed("r", "dnl-a");
     let proj_b = TmpDir::prefixed("r", "dnl-b");
     let data = TmpDir::prefixed("r", "dnl-data");
@@ -10065,8 +10064,8 @@ fn gc_refuses_the_project_a_session_runs_in() {
 
 /// Two apps of one project that give one name to two programs each root their own build, in a
 /// directory of their own, and `sbx gc --prune` keeps both. In a directory they shared, the app
-/// launched second replaced the first one's out-link, and the gc held only its build. Skips (never
-/// fails) without sandbox or network.
+/// launched second would replace the first one's out-link, and the gc would hold only its build.
+/// Skips (never fails) without sandbox or network.
 #[test]
 fn two_apps_rooting_one_name_each_keep_their_own_build() {
     let project = TmpDir::prefixed("r", "two-apps-proj");
@@ -10710,14 +10709,13 @@ fn sbx_projects_rm_dead_reaps_a_deleted_projects_tree() {
 
 #[test]
 fn a_secret_is_resolved_host_side_and_never_enters_the_cage() {
-    // The 6.3a integration neither the unit nor the proxy tests can reach: a trusted
-    // A `[secret]` entry under a network allowlist must be resolved *host-side* and wired into the
-    // egress proxy without the plaintext ever entering the cage. So `printenv` inside the cage
-    // must show neither the source variable's name nor its value — the launch carries the
-    // credential only through the proxy, never the sandbox environment. (The complementary
-    // "it reaches the upstream" half is proven by the in-crate proxy TLS-MITM tests; this is the
-    // no-leak half, which needs no echo service and no successful egress.) Skips (never fails)
-    // when the host cannot sandbox.
+    // The integration neither the unit nor the proxy tests can reach: a trusted `[secret]` entry
+    // under a network allowlist must be resolved *host-side* and wired into the egress proxy
+    // without the plaintext ever entering the cage. So `printenv` inside the cage must show neither
+    // the source variable's name nor its value — the launch carries the credential only through the
+    // proxy, never the sandbox environment. (The complementary "it reaches the upstream" half is
+    // proven by the in-crate proxy TLS-MITM tests; this is the no-leak half, which needs no echo
+    // service and no successful egress.) Skips (never fails) when the host cannot sandbox.
     let project = TmpDir::prefixed("r", "secret-proj");
     let data = TmpDir::prefixed("r", "secret-data");
     let state = TmpDir::prefixed("r", "secret-state");
@@ -10841,7 +10839,7 @@ fn a_secret_is_resolved_host_side_and_never_enters_the_cage() {
 
 #[test]
 fn a_resolver_plugin_resolves_a_secret_host_side_and_never_enters_the_cage() {
-    // The full 2b seam no in-crate test crosses: a resolver plugin *installed on disk* under
+    // The full seam no in-crate test crosses: a resolver plugin *installed on disk* under
     // `<data>/plugins/<name>/` is discovered by `PluginRegistry::load`, claimed by a trusted
     // project's `[secret]` `from`, and run host-side in its own bwrap cage by the launcher — the
     // plaintext wired into the egress proxy, never the sandbox environment. So a launch that runs
@@ -10950,14 +10948,14 @@ fn a_resolver_plugin_resolves_a_secret_host_side_and_never_enters_the_cage() {
 
 #[test]
 fn an_outbound_secret_is_refused_at_the_proxy() {
-    // The 6.3b outbound tripwire end to end through the real binary: under a trusted network
-    // allowlist with a `[secret]` entry, a request that carries the secret value verbatim is refused
-    // *at the proxy* (block, never strip) — even toward the allowed host the secret is scoped to —
-    // so a credential the agent obtained out of band (a reflecting upstream) cannot be
-    // re-exfiltrated in the clear. The cage never holds the value; the test hardcodes it to play
-    // an agent that learned it. The refusal fires before any DNS/connect, so it holds offline; the
-    // positive control (a clean fetch still works) is gated on the cache being reachable. Skips
-    // (never fails) when the host cannot sandbox.
+    // The outbound tripwire end to end through the real binary: under a trusted network allowlist
+    // with a `[secret]` entry, a request that carries the secret value verbatim is refused *at the
+    // proxy* (block, never strip) — even toward the allowed host the secret is scoped to — so a
+    // credential the agent obtained out of band (a reflecting upstream) cannot be re-exfiltrated in
+    // the clear. The cage never holds the value; the test hardcodes it to play an agent that
+    // learned it. The refusal fires before any DNS/connect, so it holds offline; the positive
+    // control (a clean fetch still works) is gated on the cache being reachable. Skips (never
+    // fails) when the host cannot sandbox.
     let project = TmpDir::prefixed("r", "leak-proj");
     let data = TmpDir::prefixed("r", "leak-data");
     let state = TmpDir::prefixed("r", "leak-state");
@@ -11417,9 +11415,8 @@ fn a_trusted_gpu_posture_grants_the_render_node_and_sys_to_the_cage() {
     // primary node — and there the cage correctly receives nothing while the assertions below
     // require a render node to have arrived.
     //
-    // Testing the directory was the right gate while the grant bound the whole of it. It stopped
-    // being right when the grant narrowed to the render nodes, and a skip condition that measures
-    // the old shape does not skip: it hands the test a host that cannot satisfy it and reports the
+    // A gate that tested the directory would measure another shape than the one granted, and it
+    // would not skip: it would hand the test a host that cannot satisfy it and report the
     // difference as a regression.
     let has_render_node = std::fs::read_dir("/dev/dri").is_ok_and(|entries| {
         entries.flatten().any(|e| {
@@ -11640,18 +11637,17 @@ fn a_trusted_audio_posture_binds_the_pulseaudio_socket_into_the_cage() {
     eprintln!("audio e2e: real capture: {capture}");
 }
 
-/// A trusted `audio = true` also equips a Python **PortAudio** tool (`sounddevice`) — the third audio
-/// client kind, distinct from the ALSA-direct path the `arecord` e2e above covers (that one passed
-/// while PortAudio was broken — the false-green this test closes). The firm, network-independent
-/// teeth: the `find_library` shim `/opt/sbx/audio-pyshim/sitecustomize.py` is ABSENT under an
-/// untrusted (dropped) posture — the shim is gated by trust. When provisioning fails, sbx warns and
-/// launches without the shim, and the test counts a skip quoting that warning. When it succeeds
-/// (needs the nix cache), the test installs an UNPATCHED PyPI `sounddevice` and asserts it imports:
-/// that exercises the real PortAudio path — the shim resolving `libportaudio.so.2` off
-/// `LD_LIBRARY_PATH`, which the stock hermetic `find_library` (no ldconfig/gcc/ld) cannot. A real
-/// recorded sample needs a live mic, so it is printed only. App-agnostic: a generic project with
-/// `nix:python312` + PyPI `sounddevice`, never a shipped profile. Skips if the host has no
-/// PulseAudio socket or cannot sandbox.
+/// A trusted `audio = true` also equips a Python **PortAudio** tool (`sounddevice`) — the third
+/// audio client kind, distinct from the ALSA-direct path the `arecord` e2e above covers (that one
+/// passes whether or not PortAudio works). The firm, network-independent teeth: the `find_library`
+/// shim `/opt/sbx/audio-pyshim/sitecustomize.py` is ABSENT under an untrusted (dropped) posture —
+/// the shim is gated by trust. When provisioning fails, sbx warns and launches without the shim,
+/// and the test counts a skip quoting that warning. When it succeeds (needs the nix cache), the
+/// test installs an UNPATCHED PyPI `sounddevice` and asserts it imports: that exercises the real
+/// PortAudio path — the shim resolving `libportaudio.so.2` off `LD_LIBRARY_PATH`, which the stock
+/// hermetic `find_library` (no ldconfig/gcc/ld) cannot. A real recorded sample needs a live mic, so
+/// it is printed only. App-agnostic: a generic project with `nix:python312` + PyPI `sounddevice`,
+/// never a shipped profile. Skips if the host has no PulseAudio socket or cannot sandbox.
 #[test]
 fn a_trusted_audio_posture_equips_a_python_portaudio_tool() {
     let host_socket = std::env::var("XDG_RUNTIME_DIR")
@@ -12058,7 +12054,7 @@ fn a_trusted_app_limits_override_lands_in_the_cage_scope() {
 /// is trusted by invocation. `sbx run --limit tasks_max=8192 -- sleep` with the cage's host-visible
 /// `pids.max` equal to 8192 (not the built-in default) proves the typed flag threads collect →
 /// apply_override → `cgroup::wrap` → the systemd scope, the same seam the `[limits]` config e2e
-/// proves for a file — but through the increment-2 typed-flag surface instead of a TOML blob.
+/// proves for a file — but through the typed-flag surface instead of a TOML blob.
 #[test]
 fn a_typed_one_shot_limit_flag_lands_in_the_cage_scope() {
     const OVERRIDE_CAP: &str = "8192"; // distinct from the default TASKS_MAX (16384)
@@ -13628,8 +13624,8 @@ fn a_one_shot_config_mask_closes_the_path_and_unions_with_the_project() {
         "an unnamed path stays open"
     );
 
-    // The ambient side of the fold reaches the cage too, and it is the side that used to work by
-    // accident of position — pin it so a future fold cannot swap which one survives.
+    // The ambient side of the fold reaches the cage too: pinned so a change to the fold cannot swap
+    // which one survives.
     let ambient = sbx()
         .args(["run", "--", "cat", ".env"])
         .current_dir(p)
@@ -13646,10 +13642,10 @@ fn a_one_shot_config_mask_closes_the_path_and_unions_with_the_project() {
     assert_eq!(std::fs::read(p.join(".env")).unwrap(), b"SECRET=hunter2\n");
 }
 
-/// The `[broker.*]` block in the launcher had never run: its failure branches were prose. This
-/// exercises the two a user meets first, and the rule that holds them together — **a broker that
-/// cannot be provided is a warning, never a failed launch**, because a cage without a broker is a
-/// cage that cannot reach that resource, which is the safe direction.
+/// **A broker that cannot be provided is a warning, never a failed launch**, because a cage without
+/// a broker is a cage that cannot reach that resource, which is the safe direction. This exercises
+/// the two failures of the launcher's `[broker.*]` block a user meets first: a table no installed
+/// plugin claims, and an installed plugin in front of a host resource that is not there.
 #[test]
 fn a_broker_that_cannot_be_provided_warns_and_the_launch_still_succeeds() {
     let project = TmpDir::prefixed("r", "brk");
@@ -14346,10 +14342,10 @@ fn the_contract_names_the_services_a_cage_reaches_through_sbx() {
     assert!(stderr.contains("nosuch"), "{stderr}");
 }
 
-/// `unable to download` is nix's wrapper around every fetch failure, so the signature matched a
-/// `404` as readily as a reset connection, and a build that failed because this code fabricated a
-/// URL skipped green. These e2es exist to catch exactly that. A definite client answer vetoes the
-/// skip; the reasons that really are about the moment still take it.
+/// `unable to download` is nix's wrapper around every fetch failure, so as a signature it would
+/// match a `404` as readily as a reset connection, and a build that failed because this code
+/// fabricated a URL would skip green. These e2es exist to catch exactly that. A definite client
+/// answer vetoes the skip; the reasons that really are about the moment still take it.
 #[test]
 fn a_definite_http_answer_is_not_a_transient_fetch_failure() {
     // The shape a fabricated or moved URL produces, and the one a busy mirror does.

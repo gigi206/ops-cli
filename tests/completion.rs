@@ -54,11 +54,11 @@ fn cases(paths: &[Vec<String>]) -> String {
     out
 }
 
-/// The oracle runs on a keystroke, so it must not **write**. This file already holds that rule for
-/// the store — the layout is resolved without mounting, because completing an argument had been
-/// attaching a loop device and mounting a filesystem — and the session registry is its other half:
+/// The oracle runs on a keystroke, so it must not **write**. This file holds that rule for the
+/// store — the layout is resolved without mounting, since completing an argument would otherwise
+/// attach a loop device and mount a filesystem — and the session registry is its other half:
 /// `Registry::list` is the reclaiming walk, unlinking every record it finds dead. Offering a pid
-/// therefore used to reap the registry behind the prompt, taking the work `sbx gc` reports.
+/// through it would reap the registry behind the prompt, taking the work `sbx gc` reports.
 ///
 /// That the value path is reached at all is what the live record beside it shows, offered by its
 /// pid. The dead one reads so without depending on a pid being free — pid 1 is always taken and its
@@ -978,11 +978,11 @@ fn every_command_path_completes_in_a_real_zsh() {
 /// The oracle never reads a file outside the profiles directory, whatever `--app` spells.
 ///
 /// A removal verb offers the rules it would take out, read from the file it would edit: with `-g`
-/// and an app, that app's profile. The profile is `apps/<name>.toml`, so the name is a
-/// path component, and nothing in the completion path could refuse one: every verb that *writes*
+/// and an app, that app's profile. The profile is `apps/<name>.toml`, so the name is a path
+/// component, and the completion path has nothing to refuse one with: every verb that *writes*
 /// through the same derivation validates the name and says so, while the oracle prints candidates
-/// and nothing else. `--app ../../evil` therefore read the file beside the profiles directory and
-/// offered its rules as if they were the app's.
+/// and nothing else. Joined as it is typed, `--app ../../evil` would read the file beside the
+/// profiles directory and offer its rules as if they were the app's.
 ///
 /// Both halves are asserted, because a guard that also broke the ordinary case would pass a test
 /// that only checked the traversal.

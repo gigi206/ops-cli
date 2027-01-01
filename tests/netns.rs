@@ -317,10 +317,11 @@ exec {bwrap} --info-fd 9 --block-fd "$block" "$@" 9>{report} {{info}}>&-
 ///
 /// bwrap writes the report in several writes: the child's pid, each namespace id, the closing
 /// brace. The pid is complete once the first namespace id follows it, and a holder that closed the
-/// pipe then left bwrap's next write facing no reader. bwrap runs with `SIGPIPE` at its default, so
-/// it died of the signal and the cage with it, before running anything — on a loaded host only,
-/// where the holder won that race. The stand-in [`report_stand_in`] makes the race certain, and a
-/// piece its copy records as unread is the write that killed bwrap: the failure.
+/// pipe there would leave bwrap's next write facing no reader. bwrap runs with `SIGPIPE` at its
+/// default, so it would die of the signal and the cage with it, before running anything — on a
+/// loaded host only, where the holder wins that race. The stand-in [`report_stand_in`] makes the
+/// race certain, and a piece its copy records as unread is the write that would kill bwrap: the
+/// failure.
 #[test]
 fn the_holder_waits_for_the_whole_bwrap_report() {
     let Some(bwrap) = common::bwrap_on_path() else {
@@ -487,10 +488,10 @@ fn own_seccomp_filters() -> u32 {
 ///
 /// The cage's resolver is off loopback (`nettap::CAGE_RESOLVER`), so a query leaves with `dummy0`'s
 /// address as its source, the `nat` chain bends it to the tap, and the tap answers at that address.
-/// A refusal chain that let through only what leaves for loopback, DNS or TCP rejected that answer,
-/// and every client resolving over UDP waited out its timeout. The query is written by hand rather
-/// than asked of `getent`, which would ask the host's resolver: that one is on loopback, and its
-/// answer never met the refusal.
+/// A refusal chain that let through only what leaves for loopback, DNS or TCP would reject that
+/// answer, and every client resolving over UDP would wait out its timeout. The query is written by
+/// hand rather than asked of `getent`, which would ask the host's resolver: that one is on
+/// loopback, and its answer never meets the refusal.
 ///
 /// The report is sent from a thread of the tap's own after the answer, and the tap ends with the
 /// command, so the command waits for the report to land before it exits. It travels down the end
@@ -505,13 +506,14 @@ fn own_seccomp_filters() -> u32 {
 /// read, rather than compared through the namespace link, which takes a ptrace read access the
 /// command does not have on every host.
 ///
-/// A tap that did not start or did not come up fails this test rather than skipping it, and so
-/// does a configurer that bwrap left without a report. The environment gaps the capture has say so
-/// in their own words, and still skip: a namespace a setuid bwrap keeps from the configurer
+/// A tap that did not start or did not come up fails this test rather than skipping it, and so does
+/// a configurer that bwrap left without a report. The environment gaps the capture has say so in
+/// their own words, and still skip: a namespace a setuid bwrap keeps from the configurer
 /// ([`join_refused`]), a kernel that refuses what the redirect rules ask of it ([`nft_redirects`]),
-/// and one without the `dummy` driver, which leaves no route. So does a cage bwrap itself cannot create on this host ([`bwrap_runs`]); a holder that did not run a
-/// command bwrap runs here is this test's failure. So is a command that ran and then failed — the
-/// line it prints first says it ran — and no route on a kernel that has the driver.
+/// and one without the `dummy` driver, which leaves no route. So does a cage bwrap itself cannot
+/// create on this host ([`bwrap_runs`]); a holder that did not run a command bwrap runs here is
+/// this test's failure. So is a command that ran and then failed — the line it prints first says it
+/// ran — and no route on a kernel that has the driver.
 #[test]
 fn the_tap_answers_a_query_to_the_cages_resolver_over_udp() {
     // Any python on `PATH` will do: the cage binds the whole root read-only.
@@ -847,12 +849,12 @@ fn the_holder_names_the_argument_it_refused() {
 /// A configurer that gives up on bwrap's report still reads it to its end before it exits.
 ///
 /// It gives up on a report that runs past its bound without naming a child, or that names none in
-/// time, and releases the cage unconfigured. Its exit then closed the report's only reading end, so
-/// bwrap's next write met a pipe with no reader and bwrap died of `SIGPIPE` before tying its
-/// child's life to its own: the child stayed for good. The stand-in plays bwrap without one: it
-/// writes past the bound, waits for the release, then writes two last pieces a pause apart, and
-/// records each that met no reader. Only those two are asserted on, the long write before them
-/// being cut short or not depending on when the configurer stopped reading it.
+/// time, and releases the cage unconfigured. If its exit closed the report's only reading end
+/// there, bwrap's next write would meet a pipe with no reader and bwrap would die of `SIGPIPE`
+/// before tying its child's life to its own: the child would stay for good. The stand-in plays
+/// bwrap without one: it writes past the bound, waits for the release, then writes two last pieces
+/// a pause apart, and records each that met no reader. Only those two are asserted on, the long
+/// write before them being cut short or not depending on when the configurer stopped reading it.
 #[test]
 fn a_configurer_that_gives_up_on_the_report_reads_it_to_its_end() {
     let dir = TmpDir::new("netns-report-end");
@@ -906,14 +908,14 @@ echo ran
 /// A report whose end comes after the configurer stopped waiting for it is still read to its end.
 ///
 /// The configurer waits ten seconds (`CHILD_PID_TIMEOUT`) for the end of bwrap's report before it
-/// configures the namespace without it. It then released the cage and, with no tap to serve,
-/// exited, closing the report's only reading end under a bwrap still writing. The stand-in
-/// [`report_stand_in`] pauses fifteen seconds after the first namespace id, past that wait, and
-/// the command, once released, waits for the copy to have written the last piece, so the bwrap the
-/// configurer dies with is still running then, as the bwrap writing it would be. Fifteen seconds is
-/// the floor this test costs; a piece the copy records as unread is the failure. So is a command
-/// that finds the report already ended when it starts, and says `early`: the configurer waited for
-/// that end, and nothing here came late.
+/// configures the namespace without it. It then releases the cage and has no tap to serve: if it
+/// exited there, it would close the report's only reading end under a bwrap still writing. The
+/// stand-in [`report_stand_in`] pauses fifteen seconds after the first namespace id, past that
+/// wait, and the command, once released, waits for the copy to have written the last piece, so the
+/// bwrap the configurer dies with is still running then, as the bwrap writing it would be. Fifteen
+/// seconds is the floor this test costs; a piece the copy records as unread is the failure. So is a
+/// command that finds the report already ended when it starts, and says `early`: the configurer
+/// waited for that end, and nothing here came late.
 #[test]
 fn a_report_that_ends_after_the_configurer_stopped_waiting_is_still_read_to_its_end() {
     let Some(bwrap) = common::bwrap_on_path() else {
@@ -1001,10 +1003,10 @@ fn probe_stand_in(tag: &str, body: &str) -> Option<std::process::Output> {
 ///
 /// bwrap's child waits for bwrap to finish its report before it ties its life to bwrap's: a bwrap
 /// killed before that leaves the child waiting for good, with bwrap's standard error open, and a
-/// probe that read that error to its end never answered, and left the child running. The stand-in
-/// starts a child that keeps its standard error and never reads the block pipe, says why on its
-/// own, and never reports; every process it starts runs `sleep 300.361`, the fingerprint found
-/// after the probe and killed when the test ends.
+/// probe that read that error to its end would never answer, and would leave the child running. The
+/// stand-in starts a child that keeps its standard error and never reads the block pipe, says why
+/// on its own, and never reports; every process it starts runs `sleep 300.361`, the fingerprint
+/// found after the probe and killed when the test ends.
 #[test]
 fn a_probe_whose_bwrap_never_reports_ends_what_bwrap_started() {
     let _cleanup = common::procs::FingerprintCleanup(vec!["300.361"]);
@@ -1056,7 +1058,8 @@ exit 1"#,
 ///
 /// The stand-in names a child of its own, in no namespace of its own, so the join is refused, and
 /// that child, like bwrap's before its release, has not tied its life to bwrap's: a probe that
-/// killed bwrap and exited left it running. Every process the stand-in starts runs `sleep 300.363`.
+/// killed bwrap and exited would leave it running. Every process the stand-in starts runs
+/// `sleep 300.363`.
 #[test]
 fn a_probe_whose_join_is_refused_ends_the_child_bwrap_named() {
     let _cleanup = common::procs::FingerprintCleanup(vec!["300.363"]);

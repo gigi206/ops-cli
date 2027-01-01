@@ -133,10 +133,9 @@ fn stop_all_with_no_sessions_is_a_no_op_success() {
 
 #[test]
 fn stop_takes_the_name_the_listing_leads_with() {
-    // The defect: `session ls` printed NAME in its first column, `session stop` matched only the
-    // pid, and its refusal sent the reader back to the listing they had copied the name from.
-    // The unit tests cover the predicate; this one covers the wiring, because the predicate was
-    // right in four places that each had their own copy of the comparison.
+    // `session ls` prints NAME in its first column, so `session stop` takes the name as well as the
+    // pid: a refusal there would send the reader back to the listing they copied the name from. The
+    // unit tests cover the predicate; this one covers the wiring to it.
     let project = TmpDir::prefixed("s", "byname-proj");
     let data = TmpDir::prefixed("s", "byname-data");
     let state = TmpDir::prefixed("s", "byname-state");
@@ -855,10 +854,10 @@ fn stop_all_stops_every_session() {
     }
 }
 
-/// The fingerprints are bare numbers, and the sweep matched them as a substring of every command
-/// line on the machine: `sleep 1300.399` contains `300.399`, so a test run signalled a process of the
-/// developer's that had nothing to do with it, and the liveness assertions read it as one of the
-/// cage's agents still running. Matched argument by argument now, against an argv that must be
+/// The fingerprints are bare numbers. Matched as a substring of every command line on the machine,
+/// `300.399` would be found in `sleep 1300.399`: a test run would signal a process of the
+/// developer's that has nothing to do with it, and the liveness assertions would read it as one of
+/// the cage's agents still running. The match is argument by argument, against an argv that must be
 /// exactly `sleep <fingerprint>`.
 ///
 /// The fingerprint here is its own, shared with no other test in this binary: the harness runs the

@@ -269,8 +269,8 @@ fn the_log_path_a_reading_cites_is_written_out() {
 /// The same shapes with a session past the read window: the answers must not change, and the note
 /// must still name when the session started.
 ///
-/// This is the case the window was built for and the one it broke first. A session larger than a
-/// read chunk puts its header out of reach of a window sized by a line limit, and the date fell to
+/// This is the case the window is built for. A session larger than a read chunk puts its header out
+/// of reach of a window sized by a line limit, and a date read from that window alone would fall to
 /// `?` — for exactly the long-running agent the verb exists to read.
 #[test]
 fn a_session_past_the_window_reads_the_same_and_still_names_its_date() {
@@ -360,9 +360,10 @@ fn a_session_longer_than_the_window_is_streamed_from_its_own_header() {
 
 /// The log holds the caged agent's own stdout, so every field of a header line is a value the agent
 /// can choose. `started` is a bare `u64` and the note renders it as a date; `SystemTime`'s seconds
-/// are an `i64` on Linux, so a stamp at or above 2^63 used to abort the command before a byte of the
-/// body was printed. That made `sbx session logs` — the one way to find out what a background agent
-/// did — permanently unusable for that session, the log being append-only.
+/// are an `i64` on Linux, so a stamp at or above 2^63, added unchecked, would abort the command
+/// before a byte of the body is printed. That would make `sbx session logs` — the one way to find
+/// out what a background agent did — permanently unusable for that session, the log being
+/// append-only.
 ///
 /// The body must still be printed and the unreadable stamp must degrade to the `?` a missing header
 /// already renders.

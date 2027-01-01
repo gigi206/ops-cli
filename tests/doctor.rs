@@ -551,8 +551,8 @@ fn doctor_reports_a_refused_engine_override_as_refused_not_missing() {
 }
 
 /// A data directory sbx refused is not a missing one. With `$XDG_DATA_HOME` set to a path too long
-/// for the sockets sbx binds under it, the store check used to say no `$XDG_DATA_HOME` was set; it
-/// is a failed check that points at the refusal, which stderr names.
+/// for the sockets sbx binds under it, the store check does not say that no `$XDG_DATA_HOME` is
+/// set: it is a failed check that points at the refusal, which stderr names.
 #[test]
 fn doctor_reports_a_refused_data_directory_as_refused_not_unset() {
     let data = TmpDir::new("dr");
@@ -579,8 +579,8 @@ fn doctor_reports_a_refused_data_directory_as_refused_not_unset() {
 }
 
 /// The other half of that refusal: a verb that needs the store stops on it and points back at it.
-/// After the refusal it used to add that none of `$SBX_DATA_DIR`, `$XDG_DATA_HOME` and `$HOME` was
-/// set, the very absence the line above it had ruled out.
+/// It does not add that none of `$SBX_DATA_DIR`, `$XDG_DATA_HOME` and `$HOME` is set, the very
+/// absence the line above it rules out.
 #[test]
 fn a_verb_stopped_by_a_refused_data_directory_points_at_the_refusal() {
     let data = TmpDir::new("dr");
@@ -913,9 +913,9 @@ fn a_failed_launch_with_a_working_namespace_blames_bubblewrap() {
 
 #[test]
 fn doctor_reports_the_locked_channel_revision() {
-    // With a channel lock present, doctor surfaces its source and revision read-only —
-    // closing the gap where doctor was blind to the resolved revision. Seeded directly
-    // (doctor never resolves), so this needs no nix.
+    // With a channel lock present, doctor surfaces its source and revision read-only, so the
+    // resolved revision is in the report. Seeded directly (doctor never resolves), so this needs no
+    // nix.
     let data = TmpDir::new("dr");
     let lock_dir = data.path().join("sbx");
     std::fs::create_dir_all(&lock_dir).unwrap();

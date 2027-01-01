@@ -66,11 +66,11 @@ fn text(out: &std::process::Output) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr)
 }
 
-/// The registry's self-healing pass runs first in every `sbx projects` verb, and it announced its
-/// pruning on **stdout**. One stale record — a session whose process is gone, which is the ordinary
-/// state of a data directory after a crash or a reboot — put a line of prose ahead of the JSON
-/// document, so `sbx projects --json | jq` failed on a run that had done nothing wrong. The notice
-/// belongs on stderr with every other diagnostic.
+/// The registry's self-healing pass runs first in every `sbx projects` verb, and the notice of its
+/// pruning belongs on stderr with every other diagnostic. On **stdout**, one stale record — a
+/// session whose process is gone, which is the ordinary state of a data directory after a crash or
+/// a reboot — would put a line of prose ahead of the JSON document, so `sbx projects --json | jq`
+/// would fail on a run that has done nothing wrong.
 #[test]
 fn a_pruned_session_record_does_not_land_in_the_json_document() {
     let fx = Project::new("projects");
@@ -291,9 +291,9 @@ fn show_reports_store_roots_and_declared_but_not_built() {
     assert_eq!(unbuilt[0]["withheld"], false);
 
     // A gcroot's prefix says which backend built it, and every prefix the realized-signal check
-    // looks for has to be one this grouping strips. `tarball-` and `binary-` were not, so those
-    // roots fell into the `nix` bucket and were reported as `nix:` packages the project does not
-    // declare.
+    // looks for has to be one this grouping strips, `tarball-` and `binary-` included. Left
+    // unstripped, those roots would fall into the `nix` bucket and be reported as `nix:` packages
+    // the project does not declare.
     fx.make_gcroot(tree, "tarball-rolled");
     fx.make_gcroot(tree, "binary-shipped");
     let out = fx.run_ok(&["projects", "show", tree, "--json"]);
@@ -1161,10 +1161,11 @@ fn rm_markerless_needs_yes_and_leaves_marked_trees() {
 /// The preview of `--markerless` points at the apply form; a listing nobody asked `--markerless`
 /// for points at a manual removal, which is the fail-closed stance.
 ///
-/// Both selectors were folded into their own already-applied flag at the call site, so the report
-/// could not tell "you asked for this and it is a preview" from "you did not ask": a preview said
-/// "remove by hand", and the branch written for it could not be reached at all, since with the flag
-/// set the trees are reaped and the list it reads is empty.
+/// Each selector reaches the report apart from its already-applied flag. Folded into that flag at
+/// the call site, it would leave the report unable to tell "you asked for this and it is a preview"
+/// from "you did not ask": a preview would say "remove by hand", and the branch written for it
+/// could not be reached at all, since with the flag set the trees are reaped and the list it reads
+/// is empty.
 #[test]
 fn a_markerless_preview_points_at_the_apply_form() {
     let fx = Project::new("projects");
@@ -1201,9 +1202,9 @@ fn a_markerless_preview_points_at_the_apply_form() {
 }
 
 /// `Path::join` replaces the base with an absolute argument and walks out of it for a `../`, so an
-/// id taken from the caller has to be one ordinary component before it is joined. `rm` checked;
-/// `show` did not, so `sbx projects show /etc` sized and read that directory and reported it as a
-/// runtime tree.
+/// id taken from the caller has to be one ordinary component before it is joined. `show` checks as
+/// `rm` does: otherwise `sbx projects show /etc` would size and read that directory and report it
+/// as a runtime tree.
 #[test]
 fn show_refuses_an_id_that_is_a_path() {
     let fx = Project::new("projects");
@@ -1455,9 +1456,8 @@ fn a_tree_sbx_projects_rm_cannot_remove_is_written_out() {
 
 /// A path-shaped id is refused before any join reaches a recursive delete, and before any tree of
 /// the batch goes: it is a usage error, as `show` reads the same ids, and a removal is destructive,
-/// so a typo at the end must not cost the ids named ahead of it. It was a failed removal (exit 1),
-/// reached only once the trees ahead of it were gone. Every shape is tried behind a real id, and
-/// each wrong answer is collected before the test fails.
+/// so a typo at the end must not cost the ids named ahead of it. Every shape is tried behind a real
+/// id, and each wrong answer is collected before the test fails.
 #[test]
 fn rm_refuses_a_path_shaped_id_before_removing_anything() {
     let fx = Project::new("projects");
@@ -1495,12 +1495,12 @@ fn reaped_pid() -> u32 {
     pid
 }
 
-/// The per-launch runtime files of a dead launch are swept by `sbx gc --all --prune` — and, the
-/// property that regressed once, left **untouched** by the dry run that merely reports them.
+/// The per-launch runtime files of a dead launch are swept by `sbx gc --all --prune`, and left
+/// **untouched** by the dry run that merely reports them.
 ///
-/// A unit test cannot catch that regression: the sweep function itself was correct, and the bug was
-/// *where it was called from* (a launch-path helper `sbx gc` also runs, so a dry run deleted what it
-/// claimed was merely reclaimable). Only driving the real binary pins it.
+/// A unit test cannot hold the second half. The sweep function can be correct and still be called
+/// from the wrong place: a launch-path helper `sbx gc` also runs would have a dry run delete what
+/// it claims is merely reclaimable. Only driving the real binary pins it.
 #[test]
 fn gc_sweeps_dead_launch_runtime_files_but_never_on_a_dry_run() {
     let fx = Project::new("projects");
@@ -1652,11 +1652,11 @@ fn a_gc_that_collected_no_store_at_all_fails() {
 /// `sbx gc --all` sweeps the **current project first** and collects the **shared store last**.
 ///
 /// The order is load-bearing, not cosmetic. The sweep provisions this project's declared tools in
-/// order to re-root them, and that provisioning re-materializes the pinned channel's flake source
-/// — a ~300 MiB tree no gc root holds — in the shared store. Collecting the shared store first
-/// therefore measured a state the same command went on to invalidate: the sweep put back the source
-/// the collection had just taken, so every run left an orphan behind and the next `sbx gc --all`
-/// reported the very same reclaimable bytes. It took two passes to converge.
+/// order to re-root them, and that provisioning re-materializes the pinned channel's flake source —
+/// a large tree no gc root holds — in the shared store. Collecting the shared store first would
+/// therefore measure a state the same command goes on to invalidate: the sweep would put back the
+/// source the collection has just taken, so every run would leave an orphan behind and the next
+/// `sbx gc --all` would report the very same reclaimable bytes.
 ///
 /// Pinned on the two passes' own output, since nothing else observes which ran first. Only
 /// **stdout** is read: `text()` concatenates stderr after stdout, which would not be chronological,
@@ -1726,9 +1726,9 @@ fn the_project_sbx_gc_names_is_written_out() {
 /// `sbx gc` does not provision in order to discover it has nothing to reclaim.
 ///
 /// The sweep needs a provisioned, re-rooted store to report truthfully — but only when there *is* a
-/// store. For a project never launched there is nothing to reclaim, and the check that says so used
-/// to run after the preparation that provisions the base userland: on a cold data directory, `sbx
-/// gc` downloaded an entire toolchain and then printed "nothing to reclaim".
+/// store. For a project never launched there is nothing to reclaim, and the check that says so runs
+/// before the preparation that provisions the base userland: after it, on a cold data directory,
+/// `sbx gc` would download an entire toolchain and then print "nothing to reclaim".
 ///
 /// Keyed on the base userland's gcroot directory, which provisioning creates and nothing else does.
 #[test]
@@ -1740,8 +1740,8 @@ fn gc_provisions_nothing_for_a_project_that_has_no_store() {
         "a project with no store should report exactly that:\n{}",
         text(&out)
     );
-    // Having nothing to reclaim is not an error. Pinned because the check now returns before the
-    // preparation runs, so this no longer inherits the exit code of a host that cannot sandbox.
+    // Having nothing to reclaim is not an error. Pinned because the check returns before the
+    // preparation runs, so this does not inherit the exit code of a host that cannot sandbox.
     assert!(
         out.status.success(),
         "nothing to reclaim should exit 0:\n{}",

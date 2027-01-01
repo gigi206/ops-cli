@@ -105,9 +105,7 @@ fn drive_attach(pid: u32, data: &Path, script: &[u8]) -> String {
 
     let mut out = Vec::new();
     // Generous: the setns join into a live cage plus the in-cage shell startup can be slow under
-    // heavy parallel load (the whole test suite). It is not what made this test flaky — a run that
-    // never sent its script had seen the whole prompt and not recognised it, which is what
-    // `common::shell_prompt_seen` now answers in one place.
+    // heavy parallel load (the whole test suite).
     let deadline = Instant::now() + Duration::from_secs(120);
     // Readiness is "a prompt appeared": see `common::shell_prompt_seen` for why the last
     // character is `$` or `#` and never only one of the two. An attach refused before any shell
@@ -395,14 +393,15 @@ fn an_attach_takes_the_environment_of_the_agent_and_not_of_what_it_left_running(
 
 /// The prompt a cage whose user is root prints counts as a prompt.
 ///
-/// The two transcripts are real: the first is what a hosted runner produced when this suite's
-/// sibling in `tests/run.rs` failed — the shell was up and waiting, and the wait for it did not
-/// recognise the line, so the script was never written and the failure read as a shell that never
-/// came up. The second is the attach banner alone, which is what the wait sees before any shell
-/// has spoken; a predicate that answered "ready" to it would send the script into nothing. The
-/// third is what an interactive launch prints before its shell, a flake reference and a variable
-/// among it: a predicate that took either character anywhere fired there, and the script it sent
-/// was discarded with the type-ahead when the supervisor took the terminal.
+/// Each of the four prompts tried is one a shell prints, a hosted runner's root shell among them,
+/// which ends in `#`. A prompt the wait does not recognise leaves the script unsent, and the
+/// failure reads as a shell that never came up.
+///
+/// What comes before the prompt is not one. The attach banner alone is what the wait sees before
+/// any shell has spoken; a predicate that answered "ready" to it would send the script into
+/// nothing. What an interactive launch prints before its shell holds a flake reference and a
+/// variable: a predicate that took either character anywhere would fire there, and the script it
+/// sent would be discarded with the type-ahead when the supervisor takes the terminal.
 #[test]
 fn a_prompt_is_recognised_whichever_character_the_shell_ends_it_with() {
     let banner = "sbx: attaching to session 84845 (run) (a shell in its live cage \u{2014} type exit \

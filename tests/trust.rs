@@ -985,12 +985,12 @@ fn an_unresolvable_store_is_a_hard_failure() {
 
 /// A rule write that changes nothing leaves the project trusted, whatever its line endings.
 ///
-/// `Written` carries the document text on a no-op as well, and that text is `toml_edit`'s
-/// rendering rather than the bytes on disk: it normalises CRLF to LF and drops a byte-order mark.
-/// Attesting to it after a no-op recorded a marker for a file that was never written, so the next
-/// launch read the project as changed since it was trusted and dropped every security field, and
-/// every later `--local` write was refused until `sbx trust` was run again. All of it on a command
-/// that printed "no change" and left the file byte-identical.
+/// `Written` carries the document text on a no-op as well, and that text is `toml_edit`'s rendering
+/// rather than the bytes on disk: it normalises CRLF to LF and drops a byte-order mark. Attesting
+/// to it after a no-op would record a marker for a file that was never written, so the next launch
+/// would read the project as changed since it was trusted and drop every security field, and every
+/// later `--local` write would be refused until `sbx trust` is run again. All of it on a command
+/// that prints "no change" and leaves the file byte-identical.
 #[test]
 fn a_rule_write_that_changes_nothing_leaves_the_project_trusted() {
     for (label, bytes) in [
@@ -1056,12 +1056,11 @@ fn a_rule_write_that_changes_nothing_leaves_the_project_trusted() {
 ///
 /// The global config and the profiles under `apps/` carry no per-file gate: no reader looks for a
 /// marker on either, nor on the bundles and egress groups beside them
-/// ([`every_file_trusted_by_location_is_answered_so_by_each_trust_verb`]). `sbx trust` wrote one
-/// anyway and said "trusted", so `--show` then reported a verdict about a gate the loader never
+/// ([`every_file_trusted_by_location_is_answered_so_by_each_trust_verb`]). If `sbx trust` wrote one
+/// anyway and said "trusted", `--show` would then report a verdict about a gate the loader never
 /// opens — and "changed since it was trusted" after the next edit of a file whose fields apply as
-/// soon as they are read. The editing verbs have answered this way since an earlier audit; the verb
-/// whose subject *is* trust had not. The witness is a project config in the same run, which still
-/// records one.
+/// soon as they are read. The editing verbs answer the same way. The witness is a project config in
+/// the same run, which still records one.
 #[test]
 fn a_file_trusted_by_location_is_told_so_rather_than_given_a_marker() {
     let state = TmpDir::new("trust");
@@ -1686,8 +1685,8 @@ fn a_trust_that_could_not_be_recorded_names_the_file_to_trust() {
 /// as written, so no marker is written. A security field written there says so instead of waiting
 /// for a trust, `--trust` and `config edit --trust` say they record nothing, and `trust` and
 /// `untrust` that there is nothing to record or revoke. A field that applies untrusted is written
-/// with nothing said of trust. A marker recorded for such a file before, as `sbx trust` once
-/// recorded one, is read by nothing either: an edit of the file re-arms no gate.
+/// with nothing said of trust. A marker that stands for such a file all the same is read by nothing
+/// either: an edit of the file re-arms no gate.
 #[test]
 fn a_file_no_launch_reads_a_marker_for_has_no_trust_recorded() {
     use std::ffi::OsStr;

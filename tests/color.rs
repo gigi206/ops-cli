@@ -1,10 +1,13 @@
 //! Integration guard for the auto-gated terminal color: a captured (non-terminal) stream must be
 //! byte-for-byte plain text. Every human-facing renderer decides its palette with
 //! `Palette::for_stream(<stream>.is_terminal())`, asked of the stream it writes to, so a pipe is
-//! always plain — which is also why every other integration test can assert exact substrings. This file is the end-to-end proof
-//! that the commands actually take that path (not an accidental `colored()`), across the surface
-//! the color pass touched. It exercises only the cheap, side-effect-free commands (no sandbox, no
-//! nix, no network) so it runs everywhere and fast.
+//! always plain — which is also why every other integration test can assert exact substrings.
+//!
+//! This file is the end-to-end proof that the commands actually take that path (not an accidental
+//! `colored()`), across the verbs that color their output. It exercises only cheap ones, none of
+//! which launches a session, so it runs everywhere and fast. `doctor` probes the host, its
+//! bubblewrap and its nix included; the verbs that write (`trust`, an import, an install) do so
+//! under a throwaway home.
 
 #[macro_use]
 mod common;
@@ -410,9 +413,9 @@ fn a_captured_warning_is_plain_with_exactly_one_prefix() {
     // The `sbx: warning:` / `sbx: note:` family routes through the diag chokepoint. Drive a real
     // warning (an orphan mise file with no `.sbx.toml`, the anchoring warning) and assert the
     // captured stream is plain AND carries exactly one `warning:` prefix. The count is the guard a
-    // plain `.contains("warning:")` cannot give: the mechanical conversion stripped the literal
-    // `sbx: warning:` from ~30 sites, and a missed strip would double the prefix while every
-    // substring assertion still passed.
+    // plain `.contains("warning:")` cannot give: the chokepoint writes the prefix, so a site that
+    // also spelled the literal `sbx: warning:` in its message would double it while every substring
+    // assertion still passed.
     let home = TmpDir::new("color");
     let cwd = TmpDir::new("color");
     std::fs::write(cwd.path().join("mise.toml"), "[tools]\nnode = \"20\"\n").unwrap();

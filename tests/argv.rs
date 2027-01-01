@@ -384,12 +384,11 @@ fn a_verb_that_acts_names_the_argument_it_refuses() {
 
 /// An option standing where an option's **value** belongs is refused, at the usage exit.
 ///
-/// The value slot is the one place a stray flag is not surplus but *consumed*: `--app --json` bound
-/// the app name to `--json`, and what the caller met afterwards depended on which verb they had
-/// typed — `config show` failed downstream as "no app named" at exit 1, `net pending` printed
-/// "none for app `--json`" and exited 0, and `secret list` reported a name it had invented. In
-/// every one of them the flag that was swallowed also did not take effect, so the command answered
-/// a different question than the one asked and said nothing about it.
+/// The value slot is the one place a stray flag is not surplus but *consumed*: `--app --json` would
+/// bind the app name to `--json`, and what the caller met afterwards would depend on which verb
+/// they had typed — "no app named `--json`", "none for app `--json`" at exit 0, or a report on a
+/// name nobody gave. In every one of them the flag that is swallowed also does not take effect, so
+/// the command would answer a different question than the one asked and say nothing about it.
 ///
 /// Swept rather than asserted one by one, because the parsers are written apart and this is the
 /// property they have to share.
@@ -406,9 +405,9 @@ fn an_option_is_never_taken_as_another_options_value() {
         &["net", "pending", "--app", "--json"],
         &["net", "pending", "watch", "--app", "--json"],
         &["task", "list", "--session", "--json"],
-        // The scope parser behind the writing verbs, where a swallowed flag was the costliest:
-        // `net allow --app --global` wrote the rule under an app named `--global` in the project's
-        // file, re-trusted it and exited 0, and `-c --global` wrote a file named `--global`.
+        // The scope parser behind the writing verbs, where a swallowed flag costs the most:
+        // `net allow --app --global` would write the rule under an app named `--global` in the
+        // project's file, and `-c --global` would write a file named `--global`.
         &["config", "set", "--app", "--global", "env.X", "1"],
         &["config", "set", "-c", "--global", "env.X", "1"],
         &["net", "allow", "--app", "--global", "api.example.com"],
@@ -430,7 +429,7 @@ fn an_option_is_never_taken_as_another_options_value() {
         &["app", "import", "p.toml", "--as", "--force"],
         &["bundle", "import", "p.toml", "--as", "--force"],
         &["net", "groups", "import", "p.toml", "--as", "--force"],
-        // An export's destination, which a swallowed flag turned into a file of that name.
+        // An export's destination, which a swallowed flag would turn into a file of that name.
         &["app", "export", "demo", "--out", "--json"],
         &["bundle", "export", "--out", "--json"],
         &["bundle", "export", "--out-dir", "--json"],
@@ -459,9 +458,10 @@ fn an_option_is_never_taken_as_another_options_value() {
 }
 
 /// A name that names nothing (an app, a plugin, a bundle, a group, a session) is a usage error, and
-/// a usage error exits 2, as `exit-codes.md` says. The verbs disagreed: the same "no app named"
-/// left `config show --app` and `app show` at 1 and `test net --app` and `app upgrade` at 2, so a
-/// script could not tell a typo from a run that failed by asking the code.
+/// a usage error exits 2, as `exit-codes.md` says. Every verb gives that one code: if some of them
+/// exited 1, a script could not tell a typo from a run that failed by asking the
+/// code. `session logs` reads its id as a PID, so `session logs nope` is refused for its form, at
+/// the same exit.
 #[test]
 fn a_name_that_names_nothing_is_a_usage_error() {
     let home = TmpDir::new("argv");
@@ -524,10 +524,10 @@ fn a_name_that_names_nothing_is_a_usage_error() {
     }
 }
 
-/// `help` refuses an option it does not know, like every other verb. It stopped reading at the
-/// first token shaped like a flag, so `sbx help --foo` printed the command list at exit 0 and `sbx
-/// help app --foo` the `app` page, an answer that looks right to a command that was mistyped. The
-/// one flag it takes is the one that says what it already does.
+/// `help` refuses an option it does not know, like every other verb. If it stopped reading at the
+/// first token shaped like a flag, `sbx help --foo` would print the command list at exit 0 and
+/// `sbx help app --foo` the `app` page, an answer that looks right to a command that is mistyped.
+/// The one flag it takes is the one that says what it already does.
 #[test]
 fn help_refuses_an_option_it_does_not_know() {
     let home = TmpDir::new("argv");
@@ -648,7 +648,7 @@ fn a_run_given_an_app_is_sent_to_the_verb_that_launches_one() {
 }
 
 /// A refusal quotes the token it refuses, and the token is whatever was typed: one carrying a line
-/// break, printed as it came, ended the refusal partway and opened a line of its own, in sbx's
+/// break, printed as it comes, would end the refusal partway and open a line of its own, in sbx's
 /// voice, that sbx never wrote. A refused token is written out, so the refusal stays one line.
 ///
 /// Each row hands its parser the token in the shape that parser refuses: flag-shaped for an unknown
@@ -745,7 +745,7 @@ fn a_token_a_parser_refuses_is_written_out() {
 }
 
 /// A refusal quotes the value it looked up and found nothing under, and the value is whatever was
-/// typed: one carrying a line break, printed as it came, ended the refusal partway and opened a
+/// typed: one carrying a line break, printed as it comes, would end the refusal partway and open a
 /// line of its own, in sbx's voice, that sbx never wrote. A value that names nothing is written
 /// out, so the refusal stays one line.
 ///
@@ -790,7 +790,7 @@ fn a_value_that_names_nothing_is_written_out() {
 }
 
 /// A refusal quotes the value it could not read, and the value is whatever was typed: one carrying
-/// a line break, printed as it came, ended the refusal partway and opened a line of its own, in
+/// a line break, printed as it comes, would end the refusal partway and open a line of its own, in
 /// sbx's voice, that sbx never wrote. A value refused for its form is written out, so the refusal
 /// stays one line.
 ///

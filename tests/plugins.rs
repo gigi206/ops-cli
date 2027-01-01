@@ -1147,9 +1147,10 @@ fn a_store_verb_tells_a_store_that_is_not_configured_from_one_that_failed() {
 }
 
 /// A store verb's flag whose value is missing or not text is refused naming the flag, never read as
-/// the flag being absent: read that way it fell to a bare usage line that does not say which value
-/// was wrong, `rekey` asked for the very `--key` it was given, and an option in the name slot of
-/// `verify` was taken for a store's name. Each shape is held apart, so one that slips is named.
+/// the flag being absent: read that way it would fall to a bare usage line that does not say which
+/// value is wrong, `rekey` would ask for the very `--key` it was given, and an option in the name
+/// slot of `verify` would be taken for a store's name. Each shape is held apart, so one that slips
+/// is named.
 #[test]
 fn a_store_flag_without_a_usable_value_is_refused_naming_the_flag() {
     use std::os::unix::ffi::OsStrExt as _;
@@ -1230,8 +1231,8 @@ fn a_store_flag_without_a_usable_value_is_refused_naming_the_flag() {
 }
 
 /// `store publish` holds its flags' values to the same rule: an option in place of `--key` is not
-/// taken for the key file, which had the store's secret signing key generated under that option's
-/// name in the current directory, and a `--key` or `--rev` without a value names the flag.
+/// taken for the key file, which would have the store's secret signing key generated under that
+/// option's name in the current directory, and a `--key` or `--rev` without a value names the flag.
 #[test]
 fn a_publish_flag_without_a_usable_value_is_refused_and_writes_no_key() {
     let home = TmpDir::new("plugins");
@@ -1444,8 +1445,8 @@ fn a_plugin_holding_a_stores_scheme_blocks_that_entry_visibly() {
 #[test]
 fn a_verb_given_without_its_argument_prints_usage_instead_of_crashing() {
     // Each of these takes exactly one argument, and the dispatch slices the argv past it to reject
-    // extras — a slice that is out of range when the argument is simply missing. The user-visible
-    // symptom was a panic (exit 101) on the most ordinary typo there is: the verb on its own.
+    // extras — a slice that is out of range when the argument is simply missing. Unguarded, it
+    // would panic (exit 101) on the most ordinary typo there is: the verb on its own.
     let home = TmpDir::new("plugins");
     for verb in [
         &["plugins", "rm"][..],
@@ -2493,8 +2494,9 @@ fn the_page_of_a_plugin_shows_the_host_config_as_a_launch_takes_it() {
 
 /// What `plugins list` and `plugins info` print from a source they do not vouch for is written as
 /// text: the reason an executable would be refused can name a component of the manifest's `exec`,
-/// held to no charset, and an `allow_env_paths` variable's value is the host environment's. An
-/// escape in either reached the terminal as it was, where it could rewrite the lines beside it.
+/// held to no charset, and an `allow_env_paths` variable's value is the host environment's. Printed
+/// as it is, an escape in either would reach the terminal, where it could rewrite the lines beside
+/// it.
 #[test]
 fn an_escape_in_a_refusal_or_an_environment_value_is_written_as_text() {
     let home = TmpDir::new("plugins");
@@ -3304,12 +3306,11 @@ fn every_kind_of_plugin_shows_the_grant_it_declared() {
 
 /// The completion oracle answers `<name>` with the registry the page is about.
 ///
-/// Two ways it did not. A broker and a signer claim no `scheme://`, so their name is the only
-/// token that reaches them, and it was the token completion withheld: the vocabulary enumerated
-/// resolvers alone. And `plugins rm|upgrade|verify <name>` was answered with **store** names,
-/// because the page-context override that gives `plugins store list <name>` its stores was keyed
-/// on the `plugins` verb rather than on the `store` page, so it swallowed the sibling pages whose
-/// `<name>` is an installed plugin.
+/// A broker and a signer claim no `scheme://`, so their name is the only token that reaches them,
+/// and a vocabulary that enumerated resolvers alone would withhold it. And the page-context
+/// override that gives `plugins store list <name>` its stores has to be keyed on the `store` page:
+/// keyed on the `plugins` verb, it would swallow the sibling pages whose `<name>` is an installed
+/// plugin, and `plugins rm|upgrade|verify <name>` would be answered with **store** names.
 ///
 /// Each kind is offered by the token its page takes: a resolver by the scheme it claims on
 /// `plugins info`, and by its directory elsewhere.

@@ -442,7 +442,7 @@ fn a_follow_walks_its_cursor_reports_the_gap_and_stops_when_the_session_ends() {
 
 /// A follow whose session stops answering in full names it on standard error, once each time it
 /// stops, and asks again from the cursor it held: for the single-lens view and for the merged view.
-/// Every follow went quiet there, which read exactly like a session with nothing new.
+/// A follow that went quiet there would read exactly like a session with nothing new.
 #[test]
 fn a_follow_names_a_session_each_time_it_stops_answering() {
     for args in [&["fs", "logs"][..], &["logs", "--feed", "fs"][..]] {
@@ -742,7 +742,8 @@ fn a_view_names_a_session_that_refuses_its_read() {
 /// A follow whose session answers a poll with an error goes on following it: the session was
 /// reached, so it has not ended, and only a session that is gone ends the follow, as for
 /// `sbx net logs`. The refusal is named on standard error, the next poll asks again from the same
-/// cursor, and what that poll gets is shown. Read as the end, it closed the view on a live session.
+/// cursor, and what that poll gets is shown. Read as the end, it would close the view on a live
+/// session.
 #[test]
 fn a_follow_goes_on_past_a_poll_its_session_answers_with_an_error() {
     for args in [&["fs", "logs"][..], &["logs", "--feed", "fs"][..]] {
@@ -978,10 +979,9 @@ fn serve_task_without_a_cursor(data: &Path, pid: u32, events: &[&str]) {
 }
 
 /// "Recording nothing" is about feeds that did not **answer**. A feed that answered with its whole
-/// window but no cursor still answered, and its rows had already been collected — the merged view
-/// threw them away and told the reader the session was recording nothing while holding its record
-/// in hand. The only feed that can do this is `task`, whose older plane returns rows with no
-/// `head=`.
+/// window but no cursor still answered, and its rows are collected — a merged view that threw them
+/// away would tell the reader the session is recording nothing while holding its record in hand.
+/// The only feed that can do this is `task`, whose older plane returns rows with no `head=`.
 #[test]
 fn a_feed_that_answers_without_a_cursor_is_still_a_recording_session() {
     let dir = TmpDir::new("l");
@@ -1303,9 +1303,10 @@ fn a_feed_whose_answer_is_cut_short_is_named_and_shows_nothing() {
     }
 }
 
-/// A feed whose session refuses the reader, closing the connection before reading its command, is
-/// a feed that did not answer in full, not one that was never stood up. The reader meets a reset or
-/// a broken pipe there rather than an end of stream, and the views took that for a missing lens.
+/// A feed whose session refuses the reader, closing the connection before reading its command, is a
+/// feed that did not answer in full, not one that was never stood up. The reader meets a reset or a
+/// broken pipe there rather than an end of stream, and the views must not take that for a missing
+/// lens.
 #[test]
 fn a_feed_whose_session_refuses_the_reader_is_named_as_unanswered() {
     let dir = TmpDir::new("l");
@@ -1353,8 +1354,8 @@ fn a_feed_whose_session_refuses_the_reader_is_named_as_unanswered() {
 
 /// A listing across sessions that reached one and did not get its whole answer says which, prints
 /// none of the lines that say there is nothing, and exits 1: for a session that refused the reader,
-/// closing before it read the command as the peer check does, and for one that cut its answer short.
-/// Each of these listings read such a session as one holding nothing, at exit 0.
+/// closing before it read the command as the peer check does, and for one that cut its answer
+/// short. None of them reads such a session as one holding nothing, at exit 0.
 #[test]
 fn a_listing_across_sessions_names_a_session_that_did_not_answer() {
     let (data, project) = (TmpDir::new("l"), TmpDir::new("l"));
@@ -1441,8 +1442,8 @@ fn a_listing_across_sessions_names_a_session_that_did_not_answer() {
 }
 
 /// The redrawn view's `--json` snapshot names a session that did not answer in full, within its
-/// `--app` scope, beside its empty `flows`. Every tick of `sbx net live` read such a session as one
-/// with no tunnel open.
+/// `--app` scope, beside its empty `flows`. Without the name, the session would read as one with no
+/// tunnel open.
 #[test]
 fn a_live_snapshot_names_a_session_that_did_not_answer() {
     let (data, project) = (TmpDir::new("l"), TmpDir::new("l"));
@@ -1491,7 +1492,7 @@ fn a_live_snapshot_names_a_session_that_did_not_answer() {
 }
 
 /// `sbx net logs --follow` names a session that stops answering in full the same way: once each
-/// time it stops, keeping its cursor, where the polls skipped it without a word.
+/// time it stops, keeping its cursor, rather than skipping it without a word.
 #[test]
 fn an_egress_follow_names_a_session_each_time_it_stops_answering() {
     let (data, project) = (TmpDir::new("l"), TmpDir::new("l"));
@@ -1700,10 +1701,10 @@ fn a_session_without_an_ssh_agent_broker_is_not_blamed_on_its_config() {
 
 /// The two views of one egress event must render it the same way.
 ///
-/// `sbx net logs` drops a reason that only spells its verdict again; this unified feed kept it, and
-/// a resolution came out as `resolved  example.com:53  (resolved)` here while reading clean there.
-/// The rule lives on the verdict now, and this holds the rendering to it from outside the crate —
-/// including the other half, where a refusal must still carry the category that says what to do.
+/// `sbx net logs` drops a reason that only spells its verdict again; this unified feed does too, or
+/// a resolution would come out as `resolved  example.com:53  (resolved)` here while reading clean
+/// there. The rule lives on the verdict, and this holds the rendering to it from outside the crate
+/// — including the other half, where a refusal must still carry the category that says what to do.
 #[test]
 fn the_unified_feed_drops_a_reason_that_only_repeats_its_verdict() {
     let dir = TmpDir::new("l");

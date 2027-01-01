@@ -9,8 +9,7 @@
 //! covers every page the moment one lands — no list here to forget. It cannot see the opposite
 //! drift: a verb wired into a dispatcher that the table never heard of is absent from the walk, so
 //! it is absent from this sweep too. That direction is a property of the dispatch and is answered
-//! there, not by a list kept beside it. An earlier version of this file did keep such a list, and
-//! it had gone stale by a third of the surface while this header claimed it enumerated all of it.
+//! there, not by a list kept beside it, which would go stale while claiming to enumerate all of it.
 
 use std::process::Command;
 
@@ -118,10 +117,10 @@ fn every_command_and_verb_has_a_page() {
     }
 }
 
-/// Every alternate spelling the dispatchers accept: the words a user types, the canonical path
-/// they stand for, and the page header that must come back. Written out here rather than derived
-/// from the binary's own alias table, so a wrong entry there fails this test instead of agreeing
-/// with it.
+/// Alternate spellings the dispatchers accept: the words a user types, the canonical path they
+/// stand for, and the page header that must come back. Written out here rather than derived from
+/// the binary's own alias table, so a wrong entry there fails this test instead of agreeing with
+/// it.
 const ALIASES: &[(&[&str], &[&str], &str)] = &[
     (&["log"], &["logs"], "sbx logs —"),
     (&["project"], &["projects"], "sbx projects —"),
@@ -177,9 +176,10 @@ const ALIASES: &[(&[&str], &[&str], &str)] = &[
 
 #[test]
 fn an_alias_shows_the_page_of_the_verb_it_stands_for() {
-    // `sbx plugins ls -h` used to print the `plugins` namespace page: the help resolver knew only
-    // canonical names, so an alias stopped the descent and fell back to the parent. Every accepted
-    // spelling must reach the page of the verb it runs.
+    // The help resolver has to know the aliases as well as the canonical names. With the canonical
+    // names alone, `sbx plugins ls -h` would stop the descent at the alias and fall back to the
+    // parent, the `plugins` namespace page. Every accepted spelling must reach the page of the verb
+    // it runs.
     for (alias, _, header) in ALIASES {
         for flag in ["--help", "-h"] {
             let mut words = alias.to_vec();
@@ -626,7 +626,7 @@ fn a_word_a_dispatcher_does_not_take_is_named_even_when_not_utf8() {
 }
 
 /// An argument a verb does not take is named in its refusal even when it is not UTF-8. Read through
-/// `to_str`, it was refused as an empty one, which is an argument nobody typed.
+/// `to_str`, it would be refused as an empty one, which is an argument nobody typed.
 #[test]
 fn an_argument_a_verb_does_not_take_is_named_even_when_not_utf8() {
     use std::os::unix::ffi::OsStrExt as _;

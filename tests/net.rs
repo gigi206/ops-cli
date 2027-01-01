@@ -352,8 +352,7 @@ fn a_removal_by_the_listed_form_names_the_entry_as_it_is_written() {
 }
 
 /// A rule is taken back out with the vocabulary it was written in: `unallow` undoes `allow`,
-/// `undeny` undoes `deny`. Both arms of the removal path were unreachable before these verbs were
-/// routed, so this is the first thing that exercises them at all.
+/// `undeny` undoes `deny`. Both arms of the removal path are exercised here.
 #[test]
 fn net_unallow_and_undeny_round_trip_through_config() {
     let fx = Project::new("net");
@@ -423,7 +422,7 @@ fn net_unallow_and_undeny_round_trip_through_config() {
 
 /// The removal verbs go through the same admission as every other rule write: an existing project
 /// config nobody has trusted is refused, and nothing is written. Worth pinning on `unallow`
-/// specifically — the add path had this test, the removal path reached it only through `unmute`.
+/// specifically: the add path has a test of its own, and the removal path is another.
 #[test]
 fn net_unallow_refuses_an_untrusted_existing_project() {
     let fx = Project::new("net");
@@ -1405,8 +1404,8 @@ fn net_allow_app_save_global_writes_to_profile_and_preserves_profile_fields() {
     let fx = Project::new("net");
     // A full claude-code-style profile: cmd, packages, binds, env, and an `[network] mode="ask"`
     // allowlist of 7 hosts. An app-scoped `--save -g` must AMEND the profile's allow array in place
-    // — preserving mode/cmd/packages/binds/env — and must NOT write a shadowing `[app.claude-code…]`
-    // into the global sbx.toml (the brick bug).
+    // — preserving mode/cmd/packages/binds/env — and must NOT write a shadowing
+    // `[app.claude-code…]` into the global sbx.toml.
     fx.write_global("[network]\nmode = \"shared\"\n");
     fx.write_profile(
         "claude-code",
@@ -1573,14 +1572,13 @@ fn net_allow_app_local_amends_the_profile_rather_than_replacing_it() {
     let fx = Project::new("net");
     fx.write_global("[network]\nmode = \"shared\"\n");
     // A profile that carries a posture, a scalar setting, and three rules — the shape a shipped app
-    // profile has, and the shape a single `sbx net allow --app` used to reduce to one rule.
+    // profile has, and one a single `sbx net allow --app` must not reduce to one rule.
     fx.write_profile(
         "demo",
         "cmd = \"true\"\n[network]\nmode = \"ask\"\nask_timeout = \"45s\"\n         allow = [\"a.test\", \"b.test\", \"c.test\"]\n",
     );
     // Each verb is legitimate here: the app inherits a filtering posture from its profile, so a
-    // `deny` has something to tighten and a `mute` has denials to suppress. Before, only `allow`
-    // was accepted — and it was the one that did the damage.
+    // `deny` has something to tighten and a `mute` has denials to suppress.
     for (verb, rule) in [
         ("allow", "x.test"),
         ("deny", "evil.test"),
@@ -1729,7 +1727,7 @@ fn the_catch_all_refusal_names_each_verbs_own_way_out() {
     );
 
     // `deny *` wants everything closed. Pointing *this* author at `shared` would tell them to open
-    // the network they just asked to shut — the defect this test exists to keep out.
+    // the network they just asked to shut.
     let deny = refusal(&fx, &["net", "deny", "*"]);
     assert!(
         deny.contains("mode = \"none\"") && !deny.contains("shared"),
@@ -1766,7 +1764,7 @@ fn the_catch_all_refusal_names_each_verbs_own_way_out() {
     );
 }
 
-// ── increment 4: the `ask` posture + the live pending control plane ────────────────────────────
+// ── the `ask` posture + the live pending control plane ─────────────────────────────────────────
 
 #[test]
 fn ask_mode_renders_across_config_rules_and_the_tester() {
@@ -2950,12 +2948,12 @@ fn a_save_no_project_can_take_names_the_rule_the_global_config_does() {
 /// `sbx net pending --save` refuses exactly what `sbx net allow` refuses, and writes nothing.
 ///
 /// The rule this path saves is composed from a destination the cage named, not from anything a user
-/// typed, and it went into a config file without meeting the grammar every other writer applies. A
-/// bare `*` was written as an `allow` entry, the file was re-trusted, and the command reported
-/// success — for an entry the loader then dropped with a warning, so the next session parked the
-/// same request again. Both arms of the comparison are run here, because the claim is that they
-/// agree: the same string through `sbx net allow` and through `--save` must reach the same verdict,
-/// the same exit code, and leave the same file.
+/// typed, so it has to meet the grammar every other writer applies before it goes into a config
+/// file. Without that, a bare `*` would be written as an `allow` entry, the file re-trusted, and
+/// the command would report success — for an entry the loader then drops with a warning, so the
+/// next session would park the same request again. Both arms of the comparison are run here,
+/// because the claim is that they agree: the same string through `sbx net allow` and through
+/// `--save` must reach the same verdict, the same exit code, and leave the same file.
 #[test]
 fn net_pending_save_refuses_the_rule_sbx_net_allow_refuses() {
     let fx = Project::new("net");
@@ -2988,7 +2986,8 @@ fn net_pending_save_refuses_the_rule_sbx_net_allow_refuses() {
     }
 
     // Nothing was written. The global config is either absent or carries no allow entry: a refusal
-    // that leaves a re-trusted file holding the entry is the half of the defect the exit code hides.
+    // that leaves a re-trusted file holding the entry is the half of such a defect the exit code
+    // hides.
     let global = std::fs::read_to_string(fx.config_home.path().join("sbx").join("sbx.toml"))
         .unwrap_or_default();
     assert!(
@@ -2999,11 +2998,11 @@ fn net_pending_save_refuses_the_rule_sbx_net_allow_refuses() {
 
 #[test]
 fn net_pending_all_save_global_app_writes_the_profile_and_names_it_not_the_global_config() {
-    // The user's exact command: `net pending allow --all --save -g --app <name>`. The drained host
-    // must land in the app's PROFILE file (`apps/<name>.toml`), amending its `[network].allow` with
-    // `mode = "ask"` and every other field preserved — NOT a shadowing `[app.<name>.network]` stub in
-    // the global sbx.toml (the brick bug) — and the summary must NAME the profile, never "the global
-    // config under app <name>" (the stale line that lied about where the rule went).
+    // `net pending allow --all --save -g --app <name>`: the drained host must land in the app's
+    // PROFILE file (`apps/<name>.toml`), amending its `[network].allow` with `mode = "ask"` and
+    // every other field preserved — NOT a shadowing `[app.<name>.network]` stub in the global
+    // sbx.toml — and the summary must NAME the profile, never "the global config under app <name>",
+    // which is not where the rule goes.
     let fx = Project::new("net");
     // A global baseline exists (so the "no inline stub" assertion is meaningful), plus the app's real
     // profile: a cmd and an ask-mode allowlist the drain must preserve.
@@ -3048,7 +3047,7 @@ fn net_pending_all_save_global_app_writes_the_profile_and_names_it_not_the_globa
         String::from_utf8_lossy(&out.stderr)
     );
 
-    // The summary names the PROFILE, and never claims the global config (the old lie).
+    // The summary names the PROFILE, and never claims the global config.
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
         stdout.contains("mcp.context7.com")
@@ -3290,9 +3289,8 @@ fn a_command_scoped_to_some_sessions_asks_the_others_nothing() {
 fn net_pending_all_accepts_an_app_filter_and_lists_accept_it_too() {
     let fx = Project::new("net");
 
-    // The user's exact shape — `-a <app> --all --session` — is now ACCEPTED (it used to error with
-    // "takes no id or scope"). With no live session for that app it is a clean no-op that names the
-    // app, so an empty result is not mistaken for "nothing parked anywhere".
+    // `-a <app> --all --session` is accepted. With no live session for that app it is a clean no-op
+    // that names the app, so an empty result is not mistaken for "nothing parked anywhere".
     let out = fx.run(&[
         "net",
         "pending",
@@ -3313,8 +3311,8 @@ fn net_pending_all_accepts_an_app_filter_and_lists_accept_it_too() {
         String::from_utf8_lossy(&out.stdout)
     );
 
-    // `-a <app>` is also accepted on the listing (it used to be silently ignored). No session → the
-    // clean empty line, which names the app (not "nothing anywhere"), exit 0.
+    // `-a <app>` is accepted on the listing too. No session → the clean empty line, which names the
+    // app (not "nothing anywhere"), exit 0.
     let out = fx.run(&["net", "pending", "-a", "claude-code"]);
     assert!(out.status.success());
     assert!(
@@ -3323,8 +3321,8 @@ fn net_pending_all_accepts_an_app_filter_and_lists_accept_it_too() {
         String::from_utf8_lossy(&out.stdout)
     );
 
-    // A bare `--app` with no name is a usage error, and an unknown flag is now rejected rather than
-    // silently ignored (the bug that hid `-a` in the first place).
+    // A bare `--app` with no name is a usage error, and an unknown flag is rejected rather than
+    // silently ignored.
     assert_eq!(fx.run(&["net", "pending", "--app"]).status.code(), Some(2));
     assert_eq!(
         fx.run(&["net", "pending", "--bogus"]).status.code(),
@@ -3795,10 +3793,10 @@ fn net_stats_in_a_project_whose_path_is_not_text_reads_and_resets_no_other_proje
 
 #[test]
 fn net_pending_all_drains_a_live_session_through_the_socket() {
-    // The headline non-empty drain, proven end to end through the real binary — no cage needed, since
-    // the control plane is just a bound Unix socket + a server thread (the same seam the in-process
-    // round-trip test stands up). This closes the one path the unit tests cover only with synthetic
-    // data: the CLI's glob → drain → per-session render orchestration.
+    // The headline non-empty drain, proven end to end through the real binary — no cage needed,
+    // since the control plane is just a bound Unix socket + a server thread (the same seam the
+    // in-process round-trip test stands up). The unit tests cover only with synthetic data the path
+    // this one drives: the CLI's glob → drain → per-session render orchestration.
     let fx = Project::new("net");
     // The control socket lives at <data>/egress/control-<pid>.sock, and <data> is $XDG_DATA_HOME/sbx
     // (the dir `fx.run` redirects). Binding it at the right place is itself the proof the path wiring
@@ -3841,8 +3839,8 @@ fn net_pending_all_drains_a_live_session_through_the_socket() {
 
 #[test]
 fn net_pending_all_app_scoped_drains_a_registered_app_session() {
-    // The app-scoped live drain — the path that was untested (the existing app-filter test covered
-    // only the empty case). Register THIS process as a `global-app:claude-code` session, bind its
+    // The app-scoped live drain, with a session to answer (the app-filter test above covers only
+    // the empty case). Register THIS process as a `global-app:claude-code` session, bind its
     // control socket, then drive `-a claude-code --all --session` and assert it actually answers.
     let fx = Project::new("net");
     let pid = std::process::id();
@@ -3880,8 +3878,8 @@ fn net_pending_all_app_scoped_drains_a_registered_app_session() {
 #[test]
 fn net_pending_all_names_an_older_session_instead_of_claiming_empty() {
     // A control server speaking the OLD protocol (one predating `--all`) replies `err bad-request`
-    // to a bulk drain. The CLI must NOT swallow it as "no pending requests" (the misleading field
-    // symptom) — it names the older session and points at the only real fix, relaunching the agent.
+    // to a bulk drain. The CLI must NOT swallow it as "no pending requests" (which would mislead) —
+    // it names the older session and points at the only real fix, relaunching the agent.
     let fx = Project::new("net");
     // An old server does not understand `ALLOW *`.
     let session = StandIn::serve(&fx, 44444, &["err bad-request\n"]);
@@ -3939,7 +3937,7 @@ fn net_pending_by_id_accepts_an_app_scope_and_rejects_a_mismatch() {
     // Only the matching-app case reaches the socket (the mismatch is refused before any answer).
     let session = StandIn::serve(&fx, pid, &["ok host=claude.ai count=1\n"]);
 
-    // Matching app → answered (the rejection that prompted this fix is gone).
+    // Matching app → answered.
     let ok = fx.run(&[
         "net",
         "pending",
@@ -5542,7 +5540,7 @@ fn a_follow_reports_a_secret_that_crosses_a_tunnel_it_has_shown() {
 }
 
 /// A session a poll finds that answers with an error is named on standard error, once, as the
-/// opening listing names one: passed over, it read as a session with nothing new.
+/// opening listing names one: passed over, it would read as a session with nothing new.
 #[test]
 fn a_follow_names_a_session_that_answers_with_an_error() {
     let refused = || Some("err refused\n".to_string());
@@ -5659,8 +5657,8 @@ fn a_follow_holds_a_session_the_listing_missed_to_its_limit() {
 }
 
 /// A token a `net` verb does not take is named on the refusal's own line, by its debug form, and
-/// the verb's usage line follows, at the usage exit. A refusal that printed the usage alone left
-/// the caller re-reading their own command line for what was wrong.
+/// the verb's usage line follows, at the usage exit. A refusal that printed the usage alone would
+/// leave the caller re-reading their own command line for what is wrong.
 #[test]
 fn a_net_verb_names_the_token_it_refuses() {
     let fx = Project::new("net");
@@ -5703,9 +5701,9 @@ fn a_net_verb_names_the_token_it_refuses() {
 }
 
 /// `--source` and `--filter` take their value by the rule every option of the surface follows: a
-/// value that is not UTF-8 is said to be so, where it was refused as a value never given, and an
-/// option standing in the value's place is refused. `--filter --json` took `--json` for the
-/// substring, matched no rule and exited 0, its `--json` never taking effect.
+/// value that is not UTF-8 is said to be so, rather than refused as a value never given, and an
+/// option standing in the value's place is refused. If `--filter --json` took `--json` for the
+/// substring, it would match no rule and exit 0, its `--json` never taking effect.
 #[test]
 fn net_rules_holds_source_and_filter_to_the_shared_value_rule() {
     use std::os::unix::ffi::OsStrExt as _;

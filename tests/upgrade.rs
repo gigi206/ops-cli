@@ -200,8 +200,8 @@ fn upgrade_flake_pins_and_locks_a_declared_flake_package() {
     };
 
     // The flake roll reports a reference that failed to resolve on standard output, and the
-    // channel's failure goes to standard error, so both are read, the way the skip always quoted
-    // them.
+    // channel's failure goes to standard error, so both are read when a failed download is looked
+    // for.
     let logged = || {
         let mut out = run();
         out.stderr.extend_from_slice(&out.stdout);
@@ -554,10 +554,7 @@ fn app_upgrade_refuses_a_name_that_is_not_a_launchable_app() {
 /// An app that declares nothing at all is refused with the reason, rather than printing a header
 /// and exiting 0, which would read as a roll that happened.
 ///
-/// It used to be the second shape: a note and a clean exit, because the verb's job was to route and
-/// routing an app that declares nothing is still an answer. Now the verb rolls, so naming an app
-/// with nothing to roll is a usage error, and it joins the other three selector refusals at exit 2
-/// instead of being the one that reported success.
+/// Naming an app with nothing to roll is a usage error, like the other selector refusals: exit 2.
 #[test]
 fn app_upgrade_refuses_an_app_that_declares_nothing_to_advance() {
     let (config, data, proj) = (TmpDir::new("upg"), TmpDir::new("upg"), TmpDir::new("upg"));
@@ -577,11 +574,9 @@ fn app_upgrade_refuses_an_app_that_declares_nothing_to_advance() {
 
 /// The selector refusals are reached without a usable data directory, and the roll is not.
 ///
-/// The property this pins used to be the opposite one: a routing answer did not depend on the
-/// store, so it stayed whole against a directory sbx refuses. The verb rolls now, so it needs the
-/// store like every other roll, and the honest statement is where the line falls. A name that
-/// cannot be rolled is still answered from the config alone, which is what keeps a typo from being
-/// reported as a broken installation.
+/// The verb rolls, so it needs the store like every other roll. A name that cannot be rolled is
+/// still answered from the config alone, which is what keeps a typo from being reported as a broken
+/// installation.
 #[test]
 fn a_name_is_refused_without_a_store_and_the_roll_needs_one() {
     let (config, data, proj) = (TmpDir::new("upg"), TmpDir::new("upg"), TmpDir::new("upg"));

@@ -128,7 +128,7 @@ fn config_json_is_a_valid_document_carrying_the_resolved_model() {
         "the built-in posture declares no rule of its own"
     );
     // Connection reuse rides on it: an unconfigured cage must not pay a fresh upstream handshake
-    // per request. This is the assertion a `derive(Default)` once broke without a word.
+    // per request, which is what a `derive(Default)` of the policy would cost it.
     assert_eq!(doc["network"]["Allowlist"]["pool"], true);
 }
 
@@ -348,10 +348,9 @@ fn an_empty_ambient_override_reads_as_absent_while_an_empty_flag_is_a_usage_erro
     );
 }
 
-/// An override that does not *parse* is the one failure the view used to hide: the collection
-/// errored, the whole fold was skipped, and the baseline was rendered as if the variable were not
-/// set. A launch in that environment refuses before it starts, so the view was reporting a posture
-/// no launch would ever run.
+/// An override that does not *parse* is a failure the view has to show. A launch in that
+/// environment refuses before it starts, so a view that skipped the whole fold and rendered the
+/// baseline, as if the variable were not set, would report a posture no launch ever runs.
 #[test]
 fn config_show_says_so_when_the_ambient_override_will_not_parse() {
     let fx = Project::new("cfg");
@@ -413,8 +412,8 @@ fn config_show_names_a_script_command_by_shape() {
 }
 
 /// The per-app view inherits every field the app does not set from the baseline, so an ambient
-/// override decides what it is reporting. It read the raw baseline instead, and named a network the
-/// launch would not use.
+/// override decides what it is reporting. Read off the raw baseline, it would name a network the
+/// launch does not use.
 #[test]
 fn config_show_app_reflects_an_ambient_override() {
     let fx = Project::new("cfg");
@@ -727,8 +726,8 @@ fn bare_config_reveals_its_subcommands() {
 
 #[test]
 fn config_a_misplaced_flag_points_at_show() {
-    // A flag with no subcommand (the old `sbx config --json` muscle memory) is a usage error that
-    // names the right form, rather than being silently accepted.
+    // A flag with no subcommand (`sbx config --json`) is a usage error that names the right form,
+    // rather than being silently accepted.
     let fx = Project::new("cfg");
     let out = fx.run(&["config", "--json"]);
     assert_eq!(out.status.code(), Some(2), "a bare flag is a usage error");
@@ -1711,8 +1710,8 @@ fn a_malformed_project_config_is_ignored_not_fatal() {
 #[test]
 fn a_config_that_fails_the_safety_gate_is_named_once_and_dropped() {
     use std::os::unix::fs::PermissionsExt as _;
-    // The refusal a user is most likely to meet, and it used to print the path twice: the gate names
-    // the file it failed on, so whoever renders that error must not prefix it again.
+    // The refusal a user is most likely to meet, and it prints the path a single time: the gate
+    // names the file it failed on, so whoever renders that error must not prefix it again.
     let fx = Project::new("cfg");
     fx.write_project("network = \"shared\"\n");
     let path = fx.proj.path().join(".sbx.toml");
@@ -2787,9 +2786,9 @@ fn config_show_app_shows_the_effective_config_with_inheritance() {
         stdout.contains("MemoryHigh=70% (inherited)"),
         "the throttle the app left to the baseline must read inherited at the baseline's value:\n{stdout}"
     );
-    // The GUI is a different case that used to render the same way: nobody set it, at either
-    // layer. It reads `default` (not `inherited` — no config carries it) and is folded out of the
-    // default view, named on the summary line instead.
+    // The GUI is a different case, and renders another way: nobody set it, at either layer. It
+    // reads `default` (not `inherited` — no config carries it) and is folded out of the default
+    // view, named on the summary line instead.
     assert!(
         !stdout.contains("gui:"),
         "a posture nobody configured must not crowd the default view:\n{stdout}"
@@ -3387,11 +3386,11 @@ fn unset_network_mode_on_a_global_app_yields_an_inheriting_table() {
     );
 
     // The app resolves to the inherited `ask` mode, not the bootstrapped `deny`. The provenance tag
-    // is `app:global` — network provenance is field-level (the app declared the `[network]` table via
-    // its rules), so the tag names the declaration site even though only the *mode* is inherited. This
-    // is consistent with the project-overlay path (a trusted overlay with a mode-less table tags
-    // `app:project` the same way) and is not a routing artifact; per-sub-field network-mode provenance
-    // is a possible follow-up, deliberately deferred. Pinned here so a future change is caught.
+    // is `app:global` — network provenance is field-level (the app declared the `[network]` table
+    // via its rules), so the tag names the declaration site even though only the *mode* is
+    // inherited. This is consistent with the project-overlay path (a trusted overlay with a
+    // mode-less table tags `app:project` the same way) and is not a routing artifact. Pinned here
+    // so that a change is caught.
     let show = fx.run_ok(&["config", "show", "--app", "demo"]);
     let stdout = String::from_utf8_lossy(&show.stdout);
     assert!(
@@ -3578,7 +3577,7 @@ fn the_secret_inventory_names_the_source_of_a_task_wire_injection_too() {
     // `--sources` answers "where is the host reading this plaintext from?" — the question that
     // matters when auditing what leaves the machine. A task's `inject` is the same declaration as a
     // launch-wide one, read from the same host-side chain, so the inventory has to answer for it as
-    // well; it used to print the destination alone and say nothing about the source.
+    // well, and not print the destination alone.
     let fx = Project::new("cfg");
     fx.write_project(
         r#"
@@ -4632,10 +4631,10 @@ fn a_forced_bundle_import_names_what_it_dropped_and_keeps_the_bundle_it_replaced
 
 /// A forced import that loses nothing but declares MORE names what it added — the side that widens.
 ///
-/// The shipped fragments gain settings over time, and the one that made this visible was a
-/// `shared_credential` group: a config imported before the field existed had none, the app it
-/// belonged to refused its own account API as an outbound leak, and re-importing the shipped bundle
-/// announced the fix as a fragment that differed only in its layout.
+/// The shipped fragments gain settings over time, a `shared_credential` group for one. A config
+/// imported without it leaves the app it belongs to refusing its own account API as an outbound
+/// leak, so re-importing the shipped bundle has to announce the group, and not call it a fragment
+/// that differs only in its layout.
 #[test]
 fn a_forced_bundle_import_names_what_the_incoming_fragment_adds() {
     let fx = Project::new("cfg");
@@ -4648,7 +4647,8 @@ fn a_forced_bundle_import_names_what_the_incoming_fragment_adds() {
     );
 
     // The same bundle, one security field richer: where a credential the cage signed in for may
-    // travel. Nothing is lost, so the old warning called the whole thing a layout difference.
+    // travel. Nothing is lost, so a warning that looked at losses alone would call the whole thing
+    // a layout difference.
     let after = fx.proj.path().join("after.toml");
     std::fs::write(
         &after,
@@ -5606,9 +5606,9 @@ fn config_set_into_a_non_scalar_field_is_refused() {
 
 #[test]
 fn config_show_lists_declared_operations_only_once_trusted() {
-    // `[task]` had no static surface at all: `sbx task ls` reads a *running* session, so the only
-    // way to learn a block survived validation was to launch one. It is also trust-gated, and this
-    // pins both halves — invisible until trusted, listed with its origin after.
+    // `sbx task ls` reads a *running* session, so without this static surface the only way to learn
+    // that a `[task]` block survived validation would be to launch one. It is also trust-gated, and
+    // this pins both halves — invisible until trusted, listed with its origin after.
     let fx = Project::new("cfg");
     fx.write_project(
         "[task.build]\ndescription = \"Build the project\"\ncmd = [\"cargo\", \"build\"]\n\n\
@@ -5741,9 +5741,9 @@ fn config_edit_runs_the_editor_and_warns_when_it_re_arms_trust() {
 }
 
 /// A global app's profile is read by the loader as one app, whole or not at all, and a write to it
-/// is held to that reading. It was held to a config layer's instead, where the fields only an app
-/// has mean nothing: `config set contract bogus --app demo -g` answered `set` and the loader then
-/// dropped the profile, the app with it, and a misspelled `home_scope` was written for the next
+/// is held to that reading. Held to a config layer's instead, where the fields only an app has mean
+/// nothing, `config set contract bogus --app demo -g` would answer `set` and the loader would then
+/// drop the profile, the app with it, and a misspelled `home_scope` would be written for the next
 /// launch to ignore.
 #[test]
 fn a_write_to_a_profile_is_held_to_how_the_loader_reads_one() {
@@ -5963,10 +5963,10 @@ fn a_file_an_entry_links_to_is_written_as_that_entry() {
 
 #[test]
 fn config_edit_global_trust_writes_no_marker_and_says_why() {
-    // The global config is trusted **by location**: the loader consults no marker for it. A
-    // `--trust` here used to write one anyway and print "the whole file is now trusted", which is a
-    // gate the reader does not have — the marker is never read back, so the sentence describes
-    // nothing. The four key-writing verbs already answered this case; `edit` never computed it.
+    // The global config is trusted **by location**: the loader consults no marker for it. If a
+    // `--trust` here wrote one anyway and printed "the whole file is now trusted", it would
+    // describe a gate the reader does not have, since the marker is never read back. `edit` answers
+    // this case as the four key-writing verbs do.
     let fx = Project::new("cfg");
     let editor = fx.stage_editor("#!/bin/sh\nprintf '[env]\\nGLOBAL = \"yes\"\\n' >> \"$1\"\n");
 
@@ -6644,10 +6644,10 @@ fn a_global_apps_dbus_posture_survives_an_untrusted_projects_override() {
 
 #[test]
 fn a_stale_string_dbus_value_is_rejected_never_silently_opening_a_portal() {
-    // `dbus` is a plain bool now (`true` = the in-cage portal). The former string form is gone: a
-    // stale `dbus = "incage"` in a project is a type error, so the whole project layer is dropped
-    // (fail-closed) — it must NEVER silently apply, leaving the cage with no portal. (Re-import the
-    // shipped profiles after this cutover; a stale profile string is rejected the same way.)
+    // `dbus` is a plain bool (`true` = the in-cage portal). A string, such as `dbus = "incage"` in
+    // a project, is a type error, so the whole project layer is dropped (fail-closed) — it must
+    // NEVER silently apply, leaving the cage with no portal. A profile that holds one is rejected
+    // the same way.
     let fx = Project::new("cfg");
     fx.write_project("dbus = \"incage\"\n");
     let trusted = fx.run(&["trust", "--yes", ".sbx.toml"]);
@@ -6700,8 +6700,8 @@ fn fs_scan_is_honored_untrusted_and_surfaced_in_config_show() {
     );
 
     // Trusted, the same file sets it, and the surface shows it beside the shapes: the ceiling
-    // decides what a clean verdict rests on. This is the half the assertion above used to cover
-    // from an untrusted project, which is what let the gap stand.
+    // decides what a clean verdict rests on. The assertions above cannot hold this half, their
+    // project being untrusted.
     let fx = Project::new("cfg");
     fx.write_project(
         "[network]\nmode = \"deny\"\n\n[fs]\nscan = [\"sk-[A-Za-z0-9]{20,}\"]\nscan_max_kb = 256\n",
@@ -6813,10 +6813,9 @@ fn fs_masks_are_honored_untrusted_and_surfaced_in_config_show() {
 
 #[test]
 fn an_unusable_data_directory_is_explained_once_not_once_per_layer() {
-    // Every layer that needs the store resolves the layout for itself, so a data directory too
-    // long for the sockets sbx binds under it was refused — correctly — once per layer: nine
-    // identical lines for `sbx config show`, seven for `--app`. The refusal is one fact about the
-    // environment and must read as one.
+    // Every layer that needs the store resolves the layout for itself, so a data directory too long
+    // for the sockets sbx binds under it is refused — correctly — by each of them. The refusal is
+    // one fact about the environment and must read as one, not as one identical line per layer.
     let fx = Project::new("cfg");
 
     // The overlong component is named here rather than inherited from the fixture root, so the
@@ -6844,10 +6843,10 @@ fn an_unusable_data_directory_is_explained_once_not_once_per_layer() {
 
 #[test]
 fn a_posture_nobody_configured_folds_and_one_a_layer_set_stays() {
-    // The 14.3 inversion: ten posture lines at their built-in default crowded out the handful of
-    // fields that tell one app from another. What decides is who set the value, so the pair here
-    // differs only in that: `notify` is set by the baseline (visible, `inherited`), `gui` by
-    // nobody (folded, named on the summary line). Both are untouched by the app itself.
+    // Posture lines at their built-in default would crowd out the handful of fields that tell one
+    // app from another. What decides is who set the value, so the pair here differs only in that:
+    // `notify` is set by the baseline (visible, `inherited`), `gui` by nobody (folded, named on the
+    // summary line). Both are untouched by the app itself.
     let fx = Project::new("cfg");
     fx.write_global("[notify]\nmode = \"off\"\n");
     fx.write_profile("demo", "cmd = \"demo-agent\"\n");
@@ -6959,10 +6958,9 @@ fn the_view_of_an_app_tells_the_settings_no_app_declares() {
 
 #[test]
 fn an_apps_own_entries_are_named_not_counted() {
-    // The other half of the 14.3 inversion: `env: 1 own · inherits 0 baseline` is true of half the
-    // catalogue and says nothing about *this* app. The names are the distinguishing part, and they
-    // fit on a line: measured across every shipped bundle and profile, the widest own collection is
-    // six packages and four variables.
+    // `env: 1 own · inherits 0 baseline` is true of half the catalogue and says nothing about
+    // *this* app. The names are the distinguishing part, and the few entries an app owns fit on a
+    // line.
     let fx = Project::new("cfg");
     fx.write_global("[env]\nBASE_ONLY = \"1\"\n");
     let target = fx.bind_target("workspace");
@@ -7229,14 +7227,15 @@ fn config_edit_makes_nothing_where_a_projects_link_leads() {
 }
 
 /// `sbx config edit --trust` skips `admit_config_write` on the stated grounds that "`--trust` here
-/// blesses a file the editor just showed". The editor's exit status was discarded, and `Ok(_)` says
+/// blesses a file the editor just showed", so the editor's exit status has to be read. `Ok(_)` says
 /// only that **`sh`** ran: `$EDITOR` naming a program the host does not have (`code --wait` over
 /// ssh, a container without it installed) makes `sh` exit 127 having shown nothing, and an editor
 /// the user deliberately aborted (`vi`'s `:cq`) exits non-zero on purpose.
 ///
-/// Both fell through to the trust branch, so `sbx config edit --trust` on a freshly cloned repo
-/// could print `sh: 1: code: not found` and then `trusted <path> (the whole file is now trusted)` —
-/// after which every launch honoured a config the user never saw a byte of.
+/// With the status discarded, both would fall through to the trust branch:
+/// `sbx config edit --trust` on a freshly cloned repo could print `sh: 1: code: not found` and then
+/// `trusted <path> (the whole file is now trusted)` — after which every launch would honour a
+/// config the user never saw a byte of.
 #[test]
 fn config_edit_trusts_nothing_when_the_editor_never_ran() {
     let fx = Project::new("cfg");
@@ -7293,10 +7292,10 @@ fn config_edit_trusts_nothing_when_the_editor_never_ran() {
 }
 
 /// `config edit --trust` shows what it is about to trust and asks, as `sbx trust` does, then trusts
-/// the contents it showed. It hashed the file as it found it once the editor exited, a read nobody
-/// saw: a cage able to write the project config could replace it in between, and an editor that
-/// showed nothing (`VISUAL=true`) left the whole file trusted unseen. Without a terminal, and
-/// without `--yes`, nothing is trusted.
+/// the contents it showed. Hashing the file as it is when the editor exits would trust a read
+/// nobody saw: a cage able to write the project config could replace it in between, and an editor
+/// that shows nothing (`VISUAL=true`) would leave the whole file trusted unseen. Without a
+/// terminal, and without `--yes`, nothing is trusted.
 #[test]
 fn config_edit_trust_shows_what_it_grants_and_asks_first() {
     // An editor that writes a security field, and one that shows nothing and exits 0.
@@ -7437,8 +7436,8 @@ fn the_config_verbs_take_a_file_by_either_spelling_of_the_flag() {
 
 /// The file `config edit` opens is an argument of the editor and never the command, whatever the
 /// editor variables hold. A cloned repository can ship its `.sbx.toml` executable, since git keeps
-/// the mode, and a command line that contributed no word made that file the command: it ran on the
-/// host, outside any cage, and `--trust` then recorded it as approved.
+/// the mode, and a command line that contributes no word would make that file the command: it would
+/// run on the host, outside any cage, and `--trust` would then record it as approved.
 #[test]
 fn config_edit_never_runs_the_file_it_opens() {
     use std::os::unix::fs::PermissionsExt;
@@ -7600,9 +7599,9 @@ fn config_edit_hands_the_editor_no_path_that_reads_the_project() {
     }
 }
 
-/// An editor command line reaches `sh` as the bytes it holds. A lossy conversion turned a byte no
-/// encoding renders into `U+FFFD`, so `sh` ran a program other than the one named, or reported a
-/// file that exists as not found.
+/// An editor command line reaches `sh` as the bytes it holds. A lossy conversion would turn a byte
+/// no encoding renders into `U+FFFD`, so `sh` would run a program other than the one named, or
+/// report a file that exists as not found.
 #[test]
 fn config_edit_hands_the_shell_the_editor_line_as_its_bytes() {
     let fx = Project::new("cfg");
@@ -7777,11 +7776,10 @@ fn bundle_rm_refuses_an_absent_name_and_a_bad_one() {
 /// Every listing verb that advertises `--json` emits a **document**, including when it has nothing
 /// to list.
 ///
-/// The empty case is the one worth a test: five of these verbs print prose on that path
-/// ("no active sandbox sessions", "configured plugin stores: (none)"), and a `--json` that fell
-/// through to it would hand a consumer text where a document was asked for. `plugins store list`
-/// did exactly that until this test was written. Parsing the output is the assertion, so a verb
-/// that prints a document *and* a stray line fails too.
+/// The empty case is the one worth a test: five of these verbs print prose on that path ("no active
+/// sandbox sessions", "configured plugin stores: (none)"), and a `--json` that fell through to it
+/// would hand a consumer text where a document was asked for. Parsing the output is the assertion,
+/// so a verb that prints a document *and* a stray line fails too.
 ///
 /// The list is written out rather than derived from the help table: deriving it would make this
 /// test agree with whatever the table says, and the table is the thing a new verb is added to.
@@ -7834,8 +7832,8 @@ fn run_into_a_closed_pipe(p: &Project, args: &[&str]) -> std::process::Output {
 }
 
 /// A `--json` answer whose reader has gone ends the verb, not the process. Rust ignores `SIGPIPE`,
-/// so a `println!` whose write fails panics, and `sbx net groups --json | head -c0` exited 101 on a
-/// pipeline the shell reports as fine.
+/// so a `println!` whose write fails panics, and `sbx net groups --json | head -c0` would exit 101
+/// on a pipeline the shell reports as fine.
 #[test]
 fn a_json_answer_to_a_closed_pipe_is_not_a_panic() {
     let p = Project::new("jsonpipe");
@@ -7868,9 +7866,9 @@ fn a_json_answer_to_a_closed_pipe_is_not_a_panic() {
     }
 }
 
-/// What a person reads is held to the same rule as what a script parses. The listings wrote line by
-/// line with `println!`, and each of these exited 101 into a closed pipe, `sbx version` included:
-/// one verb per renderer that wrote that way, from the plugin listing to the storage status.
+/// What a person reads is held to the same rule as what a script parses. A listing that wrote line
+/// by line with `println!` would exit 101 into a closed pipe, `sbx version` included, so there is
+/// one verb here per renderer, from the plugin listing to the storage status.
 #[test]
 fn a_human_answer_to_a_closed_pipe_is_not_a_panic() {
     let p = Project::new("humanpipe");
@@ -8123,11 +8121,11 @@ fn a_reading_it_cannot_write_fails_once_and_a_reader_gone_does_not() {
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
 
-/// A diagnostic that cannot be written leaves the verb's answer alone. stderr is where a failure
-/// is said, so a write to it that fails has nowhere left to go, and the exit code is what a script
-/// reads. A bare `eprintln!` panicked there instead: with stderr on `/dev/full` or on a pipe whose
-/// reader had gone, a refusal that answers 2, a success that warned on its way and a failure that
-/// answers 1 all exited 101.
+/// A diagnostic that cannot be written leaves the verb's answer alone. stderr is where a failure is
+/// said, so a write to it that fails has nowhere left to go, and the exit code is what a script
+/// reads. A bare `eprintln!` would panic there instead: with stderr on `/dev/full` or on a pipe
+/// whose reader has gone, a refusal that answers 2, a success that warns on its way and a failure
+/// that answers 1 would all exit 101.
 #[test]
 fn a_diagnostic_that_cannot_be_written_leaves_the_exit_code_alone() {
     use std::process::Stdio;

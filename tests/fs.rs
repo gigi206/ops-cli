@@ -132,16 +132,16 @@ fn parse_detached_pid(msg: &str) -> Option<u32> {
 
 #[test]
 fn detached_observe_records_fs_writes_for_fs_logs() {
-    // The load-bearing property of this increment: a DETACHED session — which has no terminal for an
-    // inline feed — still records the files it writes in its project tree, readable from a separate
-    // process via `sbx fs logs` over the per-session control socket. The cage binds the project
-    // read-write at its own host path, so a write the agent makes lands on the same host inode the
-    // supervisor's inotify watches — visible across the mount namespace. Launch a detached observed run
-    // that writes a recognizable marker into the project, then read the fs ring back and assert the
+    // The load-bearing property: a DETACHED session — which has no terminal for an inline feed —
+    // still records the files it writes in its project tree, readable from a separate process via
+    // `sbx fs logs` over the per-session control socket. The cage binds the project read-write at
+    // its own host path, so a write the agent makes lands on the same host inode the supervisor's
+    // inotify watches — visible across the mount namespace. Launch a detached observed run that
+    // writes a recognizable marker into the project, then read the fs ring back and assert the
     // marker appears. This is the ONLY channel a detached session has (no inline feed), and it
     // exercises the whole chain: the synchronous initial inotify watch, force-supervision on the
-    // detached path, the fs ring, the bound socket, and the `sbx fs logs` client. Skipped, not failed,
-    // where the host cannot sandbox.
+    // detached path, the fs ring, the bound socket, and the `sbx fs logs` client. Skipped, not
+    // failed, where the host cannot sandbox.
     let (project, data) = (TmpDir::new("f"), TmpDir::new("f"));
     probe_or_skip!(
         "detached fs --observe e2e",
@@ -210,8 +210,8 @@ fn detached_observe_records_fs_writes_for_fs_logs() {
 #[test]
 fn fs_scan_lets_the_cage_make_files_inside_it_and_nowhere_else() {
     // The probe that examines a path opens it `O_PATH`, which creates nothing, so a creating open
-    // finds its name absent and was told so — measured against a control arm, a cage under
-    // `[fs] scan` could not write a single new file, which is most of what a build does.
+    // finds its name absent. If it were told so, a cage under `[fs] scan` could not write a single
+    // new file, which is most of what a build does.
     //
     // Both halves have teeth. Creating has to work, `..` included; and it must not become a way out,
     // since a file made through a walk that left the cage's mounts would land on the host.
@@ -505,8 +505,9 @@ fn fs_scan_answers_an_open_under_proc_as_the_cage_itself_is_answered() {
 /// A file a launch is handed as its standard input or output opens again by its descriptor's name.
 ///
 /// It sits on a mount of the host's, so its name walked from the cage's root is nothing, or another
-/// file: `cat /dev/stdin < file` and `… > /dev/stdout` answered "No such file or directory" under a
-/// scan alone. A file of the project handed that way is read by the scan like any other.
+/// file. Opened by that walk, `cat /dev/stdin < file` and `… > /dev/stdout` would answer "No such
+/// file or directory" under a scan alone. A file of the project handed that way is read by the scan
+/// like any other.
 #[test]
 fn fs_scan_leaves_the_cage_the_files_it_was_handed() {
     let (project, data) = (TmpDir::new("f"), TmpDir::new("f"));

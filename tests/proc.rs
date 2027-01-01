@@ -223,9 +223,10 @@ fn proc_ls_writes_the_sessions_project_as_text() {
 }
 
 /// `sbx proc live` ends once the session it watches has, though the session's pid is still in
-/// `/proc`. Here the session is a child of this test, killed once the view has drawn it and not reaped
-/// until the view is done: a zombie, whose entry still reads as a one-process tree. Following the pid alone, the view
-/// went on drawing that entry, as it would have drawn a process that took the pid afterwards.
+/// `/proc`. Here the session is a child of this test, killed once the view has drawn it and not
+/// reaped until the view is done: a zombie, whose entry still reads as a one-process
+/// tree. Following the pid alone, the view would go on drawing that entry, as it would draw a
+/// process that takes the pid afterwards.
 #[test]
 fn proc_live_ends_with_its_session_though_the_pid_lingers() {
     let (data, proj) = (TmpDir::new("p"), TmpDir::new("p"));
@@ -592,10 +593,10 @@ fn parse_detached_pid(msg: &str) -> Option<u32> {
 
 #[test]
 fn detached_observe_records_exec_events_for_proc_logs() {
-    // The load-bearing property of this increment: a DETACHED session — which has no terminal for an
-    // inline feed — still records exec events, readable from a separate process via `sbx proc logs`
-    // over the per-session control socket. Launch a detached observed run that spawns a recognizable
-    // child, then read its ring back and assert the child appears. This exercises the whole chain the
+    // The load-bearing property: a DETACHED session — which has no terminal for an inline feed —
+    // still records exec events, readable from a separate process via `sbx proc logs` over the
+    // per-session control socket. Launch a detached observed run that spawns a recognizable child,
+    // then read its ring back and assert the child appears. This exercises the whole chain the
     // inline `--observe` feed cannot cover: force-supervision on the detached path, the ring, the
     // bound socket, and the `sbx proc logs` client. Skipped, not failed, where the host cannot
     // sandbox.
@@ -839,7 +840,7 @@ fn enforce_decides_the_interpreter_a_shebang_names_in_a_real_cage() {
         "a script no rule names must run: stdout={out:?} stderr={err:?}"
     );
 
-    // The finding: a `deny` on the interpreter stops the script, though the syscall named `./s.sh`.
+    // A `deny` on the interpreter stops the script, though the syscall names `./s.sh`.
     let (out, err) = run_with("sh");
     assert!(
         !out.contains("SHEBANG-RAN"),
@@ -856,12 +857,12 @@ fn enforce_decides_the_interpreter_a_shebang_names_in_a_real_cage() {
 
 #[test]
 fn enforce_blocks_a_denied_binary_in_a_real_cage() {
-    // The headline of the enforcement increment: `[proc] mode = "enforce"` blocks a denied exec
-    // target *before the syscall runs*, in a real cage, via the seccomp user-notification shim +
-    // supervisor. A trusted project denies `id`; the allowed `echo` runs, but `id` is refused with
-    // EPERM and never produces its output. `[proc]` is security-gated, so the project must be trusted
-    // (an untrusted config drops it — proven separately). Skipped, not failed, where the host cannot
-    // sandbox; once it can, a denied `id` that still runs is a real enforcement failure.
+    // `[proc] mode = "enforce"` blocks a denied exec target *before the syscall runs*, in a real
+    // cage, via the seccomp user-notification shim + supervisor. A trusted project denies `id`; the
+    // allowed `echo` runs, but `id` is refused with EPERM and never produces its output. `[proc]`
+    // is security-gated, so the project must be trusted (an untrusted config drops it — proven
+    // separately). Skipped, not failed, where the host cannot sandbox; once it can, a denied `id`
+    // that still runs is a real enforcement failure.
     let (project, data) = (TmpDir::new("p"), TmpDir::new("p"));
     std::fs::write(
         project.path().join(".sbx.toml"),
@@ -1041,11 +1042,11 @@ fn a_launch_says_what_a_configured_loader_path_takes_out_of_the_filter() {
 
 #[test]
 fn an_override_config_proc_enforces_without_trusting_the_project() {
-    // The un-ignoring of an override's `[proc]`: a one-shot `--config` blob is trusted *by
-    // invocation*, so its `[proc] mode = "enforce"` blocks a denied exec in a real cage **without any
-    // `sbx trust`** — the invoker outranks the config layer. Teeth: the control run (no override) runs
-    // `id` (it prints `uid=…`), so the block appears *only* because the override reached the cage.
-    // Skipped, not failed, where the host cannot sandbox.
+    // An override's `[proc]` is honored: a one-shot `--config` blob is trusted *by invocation*, so
+    // its `[proc] mode = "enforce"` blocks a denied exec in a real cage **without any `sbx trust`**
+    // — the invoker outranks the config layer. Teeth: the control run (no override) runs `id` (it
+    // prints `uid=…`), so the block appears *only* because the override reached the cage. Skipped,
+    // not failed, where the host cannot sandbox.
     let (project, data) = (TmpDir::new("p"), TmpDir::new("p"));
     probe_or_skip!(
         "override-proc enforce e2e",
@@ -1497,8 +1498,8 @@ fn a_write_names_the_exec_deny_rules_it_leaves_behind() {
 
 /// The `--local` trust gate covers the proc plane exactly as it covers egress: a pre-existing,
 /// never-trusted project config must not be blessed by an appended rule -- the user reviews and
-/// trusts it first. Nothing exercised this on the proc side, and the gate is one shared admission
-/// now, so this also pins that `sbx proc deny` really goes through it.
+/// trusts it first. The gate is one shared admission, so this also pins that `sbx proc deny` really
+/// goes through it.
 #[test]
 fn proc_deny_refuses_an_untrusted_existing_project() {
     let (proj, state, config, data) = (
@@ -1789,9 +1790,9 @@ fn proc_deny_session_with_no_live_session_is_reported() {
 
 #[test]
 fn deny_session_loads_a_rule_into_a_running_enforcing_cage() {
-    // The `--session` headline: a rule injected through the real binary reaches a *running* enforcing
-    // cage's live overlay. A trusted `[proc] mode = "enforce"` detached cage stays alive; injecting a
-    // `--session deny` must load into that one session, and the program it names then stops being
+    // `--session` end to end: a rule injected through the real binary reaches a *running* enforcing
+    // cage's live overlay. A trusted `[proc] mode = "enforce"` detached cage stays alive; injecting
+    // a `--session deny` must load into that one session, and the program it names then stops being
     // run there, until the rule is taken back. Skipped, not failed, where the host cannot sandbox.
     //
     // A second rule carries a character that reorders a line, which the exec-rule grammar admits:

@@ -742,9 +742,9 @@ fn a_profile_with_no_command_is_told_where_the_command_goes() {
 }
 
 /// A learning flag does not soften a refusal. A learning run that ran exits with what its learning
-/// did, whatever the app's status, but a launch refused before its app ran learned nothing, and
-/// the refusal's own code is the answer. All three exited 0 with the refusal on stderr, so
-/// `sbx app run nope --net-learn && …` carried on as though rules had been reviewed.
+/// did, whatever the app's status, but a launch refused before its app ran learned nothing, and the
+/// refusal's own code is the answer. Exit 0 with the refusal on stderr would let
+/// `sbx app run nope --net-learn && …` carry on as though rules had been reviewed.
 #[test]
 fn a_learning_run_refused_before_its_app_ran_keeps_the_refusals_code() {
     let fx = Project::new("app");
@@ -887,8 +887,9 @@ fn a_learning_run_whose_rules_have_no_file_is_refused_before_its_launch() {
 /// Each token `app run` refuses in its head is named, under the verb's own name: a second name,
 /// text or not, an app name that is not text, whole or after an `=`, and a flag whose name is not
 /// text. A refusal that only said what was wrong would leave the user to find which token it read;
-/// one read through `to_str` named none of these. Each refusal comes from the parser, before any
-/// app is looked up or launched, and every case is checked before the test fails.
+/// one read through `to_str` could not name a token that is not text. Each refusal comes from the
+/// parser, before any app is looked up or launched, and every case is checked before the test
+/// fails.
 #[test]
 fn app_run_names_each_token_it_refuses() {
     use std::os::unix::ffi::OsStrExt as _;
@@ -2700,9 +2701,9 @@ fn import_reports_an_egress_group_the_profile_references_and_nothing_defines() {
 }
 
 /// A `--force` import keeps the bytes it is about to drop, and refuses the whole import when it
-/// cannot. That held for a copy it could not *write* and not for one it could not *read*: the
-/// unreadable case fell into the arm meaning "there is nothing to keep", so the file was
-/// overwritten with no copy and nothing said — which is the one outcome the copy exists to prevent.
+/// cannot: for a copy it cannot *write*, and for one it cannot *read*. If the unreadable case fell
+/// into the arm meaning "there is nothing to keep", the file would be overwritten with no copy and
+/// nothing said — which is the one outcome the copy exists to prevent.
 #[test]
 fn a_forced_import_refuses_when_the_profile_it_would_replace_cannot_be_read() {
     let fx = Project::new("app");
@@ -4230,10 +4231,8 @@ fn show_without_a_name_is_a_usage_error() {
 
 // --- `sbx app rm --purge`: the host-side removal of an app's installed homes.
 //
-// These moved here from `tests/run.rs`, which is the launch suite: they neither launch nor need
-// a capable host, they stand up fabricated app homes on disk and ask what the management verb
-// does with them. On the way they picked up the shared harness, so they now run from an empty
-// project directory rather than from wherever cargo was invoked.
+// These tests neither launch nor need a capable host: they stand up fabricated app homes on disk
+// and ask what the management verb does with them, from an empty project directory.
 
 /// Materialize a non-empty file at `path`, creating parents. A helper for the app-purge e2es, which
 /// stand up fake app homes on disk (the purge is host-side filesystem work — no sandbox needed).
@@ -4810,12 +4809,12 @@ fn a_purge_names_what_it_removed() {
     }
 }
 
-/// `sbx app export --out` wrote with a straight `fs::write`, while the two other exporters that
-/// compose a config file (`bundle export --out`, `net groups export --out`) go through the writer
-/// that lands a temporary beside the destination and renames. A straight write truncates first, so
-/// an interrupted export leaves a fragment at a path whose whole purpose is to be imported back;
-/// and it follows a symlink at the destination, so `--out` into a directory the cage can write
-/// turns into a write through somebody else's name.
+/// `sbx app export --out` goes, like the two other exporters that compose a config file
+/// (`bundle export --out`, `net groups export --out`), through the writer that lands a temporary
+/// beside the destination and renames. A straight write truncates first, so an interrupted export
+/// would leave a fragment at a path whose whole purpose is to be imported back; and it follows a
+/// symlink at the destination, so `--out` into a directory the cage can write would turn into a
+/// write through somebody else's name.
 #[test]
 fn app_export_does_not_write_through_a_symlink_at_its_destination() {
     let fx = Project::new("app");
@@ -4868,10 +4867,10 @@ fn app_export_writes_the_bytes_of_the_profile_at_its_destination() {
     assert_eq!(std::fs::read(&to).unwrap(), held, "{}", text(&out));
 }
 
-/// The destination an export is given is typed, so a line break in it started a line of its own
-/// when the write was refused, and the refusal named it twice: once as typed, once inside the
-/// writer's own error. That error names it written out, and `sbx net groups export` prints it
-/// alone; the other two exporters do the same.
+/// The destination an export is given is typed, so a line break in it must not start a line of its
+/// own when the write is refused, and the refusal names it a single time. The writer's own error
+/// names it written out, and `sbx net groups export` prints that error alone; the other two
+/// exporters do the same.
 #[test]
 fn the_destination_an_export_cannot_write_is_written_out() {
     let fx = Project::new("app");
