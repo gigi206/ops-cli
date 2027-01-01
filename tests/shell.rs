@@ -114,9 +114,10 @@ fn an_interactive_run_with_no_command_gives_the_sandbox_a_controlling_terminal()
     // appeared verbatim in a command would show up from the echo alone and pass on a launch with no
     // controlling terminal. The marker is therefore assembled at *runtime* from a shell variable
     // (`$Y`): the echoed command carries `CTTY=$Y`, while only the executed branch prints the
-    // expanded `CTTY=OK`.
-    let script =
-        b"Y=OK\nid -un\n( : < /dev/tty ) 2>/dev/null && echo CTTY=$Y || echo CTTY=no\nls\nexit\n";
+    // expanded `CTTY=OK`. The name is asked for under a marker for the same reason: the contract
+    // the shell opens with has "sandbox" in its title.
+    let script = b"Y=OK\necho \"WHO=$(id -un)\"\n\
+          ( : < /dev/tty ) 2>/dev/null && echo CTTY=$Y || echo CTTY=no\nls\nexit\n";
 
     // Wait for the shell's first prompt before sending input: the supervisor
     // flushes pending input when it switches the terminal to raw mode (discarding
@@ -136,7 +137,10 @@ fn an_interactive_run_with_no_command_gives_the_sandbox_a_controlling_terminal()
     pty.read_until(&mut out, deadline, |_| false);
 
     let text = String::from_utf8_lossy(&out);
-    assert!(text.contains("sandbox"), "no synthetic identity:\n{text}");
+    assert!(
+        text.contains("WHO=sandbox"),
+        "no synthetic identity:\n{text}"
+    );
     assert!(
         text.contains("CTTY=OK"),
         "the sandbox has no controlling terminal — job control is broken:\n{text}"

@@ -865,7 +865,9 @@ fn logs_cmd(args: &[OsString]) -> ExitCode {
         return ExitCode::SUCCESS;
     }
     match live {
-        Ok(true) => follow_log(&path, end, data_dir, parsed.id),
+        Ok(true) => follow_log(&path, end, parsed.id, &mut std::io::stdout(), || {
+            session_is_live(data_dir, parsed.id)
+        }),
         Ok(false) => {
             // Nothing will ever be appended to a dead session's log, so following it would hang
             // for no reason. Say so and exit rather than leaving the user waiting on a silent
@@ -947,11 +949,19 @@ fn explain_missing_log(data_dir: &Path, id: u32, path: &Path) -> ExitCode {
 /// A registry that can no longer be read ends the follow at exit 1, after the drain that sample
 /// precedes: what the session wrote up to then is printed, and the follow does not go on waiting
 /// for an end it cannot see.
-fn follow_log(path: &Path, mut pos: u64, data_dir: &Path, id: u32) -> ExitCode {
-    let mut out = std::io::stdout();
+///
+/// `live` says whether the session runs, as [`session_is_live`] does, and `out` is where the log
+/// goes, so that the order above is testable without a race.
+fn follow_log(
+    path: &Path,
+    mut pos: u64,
+    id: u32,
+    out: &mut impl std::io::Write,
+    live: impl Fn() -> Result<bool, String>,
+) -> ExitCode {
     loop {
-        let live = session_is_live(data_dir, id);
-        if let Err(e) = drain_log(path, &mut pos, &mut out) {
+        let live = live();
+        if let Err(e) = drain_log(path, &mut pos, out) {
             return undelivered(&e);
         }
         match live {
@@ -1422,6 +1432,22 @@ mod tests {
         }
     }
 
+    /// What a session writes just before it exits is printed by the follow that finds it gone: the
+    /// state is asked before the log is read, and here the log gains its last line as it is asked.
+    #[test]
+    fn a_follow_prints_what_the_session_wrote_just_before_it_exited() {
+        let data = crate::testutil::TmpDir::new();
+        let log = data.join("one.log");
+        std::fs::write(&log, b"").unwrap();
+        let mut out = Vec::new();
+        let code = follow_log(&log, 0, 1, &mut out, || {
+            std::fs::write(&log, b"last words\n").unwrap();
+            Ok(false)
+        });
+        assert_eq!(out, b"last words\n");
+        assert_eq!(format!("{code:?}"), format!("{:?}", ExitCode::SUCCESS));
+    }
+
     /// A follow reads the registry again before each drain. Once the registry cannot be read,
     /// whether the session still runs is not known, and the follow ends at exit 1 rather than going
     /// on as if the session ran or stopping as if it had exited.
@@ -1448,7 +1474,8 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let (dir, pid) = (data.path().to_path_buf(), me.pid);
         std::thread::spawn(move || {
-            let _ = tx.send(follow_log(&log, 0, &dir, pid));
+            let live = || session_is_live(&dir, pid);
+            let _ = tx.send(follow_log(&log, 0, pid, &mut std::io::sink(), live));
         });
         assert!(
             rx.recv_timeout(FOLLOW_POLL * 4).is_err(),

@@ -212,7 +212,7 @@ to reach what the host already runs:
 ## Development and test variables (host)
 
 These are knobs for working **on** sbx, not for running it: the test harness reads the
-first four, and the last five arm a debug dump or serve a scheduled check. None is part of
+first five, and the last five arm a debug dump or serve a scheduled check. None is part of
 the supported surface, and no ordinary launch needs one.
 
 | Variable | Meaning |
@@ -221,6 +221,7 @@ the supported surface, and no ordinary launch needs one.
 | `SBX_REQUIRE_BROWSER` | set to a non-empty value other than `0`, a test of the web console that would skip for want of a Chrome on `PATH` fails instead |
 | `SBX_SKIP_LOG` | a **path**, not a boolean: every skipped test appends one line to that file, so a green run can be audited for what it did not do |
 | `SBX_TEST_TMPDIR` | moves the root under which the test suites build their temporary trees, a directory of `XDG_CACHE_HOME` or of `~/.cache` otherwise |
+| `SBX_TEST_MICROPHONE` | set, the test of the `audio` posture records one second of the default microphone and requires sound; unset, it opens none |
 | `SBX_DEBUG_RESOLVED_DUMP` | a path: appends the resolved configuration each call produced, so two runs can be compared byte for byte; a file it creates is owner-only (0600) |
 | `SBX_DEBUG_SPEC_DUMP` | a path: the same, for the sandbox spec a launch builds |
 | `SBX_CATALOGUE_CHECK` | set to any value (the idiom is `=1`), arms the app catalogue's freshness check; a scheduled run is what arms it, an ordinary launch never does |

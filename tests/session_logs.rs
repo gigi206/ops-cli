@@ -14,8 +14,10 @@
 mod common;
 
 use common::fixture::TmpDir;
+use common::pty::Reaped;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::time::Duration;
 
 /// A data directory with the log directory made: a fixture under the suites' own root, created
 /// afresh and removed when it drops ([`TmpDir`]), never a name in the shared temporary directory
@@ -39,10 +41,10 @@ impl Data {
 /// until the job times out.
 fn sbx_in(data: &Path, args: &[&str]) -> Output {
     common::procs::output_within(
-        Command::new(env!("CARGO_BIN_EXE_sbx"))
+        common::isolated_sbx("slogs-")
             .args(args)
             .env("SBX_DATA_DIR", data),
-        std::time::Duration::from_secs(60),
+        Duration::from_secs(60),
     )
     .unwrap_or_else(|| panic!("`sbx {}` did not end within 60 s", args.join(" ")))
 }
@@ -147,6 +149,64 @@ fn each_reading_prints_exactly_what_it_names() {
         "the refusal names the log it looked for and where the live sessions are listed"
     );
     assert!(out(&o).is_empty());
+}
+
+/// The log of a session that runs, followed to its end: what the session adds is printed while it
+/// runs, and the follow ends at 0 with its last words once it has exited. The session is a `sleep`
+/// of this test's, registered as a launch registers its own.
+#[test]
+fn a_follow_prints_what_a_live_session_adds_and_ends_with_it() {
+    use std::io::{BufRead as _, Write as _};
+    let limit = Duration::from_secs(60);
+    let home = TmpDir::prefixed("slogs", "follow");
+    let data = home.join("sbx");
+    std::fs::create_dir_all(data.join("logs")).expect("make the log directory");
+    let sleep = Command::new("sleep").arg("300.626").spawn();
+    let mut session = Reaped(sleep.expect("spawn the session's process"));
+    let id = session.0.id();
+    common::write_session_record(home.path(), id, "project", home.path());
+    let log = data.join("logs").join(format!("{id}.log"));
+    let add = |text: &str| {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log);
+        let mut file = file.expect("open the log");
+        file.write_all(text.as_bytes()).expect("add to the log");
+    };
+    add(&format!(
+        "=== sbx session {id} started=1700000100 ===\nalready there\n"
+    ));
+
+    let follow = common::isolated_sbx("slogs-")
+        .args(["session", "logs", &id.to_string(), "-f"])
+        .env("SBX_DATA_DIR", &data)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn();
+    let mut follow = Reaped(follow.expect("spawn the follow"));
+    let printed = std::io::BufReader::new(follow.0.stdout.take().expect("piped"));
+    let (tx, lines) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in printed.lines().map_while(Result::ok) {
+            let _ = tx.send(line);
+        }
+    });
+    assert_eq!(lines.recv_timeout(limit).as_deref(), Ok("already there"));
+    add("while it runs\n");
+    assert_eq!(lines.recv_timeout(limit).as_deref(), Ok("while it runs"));
+    add("last words\n");
+    session.0.kill().expect("end the session");
+    session.0.wait().expect("reap the session");
+    assert_eq!(lines.recv_timeout(limit).as_deref(), Ok("last words"));
+    assert_eq!(
+        lines.recv_timeout(limit),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected),
+        "the follow must end with the session, and print nothing more"
+    );
+    let status = follow.0.wait().expect("reap the follow");
+    assert_eq!(status.code(), Some(0));
 }
 
 /// A log that is not there, for an id the registry cannot be asked about: whether the id names a

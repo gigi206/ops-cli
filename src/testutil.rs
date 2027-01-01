@@ -2123,7 +2123,6 @@ mod fixture_root_tests {
                 "handed to `sh` for `proc rules`, which reads neither the global config nor the \
                  trust store",
             ),
-            ("session_logs.rs", 1, NEITHER),
             (
                 "web.rs",
                 3,

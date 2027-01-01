@@ -1453,7 +1453,7 @@ echo "A:$(touch "$H/writeprobe" 2>/dev/null && echo OK || echo FAIL)"
 echo "B:$(echo x > "$H/{s}/sbx/trusted/forged" 2>/dev/null && echo BAD || echo RO)"
 echo "C:$(mv "$H/{s}" "$H/{s}.bak" 2>/dev/null && echo BAD || echo EBUSY)"
 echo "D:$(mv "$H/{s}/sbx/trusted" "$H/stolen" 2>/dev/null && echo BAD || echo EBUSY)"
-echo "E:$(rmdir "$H/{c}/sbx" 2>/dev/null && echo BAD || echo BLOCKED)"
+echo "E:$(test -d "$H/{c}/sbx" || echo ABSENT; mv "$H/{c}/sbx" "$H/stolen-config" 2>/dev/null && echo BAD || echo BLOCKED)"
 echo "F:$(touch /nix/.sbx-store-writeprobe 2>/dev/null && echo OK || echo FAIL)"
 echo "V:$(ls -A "$H/{d}/sbx" | wc -l)"
 echo "T:$(ls -A "$H/{s}/sbx/trusted" | wc -l)"
@@ -1490,7 +1490,7 @@ echo "T:$(ls -A "$H/{s}/sbx/trusted" | wc -l)"
     );
     assert!(
         stdout.contains("E:BLOCKED"),
-        "removing a pinned leaf mountpoint must fail: {stdout}"
+        "moving a pinned leaf mountpoint away must fail: {stdout}"
     );
     // A pinned root shows nothing of what it holds: the data dir carries every session's control
     // sockets and the launch has just filled it, and the trust store carries the marker above.
@@ -5295,13 +5295,13 @@ fn a_designated_http2_host_is_man_in_the_middled_as_http2() {
             "-o",
             "/dev/null",
             "-w",
-            "C=%{http_code}",
+            "V=%{http_version} C=%{http_code}",
             "https://example.com/",
         ],
     );
     let dout = String::from_utf8_lossy(&denied.stdout);
     assert!(
-        dout.contains("C=403"),
+        dout.contains("V=2") && dout.contains("C=403"),
         "a designated-but-unallowed h2 host must be refused with 403 on the h2 path (got {dout:?}); \
          stderr: {}",
         String::from_utf8_lossy(&denied.stderr)
@@ -5523,7 +5523,7 @@ fn net_learn_synthesizes_a_rule_for_a_refused_host_and_writes_it() {
     // command reaches a host the allowlist does not cover. `curl` is in the base toolset.
     let original_config = "[network]\nmode = \"deny\"\nallow = [\"cache.nixos.org\"]\n\n\
          [app.probe]\ncmd = [\"curl\", \"-sS\", \"-m\", \"20\", \"-o\", \"/dev/null\", \
-         \"https://example.com\"]\n";
+         \"-w\", \"C=%{http_code}\", \"https://example.com\"]\n";
     std::fs::write(project.path().join(".sbx.toml"), original_config).unwrap();
 
     // capability probe (also seeds the project store, so a later egress failure is a real fault
@@ -5567,7 +5567,7 @@ fn net_learn_synthesizes_a_rule_for_a_refused_host_and_writes_it() {
         "net-learn --dry-run should succeed regardless of the agent's exit: {dry_out}"
     );
     assert!(
-        dry_out.contains("{GET} https://example.com/"),
+        dry_out.contains("C=403") && dry_out.contains("{GET} https://example.com/"),
         "net-learn --dry-run must synthesize the refused request's rule: {dry_out}"
     );
     // A dry run writes nothing: the config is byte-identical to what we wrote (the app's `cmd`
@@ -5601,11 +5601,37 @@ fn net_learn_synthesizes_a_rule_for_a_refused_host_and_writes_it() {
         cfg_after, original_config,
         "the write must change the config: {cfg_after}"
     );
-    // The rule lands in the app's network allow list — an `allow`/rule line naming the host, beyond
-    // the app's `cmd` that already mentioned it.
+    // The rule lands in the app's own network table, and the one every app shares is left as it is.
+    let config = project.path().join(".sbx.toml");
+    let allow = |keys: &[&str]| common::table_at(&config, keys).remove("allow");
+    assert_eq!(
+        allow(&["app", "probe", "network"]),
+        Some(vec!["{*} https://example.com"].into()),
+        "{cfg_after}"
+    );
+    assert_eq!(
+        allow(&["network"]),
+        Some(vec!["cache.nixos.org"].into()),
+        "{cfg_after}"
+    );
+    // And it serves at the next launch, which the trust left on the file before the write would
+    // refuse: the request goes past the rules, whatever the host at the other end answers.
+    let again = sbx_in(
+        project.path(),
+        data.path(),
+        state.path(),
+        &["app", "run", "probe"],
+    );
+    let served = String::from_utf8_lossy(&again.stdout);
+    let told = String::from_utf8_lossy(&again.stderr);
+    // What curl prints for an answer that never came.
+    if served.contains("C=000") {
+        skip_unreachable!("skipping what a learned rule serves: {served}{told}");
+        return;
+    }
     assert!(
-        cfg_after.contains("{*} https://example.com\""),
-        "the learned allow rule must be written alongside the app's cmd: {cfg_after}"
+        again.status.success() && served.contains("C=") && !served.contains("C=403"),
+        "the learned rule must let the next launch through: {served}{told}"
     );
 }
 
@@ -5636,7 +5662,8 @@ fn proc_learn_writes_the_programs_a_run_ran_and_the_posture_they_are_live_under(
     let script = project.path().join("probe.sh");
     std::fs::write(
         &script,
-        "#!/bin/sh\ncurl --version >/dev/null 2>&1\ngit --version >/dev/null 2>&1\nexit 3\n",
+        "#!/bin/sh\ncurl --version >/dev/null 2>&1 && echo CURL-RAN\n\
+         git --version >/dev/null 2>&1 || echo GIT-REFUSED\nexit 3\n",
     )
     .unwrap();
     {
@@ -5723,12 +5750,19 @@ fn proc_learn_writes_the_programs_a_run_ran_and_the_posture_they_are_live_under(
         cfg_after.contains("mode = \"ask\""),
         "the write must set the posture the learned rules are live under: {cfg_after}"
     );
-    assert!(
-        cfg_after.contains("curl") && cfg_after.contains("probe.sh"),
-        "the learned rules must be written: {cfg_after}"
-    );
-    assert!(
-        cfg_after.contains("git"),
+    let mut rules = common::table_at(&project.path().join(".sbx.toml"), &["app", "probe", "proc"]);
+    let learned = rules.remove("allow").and_then(|a| a.try_into().ok());
+    let learned: std::collections::BTreeSet<String> = learned.expect("a list of programs");
+    for want in ["curl", "sh", "probe.sh"] {
+        assert!(
+            learned.contains(want),
+            "`{want}` must be among the learned rules: {cfg_after}"
+        );
+    }
+    assert!(!learned.contains("git"), "{cfg_after}");
+    assert_eq!(
+        rules.remove("deny"),
+        Some(vec!["git"].into()),
         "the hand-written deny must survive the posture change: {cfg_after}"
     );
     // The posture change is announced, not made quietly: it is what decides whether the next launch
@@ -5736,6 +5770,21 @@ fn proc_learn_writes_the_programs_a_run_ran_and_the_posture_they_are_live_under(
     assert!(
         write_out.contains("ask") && write_out.contains("enforce"),
         "the write must say which posture it left and which it set: {write_out}"
+    );
+    // The rules serve at the next launch, which the trust left on the file before the write would
+    // refuse: under `ask`, a program they missed would wait for an answer nobody gives.
+    let mut again = sbx_session_in(project.path(), data.path(), state.path());
+    again.args(["app", "run", "probe"]);
+    let again = common::procs::output_within(&mut again, std::time::Duration::from_secs(120))
+        .expect("the learned programs run without waiting for an answer");
+    assert_eq!(
+        (
+            again.status.code(),
+            &*String::from_utf8_lossy(&again.stdout)
+        ),
+        (Some(3), "CURL-RAN\nGIT-REFUSED\n"),
+        "{}",
+        String::from_utf8_lossy(&again.stderr)
     );
 }
 
@@ -8445,8 +8494,9 @@ fn the_cage_auto_equips_a_non_nix_mise_tool_once_the_project_is_trusted() {
         )
     };
     let before = look();
+    let ran = String::from_utf8_lossy(&before.stdout);
     assert!(
-        !runs_the_equipped_rg(&String::from_utf8_lossy(&before.stdout)),
+        before.status.success() && ran.contains("ripgrep") && !runs_the_equipped_rg(&ran),
         "an untrusted project's mise tool must not be equipped: {}{}",
         String::from_utf8_lossy(&before.stderr),
         String::from_utf8_lossy(&before.stdout)
@@ -8642,11 +8692,8 @@ fn a_fresh_mise_package_app_runs_under_its_own_allowlist() {
         .join("cc")
         .join("home")
         .join(".local/share/mise/installs");
-    let has_install = std::fs::read_dir(&app_global_installs)
-        .map(|mut d| d.next().is_some())
-        .unwrap_or(false);
     assert!(
-        has_install,
+        !mise_installs_entries(&app_global_installs).is_empty(),
         "Lane-1 `mise use -g` must install the app package into the app-global home pool ({}), \
          where `sbx app show`/`gc` read it — found empty/absent: {log}",
         app_global_installs.display()
@@ -9621,7 +9668,7 @@ fn an_app_finds_the_project_tools_sbx_run_installed_without_fetching_them() {
         "skipping project pool e2e: github's api quota is spent, and the `aqua:` tool resolves its \
          release through it"
     );
-    // The pool is shared only from a held descriptor, so a bubblewrap without `--bind-fd` shares
+    // The pool is shared only from a held descriptor, so a bubblewrap without `--ro-bind-fd` shares
     // nothing, by design, and this host lacks the capability rather than the launch getting it wrong.
     let bwrap = std::env::var_os("SBX_BWRAP_BIN").unwrap_or_else(|| "bwrap".into());
     let help = std::process::Command::new(&bwrap).arg("--help").output();
@@ -9864,13 +9911,17 @@ fn a_flake_package_builds_host_side_into_the_shared_store_and_a_fresh_project_re
         .join("store")
         .join("nix")
         .join("store");
-    let in_shared = std::fs::read_dir(&shared_store)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .any(|e| e.file_name().to_string_lossy().contains("hello"));
+    let listed = || -> std::collections::BTreeSet<std::ffi::OsString> {
+        let entries = std::fs::read_dir(&shared_store).expect("list the shared store");
+        entries
+            .map(|e| e.expect("read the shared store").file_name())
+            .collect()
+    };
+    let after_a = listed();
     assert!(
-        in_shared,
+        after_a
+            .iter()
+            .any(|name| name.to_string_lossy().contains("hello")),
         "the flake output must be in the shared store (host-side build), not only the per-project \
          store — none found under {}",
         shared_store.display()
@@ -9887,6 +9938,11 @@ fn a_flake_package_builds_host_side_into_the_shared_store_and_a_fresh_project_re
     assert!(
         b.status.success() && String::from_utf8_lossy(&b.stdout).contains("Hello, world!"),
         "project B: a fresh project must reuse the shared host-side build and run `hello`: {b_log}"
+    );
+    let added: Vec<_> = listed().difference(&after_a).cloned().collect();
+    assert!(
+        added.is_empty(),
+        "project B added to the shared store rather than reuse what A built: {added:?}"
     );
 }
 
@@ -10063,9 +10119,10 @@ fn gc_refuses_the_project_a_session_runs_in() {
 }
 
 /// Two apps of one project that give one name to two programs each root their own build, in a
-/// directory of their own, and `sbx gc --prune` keeps both. In a directory they shared, the app
-/// launched second would replace the first one's out-link, and the gc would hold only its build.
-/// Skips (never fails) without sandbox or network.
+/// directory of their own. Both are kept by `sbx gc --prune`, which drops the roots a project no
+/// longer names, and by the sweep of the shared store that `--all` adds, which takes what no root
+/// holds. In a directory they shared, the app launched second would replace the first one's
+/// out-link, and the gc would hold only its build. Skips (never fails) without sandbox or network.
 #[test]
 fn two_apps_rooting_one_name_each_keep_their_own_build() {
     let project = TmpDir::prefixed("r", "two-apps-proj");
@@ -10140,19 +10197,29 @@ fn two_apps_rooting_one_name_each_keep_their_own_build() {
         trees[0].join("core").symlink_metadata().is_err(),
         "no app roots in the project's own directory"
     );
-
-    let gc = sbx_in(
-        project.path(),
-        data.path(),
-        state.path(),
-        &["gc", "--prune"],
-    );
+    let built = |target: &str| {
+        let name = Path::new(target).file_name().expect("a store path");
+        data.path().join("sbx/store/nix/store").join(name).exists()
+    };
     assert!(
-        gc.status.success(),
-        "sbx gc --prune failed: {}",
-        String::from_utf8_lossy(&gc.stderr)
+        built(&alpha) && built(&beta),
+        "not in the store: {alpha} {beta}"
     );
-    assert_eq!((target("alpha"), target("beta")), (alpha, beta));
+
+    for verb in [&["gc", "--prune"][..], &["gc", "--all", "--prune"]] {
+        let gc = sbx_in(project.path(), data.path(), state.path(), verb);
+        let said = String::from_utf8_lossy(&gc.stderr);
+        assert!(gc.status.success(), "sbx {verb:?} failed: {said}");
+        assert_eq!(
+            (target("alpha"), target("beta")),
+            (alpha.clone(), beta.clone()),
+            "{verb:?}"
+        );
+        assert!(
+            built(&alpha) && built(&beta),
+            "{verb:?} took a build that is rooted: {alpha} {beta}"
+        );
+    }
 }
 
 #[test]
@@ -11520,8 +11587,9 @@ fn a_trusted_gpu_posture_grants_the_render_node_and_sys_to_the_cage() {
 /// `PULSE_SERVER` are ABSENT under an untrusted (dropped) posture and PRESENT once trusted — the whole
 /// audio→launch→`--ro-bind` thread a `build_spec` unit test cannot reach. The shim (the `asound.conf`
 /// bind + `ALSA_*` env) is best-effort: sbx warns and launches without it when its download fails,
-/// so its absence is counted as a skip quoting that warning. A REAL `arecord` capture through it
-/// needs a live microphone as well, and is printed only. The shim mechanism is proven separately
+/// so its absence is counted as a skip quoting that warning. A real `arecord` capture through it
+/// opens the default microphone for a second, so it is made, and required to hold sound, only where
+/// `SBX_TEST_MICROPHONE` is set. The shim mechanism is proven separately
 /// (an ALSA client captures via the pulse socket in a hermetic cage), and a real voice-mode
 /// recording in a shipped CLI is the live user ship-gate. Skips if the host has no PulseAudio
 /// socket or cannot sandbox.
@@ -11544,19 +11612,28 @@ fn a_trusted_audio_posture_binds_the_pulseaudio_socket_into_the_cage() {
     let data = TmpDir::prefixed("r", "audio-data");
     let state = TmpDir::prefixed("r", "audio-state");
 
-    // `alsa-utils` gives the cage `arecord`, so the e2e can attempt a real ALSA capture through the
-    // shim (best-effort). A `[packages]` backend is trusted-only, so it is also dropped untrusted.
+    // `alsa-utils` gives the cage `arecord`, for the real ALSA capture through the shim that
+    // `SBX_TEST_MICROPHONE` asks for. A `[packages]` backend is trusted-only, so it is also dropped
+    // untrusted.
     std::fs::write(
         project.path().join(".sbx.toml"),
         b"audio = true\n\n[packages]\nalsautils = \"nix:alsa-utils\"\n",
     )
     .unwrap();
+    let record = std::env::var_os("SBX_TEST_MICROPHONE").is_some();
+    let capture = if record {
+        "arecord -D default -f S16_LE -r 16000 -c 1 -d 1 /tmp/cap.wav >/dev/null 2>&1 \
+         && echo CAPTURED-$(wc -c </tmp/cap.wav)"
+    } else {
+        "true"
+    };
     let check = "test -S /run/sbx-pulse && echo PULSE-PRESENT || echo PULSE-ABSENT; \
                  test -n \"$PULSE_SERVER\" && echo ENV-SET || echo ENV-UNSET; \
                  test -f /etc/asound.conf && echo ASOUND-PRESENT || echo ASOUND-ABSENT; \
-                 test -n \"$ALSA_PLUGIN_DIR\" && echo ALSAENV-SET || echo ALSAENV-UNSET; \
-                 arecord -D default -f S16_LE -r 16000 -c 1 -d 1 /tmp/cap.wav >/dev/null 2>&1 \
-                    && echo CAPTURED-$(wc -c </tmp/cap.wav) || echo CAPTURE-FAILED";
+                 test -n \"$ALSA_PLUGIN_DIR\" && echo ALSAENV-SET || echo ALSAENV-UNSET; ";
+    let check = &format!("{check}{capture}; true");
+    // Line by line: `ALSAENV-SET` holds `ENV-SET`.
+    let says = |said: &str, line: &str| said.lines().any(|l| l == line);
 
     // Untrusted probe (also seeds the base userland): the posture is dropped, so no socket is bound.
     // A failed launch means the host cannot sandbox → skip.
@@ -11571,8 +11648,9 @@ fn a_trusted_audio_posture_binds_the_pulseaudio_socket_into_the_cage() {
     );
     let probe_out = String::from_utf8_lossy(&probe.stdout);
     assert!(
-        probe_out.contains("PULSE-ABSENT"),
-        "the untrusted (dropped) audio posture must leave the PulseAudio socket out of the cage:\n{probe_out}"
+        says(&probe_out, "PULSE-ABSENT") && says(&probe_out, "ENV-UNSET"),
+        "the untrusted (dropped) audio posture must leave the PulseAudio socket and its address \
+         out of the cage:\n{probe_out}"
     );
 
     // The trusted launch provisions the project's `nix:alsa-utils`, so it needs the cache: without
@@ -11610,31 +11688,31 @@ fn a_trusted_audio_posture_binds_the_pulseaudio_socket_into_the_cage() {
     };
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
-        stdout.contains("PULSE-PRESENT"),
+        says(&stdout, "PULSE-PRESENT"),
         "the trusted `audio = true` posture must bind the PulseAudio socket into the cage:\n{stdout}"
     );
     assert!(
-        stdout.contains("ENV-SET"),
+        says(&stdout, "ENV-SET"),
         "the trusted `audio = true` posture must set PULSE_SERVER:\n{stdout}"
     );
     // A shim that could not be fetched leaves an ALSA client without audio rather than failing the
     // launch, so its absence is not asserted against. It is counted all the same: `cargo test`
-    // keeps a passing test's stderr to itself, and a line printed here is read by no run. A real
-    // capture needs a live microphone too, which a host lacks through no fault of sbx's, so it is
-    // printed only, for a run with `--nocapture`: a `CAPTURED-<bytes>` line is the full sbx-wired
-    // shim proven end-to-end.
-    if !(stdout.contains("ASOUND-PRESENT") && stdout.contains("ALSAENV-SET")) {
+    // keeps a passing test's stderr to itself, and a line printed here is read by no run.
+    if !(says(&stdout, "ASOUND-PRESENT") && says(&stdout, "ALSAENV-SET")) {
         skip_unreachable!(
             "audio e2e: the ALSA→PulseAudio shim did not reach the cage, so an ALSA client's \
              capture is unproven ({})",
             provisioning_warnings(&out)
         );
+        return;
     }
-    let capture = stdout
-        .lines()
-        .find(|l| l.starts_with("CAPTURED-") || *l == "CAPTURE-FAILED")
-        .unwrap_or("CAPTURE-?");
-    eprintln!("audio e2e: real capture: {capture}");
+    // More than the 44 bytes of a WAV file's header.
+    let captured = stdout.lines().find_map(|l| l.strip_prefix("CAPTURED-"));
+    let captured = captured.and_then(|bytes| bytes.trim().parse::<u64>().ok());
+    assert!(
+        !record || captured.is_some_and(|bytes| bytes > 44),
+        "nothing was recorded through the shim:\n{stdout}"
+    );
 }
 
 /// A trusted `audio = true` also equips a Python **PortAudio** tool (`sounddevice`) — the third
@@ -12623,38 +12701,19 @@ fn a_masked_path_stays_closed_when_the_host_replaces_it() {
 
     // `/proc/self` names the caller in the pid namespace the cage's `/proc` is of, so it resolves
     // for a process of the cage and for no other.
-    let attached = sbx()
-        .args(["session", "attach", &session.0.id().to_string(), "--"])
-        .args(["readlink", "/proc/self"])
-        .current_dir(project.path())
-        .env("XDG_DATA_HOME", data.path())
-        .stdin(Stdio::null())
-        .output()
-        .expect("run attach -- readlink");
+    let attached = common::procs::output_within(
+        sbx()
+            .args(["session", "attach", &session.0.id().to_string(), "--"])
+            .args(["readlink", "/proc/self"])
+            .current_dir(project.path())
+            .env("XDG_DATA_HOME", data.path()),
+        Duration::from_secs(60),
+    )
+    .expect("attach -- readlink did not end");
     write("go", "");
     write("end", "");
 
-    let read = |pipe: Option<&mut dyn std::io::Read>| {
-        let mut text = String::new();
-        pipe.expect("piped").read_to_string(&mut text).unwrap();
-        text
-    };
-    let said = read(
-        session
-            .0
-            .stdout
-            .as_mut()
-            .map(|p| p as &mut dyn std::io::Read),
-    );
-    let told = read(
-        session
-            .0
-            .stderr
-            .as_mut()
-            .map(|p| p as &mut dyn std::io::Read),
-    );
-    assert!(session.0.wait().unwrap().success(), "{said}{told}");
-
+    let (said, told) = said_by_its_end(&mut session);
     assert!(
         attached.status.success() && !attached.stdout.is_empty(),
         "the attached command is not in the cage: {}",
@@ -12767,26 +12826,7 @@ fn a_masked_path_is_closed_again_as_what_it_has_become() {
         // Long enough for the masks to be back, so the cage's first look is not in between.
         std::thread::sleep(Duration::from_millis(500));
         write("go", "");
-        let mut said = [String::new(), String::new()];
-        for (pipe, text) in [
-            session
-                .0
-                .stdout
-                .as_mut()
-                .map(|p| p as &mut dyn std::io::Read),
-            session
-                .0
-                .stderr
-                .as_mut()
-                .map(|p| p as &mut dyn std::io::Read),
-        ]
-        .into_iter()
-        .zip(&mut said)
-        {
-            pipe.expect("piped").read_to_string(text).unwrap();
-        }
-        let [said, told] = said;
-        assert!(session.0.wait().unwrap().success(), "{said}{told}");
+        let (said, told) = said_by_its_end(&mut session);
         let wants = if submodule {
             "closed\nwritten\n"
         } else {
@@ -12797,6 +12837,21 @@ fn a_masked_path_is_closed_again_as_what_it_has_become() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// What the background session `session` wrote before it ended, on its standard output then on its
+/// standard error. One that fails fails the test, and so does one still running after two minutes,
+/// which is ended then: read without a bound, it would hold the whole suite and name no test.
+#[track_caller]
+fn said_by_its_end(session: &mut KillOnDrop) -> (String, String) {
+    let limit = std::time::Duration::from_secs(120);
+    let Some(ended) = common::procs::ended_within(&mut session.0, limit) else {
+        panic!("the session did not end within {limit:?}");
+    };
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    let (said, told) = (text(&ended.stdout), text(&ended.stderr));
+    assert!(ended.status.success(), "{said}{told}");
+    (said, told)
 }
 
 /// A process stopped for as long as this lives: a test that fails meanwhile leaves none stopped.
@@ -12845,16 +12900,6 @@ fn a_directory_replaced_before_the_masks_are_looked_after_is_held_again() {
          while (: >> kept/file) 2>/dev/null && [ $n -lt 100 ]; do n=$((n+1)); sleep 0.05; done
          (: >> kept/file) 2>/dev/null && echo open || echo closed
          mv kept moved 2>/dev/null && echo moved || echo held";
-    let session = sbx()
-        .args(["run", "--", "sh", "-c", script])
-        .current_dir(project.path())
-        .env("XDG_DATA_HOME", data.path())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn the background sbx run");
-    let mut session = KillOnDrop(session);
     let keeper = |of: u32| {
         let children = proc_children().remove(&of).unwrap_or_default();
         children.into_iter().find(|pid| {
@@ -12862,30 +12907,46 @@ fn a_directory_replaced_before_the_masks_are_looked_after_is_held_again() {
                 .is_ok_and(|argv| argv.split(|&b| b == 0).any(|arg| arg == b"__mask-keeper"))
         })
     };
-    let deadline = Instant::now() + Duration::from_secs(90);
-    let mut late = None;
-    while !at("ready").exists() || late.is_none() {
-        assert!(
-            Instant::now() < deadline && matches!(session.0.try_wait(), Ok(None)),
-            "the cage did not come up with its keeper, though one did before it"
-        );
-        match late {
-            None => late = keeper(session.0.id()).map(Paused::new),
-            Some(_) => std::thread::sleep(Duration::from_millis(20)),
+    // A session whose keeper was stopped before it joined the cage's mounts. One that joined them
+    // first is not late: its session is ended, and another started.
+    let own = std::fs::read_link("/proc/self/ns/mnt").unwrap();
+    let start = || {
+        let _ = std::fs::remove_file(at("ready"));
+        let session = sbx()
+            .args(["run", "--", "sh", "-c", script])
+            .current_dir(project.path())
+            .env("XDG_DATA_HOME", data.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn the background sbx run");
+        let mut session = KillOnDrop(session);
+        let deadline = Instant::now() + Duration::from_secs(90);
+        let mut late = None;
+        while !at("ready").exists() || late.is_none() {
+            assert!(
+                Instant::now() < deadline && matches!(session.0.try_wait(), Ok(None)),
+                "the cage did not come up with its keeper, though one did before it"
+            );
+            match late {
+                None => late = keeper(session.0.id()).map(Paused::new),
+                Some(_) => std::thread::sleep(Duration::from_millis(20)),
+            }
         }
-    }
+        let late = late.expect("found above");
+        let mounts = std::fs::read_link(format!("/proc/{}/ns/mnt", late.0)).unwrap();
+        (mounts == own).then_some((late, session))
+    };
+    let (late, mut session) = (0..5)
+        .find_map(|_| start())
+        .expect("no keeper was stopped before it joined the cage");
     std::fs::rename(at("kept"), at("aside")).unwrap();
     std::fs::rename(at("new"), at("kept")).unwrap();
     drop(late);
     std::fs::write(at("go"), "").unwrap();
 
-    let mut told = String::new();
-    let mut said = String::new();
-    use std::io::Read as _;
-    let (out, err) = (session.0.stdout.as_mut(), session.0.stderr.as_mut());
-    out.expect("piped").read_to_string(&mut said).unwrap();
-    err.expect("piped").read_to_string(&mut told).unwrap();
-    assert!(session.0.wait().unwrap().success(), "{said}{told}");
+    let (said, told) = said_by_its_end(&mut session);
     assert_eq!(said, "closed\nheld\n", "{told}");
 }
 
@@ -12914,21 +12975,26 @@ fn ending_a_session_kills_a_shell_attached_to_it() {
     );
 
     // A background agent to attach to.
-    let (mut agent, said) = in_background(
+    let (agent, said) = in_background(
         sbx()
             .args(["run", "--", "sleep", "120"])
             .current_dir(project.path())
             .env("XDG_DATA_HOME", data.path()),
         data.path(),
     );
-    let session_pid = agent.id();
+    let mut agent = KillOnDrop(agent);
+    let session_pid = agent.0.id();
 
-    wait_for_payload("attach-kill e2e", &mut agent, &said, project.path(), |_| {
-        true
-    });
+    wait_for_payload(
+        "attach-kill e2e",
+        &mut agent.0,
+        &said,
+        project.path(),
+        |_| true,
+    );
 
     // Attach a shell under a pty.
-    let attach_under_pty = || -> (std::process::Child, common::pty::Pty) {
+    let attach_under_pty = || -> (KillOnDrop, common::pty::Pty) {
         let mut pty = common::pty::Pty::open(None);
         let attach = sbx()
             .args(["session", "attach", &session_pid.to_string()])
@@ -12940,7 +13006,7 @@ fn ending_a_session_kills_a_shell_attached_to_it() {
             .spawn()
             .expect("spawn sbx session attach");
         pty.release_slave();
-        (attach, pty)
+        (KillOnDrop(attach), pty)
     };
     let (mut attach, mut pty) = attach_under_pty();
 
@@ -12955,7 +13021,7 @@ fn ending_a_session_kills_a_shell_attached_to_it() {
         // `attach` refuses a session whose agent it cannot enter yet, one caught between its fork
         // and its exec, whose environment cannot be read. That refusal is the "not yet" this loop
         // waits out: attach again. Any other exit is the failure it looks for.
-        if matches!(attach.try_wait(), Ok(Some(_))) {
+        if matches!(attach.0.try_wait(), Ok(Some(_))) {
             if !String::from_utf8_lossy(&out).contains("has no live process to enter") {
                 break;
             }
@@ -12972,25 +13038,19 @@ fn ending_a_session_kills_a_shell_attached_to_it() {
         }
         confirmed = String::from_utf8_lossy(&out).contains("ALIVE-42");
     }
-    if !confirmed {
-        drop(pty);
-        let _ = attach.kill();
-        let _ = attach.wait();
-        let _ = agent.kill();
-        let _ = agent.wait();
-        panic!(
-            "the attached shell never came up, cannot test its teardown:\n{}",
-            String::from_utf8_lossy(&out)
-        );
-    }
+    assert!(
+        confirmed,
+        "the attached shell never came up, cannot test its teardown:\n{}",
+        String::from_utf8_lossy(&out)
+    );
 
     // Where everything stood while it was all live: the attached shell's pid namespace has to be the
     // cage's for the teardown below to reach it, and a failure is read against this.
     let before_stop = format!(
         "session {session_pid}:\n{}attach {}:\n{}",
         process_tree_report(session_pid),
-        attach.id(),
-        process_tree_report(attach.id())
+        attach.0.id(),
+        process_tree_report(attach.0.id())
     );
 
     // End the session. The attached shell is in its pid namespace, so it must die with it.
@@ -13015,7 +13075,7 @@ fn ending_a_session_kills_a_shell_attached_to_it() {
         // Drain the pty so the relay never blocks on a full master while we wait.
         let mut drained = Vec::new();
         pty.read_into(&mut drained, 100);
-        if matches!(attach.try_wait(), Ok(Some(_))) {
+        if matches!(attach.0.try_wait(), Ok(Some(_))) {
             attach_exited = true;
             break;
         }
@@ -13024,20 +13084,12 @@ fn ending_a_session_kills_a_shell_attached_to_it() {
     let after_stop = (!attach_exited).then(|| {
         format!(
             "session {session_pid} ({:?}):\n{}attach {}:\n{}",
-            agent.try_wait(),
+            agent.0.try_wait(),
             process_tree_report(session_pid),
-            attach.id(),
-            process_tree_report(attach.id())
+            attach.0.id(),
+            process_tree_report(attach.0.id())
         )
     });
-    drop(pty);
-    // Reap both children on every path (a survivor is force-killed first), so the test leaves no
-    // process behind whether it passes or fails.
-    if !attach_exited {
-        let _ = attach.kill();
-    }
-    let _ = attach.wait();
-    let _ = agent.wait();
     assert!(
         attach_exited,
         "`sbx session attach` outlived the session it joined — the attached shell escaped the cage's pid \
@@ -13381,10 +13433,14 @@ fn a_task_reads_the_key_its_own_unmask_names_and_nothing_else() {
         )
     };
 
+    // `cat` ran and was refused: a launch or a task that failed earlier would not show the key
+    // either.
+    let refused = |said: &str, file: &str| said.contains(&format!("{file}: Permission denied"));
+
     // The agent's own cage: closed.
     let direct = in_cage("cat prod.key");
     assert!(
-        !direct.contains("THE-KEY"),
+        refused(&direct, "prod.key") && !direct.contains("THE-KEY"),
         "the agent's cage must not read the masked key: {direct}"
     );
 
@@ -13396,7 +13452,7 @@ fn a_task_reads_the_key_its_own_unmask_names_and_nothing_else() {
     );
     let blind = in_cage("sbx task run blind");
     assert!(
-        !blind.contains("THE-KEY"),
+        refused(&blind, "prod.key") && !blind.contains("THE-KEY"),
         "a task with no `unmask` sees the mask like the agent does: {blind}"
     );
 
@@ -13409,7 +13465,7 @@ fn a_task_reads_the_key_its_own_unmask_names_and_nothing_else() {
     );
     let still_masked = in_cage("sbx task run readcert -p cert=certs/b.pem");
     assert!(
-        !still_masked.contains("CERT-B"),
+        refused(&still_masked, "certs/b.pem") && !still_masked.contains("CERT-B"),
         "a path the task did not unmask stays closed to it too: {still_masked}"
     );
 
@@ -13627,15 +13683,16 @@ fn a_one_shot_config_mask_closes_the_path_and_unions_with_the_project() {
     // The ambient side of the fold reaches the cage too: pinned so a change to the fold cannot swap
     // which one survives.
     let ambient = sbx()
-        .args(["run", "--", "cat", ".env"])
+        .args(["run", "--", "cat", "README.md", ".env"])
         .current_dir(p)
         .env("XDG_DATA_HOME", data.path())
         .env("SBX_CONFIG", blob)
         .output()
         .expect("spawn sbx run");
+    let ambient = String::from_utf8_lossy(&ambient.stdout);
     assert!(
-        !String::from_utf8_lossy(&ambient.stdout).contains("hunter2"),
-        "an `SBX_CONFIG` mask must close the path too"
+        ambient.contains("readme") && !ambient.contains("hunter2"),
+        "an `SBX_CONFIG` mask must close the path, and that path alone: {ambient}"
     );
 
     // The host file is untouched by any of it.

@@ -856,6 +856,26 @@ pub fn start_ticks(pid: u32) -> u64 {
         .expect("start ticks are a number")
 }
 
+/// The table at `keys` in the TOML file at `path`. A failure is located at the line that asked.
+#[track_caller]
+pub fn table_at(path: &std::path::Path, keys: &[&str]) -> toml::Table {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) => panic!("cannot read {}: {e}", path.display()),
+    };
+    let mut table: toml::Table = match toml::from_str(&text) {
+        Ok(table) => table,
+        Err(e) => panic!("{} does not parse: {e}\n{text}", path.display()),
+    };
+    for key in keys {
+        table = match table.remove(*key) {
+            Some(toml::Value::Table(inner)) => inner,
+            other => panic!("{key} is {other:?} in {}:\n{text}", path.display()),
+        };
+    }
+    table
+}
+
 /// Register a session of `pid` in the registry under `data`, an `XDG_DATA_HOME`: the record a
 /// launch writes, its `runtime` as written there (`project`, `global-app:<name>`) and `project`'s
 /// raw bytes hex-encoded, so a path that is not UTF-8 or carries a newline reads back as itself.

@@ -6,6 +6,7 @@
 mod common;
 use common::project::Project;
 use common::pty::Reaped;
+use common::table_at;
 
 use std::process::Output;
 
@@ -5891,19 +5892,6 @@ fn named_command(said: &str, open: &str) -> String {
         .find(|span| span.starts_with(open))
         .unwrap_or_else(|| panic!("nothing opening with `{open}` named: {said}"))
         .to_string()
-}
-
-/// The table at `keys` in the TOML file at `path`.
-fn table_at(path: &std::path::Path, keys: &[&str]) -> toml::Table {
-    let text = std::fs::read_to_string(path).unwrap();
-    let mut table: toml::Table = toml::from_str(&text).unwrap();
-    for key in keys {
-        table = match table.remove(*key) {
-            Some(toml::Value::Table(inner)) => inner,
-            other => panic!("{key} is {other:?} in {}:\n{text}", path.display()),
-        };
-    }
-    table
 }
 
 /// A key verb never replaces a config that is a link, which would leave the file a launch reads

@@ -7,7 +7,7 @@
 
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::Path;
-use std::process::{Command, ExitStatus, Output, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::time::{Duration, Instant};
 
 /// The pids of this user's processes whose argv is exactly `sleep <secs>`.
@@ -211,13 +211,18 @@ pub fn closed_pipe() -> Stdio {
 /// handed over by channel, and waited for only briefly once the command has ended: something it
 /// started can hold a pipe open after it, and a join would wait on that instead.
 pub fn output_within(cmd: &mut Command, limit: Duration) -> Option<Output> {
-    use std::io::Read as _;
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap_or_else(|e| panic!("spawning {cmd:?}: {e}"));
+    ended_within(&mut child, limit)
+}
+
+/// [`output_within`] for a `child` already running, both its streams piped and neither read yet.
+pub fn ended_within(child: &mut Child, limit: Duration) -> Option<Output> {
+    use std::io::Read as _;
     let drain = |mut pipe: Box<dyn std::io::Read + Send>| {
         let (sent, received) = std::sync::mpsc::channel();
         std::thread::spawn(move || {

@@ -534,8 +534,7 @@ fn sandbox_probe(project: &Path, data: &Path, state: &Path) -> Output {
 /// does not show up before the deadline.
 ///
 /// A directory not created yet is waited on; any other failure to read it panics with its cause.
-/// Read as "not there", it would turn into the caller's skip for a session that never registered,
-/// and a host fault would pass as a host that cannot sandbox.
+/// Read as "not there", a host fault would be reported as a session that never registered.
 fn wait_for_session(data: &Path, pid: u32, deadline: Instant) -> Option<PathBuf> {
     let dir = data.join("sbx").join("sessions");
     let prefix = format!("{pid}-");
@@ -725,8 +724,10 @@ fn stop_tears_down_a_supervised_app_session() {
         &["session", "ls"],
     );
     assert!(
-        !lists_pid(&String::from_utf8_lossy(&ls.stdout), pid),
-        "the stopped session still shows in `sbx session ls`"
+        ls.status.success() && !lists_pid(&String::from_utf8_lossy(&ls.stdout), pid),
+        "the stopped session still shows in `sbx session ls`, or it was not listed at all: {}{}",
+        String::from_utf8_lossy(&ls.stdout),
+        String::from_utf8_lossy(&ls.stderr)
     );
 }
 
@@ -844,6 +845,11 @@ fn stop_all_stops_every_session() {
         data.path(),
         state.path(),
         &["session", "ls"],
+    );
+    assert!(
+        ls.status.success(),
+        "`sbx session ls` failed: {}",
+        String::from_utf8_lossy(&ls.stderr)
     );
     let listing = String::from_utf8_lossy(&ls.stdout);
     for pid in &pids {
