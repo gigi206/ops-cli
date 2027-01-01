@@ -113,13 +113,18 @@ fn a_document_signed_by_another_key_is_refused_before_the_key_is_used() {
 #[test]
 fn a_changed_message_is_refused_even_though_the_signature_is_untouched() {
     let key = parse_public_key(KEY).unwrap();
-    // Flip one digit of the digest the document attests. This is the whole point of the module: an
-    // index swapped under a signature that still parses must not verify.
-    let tampered =
-        CLEARSIGNED.replacen("main/binary-amd64/Packages", "main/binary-i386/Packages", 1);
-    assert_ne!(tampered, CLEARSIGNED, "the fixture must contain the line");
-    let err = verify_clearsigned(&tampered, &key, &pinned()).expect_err("must refuse");
-    assert!(err.contains("verification failed"), "{err}");
+    // One digit of the digest the document attests, then the file that digest is for. This is the
+    // whole point of the module: an index swapped under a signature that still parses must not
+    // verify.
+    for (signed, swapped) in [
+        ("0073c862bf90752e", "0073c862bf90752f"),
+        ("main/binary-amd64/Packages", "main/binary-i386/Packages"),
+    ] {
+        let tampered = CLEARSIGNED.replacen(signed, swapped, 1);
+        assert_ne!(tampered, CLEARSIGNED, "the fixture must contain {signed}");
+        let err = verify_clearsigned(&tampered, &key, &pinned()).expect_err("must refuse");
+        assert!(err.contains("verification failed"), "{swapped}: {err}");
+    }
 }
 
 #[test]
@@ -144,7 +149,7 @@ fn a_second_signature_is_refused_rather_than_searched_for_a_good_one() {
     assert!(verify_clearsigned(CLEARSIGNED, &key, &pinned()).is_ok());
 }
 
-/// A document signed by two different issuers is read under the pinned one.
+/// A document signed by two different issuers is read under the pinned one, whichever comes first.
 ///
 /// An apt repository rotating its signing key publishes exactly this: the old key and the new one
 /// over the same `InRelease`, so a client holding either keeps working. Refusing on the packet
@@ -154,35 +159,33 @@ fn a_second_signature_is_refused_rather_than_searched_for_a_good_one() {
 /// here rather than to the key.
 #[test]
 fn a_document_signed_by_two_issuers_verifies_under_the_pinned_one() {
-    let doc = split_clearsigned(CLEARSIGNED).unwrap();
-
+    let key = parse_public_key(KEY).unwrap();
+    let ours = split_clearsigned(CLEARSIGNED).unwrap().signature;
     // A second packet naming another issuer: the same bytes with the fingerprint subpacket's
     // first data byte flipped, so it parses and names somebody else.
-    let mut other = doc.signature.clone();
+    let mut other = ours.clone();
     let at = other
         .windows(20)
         .position(|w| w == pinned())
         .expect("the fixture names its issuer");
     other[at] ^= 0xff;
-    let mut both = other.clone();
-    both.extend_from_slice(&doc.signature);
+    assert_ne!(issuer_of_for_test(&other), Some(pinned()));
 
-    assert_ne!(
-        issuer_of_for_test(&both),
-        Some(pinned()),
-        "the doctored packet leads, so a reader taking the first would take the wrong one"
-    );
-    let chosen = parse_signature(&both, &pinned(), Form::Clearsigned)
-        .expect("the pinned issuer's packet is chosen");
-    let alone = parse_signature(&doc.signature, &pinned(), Form::Clearsigned)
-        .expect("and it is the same packet");
-    assert_eq!(chosen.value, alone.value);
-    assert_eq!(chosen.trailer, alone.trailer);
-
+    let (message, _) = CLEARSIGNED
+        .split_once(SIGNATURE_HEADER)
+        .expect("the document is signed");
+    let verified = |packets: &[&[u8]]| {
+        let armored = crate::config::base64_encode(&packets.concat());
+        let end = "-----END PGP SIGNATURE-----";
+        let document = format!("{message}{SIGNATURE_HEADER}\n\n{armored}\n{end}\n");
+        verify_clearsigned(&document, &key, &pinned())
+    };
+    let alone = verified(&[&ours]).expect("the fixture's own packet, armored again");
+    assert!(alone.starts_with("Origin: demo-repo"));
+    assert_eq!(verified(&[&other, &ours]), Ok(alone.clone()), "ours last");
+    assert_eq!(verified(&[&ours, &other]), Ok(alone), "ours first");
     // And a document carrying only the other issuer's packet is refused, not searched.
-    let err = parse_signature(&other, &pinned(), Form::Clearsigned)
-        .err()
-        .expect("no packet names the pinned issuer");
+    let err = verified(&[&other]).expect_err("no packet names the pinned issuer");
     assert!(err.contains("found 0 of 1"), "{err}");
 }
 
@@ -287,6 +290,61 @@ fn packet(ctb: u8, body: &[u8]) -> Vec<u8> {
     out.extend_from_slice(&u16::try_from(body.len()).unwrap().to_be_bytes());
     out.extend_from_slice(body);
     out
+}
+
+/// A signature or a key of a kind this module does not read is refused by what it is, before
+/// anything is verified under it: another version of either packet, another algorithm, a packet of
+/// another kind among the signatures or ahead of the key. Each differs from the fixture by one
+/// byte, or by the one packet added.
+#[test]
+fn a_signature_or_a_key_of_another_kind_is_refused_by_name() {
+    // The header of the fixtures' packets, then the body's version, and where its algorithm is.
+    const VERSION: usize = 3;
+    const SIGNED_WITH: usize = VERSION + 2;
+    const KEY_FOR: usize = VERSION + 5;
+    let with = |bytes: &[u8], at: usize, read: u8, other: u8| {
+        assert_eq!(bytes[at], read, "the fixture's byte {at}");
+        let mut bytes = bytes.to_vec();
+        bytes[at] = other;
+        bytes
+    };
+    // A user ID packet.
+    let foreign = packet(0xb5, b"someone");
+
+    let signature = split_clearsigned(CLEARSIGNED).unwrap().signature;
+    for (bytes, said) in [
+        (
+            with(&signature, VERSION, 4, 6),
+            "only a version 4 signature is read",
+        ),
+        (
+            with(&signature, SIGNED_WITH, 1, 22),
+            "only an RSA signature is read",
+        ),
+        (
+            [&signature[..], &foreign].concat(),
+            "expected signature packets only, found 2 packet(s) of which 1 are signatures",
+        ),
+    ] {
+        let read = parse_signature(&bytes, &pinned(), Form::Clearsigned);
+        assert_eq!(read.err().as_deref(), Some(said));
+    }
+
+    let key = dearmor(KEY_BARE, KEY_ARMOR.0).unwrap();
+    for (bytes, said) in [
+        (
+            with(&key, VERSION, 4, 6),
+            "only a version 4 public key is read",
+        ),
+        (with(&key, KEY_FOR, 1, 22), "only an RSA public key is read"),
+        (
+            [&foreign[..], &key].concat(),
+            "the key block does not open with a public-key packet",
+        ),
+    ] {
+        let read = parse_public_key(&armored_key(&bytes));
+        assert_eq!(read.err().as_deref(), Some(said));
+    }
 }
 
 /// Each spelling of a packet's length is read, and a block that ends inside one, or inside the body

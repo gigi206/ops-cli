@@ -7,7 +7,7 @@
 //! bytes rather than asserted about in prose.
 
 use super::*;
-use crate::testutil::{TmpDir, Trickle, run_alone, when_run_alone};
+use crate::testutil::{TmpDir, Trickle, returns_within, run_alone, when_run_alone};
 use std::io::{BufRead, BufReader};
 use std::net::TcpListener;
 use std::os::unix::net::{UnixDatagram, UnixListener};
@@ -1100,6 +1100,33 @@ fn a_reporter_with_nowhere_to_report_still_answers() {
             .expect("the answer does not depend on the report");
         assert_eq!(ancount(&reply), 1);
     }
+}
+
+/// A report nobody reads is dropped rather than waited for. With the channel and the queue behind
+/// it full, a name asked for the first time is answered at once, where one held until its report
+/// had room would wait [`REPORT_TIMEOUT`] each time.
+#[test]
+fn a_report_nobody_reads_does_not_hold_an_answer() {
+    const NAMES: usize = 4 * 1024;
+    let (tap, far) = channel();
+    let answered = returns_within(Duration::from_secs(30), "the answers", move || {
+        let (table, reporter) = (Mutex::new(FakeIps::new()), Reporter::new(Some(tap)));
+        let asked = (0..NAMES).map(|n| query(&format!("host{n}.example"), QTYPE_A));
+        asked
+            .filter_map(|asked| answer_query(&asked, &table, &reporter))
+            .filter(|reply| ancount(reply) == 1)
+            .count()
+    });
+    assert_eq!(answered, NAMES);
+
+    far.set_read_timeout(Some(Duration::from_millis(200)))
+        .expect("a bound on the last read");
+    let mut datagram = [0u8; 512];
+    let kept = std::iter::from_fn(|| far.recv(&mut datagram).ok()).count();
+    assert!(
+        kept < NAMES,
+        "every report found room: nothing was full, and this shows nothing"
+    );
 }
 
 /// The tap's argument list is parsed strictly, like the holder's: a list this process does not
