@@ -619,7 +619,8 @@ fn lines_after_a_tab(shell: &str, before: &str, typed: &[&str]) -> Vec<String> {
     std::fs::write(
         project.join(".sbx.toml"),
         "[app.ours]\ncmd = \"sh\"\n[fs]\ndeny = [\"~/.keys\", \"certs/*.pem\"]\n\
-         [network]\nmode = \"deny\"\nallow = [\"*.one.test\", \"*.two.test\", \"api.test:443\"]\n",
+         [network]\nmode = \"deny\"\nallow = [\"*.one.test\", \"*.two.test\", \"api.test:443\", \
+         \"{GET,HEAD}brace.test\"]\n",
     )
     .unwrap();
     let mut pty = Pty::open(None);
@@ -717,19 +718,57 @@ fn a_tab_leaves_the_line_the_verb_reads() {
         ),
         ("sbx fs undeny ~/.k", "sbx fs undeny \\~/.keys "),
         ("sbx fs undeny cer", "sbx fs undeny certs/\\*.pem "),
+        (
+            "sbx net unallow \\{GE",
+            "sbx net unallow \\{GET,HEAD\\}brace.test ",
+        ),
+        ("sbx trust ${PWD}/su", "sbx trust ${PWD}/sub/"),
         ("sbx app run ou", "sbx app run ours "),
         ("sbx net logs --verdict=al", "sbx net logs --verdict=al"),
     ];
-    let typed = cases.map(|(typed, _)| typed);
+    // A brace is the shells' own as well: the line typed, then the one held by bash and by zsh. An
+    // unprotected one is an expansion being written to zsh, which leaves the line as it is, and a
+    // quoted one is a word bash matches with its quotes.
+    let braces = [
+        (
+            "sbx net unallow {",
+            "sbx net unallow \\{GET,HEAD\\}brace.test ",
+            "sbx net unallow {",
+        ),
+        (
+            "sbx net unallow {GET,",
+            "sbx net unallow \\{GET,HEAD\\}brace.test ",
+            "sbx net unallow {GET,",
+        ),
+        (
+            "sbx net unallow '{'GE",
+            "sbx net unallow '{'GE",
+            "sbx net unallow '{GET,HEAD}brace.test' ",
+        ),
+    ];
+    let typed: Vec<&str> = (cases.iter().map(|(typed, _)| *typed))
+        .chain(braces.iter().map(|(typed, ..)| *typed))
+        .collect();
     // bash cuts the line on `$COMP_WORDBREAKS`, which some take `:`, `=` and `@` out of.
     let uncut = "COMP_WORDBREAKS=$' \\t\\n'";
-    for (shell, before) in [("bash", ""), ("bash", uncut), ("zsh", "")] {
+    // zsh asks each completer in turn, and goes on to the next where one had nothing.
+    let guessing = "zstyle ':completion:*' completer _complete _approximate";
+    for (shell, before) in [
+        ("bash", ""),
+        ("bash", uncut),
+        ("zsh", ""),
+        ("zsh", guessing),
+    ] {
         if !shell_available(shell) {
             skip_incapable!("skipping {shell}'s own completion: {shell} is not installed");
             continue;
         }
         let held = lines_after_a_tab(shell, before, &typed);
         for ((typed, wants), held) in cases.iter().zip(&held) {
+            assert_eq!(held, wants, "{shell} {before}, `{typed}`");
+        }
+        for ((typed, in_bash, in_zsh), held) in braces.iter().zip(&held[cases.len()..]) {
+            let wants = if shell == "zsh" { in_zsh } else { in_bash };
             assert_eq!(held, wants, "{shell} {before}, `{typed}`");
         }
     }

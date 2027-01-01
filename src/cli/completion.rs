@@ -1707,7 +1707,7 @@ const ZSH: &str = r#"#compdef sbx
 # The command tree lives in the binary, not here: this function forwards the words typed
 # so far and renders what comes back, which cannot go stale as sbx grows verbs.
 _sbx() {
-    local cand desc
+    local cand desc bare
     local -a typed cands open
     # Everything after the program name, up to the word under the cursor. `(@)` inside
     # the quotes keeps that word when it is empty, which is what asks for the unfiltered
@@ -1746,6 +1746,13 @@ _sbx() {
             cands+=("$desc")
         fi
     done < <(sbx __complete -- "${typed[@]}" 2>/dev/null)
+    # zsh keeps an unprotected `{` and what follows it apart, as an expansion being written, and
+    # puts a candidate after them: a rule such as `{GET,HEAD}api.test` would be added to the part
+    # of it already there. What is escaped or quoted is no expansion, and a path is `_files`'s.
+    bare=${words[CURRENT]//\\?/}
+    if [[ ${bare%%[\'\"]*} == *\{* ]]; then
+        return 1
+    fi
     if (( ${#cands} )); then
         _describe -t sbx-candidates 'sbx' cands
     fi

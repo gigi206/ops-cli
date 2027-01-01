@@ -110,7 +110,8 @@ deliberately offer none of them: `sbx net allow` takes precisely a rule that is 
 yet. A rule is inserted quoted, so `*.example.com` and `{GET,HEAD}api.test` reach the command as the
 rules they are, not as the files a glob matches or as two words. A rule that holds a space, such as
 `{GET} https://example.com`, or a character a shell acts on, as a `re:` pattern often does, is not
-offered: type it in full, in quotes.
+offered: type it in full, in quotes. zsh offers nothing either after a `{` typed bare, which it
+holds for an expansion being written: press Tab before it, or type `\{`.
 
 A **`config` verb completes the keys it takes**, each written in full as a dotted key.
 `sbx config get <TAB>` offers the single values the file holds, `set` those and the lists,
