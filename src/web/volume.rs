@@ -660,6 +660,8 @@ pub(super) mod tests {
     #[test]
     fn a_session_started_in_a_terminal_keeps_its_data_where_the_console_reads_it() {
         const TELLS: &str = "echo \"at=${SBX_DATA_DIR-}.\"; read -r _";
+        let _lock = crate::testutil::env_lock();
+        let _unset = crate::testutil::EnvVar::unset("SBX_DATA_DIR");
         let starts = |bench: &Bench| {
             std::fs::write(bench.project().join("run"), TELLS).unwrap();
             let args = json!({
@@ -669,19 +671,20 @@ pub(super) mod tests {
             let (status, begun) = bench.call("start", args);
             assert_eq!(status, 200, "{begun}");
             let seen = json!({ "id": begun["terminal"], "seen": 0, "past": 0 });
-            let told = bench.once("screen", &seen, |told| {
-                told["rows"].to_string().contains("at=")
-            });
-            told["rows"].to_string()
+            let line = |told: &Json| {
+                let whole = |row: &String| row.starts_with("at=") && row.ends_with('.');
+                terminals::rows(told).into_iter().find(whole)
+            };
+            line(&bench.once("screen", &seen, |told| line(told).is_some())).unwrap()
         };
         let (plain, base, _) = bench(|_, _| {});
-        let named = format!("at={}.", base.display());
-        assert!(starts(&plain).contains(&named));
-        let (followed, base, _) = bench(|base, image| {
+        assert_eq!(starts(&plain), format!("at={}.", base.display()));
+        let (followed, ..) = bench(|base, image| {
             storage::write_pointer(base, image).unwrap();
             std::fs::write(image, base.to_str().unwrap()).unwrap();
         });
-        assert!(!starts(&followed).contains(&format!("at={}.", base.display())));
+        // A launch finds the volume by itself, from the pointer.
+        assert_eq!(starts(&followed), "at=.");
     }
 
     #[test]

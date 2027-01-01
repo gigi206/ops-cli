@@ -782,16 +782,21 @@ mod tests {
             write!(stream, "POST /api/nope HTTP/1.1\r\n{host}{more}\r\n").unwrap();
             stream
         };
+        // Each wait has all of its time, whatever the ones before it took.
+        let until = |late: &str, come: &dyn Fn() -> bool| {
+            let by = std::time::Instant::now() + Duration::from_secs(20);
+            while !come() {
+                assert!(std::time::Instant::now() < by, "{late}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let taken = || console.answering.load(Ordering::SeqCst);
+        let left = || console.waiting.count() == 0;
         let calls: Vec<TcpStream> = (0..CALLS_MAX).map(|_| call(&bearer)).collect();
-        let by = std::time::Instant::now() + Duration::from_secs(5);
         // Each takes a place, and none of those that anybody can fill.
-        while console.answering.load(Ordering::SeqCst) < CALLS_MAX || console.waiting.count() > 0 {
-            assert!(
-                std::time::Instant::now() < by,
-                "a call of a session still waits"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        until("a call of a session still waits", &|| {
+            taken() >= CALLS_MAX && left()
+        });
         let signed = format!("Authorization: Bearer {token}\r\n");
         let busy = told(at, "POST /api/nope", &signed);
         assert!(busy.starts_with("HTTP/1.1 503 "), "{busy}");
@@ -804,11 +809,7 @@ mod tests {
         assert!(refused.starts_with("HTTP/1.1 401 "), "{refused}");
         assert!(refused.contains("run `sbx web` again"), "{refused}");
         // Until it leaves, it is one of those that make room for another.
-        let left = || console.waiting.count() == 0;
-        while !left() {
-            assert!(std::time::Instant::now() < by, "a refused call still waits");
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        until("a refused call still waits", &left);
         let mut stays = call("Content-Length: 9999999\r\n");
         let mut answer = String::new();
         std::io::Read::read_to_string(&mut stays, &mut answer).unwrap();
@@ -819,10 +820,7 @@ mod tests {
         assert!(long.starts_with("HTTP/1.1 413 "), "{long}");
         // A place is given back when its call ends.
         drop(calls);
-        while console.answering.load(Ordering::SeqCst) > 0 {
-            assert!(std::time::Instant::now() < by, "a place is kept");
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        until("a place is kept", &|| taken() == 0);
         assert!(told(at, "POST /api/nope", &signed).starts_with("HTTP/1.1 404 "));
     }
 

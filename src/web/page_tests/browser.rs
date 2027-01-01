@@ -296,7 +296,7 @@ impl Browser {
         }
     }
 
-    /// Press the button `button` of the mouse at a place of the page, then let go of it.
+    /// Press the left button of the mouse at a place of the page, then let go of it.
     pub(super) fn clicks_at(&mut self, (x, y): (f64, f64)) {
         for kind in ["mouseMoved", "mousePressed", "mouseReleased"] {
             let held = if kind == "mouseMoved" { "none" } else { "left" };

@@ -1593,7 +1593,25 @@ pub(super) mod tests {
         let args = json!({ "allow": true, "always": true, "parked": both });
         let answer = machine.get("answer", args);
         assert_eq!(answer["outcomes"][1]["answered"], 1);
-        assert!(answer["rule"]["why"].is_string(), "{answer}");
+        let several = json!("a rule names one destination or one program");
+        assert_eq!(answer["rule"]["why"], several, "{answer}");
+        for (host, port) in [("other.test", 443), ("api.test", 8443)] {
+            let machine = Machine::new();
+            let _here = machine.request("GET", "/v1");
+            let _there = machine
+                .requests
+                .enqueue(host, port, "GET", "/v1", 16)
+                .expect("the queue has room");
+            let now = machine.get("live", json!({}));
+            let rows = now["requests"].as_array().unwrap().iter();
+            let parked: Vec<_> = rows
+                .map(|row| json!({ "kind": "request", "id": row["id"], "remember": true }))
+                .collect();
+            assert_eq!(parked.len(), 2, "{now}");
+            let args = json!({ "allow": true, "always": true, "parked": parked });
+            let answer = machine.get("answer", args);
+            assert_eq!(answer["rule"]["why"], several, "{host}:{port}: {answer}");
+        }
     }
 
     /// The cage names its own programs, and a rule reads `*` as any name.

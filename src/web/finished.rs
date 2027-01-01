@@ -201,4 +201,55 @@ pub(super) mod tests {
         assert_eq!(of("name")[1], sandbox::cage_name(None, &here));
         assert!(listed[0]["age"].as_u64().unwrap() < 60, "{told}");
     }
+
+    /// The session someone comes back to is the one that wrote last, whichever of them started
+    /// first, and whether it left a record, what it printed, or both.
+    #[test]
+    fn the_last_session_to_have_written_anything_is_listed_first() {
+        let (data, project) = (TmpDir::new(), TmpDir::new());
+        let here = project.path().canonicalize().unwrap();
+        // A pid of this process at other start times: none of them is a session that runs.
+        let pid = std::process::id();
+        let record = |ticks| {
+            let of = Was {
+                project: &here,
+                app: None,
+                pid,
+                ticks,
+            };
+            of.record(proc_control_dir(data.path()));
+            record_path(&proc_control_dir(data.path()), pid, ticks)
+        };
+        let launched = sandbox::Launched {
+            ticks: 3,
+            app: None,
+            project: here.to_str().unwrap().to_string(),
+        };
+        let log = sandbox::detach_log_path(data.path(), pid);
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        let header = sandbox::session_header(pid, 2, Some(&launched));
+        std::fs::write(&log, format!("{header}\nready\n")).unwrap();
+        // The third left both, and what it printed is what it wrote last.
+        let left = [record(1), record(2), record(3), log];
+        let now = SystemTime::now();
+        for (ago, order) in [
+            ([30, 10, 40, 20], ["2", "3", "1"]),
+            ([10, 30, 40, 20], ["1", "3", "2"]),
+            ([30, 20, 40, 10], ["3", "2", "1"]),
+            ([30, 20, 10, 40], ["3", "2", "1"]),
+        ] {
+            for (file, ago) in left.iter().zip(ago) {
+                let file = std::fs::File::options().append(true).open(file).unwrap();
+                file.set_modified(now - std::time::Duration::from_secs(ago))
+                    .unwrap();
+            }
+            let body = json!({ "project": here }).to_string();
+            let state = api::State::new(Some(data.path().into()));
+            let answer = api::call("finished", body.as_bytes(), &state).unwrap();
+            let told: Json = serde_json::from_slice(answer.body()).unwrap();
+            let sessions = told["sessions"].as_array().unwrap();
+            let listed: Vec<_> = sessions.iter().map(|one| one["start"].clone()).collect();
+            assert_eq!(listed, order, "{ago:?}: {told}");
+        }
+    }
 }

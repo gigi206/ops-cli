@@ -573,6 +573,15 @@ mod tests {
                 "{WS} api.test",
                 "{WS} api.test",
             ),
+            // Nobody is asked about a request over HTTP/2: the rule is the one answer there is.
+            (
+                Proto::Https,
+                443,
+                "GET",
+                "http2-ask-unsupported",
+                "api.test",
+                "api.test",
+            ),
         ] {
             let desk = Desk::new();
             desk.approved(REFUSES);

@@ -623,6 +623,24 @@ pub(super) mod tests {
         (terminals.typed(&Typed { id, text })).map_err(|refusal| refusal.status())
     }
 
+    /// The page draws every program, whatever terminal the console was started from: the type is
+    /// the page's own, and the size is the terminal's, which a variable of a shell would
+    /// contradict.
+    #[test]
+    fn a_program_is_told_of_the_page_and_not_of_the_consoles_own_terminal() {
+        use crate::testutil::{EnvVar, env_lock};
+        let _lock = env_lock();
+        let _own = [
+            EnvVar::set("TERM", "dumb"),
+            EnvVar::set("COLORTERM", "no"),
+            EnvVar::set("LINES", "99"),
+            EnvVar::set("COLUMNS", "9"),
+        ];
+        let (terminals, id) = runs("echo $TERM $COLORTERM ${LINES-none} ${COLUMNS-none}; exec cat");
+        once(&terminals, id, shows("xterm-256color truecolor none none"));
+        assert!(terminals.close(&Named { id }).is_ok());
+    }
+
     #[test]
     fn a_program_has_a_terminal_of_the_size_of_the_page() {
         let (terminals, id) =

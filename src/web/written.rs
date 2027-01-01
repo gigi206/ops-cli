@@ -330,6 +330,8 @@ pub(super) mod tests {
     /// what is written there.
     #[test]
     fn the_guide_names_the_same_kinds_of_files() {
+        /// What the table quotes that is no file: two scripts of a manifest, and two settings.
+        const NO_FILE: [&str; 4] = ["postinstall", "prepare", "script-shell", "yarnPath"];
         let page = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("docs-site/docs/guide/concepts/security-model.md");
         let page = std::fs::read_to_string(page).unwrap();
@@ -353,10 +355,11 @@ pub(super) mod tests {
                 } else {
                     name.to_string()
                 };
-                runs_later(&file)
+                runs_later(&file).unwrap_or_else(|| panic!("{name}, of the guide, is not listed"))
             };
-            let by: Vec<_> = names.iter().filter_map(of).collect();
-            assert!(!by.is_empty(), "no file of this row is listed: {row}");
+            let files = names.iter().filter(|name| !NO_FILE.contains(name));
+            let by: Vec<_> = files.map(of).collect();
+            assert!(!by.is_empty(), "this row names no file: {row}");
             assert!(by.iter().all(|one| *one == by[0]), "{row}: {by:?}");
             assert_eq!(cells[1].replace('`', ""), by[0], "{row}");
             told.push(by[0]);

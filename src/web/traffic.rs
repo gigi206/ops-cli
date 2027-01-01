@@ -244,7 +244,10 @@ pub(super) mod tests {
         let [sent, came] = [0, 1].map(|at| &said["parts"][at]);
         assert_eq!(came["bytes"], long.len());
         assert_eq!(came["short"], true);
-        assert!(long.starts_with(came["text"].as_str().unwrap()));
+        // One byte past the size, the first place where no character is cut in two.
+        let text = came["text"].as_str().unwrap();
+        assert_eq!(text.len(), TEXT_MAX + 1);
+        assert!(long.starts_with(text));
         assert_eq!(sent["short"], false, "a part of the size itself is whole");
     }
 
