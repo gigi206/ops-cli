@@ -104,6 +104,10 @@ impl fmt::Debug for Ca {
 impl Ca {
     /// Mint a fresh ephemeral CA. The certificate carries the key usages a signing CA needs
     /// (`keyCertSign`); the private key stays in memory for the proxy's lifetime only.
+    ///
+    /// Neither this certificate nor a leaf is given dates of its own, and `rcgen` writes a span of
+    /// centuries: what ends them is the end of the key, with the proxy, and a date close to now
+    /// would refuse every handshake of a cage or a tool whose clock is off.
     pub(crate) fn ephemeral() -> io::Result<Self> {
         let key = KeyPair::generate().map_err(io::Error::other)?;
         let mut params = CertificateParams::new(Vec::new()).map_err(io::Error::other)?;
@@ -385,6 +389,69 @@ mod tests {
                 "a racing handshake was served its own leaf"
             );
         }
+    }
+
+    /// The name a leaf is minted for is the cage's to choose, so the leaves kept are bounded: past
+    /// the bound a new name still gets a certificate, minted each time and kept nowhere, and the
+    /// names already there keep theirs.
+    #[test]
+    fn leaves_past_the_cap_are_minted_and_not_kept() {
+        let ca = Ca::ephemeral().unwrap();
+        let first = ca.leaf_for("h0.example.com").unwrap();
+        for i in 1..LEAF_CACHE_CAP {
+            ca.leaf_for(&format!("h{i}.example.com")).unwrap();
+        }
+        let kept = || ca.leaves.lock().unwrap().len();
+        assert_eq!(kept(), LEAF_CACHE_CAP);
+        let past = || ca.leaf_for("past.example.com").unwrap();
+        assert!(!Arc::ptr_eq(&past(), &past()));
+        assert_eq!(kept(), LEAF_CACHE_CAP);
+        assert!(Arc::ptr_eq(&ca.leaf_for("h0.example.com").unwrap(), &first));
+    }
+
+    /// Each certificate says what it is for and nothing more: a leaf authenticates a server, and
+    /// the CA signs certificates. DER: the extension's identifier, then the value it holds.
+    #[test]
+    fn each_certificate_is_limited_to_its_use() {
+        // `extendedKeyUsage`: `serverAuth` alone.
+        const SERVER_AUTH: &[u8] = &[
+            0x55, 0x1d, 0x25, 0x04, 0x0c, 0x30, 0x0a, 0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05,
+            0x07, 0x03, 0x01,
+        ];
+        // `keyUsage`, critical: `keyCertSign` and `cRLSign`.
+        const SIGNS: &[u8] = &[
+            0x55, 0x1d, 0x0f, 0x01, 0x01, 0xff, 0x04, 0x04, 0x03, 0x02, 0x01, 0x06,
+        ];
+        let ca = Ca::ephemeral().unwrap();
+        let leaf = ca.leaf_for("api.example.com").unwrap();
+        let holds = |der: &[u8], what: &[u8]| der.windows(what.len()).any(|w| w == what);
+        assert!(holds(leaf.cert[0].as_ref(), SERVER_AUTH));
+        assert!(holds(ca.ca_cert_der().as_ref(), SIGNS));
+    }
+
+    /// A client that names no host gets no certificate and the handshake ends there: there is no
+    /// name to mint one for, nor one to hold the requests that would follow to.
+    #[test]
+    fn a_client_that_names_no_host_gets_no_certificate() {
+        let ca = Arc::new(Ca::ephemeral().unwrap());
+        let mut roots = RootCertStore::empty();
+        roots.add(ca.ca_cert_der()).unwrap();
+        let answered = |names_it: bool| {
+            let mut config = client_tls(roots.clone());
+            config.enable_sni = names_it;
+            let name = upstream_server_name("api.example.com").unwrap();
+            let mut client = rustls::ClientConnection::new(Arc::new(config), name).unwrap();
+            let served = Arc::new(server_tls(Arc::clone(&ca)));
+            let mut server = rustls::ServerConnection::new(served).unwrap();
+            let mut hello = Vec::new();
+            client.write_tls(&mut hello).unwrap();
+            server.read_tls(&mut hello.as_slice()).unwrap();
+            server.process_new_packets().map(drop)
+        };
+        assert!(answered(true).is_ok(), "one that names it is answered");
+        assert!(answered(false).is_err());
+        let minted = ca.leaves.lock().unwrap();
+        assert_eq!(minted.keys().collect::<Vec<_>>(), ["api.example.com"]);
     }
 
     /// The CA's basicConstraints carries a path length of zero, so nothing it signs can serve as an
