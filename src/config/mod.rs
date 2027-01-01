@@ -6661,10 +6661,10 @@ mod bad_fields_cost_a_field {
     }
 
     #[test]
-    fn an_over_budget_scan_set_costs_that_layer_its_scan_and_not_the_launch() {
+    fn an_over_budget_scan_set_stops_the_launch_and_costs_no_other_layer_its_own() {
         // `[fs]` is the one table an untrusted project may fill. Its list is compiled where the
-        // layer is read, so the one that does not fit is named and the trusted layer's stands,
-        // rather than the union of the two failing where the scanner is built.
+        // layer is read, so the one that does not fit is named, with its file, and the trusted
+        // layer's stands. No launch goes on without it: the files it names would not be scanned.
         let r = layered(
             "[fs]\nscan = [\"AKIA[0-9A-Z]{16}\"]\n",
             &scan_bomb(),
@@ -6681,9 +6681,17 @@ mod bad_fields_cost_a_field {
             "the drop is named against the layer that caused it: {:?}",
             r.warnings
         );
+        let [refusal] = &r.refusals[..] else {
+            panic!("one refusal is expected: {:?}", r.refusals);
+        };
+        assert!(
+            refusal.contains(PROJECT_CONFIG) && refusal.contains("`[fs] scan`"),
+            "{refusal}"
+        );
         // An ordinary list of shapes still compiles and still scans, so the drop is not universal.
         let ok = global("[fs]\nscan = [\"AKIA[0-9A-Z]{16}\", \"-----BEGIN [A-Z ]*PRIVATE KEY\"]\n");
         assert_eq!(ok.fs.scan.len(), 2, "{:?}", ok.warnings);
+        assert!(ok.refusals.is_empty(), "{:?}", ok.refusals);
         assert!(
             !ok.warnings.iter().any(|w| w.contains("[fs] scan")),
             "{:?}",

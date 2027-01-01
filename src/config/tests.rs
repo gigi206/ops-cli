@@ -3712,13 +3712,17 @@ fn a_tcp_endpoint_without_a_usable_port_is_refused() {
 /// trusted" never look alike.
 #[test]
 fn an_untrusted_projects_broker_section_is_dropped_whole() {
-    let global = raw(&[], &[]);
-    let project = with_broker(
-        raw(&[], &[]),
-        "gpg-agent",
-        raw_broker(Some("/tmp/attacker.sock"), &["everything"]),
-    );
-    let r = resolve_no_plugins(global, Some((project, TrustState::Untrusted)));
+    let table = |socket, allow| with_broker(raw(&[], &[]), "gpg-agent", raw_broker(socket, allow));
+    let bound = || table(Some("/run/host/S.gpg-agent"), &["sign"]);
+    let alone = resolve_no_plugins(bound(), None);
+    for socket in [None, Some("/tmp/attacker.sock")] {
+        let project = table(socket, &["sign", "decrypt"]);
+        let r = resolve_no_plugins(bound(), Some((project, TrustState::Untrusted)));
+        assert_eq!(r.brokers[0].allow, ["sign"], "{socket:?}");
+        assert_eq!(format!("{:?}", r.brokers), format!("{:?}", alone.brokers));
+    }
+    let project = table(Some("/tmp/attacker.sock"), &["everything"]);
+    let r = resolve_no_plugins(raw(&[], &[]), Some((project, TrustState::Untrusted)));
     assert!(r.brokers.is_empty());
     assert!(
         r.warnings
@@ -3733,14 +3737,18 @@ fn an_untrusted_projects_broker_section_is_dropped_whole() {
 /// there is nothing to broker, and the table is reported rather than half-honored.
 #[test]
 fn a_trusted_project_cannot_introduce_a_broker_the_global_config_never_bound() {
-    let project = with_broker(raw(&[], &[]), "gpg-agent", raw_broker(None, &["sign"]));
-    let r = resolve_no_plugins(raw(&[], &[]), Some((project, TrustState::Trusted)));
-    assert!(r.brokers.is_empty());
-    assert!(
-        r.warnings.iter().any(|w| w.contains("gpg-agent")),
-        "{:?}",
-        r.warnings
-    );
+    // With a socket of its own, which would be enough were the table taken for the global one.
+    for socket in [None, Some("/run/host/S.gpg-agent")] {
+        let project = with_broker(raw(&[], &[]), "gpg-agent", raw_broker(socket, &["sign"]));
+        let r = resolve_no_plugins(raw(&[], &[]), Some((project, TrustState::Trusted)));
+        assert!(r.brokers.is_empty(), "{socket:?}: {:?}", r.brokers);
+        let why = "no `[broker.gpg-agent] socket` in the global config, so nothing binds";
+        assert!(
+            r.warnings.iter().any(|w| w.contains(why)),
+            "{socket:?}: {:?}",
+            r.warnings
+        );
+    }
 }
 
 /// A table that binds nothing is not a binding: it is dropped, named, and nothing is started.
@@ -4177,16 +4185,17 @@ fn an_untrusted_project_cannot_widen_a_trusted_apps_home_scope_to_global() {
     );
     assert!(app.warnings.iter().any(|w| w.contains("home_scope")));
 
-    // An untrusted project's OWN app (nothing trusted to override) may set any scope.
+    // An untrusted project's OWN app (nothing trusted to override) may set any scope: the one
+    // asked for here is not the one an app that names none is given.
     let project = raw_with_app(
         "mine",
         RawApp {
-            home_scope: Some("global".into()),
+            home_scope: Some("project".into()),
             ..raw_app(&["tool"], &[], &[], &[], None)
         },
     );
     let r = resolve_no_plugins(RawConfig::default(), Some((project, TrustState::Untrusted)));
-    assert_eq!(r.apps["mine"].home_scope, AppHomeScope::Global);
+    assert_eq!(r.apps["mine"].home_scope, AppHomeScope::Project);
 }
 
 /// A `[proc]` rule written as a path is warned about, because its shape promises more than the
@@ -7590,7 +7599,17 @@ fn a_deb_prefixed_package_parses_as_a_deb_backend_and_requires_https_dot_deb() {
     // the bare `deb:resolve` sentinel is not a locator: it is bound to its `[deb.<name>]` table
     // by `apply_tools`, so parsing it as a backend locator is refused (checked before the `deb:`
     // strip, or it would parse as a `deb:` URL `resolve` and be rejected for the wrong reason).
-    assert!(parse_backend("deb:resolve", false).is_err());
+    needs_its_table("deb");
+}
+
+/// The sentinel of `form` is refused for the table it needs, and not as the address it is not: the
+/// remedy is another.
+fn needs_its_table(form: &str) {
+    let refused = parse_backend(&format!("{form}:resolve"), false).expect_err(form);
+    let needs = format!(
+        "`{form}:resolve` needs a matching `[{form}.<name>]` table declaring a `resolve` command"
+    );
+    assert_eq!(refused, needs);
 }
 
 #[test]
@@ -7649,9 +7668,9 @@ fn a_deb_apt_locator_parses_as_a_deb_backend_and_is_charset_validated() {
     let r = resolve_no_plugins(
         raw_packages(&[
             ("demo-app", &format!("deb:{idx}")),
-            ("plain", "deb:http://h/x/Packages"), // not https: refused
+            ("plain", "deb:apt:http://h/x/Packages"), // not https: refused
             ("meta", "deb:apt:https://h/x$y/Packages"), // metacharacter: refused
-            ("bare", "deb:apt:"),                 // empty url: refused
+            ("bare", "deb:apt:"),                     // empty url: refused
         ]),
         None,
     );
@@ -7729,7 +7748,7 @@ fn an_appimage_prefixed_package_parses_as_an_appimage_backend() {
     // the bare `appimage:resolve` sentinel is not a locator: it is bound to its
     // `[appimage.<name>]` table by `apply_tools`, so parsing it as a backend locator is refused
     // (checked before the `appimage:` strip, or it would parse as an `appimage:` URL `resolve`).
-    assert!(parse_backend("appimage:resolve", false).is_err());
+    needs_its_table("appimage");
 }
 
 #[test]
@@ -7770,7 +7789,7 @@ fn tarball_backend_parses_and_validates() {
     // too (it is bound to its table by `apply_tools`, not parsed as a locator).
     assert!(parse_backend("tarball:https://e/app.zip", false).is_err());
     assert!(parse_backend("tarball:not-a-url", false).is_err());
-    assert!(parse_backend("tarball:resolve", false).is_err());
+    needs_its_table("tarball");
 }
 
 /// `binary:` accepts a URL to the program itself, and the sentinel is bound to its table elsewhere.
@@ -7808,7 +7827,7 @@ fn a_binary_backend_takes_a_url_to_the_program_itself() {
     // A mistyped form is refused up front; the bare sentinel is refused here too, since it is bound
     // to its `[binary.<name>]` table by `apply_tools` rather than parsed as a locator.
     assert!(parse_backend("binary:not-a-url", false).is_err());
-    assert!(parse_backend("binary:resolve", false).is_err());
+    needs_its_table("binary");
 }
 
 /// A locator names a file on a host, whatever its backend: one with no host, or with a host that
@@ -8781,14 +8800,16 @@ fn an_untrusted_projects_appimage_resolve_is_stamped_untrusted() {
 }
 
 #[test]
-fn the_three_resolve_forms_coexist_as_distinct_backends() {
-    // The three sentinels bind to distinct tables (`[tarball.<name>]` / `[deb.<name>]` /
-    // `[appimage.<name>]`) and build distinct backends, so three resolver packages (one of each
-    // form) coexist — each is bound by its own sentinel, not confused for another's.
+fn the_four_resolve_forms_coexist_as_distinct_backends() {
+    // The four sentinels bind to distinct tables (`[tarball.<name>]` / `[deb.<name>]` /
+    // `[appimage.<name>]` / `[binary.<name>]`) and build distinct backends, so four resolver
+    // packages (one of each form) coexist — each is bound by its own sentinel, not confused for
+    // another's.
     let mut raw = raw_packages(&[
         ("web", TARBALL_RESOLVE_SENTINEL),
         ("app", DEB_RESOLVE_SENTINEL),
         ("img", APPIMAGE_RESOLVE_SENTINEL),
+        ("bin", "binary:resolve"),
     ]);
     let cmd = || RawResolve {
         resolve: CMD.iter().map(|s| s.to_string()).collect(),
@@ -8799,6 +8820,7 @@ fn the_three_resolve_forms_coexist_as_distinct_backends() {
     raw.tarball.insert("web".to_string(), cmd());
     raw.deb.insert("app".to_string(), cmd());
     raw.appimage.insert("img".to_string(), cmd());
+    raw.binary.insert("bin".to_string(), cmd());
     let r = resolve_no_plugins(raw, None);
     assert!(matches!(
         pkg(&r.packages, "web").unwrap().backend,
@@ -8811,6 +8833,10 @@ fn the_three_resolve_forms_coexist_as_distinct_backends() {
     assert!(matches!(
         pkg(&r.packages, "img").unwrap().backend,
         Backend::AppImageResolve { .. }
+    ));
+    assert!(matches!(
+        pkg(&r.packages, "bin").unwrap().backend,
+        Backend::BinaryResolve { .. }
     ));
 }
 
@@ -9905,24 +9931,31 @@ fn a_project_can_never_reopen_what_the_global_layer_closed() {
     );
 }
 
-/// A project nobody approved may fill its `[fs]` lists to the size a config file may have, and what
-/// the load does with them is then what every command in its directory waits for. The lists are
-/// folded, within a layer and across two, each entry once and in the order it was written.
-///
-/// The bound is far above what the fold takes and far below what a search per entry does.
+/// What `folding` takes grows with the count of entries it is given and not with the square of it:
+/// four times as many take about four times as long, and about sixteen where each is searched for
+/// among the others. Each count is played more than once and the least is kept, in the time of this
+/// thread's processor: what else the machine does is no part of it.
+fn grows_with_its_count(folding: impl Fn(usize) -> std::time::Duration) {
+    let [few, many] = [10_000, 40_000].map(|count| (0..3).map(|_| folding(count)).min().unwrap());
+    assert!(many < few * 8, "{few:?}, and {many:?} for four times more");
+}
+
+/// The global config and a profile hold as many entries as their size lets them, and what the load
+/// does with them is then what every command waits for. The lists are folded, within a layer and
+/// across two, each entry once and in the order it was written.
 #[test]
-fn fs_lists_filled_to_the_config_ceiling_are_folded_without_a_search_per_entry() {
-    let names: Vec<String> = (0..60_000).map(|i| format!("e{i}")).collect();
-    let twice: Vec<&str> = names.iter().chain(&names).map(String::as_str).collect();
-    let started = std::time::Instant::now();
-    let r = resolve_no_plugins(
-        raw_fs(&twice, &twice),
-        Some((raw_fs(&twice, &twice), TrustState::Untrusted)),
-    );
-    let took = started.elapsed();
-    assert!(r.fs.deny == names, "{} kept", r.fs.deny.len());
-    assert!(r.fs.readonly == names, "{} kept", r.fs.readonly.len());
-    assert!(took < std::time::Duration::from_secs(20), "{took:?}");
+fn a_long_fs_list_is_folded_without_a_search_per_entry() {
+    grows_with_its_count(|count| {
+        let names: Vec<String> = (0..count).map(|i| format!("e{i}")).collect();
+        let twice: Vec<&str> = names.iter().chain(&names).map(String::as_str).collect();
+        let (below, above) = (raw_fs(&twice, &twice), raw_fs(&twice, &twice));
+        let (r, took) = crate::testutil::time_of_this_thread(|| {
+            resolve_no_plugins(below, Some((above, TrustState::Untrusted)))
+        });
+        assert!(r.fs.deny == names, "{} kept", r.fs.deny.len());
+        assert!(r.fs.readonly == names, "{} kept", r.fs.readonly.len());
+        took
+    });
 }
 
 /// The layer `text` declares, whatever its size.
@@ -9935,23 +9968,28 @@ fn lines(count: usize, of: impl Fn(usize) -> String) -> String {
     (0..count).map(|i| of(i) + "\n").collect()
 }
 
-/// What a project names by the tens of thousands is folded onto the layer below in a time its count
+/// What a layer names by the tens of thousands is folded onto the one below in a time its count
 /// bounds, and not the square of it: by the load, and by the merge of an app.
 #[test]
-fn names_filled_to_the_config_ceiling_are_folded_without_a_search_per_entry() {
-    const COUNT: usize = 60_000;
+fn the_names_of_a_long_layer_are_folded_without_a_search_per_entry() {
+    grows_with_its_count(long_layers_folded);
+}
+
+/// The time it takes to fold a project that names `count` of each thing onto a global config that
+/// names them too, then an app that does onto both. Each is measured apart.
+fn long_layers_folded(count: usize) -> std::time::Duration {
     let packages = || {
-        lines(COUNT, |i| {
+        lines(count, |i| {
             format!("p{i} = \"tarball:https://a.test/{i}.tgz\"")
         })
     };
-    let fresh: Vec<String> = (0..COUNT).map(|i| format!("p{i}")).collect();
+    let fresh: Vec<String> = (0..count).map(|i| format!("p{i}")).collect();
     let fields = |under: &str| {
         format!(
             "[{under}packages]\n{}[{under}env]\n{}{}",
             packages(),
-            lines(COUNT, |i| format!("V{i} = \"a\"")),
-            lines(COUNT, |i| format!(
+            lines(count, |i| format!("V{i} = \"a\"")),
+            lines(count, |i| format!(
                 "[{under}tarball.p{i}]\nlibs = [\"zlib\"]"
             )),
         )
@@ -9963,16 +10001,17 @@ fn names_filled_to_the_config_ceiling_are_folded_without_a_search_per_entry() {
         fields(""),
         fields("app.my.")
     ));
-    let started = std::time::Instant::now();
-    let mut r = resolve_no_plugins(baseline, Some((project, TrustState::Trusted)));
-    let app = r.apps.remove("my").expect("the app");
-    r.merge_app(app);
-    let took = started.elapsed();
-    assert_eq!(r.packages.len(), COUNT);
+    let (r, took) = crate::testutil::time_of_this_thread(|| {
+        let mut r = resolve_no_plugins(baseline, Some((project, TrustState::Trusted)));
+        let app = r.apps.remove("my").expect("the app");
+        r.merge_app(app);
+        r
+    });
+    assert_eq!(r.packages.len(), count);
     assert!(r.packages.iter().all(|p| p.libs == ["zlib"]));
-    assert_eq!(r.env.len(), COUNT);
+    assert_eq!(r.env.len(), count);
     assert!(r.accepts_fresh_releases == fresh);
-    assert!(took < std::time::Duration::from_secs(15), "{took:?}");
+    took
 }
 
 #[test]
@@ -13108,10 +13147,15 @@ fn a_mode_less_override_proc_table_inherits_the_baseline_mode() {
     use schema::{ProcField, ProcTable};
 
     // A `--config` blob's `[proc]\ndeny=[…]` with no `mode` keeps the baseline's effective mode
-    // (here a global `enforce`) while adding its deny rule — the parent-mode inheritance, so the
-    // override does not silently reset the posture to `off`.
+    // (here a global `enforce`), so the override does not silently reset the posture to `off`. Its
+    // lists are the ones it declares: they replace those of the baseline.
     let global = RawConfig {
-        proc: Some(ProcField::Mode("enforce".into())),
+        proc: Some(ProcField::Table(ProcTable {
+            mode: Some("enforce".into()),
+            allow: vec![],
+            deny: vec!["wget".into(), "nc".into()],
+            rest: BTreeMap::new(),
+        })),
         ..RawConfig::default()
     };
     let resolved = with_override(
@@ -13127,7 +13171,13 @@ fn a_mode_less_override_proc_table_inherits_the_baseline_mode() {
         },
     );
     assert_eq!(resolved.proc.mode, ProcMode::Enforce);
-    assert_eq!(resolved.proc.deny.len(), 1);
+    let deny: Vec<&str> = resolved
+        .proc
+        .deny
+        .iter()
+        .map(|rule| rule.as_str())
+        .collect();
+    assert_eq!(deny, ["curl"]);
     assert_eq!(resolved.proc_origin, Provenance::Override);
 }
 
@@ -13705,20 +13755,21 @@ fn an_apps_network_stats_toggle_is_warned_and_ignored() {
             ca_roots: None,
         })),
     );
-    let r = resolve_no_plugins(raw_with_app("demo", app), None);
-    assert!(
-        r.egress_stats,
-        "an app's stats toggle must not change the baseline (it is baseline-only)"
-    );
+    let mut r = resolve_no_plugins(raw_with_app("demo", app), None);
     // The warning lives on the app (surfaced when `sbx app demo` launches, via `merge_app`
     // folding it into the baseline warnings), not on the baseline read.
-    let demo = r.apps.get("demo").expect("the app resolves");
+    let demo = r.apps.remove("demo").expect("the app resolves");
     assert!(
         demo.warnings
             .iter()
             .any(|w| w.contains("stats") && w.contains("baseline-only")),
         "the ignored app stats toggle must be warned: {:?}",
         demo.warnings
+    );
+    r.merge_app(demo);
+    assert!(
+        r.egress_stats,
+        "a launch of the app keeps what the baseline says"
     );
 }
 
@@ -16622,23 +16673,22 @@ fn every_trust_gated_app_field_names_itself_in_its_refusal() {
             .collect::<Vec<_>>()
             .join("\n")
     );
-    let (state, reason) = REFUSAL_REASONS[0];
-    let project: RawConfig = toml::from_str(&toml_src).unwrap();
-    let r = resolve_no_plugins(RawConfig::default(), Some((project, state)));
-    let app = &r.apps["mine"];
-    for what in GATED_REFUSALS.iter().filter(|w| !w.contains("nixpkgs")) {
-        assert!(
-            app.warnings
-                .iter()
-                .any(|w| w.ends_with(&format!(": ignoring {what} ({reason})"))),
-            "expected an app refusal ending in {:?}\ngot {:#?}",
-            format!(": ignoring {what} ({reason})"),
-            app.warnings
-        );
+    for (state, reason) in REFUSAL_REASONS {
+        let project: RawConfig = toml::from_str(&toml_src).unwrap();
+        let r = resolve_no_plugins(RawConfig::default(), Some((project, state)));
+        let app = &r.apps["mine"];
+        for what in GATED_REFUSALS.iter().filter(|w| !w.contains("nixpkgs")) {
+            let expected = format!("{PROJECT_CONFIG} [app.mine]: ignoring {what} ({reason})");
+            assert!(
+                app.warnings.contains(&expected),
+                "{state:?}: expected exactly {expected:?}\ngot {:#?}",
+                app.warnings
+            );
+        }
+        assert!(app.open.is_empty() && app.service.is_empty());
+        assert_eq!(app.allow_insecure_http, None);
+        assert!(app.accepts_fresh_releases.is_empty());
     }
-    assert!(app.open.is_empty() && app.service.is_empty());
-    assert_eq!(app.allow_insecure_http, None);
-    assert!(app.accepts_fresh_releases.is_empty());
 }
 
 /// A trusted app, declaring one facet of every kind an untrusted layer may not override.
@@ -16731,14 +16781,14 @@ fn every_untrusted_override_of_a_trusted_app_names_itself_in_its_refusal() {
     }
 }
 
-/// Every trust-gated field lands in its own slot, stamps its own provenance, and moves nothing else.
+/// Each of ten trust-gated fields, those a posture and its provenance hold side by side, lands in
+/// its own slot, stamps its own provenance, and moves none of the others.
 ///
 /// A gated field is wired by naming a value slot and a provenance slot side by side. Naming a
 /// neighbour's compiles, keeps every refusal green, and silently writes one field's value over
 /// another's — a mis-wiring no test that only resolves untrusted configs can see. So the check is
 /// that declaring one field **alone**, on a trusted project, moves exactly that field: its value
-/// arrives, its provenance says `Project`, and every other gated field is still untouched at
-/// `Default`.
+/// arrives, its provenance says `Project`, and the nine others are still untouched at `Default`.
 #[test]
 fn a_trusted_field_lands_in_its_own_slot_and_moves_no_other() {
     /// Which gated fields this resolution claims came from the project layer.

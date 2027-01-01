@@ -133,9 +133,9 @@ impl FsPolicy {
 
 /// Append to `list` each entry of `extra` it does not hold yet, in order.
 ///
-/// Through a set rather than a search per entry: any project may fill these lists up to the size a
-/// config file may have, and a search per entry made every command in its directory wait on the
-/// square of their count.
+/// Through a set rather than a search per entry: the global config or a profile holds as many
+/// entries as its size lets it, and a search for each would make every command wait on the square
+/// of their count.
 pub(super) fn union_entries(list: &mut Vec<String>, extra: Vec<String>) {
     let mut seen: std::collections::HashSet<&str> = list.iter().map(String::as_str).collect();
     let fresh: Vec<bool> = extra.iter().map(|entry| seen.insert(entry)).collect();

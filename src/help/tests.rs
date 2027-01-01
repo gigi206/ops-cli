@@ -313,9 +313,13 @@ fn the_task_pages_list_every_host_only_verb() {
 /// holds for gone with the session, when it is on disk and `sbx logs` reads it.
 #[test]
 fn the_page_of_a_recorded_feed_says_what_keeps_it() {
-    let silent: Vec<String> = PAGES
+    let feeds: Vec<&Page> = PAGES
         .iter()
         .filter(|p| p.path.last() == Some(&"logs") && p.path != ["session", "logs"])
+        .collect();
+    assert!(feeds.len() >= 6, "only {} pages of a feed", feeds.len());
+    let silent: Vec<String> = feeds
+        .iter()
         .filter(|p| !p.details.contains("`[observe] record`"))
         .map(|p| p.path.join(" "))
         .collect();

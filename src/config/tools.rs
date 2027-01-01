@@ -45,8 +45,8 @@ pub(super) fn warn_mise_nix_packages(
 
 /// The packages of the layers below, each found by its name, for the layer being folded onto them.
 ///
-/// Found by an index and not by a search: every command folds the packages a project declares,
-/// approved or not, and a file of a megabyte holds tens of thousands. The index is built at the first
+/// Found by an index and not by a search: every command folds the packages of every layer, and the
+/// global config or a profile holds as many as its size lets it. The index is built at the first
 /// name asked for, so a layer that declares no package costs nothing here.
 pub(super) struct Folding<'a> {
     packages: &'a mut Vec<Package>,
