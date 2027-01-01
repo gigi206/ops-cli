@@ -388,15 +388,35 @@ fn every_shipped_shell_profile_forwards_its_trailing_arguments() {
 /// command that names none leaves the app on the plaintext store, with no word of it. Without a bus
 /// there is no keyring to name, and naming it leaves the app with no store at all.
 ///
+/// The browser a profile opens a link in is held to the same, since what it keeps is the session of
+/// the account one signs in with. One that names a store of its own choice has named one.
+///
 /// An Electron profile is told by the Wayland flag its command passes, which no other one takes.
 #[test]
 fn every_shipped_electron_profile_names_the_keyring_of_its_bus_and_no_other_one_does() {
     const KEYRING: &str = "--password-store=gnome-libsecret";
-    let mut electron = 0;
+    let (mut electron, mut browsers) = (0, 0);
     let mut wrong = Vec::new();
     for path in shipped_files("examples/app") {
         let name = path.file_stem().unwrap().to_str().unwrap().to_string();
         let raw = schema::parse_app(&std::fs::read(&path).expect("read the profile")).unwrap();
+        let bus = raw.dbus == Some(true);
+        for (scheme, opens) in raw.open {
+            let cmd = match opens {
+                schema::RawOpen::Argv(cmd) => Some(cmd),
+                schema::RawOpen::Detailed(table) => table.cmd,
+            };
+            let argv = cmd.map(schema::RawCmd::into_argv).unwrap_or_default();
+            if argv.first().is_none_or(|program| program != "chromium") {
+                continue;
+            }
+            browsers += 1;
+            let store = argv.iter().find(|arg| arg.starts_with("--password-store="));
+            if store.is_none_or(|store| (store == KEYRING) != bus) {
+                let told = format!("dbus = {bus}, [open] {scheme}: {store:?}");
+                wrong.push(format!("examples/app/{name}.toml: {told}"));
+            }
+        }
         let Some(cmd) = raw.cmd else { continue };
         let script = cmd.into_argv().join("\n");
         let passes = |flag: &str| code_lines(&script).any(|line| line.contains(flag));
@@ -404,7 +424,6 @@ fn every_shipped_electron_profile_names_the_keyring_of_its_bus_and_no_other_one_
             continue;
         }
         electron += 1;
-        let bus = raw.dbus == Some(true);
         if passes(KEYRING) != bus {
             wrong.push(format!("examples/app/{name}.toml: dbus = {bus}"));
         }
@@ -418,60 +437,75 @@ fn every_shipped_electron_profile_names_the_keyring_of_its_bus_and_no_other_one_
         electron >= 10,
         "only {electron} Electron profiles were read"
     );
+    assert!(browsers >= 20, "only {browsers} links' browsers were read");
 }
 
-#[test]
-fn a_runtime_staged_out_of_the_store_is_restaged_once_it_stops_running() {
-    // `aionui` is the one shipped profile whose wrapper copies a tree OUT of the nix store into the
-    // app's persistent home, because the app rewrites files inside it and the store is read-only.
-    // The copy keeps the store paths of the revision it came from — `bin/node`'s ELF interpreter,
-    // the shebangs of the npm and corepack shims beside it — so a launch that resolves against a
-    // newer revision, plus a `gc --prune` of the old one, leaves a tree that is still present, still
-    // executable and still writable, and that cannot run. A guard keyed on the tree's presence skips
-    // it forever, and the app reports only that its installation is incomplete.
-    //
-    // This runs the SHIPPED script, unmodified, against a stand-in app root: the profile's own
-    // `command -v aionui` lookup and its own `$HOME` are what place the two trees.
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let profile = root.join("examples/app/aionui.toml");
-    let raw = schema::parse_app(&std::fs::read(&profile).expect("read the profile")).unwrap();
-    let argv = raw.cmd.expect("aionui ships a command").into_argv();
-    let script = argv.last().expect("the wrapper script").clone();
-    assert!(
-        script.contains("managed-resources/node"),
-        "`examples/app/aionui.toml` no longer stages the bundled Node runtime; this guard now \
-         asserts nothing and must be retargeted or removed"
-    );
+/// The shipped command of `aionui` against a stand-in package, whose Node runtime is the one of
+/// `system`. The profile's own `command -v aionui` and its own `$HOME` are what place the two
+/// trees.
+struct AionUi {
+    tmp: TmpDir,
+    script: String,
+}
 
-    let tmp = TmpDir::new();
-    let (app, home) = (tmp.path().join("approot"), tmp.path().join("home"));
-    let src =
-        app.join("opt/AionUi/resources/bundled-aioncore/linux-x64/managed-resources/node/v24/bin");
-    let dest = home.join(".config/AionUi/aionui/runtime/node/v24");
-    std::fs::create_dir_all(&src).unwrap();
-    std::fs::create_dir_all(app.join("bin")).unwrap();
-    std::fs::create_dir_all(&home).unwrap();
-    // The launcher the script derives the app root from, and the runtime it stages. Both are given
-    // the store's own modes: read-only, executable, which is the state the staging exists to escape.
-    let write_exec = |path: &std::path::Path, body: &str, mode: u32| {
+impl AionUi {
+    fn shipping_for(system: Option<&str>) -> Self {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let profile = root.join("examples/app/aionui.toml");
+        let raw = schema::parse_app(&std::fs::read(&profile).expect("read the profile")).unwrap();
+        let argv = raw.cmd.expect("aionui ships a command").into_argv();
+        let script = argv.last().expect("the wrapper script").clone();
+        assert!(
+            script.contains("managed-resources/node"),
+            "`examples/app/aionui.toml` no longer stages the bundled Node runtime; this guard now \
+             asserts nothing and must be retargeted or removed"
+        );
+        let made = Self {
+            tmp: TmpDir::new(),
+            script,
+        };
+        std::fs::create_dir_all(made.home()).unwrap();
+        // The launcher and the runtime are given the store's own modes: read-only, executable,
+        // which is the state the staging exists to escape.
+        made.writes(&made.app().join("bin/aionui"), "#!/bin/sh\nexit 0\n", 0o555);
+        if let Some(system) = system {
+            let core = made.app().join("opt/AionUi/resources/bundled-aioncore");
+            let node = core
+                .join(system)
+                .join("managed-resources/node/v24/bin/node");
+            made.writes(&node, "#!/bin/sh\necho v24.0.0\n", 0o555);
+        }
+        made
+    }
+
+    fn app(&self) -> std::path::PathBuf {
+        self.tmp.path().join("approot")
+    }
+
+    fn home(&self) -> std::path::PathBuf {
+        self.tmp.path().join("home")
+    }
+
+    /// Where the command stages the runtime.
+    fn staged(&self) -> std::path::PathBuf {
+        self.home().join(".config/AionUi/aionui/runtime/node/v24")
+    }
+
+    fn writes(&self, path: &std::path::Path, body: &str, mode: u32) {
         use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         crate::testutil::write_executable(path, body);
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
-    };
-    write_exec(&app.join("bin/aionui"), "#!/bin/sh\nexit 0\n", 0o555);
-    write_exec(&src.join("node"), "#!/bin/sh\necho v24.0.0\n", 0o555);
+    }
 
-    let launch = || {
+    /// Play the command, and give what it said on its standard error.
+    fn launch(&self) -> String {
+        let path = [self.app().join("bin"), "/usr/bin".into(), "/bin".into()];
         let out = crate::testutil::run_within(
             &mut shipped_script(
-                &script,
-                &home,
-                &std::env::join_paths([
-                    app.join("bin").as_path(),
-                    "/usr/bin".as_ref(),
-                    "/bin".as_ref(),
-                ])
-                .unwrap(),
+                &self.script,
+                &self.home(),
+                &std::env::join_paths(path).unwrap(),
             ),
             "the shipped wrapper",
         );
@@ -482,7 +516,46 @@ fn a_runtime_staged_out_of_the_store_is_restaged_once_it_stops_running() {
             out.stdout,
             out.stderr
         );
-    };
+        out.stderr
+    }
+}
+
+/// Each machine's package keeps the runtime under the name of its own system, and the stage finds
+/// it whichever it is. One it does not find is said: the app opens on an installation it calls
+/// incomplete, and nothing else would tell why.
+#[test]
+fn the_runtime_of_either_system_is_staged_and_a_missing_one_is_said() {
+    for system in ["linux-x64", "linux-arm64"] {
+        let aionui = AionUi::shipping_for(Some(system));
+        let said = aionui.launch();
+        assert!(aionui.staged().join("bin/node").is_file(), "{system}");
+        assert!(
+            !said.contains("no bundled Node runtime"),
+            "{system}: {said}"
+        );
+    }
+    let said = AionUi::shipping_for(None).launch();
+    assert!(
+        said.contains("sbx: no bundled Node runtime under "),
+        "{said}"
+    );
+}
+
+#[test]
+fn a_runtime_staged_out_of_the_store_is_restaged_once_it_stops_running() {
+    // `aionui` is the one shipped profile whose wrapper copies a tree OUT of the nix store into the
+    // app's persistent home, because the app rewrites files inside it and the store is read-only.
+    // The copy keeps the store paths of the revision it came from — `bin/node`'s ELF interpreter,
+    // the shebangs of the npm and corepack shims beside it — so a launch that resolves against a
+    // newer revision, plus a `gc --prune` of the old one, leaves a tree that is still present,
+    // still executable and still writable, and that cannot run. A guard keyed on the tree's
+    // presence skips it forever, and the app reports only that its installation is incomplete.
+    //
+    // This runs the SHIPPED script, unmodified, against a stand-in app root.
+    let aionui = AionUi::shipping_for(Some("linux-x64"));
+    let dest = aionui.staged();
+    let launch = || aionui.launch();
+    let write_exec = |path: &std::path::Path, body: &str, mode| aionui.writes(path, body, mode);
     let node = dest.join("bin/node");
     let runs = || {
         std::process::Command::new(&node)
@@ -1590,6 +1663,45 @@ fn the_trae_install_step_reinstalls_a_tool_whose_interpreter_is_gone() {
 
     // 3. A roll re-installs the same sound install regardless.
     assert!(installs(true), "the roll left the install as it found it");
+}
+
+/// Reasonix reads its provider key from a file of its own and never from the environment, so each
+/// of its two commands writes there the placeholder the profile sets, and the key itself never
+/// enters the cage. A file that is there already is the person's own.
+#[test]
+fn each_reasonix_command_writes_the_placeholder_where_the_engine_reads_its_key() {
+    for name in ["reasonix", "reasonix-desktop"] {
+        let path = format!("{}/examples/app/{name}.toml", env!("CARGO_MANIFEST_DIR"));
+        let raw = schema::parse_app(&std::fs::read(&path).expect("read the profile")).unwrap();
+        let argv = raw.cmd.expect("the profile declares a command").into_argv();
+        let script = shell_script(&argv).expect("the command is a shell script");
+        let tmp = TmpDir::new();
+        let (bin, home) = (tmp.path().join("pkg/bin"), tmp.path().join("home"));
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        crate::testutil::write_script(&bin.join(name), "exit 0");
+        let launch = |key: Option<&str>| {
+            let mut command = shipped_script(script, &home, &before_host_path(&bin));
+            command.env_remove("DEEPSEEK_API_KEY");
+            command.envs(key.map(|key| ("DEEPSEEK_API_KEY", key)));
+            let out = crate::testutil::run_within(command.arg(name), "the shipped command");
+            assert!(out.status.success(), "{name}: {}{}", out.stdout, out.stderr);
+        };
+        let kept = home.join(".reasonix/.env");
+
+        launch(None);
+        assert!(!kept.exists(), "{name}");
+        launch(Some("placeholder"));
+        let told = std::fs::read_to_string(&kept).expect(name);
+        assert_eq!(told, "DEEPSEEK_API_KEY=placeholder\n", "{name}");
+        use std::os::unix::fs::PermissionsExt;
+        let mode = kept.metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "{name}");
+        std::fs::write(&kept, "DEEPSEEK_API_KEY=mine\n").unwrap();
+        launch(Some("placeholder"));
+        let told = std::fs::read_to_string(&kept).unwrap();
+        assert_eq!(told, "DEEPSEEK_API_KEY=mine\n", "{name}");
+    }
 }
 
 #[test]

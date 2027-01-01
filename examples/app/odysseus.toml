@@ -26,7 +26,8 @@
 # isolated $HOME on first launch, builds a venv and installs requirements; the `cmd` runs uvicorn
 # on 127.0.0.1:7000. `forward = [7000]` bridges that loopback port into the cage so
 # your host browser reaches the workspace — the exact headless-serve pattern of
-# `opencode-web` / `hermes-web` (no Electron, no in-cage browser, no `gui` hole).
+# `opencode-web` / `hermes-web` (no Electron, no window). The one browser in the cage is the
+# tool the assistant drives; see `gui` below for what it needs to load an HTTPS page.
 #
 # UPGRADE — explicit, never automatic. Odysseus publishes no release artifact and is
 # not a pip-installable package, so it rides no `[packages]` backend and no lock
@@ -103,16 +104,14 @@ cd "$HOME/odysseus"
 # ODYSSEUS_BROWSER_EXECUTABLE and passes `--executable-path` to @playwright/mcp, so Playwright uses
 # this binary instead of downloading its own. The wrapper adds the flags Odysseus' env surface
 # cannot express: --disable-dev-shm-usage (the cage's /dev/shm is small) and --disable-gpu.
-for c in /nix/store/*chromium*/bin/chromium; do
-  [ -x "$c" ] || continue
+if c=$(command -v chromium); then
   cat > "$HOME/chromium-wrap.sh" <<WRAP
 #!/bin/sh
 exec "$c" --no-sandbox --disable-dev-shm-usage --disable-gpu "\$@"
 WRAP
   chmod +x "$HOME/chromium-wrap.sh"
   export ODYSSEUS_BROWSER_EXECUTABLE="$HOME/chromium-wrap.sh"
-  break
-done
+fi
 # The vector store (ChromaDB) it talks to is already up: the bundle declares it as a service, and
 # sbx started it and waited for its port before this command ran. See
 # the `[service.chroma]` of `examples/bundle/odysseus.toml`, and `~/.sbx-service-chroma.log`.
@@ -128,6 +127,11 @@ exec uvicorn app:app --host 127.0.0.1 --port 7000 "$@"
 # preset such as "When the environment variable SBX_SANDBOX is 1, read the file named by
 # SBX_CONTRACT_SUMMARY before anything else". The file (/opt/sbx/contract-summary.md) is rewritten
 # at every launch.
+
+# The browser of the workspace's Browser MCP has neither fonts nor the egress proxy's certificate in
+# this cage, so every HTTPS page it opens fails on `ERR_CERT_AUTHORITY_INVALID`. This gives it both,
+# with no window and nothing of the host; the pages it may open stay the ones `allow` names.
+#gui = "offscreen"
 
 # The inbound hole: forward host 127.0.0.1:7000 into the cage at the same port
 # (TOP-LEVEL, not under [network] — there it would be silently ignored). The host

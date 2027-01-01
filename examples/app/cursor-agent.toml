@@ -103,8 +103,10 @@ cmd = "cursor-agent"
 # --- The agent's requirements come from its bundle ------------------------------------------------
 # `use` pulls in the `cursor-agent` BUNDLE — the agent itself, the hosts the CLI reaches and the
 # proxy variable its Node runtime needs — from one declaration shared with the bundle file itself,
-# so this profile cannot fall behind when the agent's requirements change. The bundle is COMPLETE:
-# an app that names it gets the agent, and owes only the `cmd` above naming the package key.
+# so this profile cannot fall behind when the agent's requirements change. An app that names the
+# bundle gets the agent, and owes two things a bundle cannot carry: the `cmd` above naming the
+# package key, and the `http2` list of the `[network]` table below, without which the agent's gRPC
+# hosts are refused.
 #
 # THE BUNDLE IS NOT IN THIS FILE — import it too, in either order:
 #     sbx bundle import examples/bundle/cursor-agent.toml

@@ -54,8 +54,9 @@
 # Settings -> Sandbox), and let sbx confine the shell.
 #
 # CREDENTIAL — the same DeepSeek BYOK posture as `reasonix.toml`: the real key is read on the HOST
-# and substituted by the egress proxy on the wire, never in the cage. See the `[env]` note and the
-# `[secret]` block at the bottom.
+# and substituted by the egress proxy on the wire, never in the cage. The engine reads its provider
+# key from `~/.reasonix/.env` and never from the environment, so the command writes the placeholder
+# there when the file does not exist. See the `[env]` note and the `[secret]` block at the bottom.
 #
 # VERIFIED on this profile with `desktop-v1.39.0`: the resolve command, the host-side build, and a
 # launch that keeps running on a Wayland session. UNVERIFIED (like every profile until run with a
@@ -78,6 +79,12 @@ cmd = [
 s=/opt/sbx/contract-summary.md
 d="$HOME/.reasonix"
 f="$d/CLAUDE.md"
+# The placeholder of the provider key, where the engine reads it (see CREDENTIAL above). A file that
+# is there already holds what you set, and is left as it is.
+if [ -n "$DEEPSEEK_API_KEY" ] && [ ! -e "$d/.env" ]; then
+  mkdir -p "$d" && chmod 700 "$d"
+  (umask 077; printf 'DEEPSEEK_API_KEY=%s\n' "$DEEPSEEK_API_KEY" > "$d/.env")
+fi
 m='<!-- sbx: the cage summary, rewritten at every launch -->'
 if [ -r "$s" ]; then
   if [ ! -e "$f" ] || grep -qsF "$m" "$f"; then

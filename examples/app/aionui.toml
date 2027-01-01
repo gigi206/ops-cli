@@ -124,12 +124,15 @@ cmd = [
 
 # AionCore's bundled Node runtime, staged WRITABLE out of the read-only store (see the note above).
 # The app root is derived from the launcher on PATH, never hard-coded: the `.deb` is rebuilt at a new
-# content-addressed path on every `sbx upgrade --app aionui`.
+# content-addressed path on every `sbx upgrade --app aionui`. The directory between names the system
+# the package was built for, and a package holds its own alone.
 APPROOT=$(dirname "$(dirname "$(command -v aionui)")")
-NODESRC="$APPROOT/opt/AionUi/resources/bundled-aioncore/linux-x64/managed-resources/node"
+CORE="$APPROOT/opt/AionUi/resources/bundled-aioncore"
 NODEDEST="$HOME/.config/AionUi/aionui/runtime/node"
-for v in "$NODESRC"/*/; do
+shipped=
+for v in "$CORE"/*/managed-resources/node/*/; do
     [ -d "$v" ] || continue
+    shipped=1
     n=$(basename "$v")
     # The staged tree is a COPY out of the store, so it carries the store paths of the revision that
     # built the `.deb`: `bin/node`'s ELF interpreter (glibc's `ld-linux`) and the shebangs of the npm
@@ -150,8 +153,9 @@ for v in "$NODESRC"/*/; do
     # it exists to repair. Make it writable first, ignoring the case where there is nothing there.
     chmod -R u+w "$NODEDEST/$n" 2>/dev/null || true
     rm -rf "$NODEDEST/$n"
-    cp -r --reflink=auto "$NODESRC/$n" "$NODEDEST/" && chmod -R u+w "$NODEDEST/$n"
+    cp -r --reflink=auto "${v%/}" "$NODEDEST/" && chmod -R u+w "$NODEDEST/$n"
 done
+[ -n "$shipped" ] || echo "sbx: no bundled Node runtime under $CORE: AionUi may say that its installation is incomplete" >&2
 
 exec aionui --no-sandbox --ozone-platform=wayland --disable-dev-shm-usage \
     --use-system-ca --password-store=gnome-libsecret "$@"

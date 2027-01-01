@@ -155,11 +155,11 @@ GOOSE_MOIM_MESSAGE_FILE = "/opt/sbx/contract-summary.md"
 # entering it in the GUI. ---
 # OpenRouter (one key, hundreds of models, OpenAI-compatible bearer auth):
 #GOOSE_PROVIDER = "openrouter"
-#GOOSE_MODEL = "anthropic/claude-sonnet-4.5"   # OpenRouter addresses models as <vendor>/<model>
+#GOOSE_MODEL = "anthropic/claude-sonnet-5.6"   # OpenRouter addresses models as <vendor>/<model>
 #OPENROUTER_API_KEY = "sk-or-sbx-placeholder-replaced-by-the-egress-proxy"
 # Anthropic direct:
 #GOOSE_PROVIDER = "anthropic"
-#GOOSE_MODEL = "claude-sonnet-4-5-20250514"
+#GOOSE_MODEL = "claude-sonnet-5-6"
 #ANTHROPIC_API_KEY = "sk-ant-sbx-placeholder-replaced-by-the-egress-proxy"
 # OpenAI direct:
 #GOOSE_PROVIDER = "openai"

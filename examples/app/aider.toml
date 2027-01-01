@@ -162,7 +162,7 @@ mute = [
 # The in-cage placeholder lets `aider` start and issue the request; the proxy strips it and
 # substitutes the real key on the wire to the matching host. Uncomment the pair matching the
 # ONE provider `allow` opens (aider picks the provider from the model prefix, the key from the
-# env var — e.g. `--model openrouter/anthropic/claude-sonnet-4`).
+# env var — e.g. `--model openrouter/anthropic/claude-sonnet-5.6`).
 [env]
 # The commit identity aider requires (see GIT IDENTITY above): your own name and address.
 #GIT_CONFIG_COUNT = "2"

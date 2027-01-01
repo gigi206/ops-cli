@@ -12,11 +12,12 @@
 # `gui`/`gpu`/`audio`/`dbus`, limits and home scope.
 #
 # THE AGENT IS THE BUNDLE'S `[packages]` ENTRY. Cursor publishes no `.deb`, no nixpkgs attribute and
-# no flake, but it does publish a plain `.tar.gz` — so this rides `tarball:`, and the consuming app
-# owes nothing but `cmd = "cursor-agent"`, the `[packages]` key the generated wrapper is installed
-# as. It was a `curl https://cursor.com/install | bash` bootstrap before, which is why the vendor's
-# `$HOME/.local/bin` and an in-cage archiver appear in nothing here any more: the fetch and the
-# unpack are host-side now, and the artifact is pinned by content hash.
+# no flake, but it does publish a plain `.tar.gz` — so this rides `tarball:`. The fetch and the
+# unpack are host-side, and the artifact is pinned by content hash.
+#
+# WHAT THE CONSUMING APP OWES, since a bundle carries neither: `cmd = "cursor-agent"`, the
+# `[packages]` key the generated wrapper is installed as, and the `http2` list of the `[network]`
+# table in `examples/app/cursor-agent.toml`. The agent's gRPC hosts are refused without it.
 #
 # WHICH FILE IS THE PROGRAM. The archive root carries sixteen executables — the CLI's launcher
 # script, the `node` it runs itself with, `rg`, `cursorsandbox`, `crepectl` and the native addons —
