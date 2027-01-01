@@ -10,9 +10,12 @@
 # of implying the sandbox was exercised.
 #
 # Test selection is change-driven:
-#   - a core change (Cargo.toml/Cargo.lock/build.rs/src/**, .cargo/**) -> full suite
+#   - a core change (Cargo.toml, Cargo.lock, build.rs, .cargo/**, src/**,
+#     proc-shim/**, mise/**, tests/*/**)                    -> full suite
+#   - no green run to compare with                          -> full suite
 #   - only tests/*.rs changed                               -> those files
 #   - install.sh changed                                    -> tests/install.rs
+#   - examples/app/** changed                               -> tests/config.rs
 #   - otherwise                                             -> unit tests only
 
 # ACTIONS ARE PINNED BY COMMIT, HERE AND IN EVERY OTHER WORKFLOW. A tag is a mutable pointer: the
@@ -152,27 +155,21 @@ jobs:
             BASE=$(gh api \
               "repos/${{ github.repository }}/actions/workflows/ci.yml/runs?branch=${{ github.ref_name }}&status=success&per_page=1" \
               --jq '.workflow_runs[0].head_sha' 2>/dev/null || true)
-            if [ -z "$BASE" ] || [ "$BASE" = "null" ]; then
-              # Nothing green to stand on -- a new branch, or an API that did not answer. The
-              # previous push is the next best thing, and a base this clone cannot resolve widens
-              # to the full suite below rather than narrowing.
-              echo "::notice::no successful run to diff against — falling back to the previous push"
-              BASE="${{ github.event.before }}"
-              if [ "$BASE" = "0000000000000000000000000000000000000000" ]; then
-                BASE="HEAD~1"
-              fi
-            fi
           fi
 
           # A selection that cannot see the diff must widen, never narrow. The old form ended the
           # pipeline with `|| true`, so a BASE this clone does not carry — a force-push rewrote it
-          # away, or the branch has a single commit and `HEAD~1` does not resolve — left the list
-          # empty and ran the unit tests alone, reporting a green indistinguishable from a full
-          # run. Both ways of not knowing now mean the full suite.
+          # away — left the list empty and ran the unit tests alone, reporting a green
+          # indistinguishable from a full run. Every way of not knowing means the full suite, and
+          # having nothing green to stand on is one: on a new branch, or when the API did not
+          # answer, the previous push may itself be a commit no run has measured.
           CORE_CHANGED=0
           TESTS_CHANGED=()
           CHANGED=()
-          if ! git rev-parse --verify --quiet "$BASE^{commit}" >/dev/null; then
+          if [ -z "$BASE" ] || [ "$BASE" = "null" ]; then
+            echo "::notice::no successful run to diff against — running the full test suite"
+            CORE_CHANGED=1
+          elif ! git rev-parse --verify --quiet "$BASE^{commit}" >/dev/null; then
             echo "::warning::base '$BASE' is not in this clone — running the full test suite"
             CORE_CHANGED=1
           # Every changed file, with no list of paths here: the `case` below is the one place that
@@ -187,9 +184,10 @@ jobs:
           for f in "${CHANGED[@]:-}"; do
             [ -z "$f" ] && continue
             case "$f" in
-              Cargo.toml|Cargo.lock|build.rs|.cargo/*|src/*|proc-shim/*)
-                # `build.rs` compiles `proc-shim/` and embeds it in every binary, so a change
-                # there changes what the integration suites exercise exactly as `src/` does.
+              Cargo.toml|Cargo.lock|build.rs|.cargo/*|src/*|proc-shim/*|mise/*)
+                # `build.rs` compiles `proc-shim/` and embeds it in every binary, and embeds the
+                # plugin in `mise/` too, so a change there changes what the integration suites
+                # exercise exactly as `src/` does.
                 CORE_CHANGED=1
                 ;;
               tests/*/*)
@@ -199,9 +197,15 @@ jobs:
                 CORE_CHANGED=1
                 ;;
               tests/*.rs)
+                # One the change took away is listed as well, and is no target any more.
+                [ -f "$f" ] || continue
                 stem="${f#tests/}"
                 stem="${stem%.rs}"
                 TESTS_CHANGED+=("$stem")
+                ;;
+              examples/app/*)
+                # The profiles sbx ships, which the `config` suite imports one by one.
+                TESTS_CHANGED+=("config")
                 ;;
               install.sh)
                 # Its own suite is what runs the installer. A unit test reads it too, for the
@@ -221,7 +225,7 @@ jobs:
           {
             echo "### Test scope"
             if [ "$CORE_CHANGED" -eq 1 ]; then
-              echo "Full suite: a core or shared-test-helper change, or the diff could not be read."
+              echo "Full suite: a core or shared-test-helper change, or no green run to compare with."
             elif [ "${#TESTS_CHANGED[@]}" -gt 0 ]; then
               echo "Unit tests (\`--bins\`), plus the integration suites that changed: ${TESTS_CHANGED[*]}."
             else
@@ -236,7 +240,7 @@ jobs:
           rc=0
 
           if [ "$CORE_CHANGED" -eq 1 ]; then
-            echo "::notice::core or shared-test-helper change detected — running the full test suite"
+            echo "::notice::running the full test suite"
             # See the comment below: the systemd `systemd-run` dollar-escape test
             # is host-dependent and fails on the ubuntu-24.04 hosted runner.
             cargo test --no-fail-fast -- --skip sandbox::cgroup::tests::a_dollar_argument_reaches_the_program_verbatim || rc=$?

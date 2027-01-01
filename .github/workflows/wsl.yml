@@ -41,6 +41,7 @@ on:
       - .github/actions/build-static-sbx/**
       - src/**
       - proc-shim/**
+      - mise/**
       - .cargo/**
       - Cargo.toml
       - Cargo.lock
@@ -179,8 +180,10 @@ jobs:
         run: |
           set -uo pipefail
           cd "$HOME/project"
-          "$HOME/sbx" doctor 2>&1 | tee "$HOME/doctor.txt"
-          status=${PIPESTATUS[0]}
+          # Taken where errexit, should the wrapper's shell have it on, does not end the step before
+          # the report is written. `tee` does not fail, so the pipeline's status is doctor's.
+          status=0
+          "$HOME/sbx" doctor 2>&1 | tee "$HOME/doctor.txt" || status=$?
           {
             echo "### doctor (systemd=${{ matrix.systemd }})"
             echo
@@ -223,8 +226,9 @@ jobs:
         run: |
           set -uo pipefail
           cd "$HOME/project"
-          "$HOME/sbx" run -- id 2>&1 | tee "$HOME/run.txt"
-          status=${PIPESTATUS[0]}
+          # Taken as doctor's is above, for the same reason.
+          status=0
+          "$HOME/sbx" run -- id 2>&1 | tee "$HOME/run.txt" || status=$?
           {
             echo "### a real cage launch (systemd=${{ matrix.systemd }})"
             echo
@@ -251,7 +255,9 @@ jobs:
           # that as "the path is absent" would turn a broken probe into a passing assertion. The
           # cage answers in a word, and anything else is the probe failing to speak.
           probe() {
-            "$HOME/sbx" run -- sh -c "if [ -e '$1' ]; then echo VISIBLE; else echo ABSENT; fi" 2>&1
+            # Always a success: a launch that failed is told by what it said, below.
+            "$HOME/sbx" run -- \
+              sh -c "if [ -e '$1' ]; then echo VISIBLE; else echo ABSENT; fi" 2>&1 || true
           }
           for path in /mnt/c "$HOME/sbx"; do
             out=$(probe "$path")
@@ -316,8 +322,8 @@ jobs:
             [ -n "$argv" ] || sleep 0.2
           done
           touch "$base/rw/go"
-          wait "$launcher"
-          status=$?
+          status=0
+          wait "$launcher" || status=$?
           {
             echo "### a launch with config binds (systemd=${{ matrix.systemd }})"
             echo

@@ -428,6 +428,280 @@ fn the_change_driven_selection_reads_every_changed_file() {
     );
 }
 
+/// The script of the step `name` of a workflow, as its `run: |` block gives it to the shell once
+/// each `${{ expression }}` has become what `value` says it is.
+fn step(workflow: &str, name: &str, value: impl Fn(&str) -> String) -> String {
+    let heading = format!("- name: {name}");
+    let indent = |line: &str| line.len() - line.trim_start().len();
+    let mut lines = (workflow.lines())
+        .skip_while(|line| line.trim() != heading)
+        .skip_while(|line| line.trim() != "run: |");
+    let run = lines
+        .next()
+        .unwrap_or_else(|| panic!("no step `{name}` with a script"));
+    let inner = indent(run) + 2;
+    let mut script = String::new();
+    for line in lines.take_while(|line| line.trim().is_empty() || indent(line) >= inner) {
+        script.push_str(line.get(inner..).unwrap_or_default());
+        script.push('\n');
+    }
+    while let Some((before, rest)) = script.split_once("${{") {
+        let (expression, after) = rest.split_once("}}").expect("an expression ends");
+        script = format!("{before}{}{after}", value(expression.trim()));
+    }
+    script
+}
+
+/// What the change-driven run plays, read on its own script in a repository whose one green run is
+/// at the first commit: what the change reaches, and everything where nothing says what it reaches.
+/// The commit pushed before is no base to stand on, since nothing says a run measured it.
+#[test]
+fn the_change_driven_selection_plays_what_a_change_reaches() {
+    use crate::testutil::{TmpDir, write_script};
+    use crate::testutil::{git, pin_host_git};
+    if !git()
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        skip_incapable!("skipping the change-driven selection: git does not run here");
+        return;
+    }
+    let ci = workflow("ci.yml");
+    let tmp = TmpDir::new();
+    let (repo, bin) = (tmp.join("repo"), tmp.join("bin"));
+    std::fs::create_dir(&bin).unwrap();
+    write_script(&bin.join("cargo"), "echo \"$*\" >> \"$CALLS\"");
+    let mut path = vec![bin.clone()];
+    path.extend(std::env::split_paths(
+        &std::env::var_os("PATH").expect("a PATH"),
+    ));
+    let path = std::env::join_paths(path).unwrap();
+    let in_repo = |args: &[&str]| {
+        let out = git()
+            .current_dir(&repo)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    let commit = || {
+        in_repo(&["add", "-A"]);
+        in_repo(&["commit", "-q", "-m", "x"]);
+    };
+    // The arguments of each `cargo` the script runs, without what it skips, when `before` is the
+    // commit pushed before this one and `gh` answers for the last green run.
+    let played = |gh: &str, before: &str| -> Vec<String> {
+        let value = |expression: &str| match expression {
+            "github.event_name" => "push".to_string(),
+            "github.event.before" => before.to_string(),
+            "github.repository" => "owner/name".to_string(),
+            "github.ref_name" => "branch".to_string(),
+            "github.base_ref" => String::new(),
+            other => panic!("the script reads `{other}`, which this test gives no value"),
+        };
+        let script = step(&ci, "Select and run tests for the changed files", value);
+        write_script(&bin.join("gh"), gh);
+        let calls = tmp.join("calls");
+        let _ = std::fs::remove_file(&calls);
+        let out = pin_host_git(&mut std::process::Command::new("bash"))
+            .args(["-eo", "pipefail", "-c", &script])
+            .current_dir(&repo)
+            .env("PATH", &path)
+            .env("CALLS", &calls)
+            .env("SBX_SKIP_LOG", tmp.join("skips"))
+            .env("GITHUB_STEP_SUMMARY", tmp.join("summary"))
+            .output()
+            .expect("run the selection");
+        assert!(out.status.success(), "{out:?}");
+        let calls = std::fs::read_to_string(&calls).unwrap();
+        let args = |line: &str| line.split(" -- ").next().unwrap_or_default().to_string();
+        calls.lines().map(args).collect()
+    };
+
+    for file in [
+        "README.md",
+        "src/main.rs",
+        "proc-shim/src/main.rs",
+        "mise/lib/a.lua",
+        "tests/common/mod.rs",
+        "tests/kept.rs",
+        "tests/gone.rs",
+        "examples/app/a.toml",
+        "install.sh",
+    ] {
+        let at = repo.join(file);
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::fs::write(at, "before\n").unwrap();
+    }
+    in_repo(&["init", "-q"]);
+    commit();
+    let green = in_repo(&["rev-parse", "HEAD"]);
+    let green = format!("echo {green}");
+
+    let whole = vec!["test --no-fail-fast".to_string()];
+    let units = |suites: &[&str]| -> Vec<String> {
+        let suites = suites
+            .iter()
+            .map(|s| format!("test --test {s} --no-fail-fast"));
+        ["test --bins --no-fail-fast".to_string()]
+            .into_iter()
+            .chain(suites)
+            .collect()
+    };
+    for (file, wanted) in [
+        ("README.md", units(&[])),
+        ("src/main.rs", whole.clone()),
+        ("proc-shim/src/main.rs", whole.clone()),
+        ("mise/lib/a.lua", whole.clone()),
+        ("tests/common/mod.rs", whole.clone()),
+        ("tests/kept.rs", units(&["kept"])),
+        ("examples/app/a.toml", units(&["config"])),
+        ("install.sh", units(&["install"])),
+    ] {
+        std::fs::write(repo.join(file), "after\n").unwrap();
+        commit();
+        assert_eq!(played(&green, ""), wanted, "{file}");
+        in_repo(&["revert", "--no-edit", "HEAD"]);
+    }
+    std::fs::remove_file(repo.join("tests/gone.rs")).unwrap();
+    commit();
+    assert_eq!(
+        played(&green, ""),
+        units(&[]),
+        "a suite that is gone is not run"
+    );
+
+    // No green run to start from: none was made, the service did not say, or the commit is not
+    // here. The one before the last changed the sources, which the last alone does not show.
+    std::fs::write(repo.join("src/main.rs"), "after\n").unwrap();
+    commit();
+    let unmeasured = in_repo(&["rev-parse", "HEAD"]);
+    std::fs::write(repo.join("README.md"), "after\n").unwrap();
+    commit();
+    let absent = format!("echo {}", "01".repeat(20));
+    for gh in ["echo", "echo null", "exit 1", &absent] {
+        assert_eq!(played(gh, &unmeasured), whole, "{gh}");
+    }
+}
+
+/// A change under a directory the build embeds in every binary starts each run that a change under
+/// `src/` starts by its path.
+#[test]
+fn what_the_build_embeds_starts_the_runs_that_play_it() {
+    let build = read_listed(&root().join("build.rs")).expect("the build script");
+    let embedded: BTreeSet<&str> = build
+        .split("manifest.join(\"")
+        .skip(1)
+        .filter_map(|rest| Some(rest.split_once('"')?.0))
+        .filter(|name| root().join(name).is_dir())
+        .collect();
+    assert_eq!(embedded, BTreeSet::from(["mise", "proc-shim"]));
+    let starts = |run: &str, dir: &str| {
+        let path = format!("- {dir}/**");
+        workflow(run).lines().any(|line| line.trim() == path)
+    };
+    let mut runs = Vec::new();
+    for entry in std::fs::read_dir(root().join(".github/workflows")).unwrap() {
+        let run = entry.unwrap().file_name().into_string().unwrap();
+        if starts(&run, "src") {
+            for dir in &embedded {
+                assert!(starts(&run, dir), "{run} misses a change under {dir}/");
+            }
+            runs.push(run);
+        }
+    }
+    assert!(runs.len() > 1, "{runs:?}");
+}
+
+/// A step that judges a command itself says what the command said when it failed: the shell of a
+/// step ends at the first failure, and a status or a text read on the line after is never read.
+#[test]
+fn a_step_that_judges_a_failure_says_what_failed() {
+    use crate::testutil::{TmpDir, write_script};
+    for (run, name, told) in [
+        (
+            "macos.yml",
+            "The preflight must pass inside the guest",
+            true,
+        ),
+        (
+            "macos.yml",
+            "A real cage must launch, as the sandbox user, in the directory the Mac stood in",
+            true,
+        ),
+        (
+            "macos.yml",
+            "The guest must have a compositor on its display and a sound card behind its sink",
+            false,
+        ),
+        (
+            "macos.yml",
+            "The Mac's filesystem must be absent from the cage",
+            false,
+        ),
+        ("wsl.yml", "The preflight must pass on this platform", true),
+        (
+            "wsl.yml",
+            "A real cage must launch and be the sandbox user",
+            true,
+        ),
+        (
+            "wsl.yml",
+            "The host filesystem must be absent from the cage",
+            false,
+        ),
+        (
+            "wsl.yml",
+            "A config bind must reach the cage through the source the launch held",
+            true,
+        ),
+    ] {
+        let tmp = TmpDir::new();
+        for dir in ["project", "ci-projects/project", "bin", "dist/macos"] {
+            std::fs::create_dir_all(tmp.join(dir)).unwrap();
+        }
+        let fails = "echo the cause >&2; exit 3";
+        for sbx in ["sbx", "dist/macos/sbx"] {
+            write_script(
+                &tmp.join(sbx),
+                &format!("[ \"$1\" != trust ] || exit 0; {fails}"),
+            );
+        }
+        write_script(
+            &tmp.join("bin/limactl"),
+            &format!("case \"$*\" in *wpctl*) {fails} ;; esac"),
+        );
+        let mut path = tmp.join("bin").into_os_string();
+        path.push(":");
+        path.push(std::env::var_os("PATH").expect("a PATH"));
+        let out = std::process::Command::new("bash")
+            .args(["-e", "-c", &step(&workflow(run), name, |_| String::new())])
+            .current_dir(tmp.path())
+            .env("HOME", tmp.path())
+            .env("GITHUB_WORKSPACE", tmp.path())
+            .env("PATH", path)
+            // Where this runs in a job, these are that job's own.
+            .envs(
+                ["GITHUB_STEP_SUMMARY", "GITHUB_ENV", "GITHUB_OUTPUT"]
+                    .map(|name| (name, tmp.join("of-the-job"))),
+            )
+            .output()
+            .expect("run the step");
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.code(), Some(1), "{run}, {name}: {out:?}");
+        assert!(said.contains("the cause"), "{run}, {name}: {said}");
+        let summary = std::fs::read_to_string(tmp.join("summary.md")).unwrap_or_default();
+        assert_eq!(
+            summary.contains("the cause"),
+            told,
+            "{run}, {name}: {summary}"
+        );
+    }
+}
+
 /// No workflow gives its token a right to write for every job: the job that writes asks for it, and
 /// one that builds runs what its dependencies bring with a token that only reads.
 #[test]

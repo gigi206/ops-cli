@@ -157,8 +157,10 @@ jobs:
         run: |
           set -uo pipefail
           cd "$HOME/ci-projects/project"
-          "$GITHUB_WORKSPACE/dist/macos/sbx" doctor 2>&1 | tee "$HOME/doctor.txt"
-          status=${PIPESTATUS[0]}
+          # The runner's shell is `bash -e`, so the status is taken where errexit does not end the
+          # step before the report is written. `tee` does not fail, so the pipeline's is doctor's.
+          status=0
+          "$GITHUB_WORKSPACE/dist/macos/sbx" doctor 2>&1 | tee "$HOME/doctor.txt" || status=$?
           {
             echo "### doctor"
             echo
@@ -182,8 +184,10 @@ jobs:
         run: |
           set -uo pipefail
           cd "$HOME/ci-projects/project"
-          "$GITHUB_WORKSPACE/dist/macos/sbx" run -- sh -c 'id; pwd' 2>&1 | tee "$HOME/run.txt"
-          status=${PIPESTATUS[0]}
+          # Taken as doctor's is above, for the same reason.
+          status=0
+          "$GITHUB_WORKSPACE/dist/macos/sbx" run -- sh -c 'id; pwd' 2>&1 \
+            | tee "$HOME/run.txt" || status=$?
           {
             echo "### a real cage launch"
             echo
@@ -207,7 +211,8 @@ jobs:
           limactl shell --workdir / sbx-ci sh -c 'test -S "/run/user/$(id -u)/wayland-sbx"' \
             || { echo "no compositor socket wayland-sbx in the guest"; exit 1; }
           echo "the compositor socket is there"
-          sink=$(limactl shell --workdir / sbx-ci wpctl inspect @DEFAULT_AUDIO_SINK@ 2>&1)
+          # A command that failed is judged by what it said, below, and not by errexit here.
+          sink=$(limactl shell --workdir / sbx-ci wpctl inspect @DEFAULT_AUDIO_SINK@ 2>&1) || true
           case "$sink" in
             *api.alsa.*) echo "the default sink is the guest's sound card" ;;
             *) echo "the default sink is not on the sound card: $sink"; exit 1 ;;
@@ -226,8 +231,10 @@ jobs:
           # Three branches, not two: a launch that never ran also exits non-zero, and reading that
           # as "the path is absent" would turn a broken probe into a passing assertion.
           probe() {
+            # Always a success: a launch that failed is told by what it said, and errexit would end
+            # the step before that is printed.
             "$GITHUB_WORKSPACE/dist/macos/sbx" run -- \
-              sh -c "if [ -e '$1' ]; then echo VISIBLE; else echo ABSENT; fi" 2>&1
+              sh -c "if [ -e '$1' ]; then echo VISIBLE; else echo ABSENT; fi" 2>&1 || true
           }
           # Both witnesses were written on the host by the creation step, so ABSENT here is a
           # measurement rather than a path that never existed.
