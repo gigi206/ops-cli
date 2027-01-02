@@ -161,7 +161,7 @@ fn open_raw_tunnel(
     .unwrap();
     sock.flush().unwrap();
     // Nothing follows the blank line until the client speaks.
-    let established = read_until_blank(&mut sock)?;
+    let established = read_head_until_blank(&mut sock)?;
     assert!(
         established.contains("200 Connection established"),
         "CONNECT not accepted: {established:?}"
@@ -641,7 +641,7 @@ fn through_proxy_clean_close(
     )
     .unwrap();
     sock.flush().unwrap();
-    let established = read_until_blank(&mut sock)?;
+    let established = read_head_until_blank(&mut sock)?;
     assert!(
         established.contains("200 Connection established"),
         "CONNECT not accepted: {established:?}"
@@ -757,8 +757,8 @@ fn spawn_ws_upstream_answering(
     (addr, ca_der, handle)
 }
 
-/// Read a TLS (or any) stream up to the `\r\n\r\n` blank-line terminator, leaving anything after it
-/// unread (so post-`101` frames stay in the stream).
+/// Read a stream up to the `\r\n\r\n` blank-line terminator, leaving anything after it unread: the
+/// client's own TLS after the cleartext answer to a `CONNECT`, the frames after a `101`.
 fn read_head_until_blank<R: Read>(r: &mut R) -> io::Result<String> {
     let mut buf = Vec::new();
     let mut one = [0u8; 1];
@@ -792,7 +792,7 @@ fn through_proxy_websocket(
     )
     .unwrap();
     sock.flush().unwrap();
-    let established = read_until_blank(&mut sock)?;
+    let established = read_head_until_blank(&mut sock)?;
     assert!(
         established.contains("200 Connection established"),
         "CONNECT not accepted: {established:?}"
@@ -839,22 +839,6 @@ fn through_proxy_websocket(
     let mut rest = Vec::new();
     let _ = tls.read_to_end(&mut rest);
     Ok(format!("{heads}{}", String::from_utf8_lossy(&rest)))
-}
-
-/// Read bytes until the `\r\n\r\n` blank-line terminator (cleartext CONNECT reply).
-fn read_until_blank(sock: &mut UnixStream) -> io::Result<String> {
-    let mut buf = Vec::new();
-    let mut one = [0u8; 1];
-    loop {
-        if sock.read(&mut one)? == 0 {
-            break;
-        }
-        buf.push(one[0]);
-        if buf.ends_with(b"\r\n\r\n") {
-            break;
-        }
-    }
-    Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 /// A one-shot **plaintext** (no TLS) loopback upstream for the `http://` cleartext path: it
@@ -969,28 +953,6 @@ fn through_cleartext(ctx: Arc<ProxyCtx>, request: &[u8]) -> io::Result<String> {
         Err(e) => return Err(e),
     }
     Ok(resp)
-}
-
-#[test]
-fn ca_cert_is_a_pem_certificate_block() {
-    let ca = Ca::ephemeral().unwrap();
-    let pem = ca.ca_cert_pem();
-    assert!(pem.starts_with("-----BEGIN CERTIFICATE-----"));
-    assert!(pem.trim_end().ends_with("-----END CERTIFICATE-----"));
-}
-
-#[test]
-fn leaf_for_caches_per_host() {
-    let ca = Ca::ephemeral().unwrap();
-    let a1 = ca.leaf_for("example.com").unwrap();
-    let a2 = ca.leaf_for("example.com").unwrap();
-    let b = ca.leaf_for("other.com").unwrap();
-    assert!(Arc::ptr_eq(&a1, &a2), "same host reuses one minted leaf");
-    assert!(!Arc::ptr_eq(&a1, &b), "a different host gets its own leaf");
-    assert!(
-        !a1.cert.is_empty() && !b.cert.is_empty(),
-        "each leaf carries a certificate chain"
-    );
 }
 
 /// A client that trusts only the ephemeral CA completes a TLS handshake to a server whose
@@ -1723,7 +1685,7 @@ fn a_tunnel_whose_one_side_is_gone_ends_while_the_other_stays_open() {
             addr.port()
         )
         .unwrap();
-        read_until_blank(&mut sock).unwrap();
+        read_head_until_blank(&mut sock).unwrap();
         let name = ServerName::try_from("upstream.test").unwrap();
         let conn = ClientConnection::new(Arc::new(client_tls(client_roots)), name).unwrap();
         let mut tls = StreamOwned::new(conn, sock);
@@ -2080,7 +2042,7 @@ fn an_open_websocket_holds_no_body_budget() {
     )
     .unwrap();
     sock.flush().unwrap();
-    let _ = read_until_blank(&mut sock).unwrap();
+    let _ = read_head_until_blank(&mut sock).unwrap();
     let mut roots = RootCertStore::empty();
     roots.add(proxy_ca_der).unwrap();
     let client_config = client_tls(roots);
@@ -2176,7 +2138,7 @@ fn through_proxy_ws_bytes(
     )
     .unwrap();
     sock.flush().unwrap();
-    let established = read_until_blank(&mut sock)?;
+    let established = read_head_until_blank(&mut sock)?;
     assert!(established.contains("200 Connection established"));
     let mut roots = RootCertStore::empty();
     roots.add(proxy_ca).unwrap();
@@ -2294,7 +2256,7 @@ fn through_proxy_ws_read_exact(
     )
     .unwrap();
     sock.flush().unwrap();
-    let established = read_until_blank(&mut sock)?;
+    let established = read_head_until_blank(&mut sock)?;
     assert!(established.contains("200 Connection established"));
     let mut roots = RootCertStore::empty();
     roots.add(proxy_ca).unwrap();
@@ -4454,7 +4416,7 @@ fn through_proxy_repeatedly(
         )
         .unwrap();
         sock.flush().unwrap();
-        let established = read_until_blank(&mut sock)?;
+        let established = read_head_until_blank(&mut sock)?;
         assert!(
             established.contains("200 Connection established"),
             "CONNECT not accepted: {established:?}"
@@ -6096,7 +6058,7 @@ fn a_trailing_dot_does_not_carry_an_ip_literal_past_the_connect_guard() {
         let mut sock = connect_to(&path);
         write!(sock, "CONNECT {authority}:443 HTTP/1.1\r\n\r\n").unwrap();
         sock.flush().unwrap();
-        let reply = read_until_blank(&mut sock).unwrap();
+        let reply = read_head_until_blank(&mut sock).unwrap();
         assert!(
             reply.contains("403") && reply.contains("ip-literal"),
             "`{authority}` is an IP literal once canonicalised: {reply:?}"
@@ -6155,7 +6117,7 @@ fn a_connection_over_the_cap_is_told_why() {
     )
     .unwrap();
     held.flush().unwrap();
-    let established = read_until_blank(&mut held).unwrap();
+    let established = read_head_until_blank(&mut held).unwrap();
     assert!(established.contains("200 Connection established"));
 
     let mut over = connect_to(&path);
@@ -7794,7 +7756,7 @@ fn a_tunneled_head_that_never_finished_is_logged_against_its_host() {
         .unwrap();
         sock.flush().unwrap();
         assert!(
-            read_until_blank(&mut sock)
+            read_head_until_blank(&mut sock)
                 .unwrap()
                 .contains("200 Connection established"),
             "the CONNECT must be accepted before the tunnel can be tested"
@@ -7897,7 +7859,7 @@ fn a_tunneled_head_that_never_finished_is_logged_against_its_host() {
     .unwrap();
     sock2.flush().unwrap();
     assert!(
-        read_until_blank(&mut sock2)
+        read_head_until_blank(&mut sock2)
             .unwrap()
             .contains("200 Connection established"),
         "the CONNECT must be accepted before the tunnel can be tested"
@@ -7976,7 +7938,7 @@ fn a_client_that_refuses_the_minted_leaf_is_logged_rather_than_read_as_a_finishe
     write!(test_end, "CONNECT upstream.test:443 HTTP/1.1\r\n\r\n").unwrap();
     test_end.flush().unwrap();
     assert!(
-        read_until_blank(&mut test_end)
+        read_head_until_blank(&mut test_end)
             .unwrap()
             .contains("200 Connection established"),
         "the CONNECT must be accepted before the handshake can be tested"
@@ -8067,7 +8029,7 @@ fn tunnel_ended_as(
     write!(test_end, "CONNECT upstream.test:443 HTTP/1.1\r\n\r\n").unwrap();
     test_end.flush().unwrap();
     assert!(
-        read_until_blank(&mut test_end)
+        read_head_until_blank(&mut test_end)
             .unwrap()
             .contains("200 Connection established"),
         "the CONNECT must be accepted before the handshake can be tested"
@@ -9530,7 +9492,7 @@ fn a_request_allowed_after_its_client_left_is_not_sent() {
         let end = sock.try_clone().unwrap();
         let (mut stream, target): (Box<dyn Both>, _) = if tunneled {
             write!(sock, "CONNECT ask.test:{} HTTP/1.1\r\n\r\n", addr.port()).unwrap();
-            read_until_blank(&mut sock).unwrap();
+            read_head_until_blank(&mut sock).unwrap();
             let mut roots = RootCertStore::empty();
             roots.add(proxy_ca_der).unwrap();
             let name = ServerName::try_from("ask.test").unwrap();
@@ -13462,7 +13424,7 @@ fn splice_connect_reply(ctx: Arc<ProxyCtx>, connect_host: &str, connect_port: u1
     )
     .unwrap();
     sock.flush().unwrap();
-    read_until_blank(&mut sock).unwrap()
+    read_head_until_blank(&mut sock).unwrap()
 }
 
 #[test]
@@ -13564,7 +13526,7 @@ fn an_unroutable_non_connect_request_is_refused_and_logged() {
     sock.write_all(b"GET /secret HTTP/1.1\r\nHost: host.test\r\n\r\n")
         .unwrap();
     sock.flush().unwrap();
-    let reply = read_until_blank(&mut sock).unwrap();
+    let reply = read_head_until_blank(&mut sock).unwrap();
     assert!(reply.contains("method-not-allowed"), "{reply:?}");
     reported.flush();
     let events = log.snapshot(None, None, false).events;
@@ -14603,7 +14565,7 @@ fn a_credential_learned_after_a_tunnel_opens_is_scanned(declared_at_open: bool) 
     )
     .unwrap();
     sock.flush().unwrap();
-    let _ = read_until_blank(&mut sock).unwrap();
+    let _ = read_head_until_blank(&mut sock).unwrap();
     let mut roots = RootCertStore::empty();
     roots.add(proxy_ca_der).unwrap();
     let client_config = client_tls(roots);
@@ -14714,7 +14676,7 @@ fn a_learned_credential_crosses_its_own_services_websocket_when_the_host_writes_
     )
     .unwrap();
     sock.flush().unwrap();
-    let _ = read_until_blank(&mut sock).unwrap();
+    let _ = read_head_until_blank(&mut sock).unwrap();
     let mut roots = RootCertStore::empty();
     roots.add(proxy_ca_der).unwrap();
     let client_config = client_tls(roots);
@@ -14771,7 +14733,7 @@ fn ws_send_from_cage(
     )
     .unwrap();
     sock.flush().unwrap();
-    let _ = read_until_blank(&mut sock).unwrap();
+    let _ = read_head_until_blank(&mut sock).unwrap();
     let mut roots = RootCertStore::empty();
     roots.add(proxy_ca).unwrap();
     let client_config = client_tls(roots);
@@ -14893,7 +14855,7 @@ fn through_proxy_ws_frames(
         "CONNECT {connect_host}:{connect_port} HTTP/1.1\r\n\r\n"
     )?;
     sock.flush()?;
-    let _ = read_until_blank(&mut sock)?;
+    let _ = read_head_until_blank(&mut sock)?;
     let mut roots = RootCertStore::empty();
     roots.add(proxy_ca).unwrap();
     let client_config = client_tls(roots);
@@ -15139,7 +15101,7 @@ fn a_websocket_capture_is_filed_while_the_tunnel_is_still_open() {
         let mut sock = connect_to(&path);
         write!(sock, "CONNECT upstream.test:{port} HTTP/1.1\r\n\r\n").unwrap();
         sock.flush().unwrap();
-        let _ = read_until_blank(&mut sock);
+        let _ = read_head_until_blank(&mut sock);
         let mut roots = RootCertStore::empty();
         roots.add(proxy_ca_der).unwrap();
         let client_config = client_tls(roots);

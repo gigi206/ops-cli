@@ -366,6 +366,28 @@ mod tests {
     }
 
     #[test]
+    fn ca_cert_is_a_pem_certificate_block() {
+        let ca = Ca::ephemeral().unwrap();
+        let pem = ca.ca_cert_pem();
+        assert!(pem.starts_with("-----BEGIN CERTIFICATE-----"));
+        assert!(pem.trim_end().ends_with("-----END CERTIFICATE-----"));
+    }
+
+    #[test]
+    fn leaf_for_caches_per_host() {
+        let ca = Ca::ephemeral().unwrap();
+        let a1 = ca.leaf_for("example.com").unwrap();
+        let a2 = ca.leaf_for("example.com").unwrap();
+        let b = ca.leaf_for("other.com").unwrap();
+        assert!(Arc::ptr_eq(&a1, &a2), "same host reuses one minted leaf");
+        assert!(!Arc::ptr_eq(&a1, &b), "a different host gets its own leaf");
+        assert!(
+            !a1.cert.is_empty() && !b.cert.is_empty(),
+            "each leaf carries a certificate chain"
+        );
+    }
+
+    #[test]
     fn handshakes_racing_on_a_new_host_are_served_one_certificate() {
         let ca = Arc::new(Ca::ephemeral().unwrap());
         let start = Arc::new(std::sync::Barrier::new(8));
