@@ -60,7 +60,19 @@ const config: Config = {
           // The branch the docs workflow publishes from, and the only one that
           // carries docs-site/. `docs/docusaurus` was an early branch name that no
           // longer exists, which made every page's "Edit this page" link a 404.
-          editUrl: 'https://github.com/gigi206/ops-cli/tree/ops-v2/docs-site/',
+          // A provider page is written by scripts/import-examples.mjs from the
+          // recipe it describes, and an edit made to the page is refused by
+          // `check-docs`: its link opens the file it is written from.
+          editUrl: ({ docPath }) => {
+            const recipe = /^secrets\/providers\/(.+)\.md$/.exec(docPath)?.[1];
+            const source =
+              recipe === undefined
+                ? `docs-site/docs/guide/${docPath}`
+                : recipe === 'index'
+                  ? 'docs-site/scripts/import-examples.mjs'
+                  : `examples/secrets/${recipe}/README.md`;
+            return `https://github.com/gigi206/ops-cli/tree/ops-v2/${source}`;
+          },
         },
         blog: false,
         theme: {
