@@ -19,6 +19,7 @@
 #[macro_use]
 mod common;
 use common::fixture::TmpDir;
+use serde_json::json;
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixListener;
@@ -2772,6 +2773,436 @@ fn a_task_verb_that_acts_does_not_take_another_projects_session_for_this_ones() 
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
+}
+
+/// What the session with everything to say answers on its crossing socket, and on its host-only
+/// one.
+fn tells_all_inventory(command: &str) -> String {
+    match command {
+        "LIST" => "task db-query\tparams=sql,limit\tstdout=show\tstderr=hide\ttimeout=20s\t\
+                   missing-tools=psql,jq\toutput=/opt/sbx/task-out/db-query\t\
+                   declared-in=bundle:db\tQuery staging\n\
+                   task build\tparams=\tstdout=show\tstderr=show\ttimeout=3600s\t\
+                   declared-in=project\t\nok\n"
+            .into(),
+        "SECRETS" => "secret PGPASSWORD\ttask=db-query\tencode=raw\tstaging password\n\
+                      secret gh_token\ttask=build\tto=https://api.test\t\nok\n"
+            .into(),
+        other => panic!("the crossing socket was sent {other:?}"),
+    }
+}
+
+fn tells_all_host(command: &str) -> String {
+    match command {
+        "STATUS" => "running 7\ttask=db-query\telapsed_ms=42310\tpid=318204\tstopping=0\t\
+                     detached=1\n\
+                     running 8\ttask=db-query\telapsed_ms=5\tpid=-\tstopping=1\tdetached=1\n\
+                     running 9\ttask=db-query\telapsed_ms=6\tpid=12\tstopping=0\tdetached=0\n\
+                     ok\n"
+            .into(),
+        "LOG" => "dropped=3\nhead=4\n\
+                  event seq=5 cur=1 at=1798000000500 started=1798000000000 exit=0 redacted=2 \
+                  truncated=1 timed_out=0 stopped=0 cut=0 detached=1 elapsed_ms=500 task=db-query\n\
+                  event seq=0 cur=2 at=1798000001000 started=1798000001000 exit=-1 redacted=0 \
+                  truncated=0 timed_out=0 stopped=0 cut=0 detached=0 elapsed_ms=0 task=nope \
+                  refused=no operation is called that\n\
+                  event seq=6 cur=3 at=1798000009000 started=1798000002000 exit=137 redacted=0 \
+                  truncated=0 timed_out=1 stopped=0 cut=1 detached=0 elapsed_ms=7000 task=build\n\
+                  event seq=4 cur=4 at=1798000009500 started=1798000003000 exit=143 redacted=0 \
+                  truncated=0 timed_out=0 stopped=1 cut=0 detached=0 elapsed_ms=6500 task=build\n\
+                  ok\n"
+            .into(),
+        "INFO 5" => "field id\t5\nfield operation\tdb-query\nfield state\tfinished\n\
+                     field finished_at\t1798000000500\nfield elapsed_ms\t500\n\
+                     field detached\tyes\nfield exit\t0\nfield redacted\t2\n\
+                     field declared\tpsql {sql}\nfield declared in\tbundle:db\n\
+                     field parameters\tsql, limit\nfield {sql}\tmatching ^S; required\n\
+                     field {limit}\tone of 1, 2; default 1\nfield timeout_s\t20\n\
+                     field timeout_s_from\tglobal [task.defaults]\nfield max_output\t65536\n\
+                     field max_output_from\tsbx default\nfield spawn\tgit\n\
+                     field git spawns\tssh, gpg\nfield env names\tPGHOST\nfield nonce\tyes\nok\n"
+            .into(),
+        "INFO build" => "field operation\tbuild\nfield pid\t\nfield exit\t-1\nok\n".into(),
+        _ => "err nothing here is called that\n".into(),
+    }
+}
+
+/// A session with a plane of its own: both sockets served, and its project on record when it has
+/// one.
+fn planned_session(
+    data: &Path,
+    project: Option<&Path>,
+    inventory: fn(&str) -> String,
+    host: fn(&str) -> String,
+) -> Standin {
+    let standin = Standin::new();
+    if let Some(project) = project {
+        common::write_session_record(data, standin.pid(), "project", project);
+    }
+    serve_task_socket(data, standin.pid(), "control.sock", inventory);
+    serve_task_socket(data, standin.pid(), "log.sock", host);
+    standin
+}
+
+/// Under `--json`, each listing of the task plane is one document that holds what its table says
+/// and what the table leaves to a warning: the sessions that answered, the ones that did not, and
+/// the entries a log has lost. A count nobody gave is `null` there, never a zero.
+///
+/// Three sessions: one with everything to say, one that declares `build` and refuses to say what it
+/// is running, and one whose answers all stop short.
+#[test]
+fn a_listing_of_the_task_plane_is_one_document() {
+    let dir = TmpDir::new("l");
+    let data = dir.path();
+    let full = planned_session(
+        data,
+        Some(Path::new("/work/api")),
+        tells_all_inventory,
+        tells_all_host,
+    );
+    let refusing = planned_session(
+        data,
+        None,
+        |command| match command {
+            "LIST" => "task build\tparams=\tstdout=show\tstderr=show\ttimeout=30s\t\
+                       declared-in=project\t\nok\n"
+                .into(),
+            _ => "ok\n".into(),
+        },
+        |command| match command {
+            "STATUS" => "err not now\n".into(),
+            "INFO build" => "field operation\tbuild\nok\n".into(),
+            "LOG" => "ok\n".into(),
+            _ => "err nothing here is called that\n".into(),
+        },
+    );
+    let short = planned_session(data, None, |_| String::new(), |_| String::new());
+    let [a, b, c] = [full.pid(), refusing.pid(), short.pid()];
+
+    let run = |args: &[&str]| {
+        run_view(
+            common::isolated_sbx("")
+                .arg("task")
+                .args(args)
+                .arg("--json")
+                .env("XDG_DATA_HOME", data)
+                .env_remove("SBX_TASK_SOCKET"),
+        )
+    };
+    // The document, its rows and sessions in the order of their pids and each `error` taken out of
+    // it, after a check that it is the one the warning on standard error gives.
+    let document = |args: &[&str], code: i32| {
+        let out = run(args);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(code), "{args:?}: {err}");
+        let mut doc = common::json_of(&out);
+        for session in doc["unanswered"].as_array_mut().expect("a list") {
+            let error = session["error"].take();
+            let error = error.as_str().expect("why it did not answer");
+            assert!(!error.is_empty() && err.contains(error), "{error:?}: {err}");
+        }
+        doc
+    };
+    let listed = |doc: &mut serde_json::Value| {
+        for (list, pid) in [("sessions", "pid"), ("unanswered", "pid")] {
+            if let Some(list) = doc.get_mut(list).and_then(|list| list.as_array_mut()) {
+                list.sort_by_key(|session| session[pid].as_u64());
+            }
+        }
+    };
+    let api = json!({ "pid": a, "project": "/work/api" });
+    let unplaced = |pid: u32| json!({ "pid": pid, "project": null });
+    let missing = |pid: u32| json!({ "pid": pid, "error": null });
+    let by_pid = |mut sessions: Vec<serde_json::Value>| {
+        sessions.sort_by_key(|session| session["pid"].as_u64());
+        sessions
+    };
+
+    let db_query = |running: Option<u64>, session: Option<u32>| {
+        json!({
+            "session_pid": session, "name": "db-query", "description": "Query staging",
+            "params": ["sql", "limit"], "timeout_s": 20, "stdout": "show", "stderr": "hide",
+            "output": "/opt/sbx/task-out/db-query", "missing_tools": ["psql", "jq"],
+            "declared_in": "bundle:db", "running": running,
+        })
+    };
+    let build = |session: Option<u32>, timeout: u64, running: Option<u64>| {
+        json!({
+            "session_pid": session, "name": "build", "description": null, "params": [],
+            "timeout_s": timeout, "stdout": "show", "stderr": "show", "output": null,
+            "missing_tools": [], "declared_in": "project", "running": running,
+        })
+    };
+    let invocation = |id: Option<u64>, operation: &str, state: &str| {
+        json!({
+            "session_pid": a, "id": id, "operation": operation, "state": state, "refused": null,
+            "redacted": 0, "truncated": false, "timed_out": false, "stopped": false, "cut": false,
+            "detached": false,
+        })
+    };
+    let with = |mut row: serde_json::Value, more: serde_json::Value| {
+        for (key, value) in more.as_object().expect("an object") {
+            row[key] = value.clone();
+        }
+        row
+    };
+    let log = [
+        with(
+            invocation(Some(5), "db-query", "finished"),
+            json!({
+                "started_epoch_ms": 1_798_000_000_000u64, "at_epoch_ms": 1_798_000_000_500u64,
+                "elapsed_ms": 500, "exit": 0, "redacted": 2, "truncated": true, "detached": true,
+            }),
+        ),
+        with(
+            invocation(None, "nope", "refused"),
+            json!({
+                "started_epoch_ms": 1_798_000_001_000u64, "at_epoch_ms": 1_798_000_001_000u64,
+                "elapsed_ms": 0, "exit": null, "refused": "no operation is called that",
+            }),
+        ),
+        with(
+            invocation(Some(6), "build", "timed out"),
+            json!({
+                "started_epoch_ms": 1_798_000_002_000u64, "at_epoch_ms": 1_798_000_009_000u64,
+                "elapsed_ms": 7000, "exit": 137, "timed_out": true, "cut": true,
+            }),
+        ),
+        with(
+            invocation(Some(4), "build", "stopped"),
+            json!({
+                "started_epoch_ms": 1_798_000_003_000u64, "at_epoch_ms": 1_798_000_009_500u64,
+                "elapsed_ms": 6500, "exit": 143, "stopped": true,
+            }),
+        ),
+    ];
+    let live = |id: u64, elapsed: u64, pid: Option<u64>, state: &str| {
+        json!({
+            "session_pid": a, "id": id, "operation": "db-query", "elapsed_ms": elapsed,
+            "pid": pid, "state": state,
+        })
+    };
+    let secrets = [
+        json!({
+            "session_pid": a, "name": "PGPASSWORD", "operation": "db-query", "encode": "raw",
+            "to": null, "description": "staging password",
+        }),
+        json!({
+            "session_pid": a, "name": "gh_token", "operation": "build", "encode": null,
+            "to": "https://api.test", "description": null,
+        }),
+    ];
+    let all = by_pid(vec![api.clone(), unplaced(b)]);
+    let evicted = json!([{ "pid": a, "count": 3 }]);
+    let a_text = a.to_string();
+    let alone = ["--session", a_text.as_str()];
+
+    let mut wrong = Vec::new();
+    for (args, code, mut want) in [
+        (
+            vec!["list"],
+            0,
+            json!({
+                "operations": [db_query(Some(3), Some(a)), build(Some(a), 3600, Some(0)),
+                               build(Some(b), 30, None)],
+                "sessions": all, "unanswered": [missing(c)],
+            }),
+        ),
+        (
+            vec!["list", "build", alone[0], alone[1]],
+            0,
+            json!({
+                "operations": [build(Some(a), 3600, Some(0))], "sessions": [api],
+                "unanswered": [],
+            }),
+        ),
+        (
+            vec!["secrets"],
+            0,
+            json!({ "credentials": secrets, "sessions": all, "unanswered": [missing(c)] }),
+        ),
+        (
+            vec!["status"],
+            0,
+            json!({
+                "running": [live(7, 42310, Some(318_204), "detached"), live(8, 5, None, "stopping"),
+                            live(9, 6, Some(12), "running")],
+                "sessions": [api], "unanswered": by_pid(vec![missing(b), missing(c)]),
+            }),
+        ),
+        // Declared there and not running: what the table says in a sentence is an empty list.
+        (
+            vec!["status", "build", alone[0], alone[1]],
+            0,
+            json!({ "running": [], "sessions": [api], "unanswered": [] }),
+        ),
+        (
+            vec!["status", "99", alone[0], alone[1]],
+            0,
+            json!({ "running": [], "sessions": [api], "unanswered": [] }),
+        ),
+        // A session that did not answer may hold it.
+        (
+            vec!["status", "99"],
+            1,
+            json!({
+                "running": [], "sessions": [api],
+                "unanswered": by_pid(vec![missing(b), missing(c)]),
+            }),
+        ),
+        (
+            vec!["logs"],
+            0,
+            json!({
+                "invocations": log, "evicted": evicted, "sessions": all,
+                "unanswered": [missing(c)],
+            }),
+        ),
+        (
+            vec!["logs", "6", alone[0], alone[1]],
+            0,
+            json!({
+                "invocations": [log[2]], "evicted": evicted, "sessions": [api],
+                "unanswered": [],
+            }),
+        ),
+        (
+            vec!["logs", "99", alone[0], alone[1]],
+            0,
+            json!({ "invocations": [], "evicted": evicted, "sessions": [api], "unanswered": [] }),
+        ),
+        (
+            vec!["show", "5", alone[0], alone[1]],
+            0,
+            json!({
+                "session_pid": a, "project": "/work/api",
+                "fields": {
+                    "id": 5, "operation": "db-query", "state": "finished",
+                    "at_epoch_ms": 1_798_000_000_500u64, "elapsed_ms": 500, "detached": true,
+                    "exit": 0, "redacted": 2, "declared": "psql {sql}", "declared_in": "bundle:db",
+                    "parameters": "sql, limit", "timeout_s": 20, "max_output": 65536,
+                    "spawn": "git", "env_names": "PGHOST", "nonce": true,
+                },
+                "parameter_bounds": {
+                    "sql": "matching ^S; required", "limit": "one of 1, 2; default 1",
+                },
+                "spawned_programs": { "git": "ssh, gpg" },
+                "inherited_from": {
+                    "timeout_s": "global [task.defaults]", "max_output": "sbx default",
+                },
+                "also_declared_in": [], "unanswered": [],
+            }),
+        ),
+    ] {
+        let mut doc = document(&args, code);
+        listed(&mut doc);
+        listed(&mut want);
+        // Which session's rows come first is the order the planes are found in.
+        for rows in ["operations", "credentials", "running", "invocations"] {
+            for doc in [&mut doc, &mut want] {
+                if let Some(rows) = doc.get_mut(rows).and_then(|rows| rows.as_array_mut()) {
+                    rows.sort_by_key(|row| row["session_pid"].as_u64());
+                }
+            }
+        }
+        if doc != want {
+            wrong.push(format!("{args:?}\n  got  {doc}\n  want {want}"));
+        }
+    }
+
+    // A name two sessions declare: one answers, the other is named, and so is the one that could
+    // not be read.
+    let mut doc = document(&["show", "build"], 0);
+    listed(&mut doc);
+    let (first, other) = match doc["session_pid"] == json!(a) {
+        true => (a, b),
+        false => (b, a),
+    };
+    let fields = match first == a {
+        true => json!({ "operation": "build", "pid": null, "exit": -1 }),
+        false => json!({ "operation": "build" }),
+    };
+    let named = (
+        &doc["session_pid"],
+        &doc["fields"],
+        &doc["also_declared_in"],
+        &doc["unanswered"],
+    );
+    if named
+        != (
+            &json!(first),
+            &fields,
+            &json!([other]),
+            &json!([missing(c)]),
+        )
+    {
+        wrong.push(format!("show build: {doc}"));
+    }
+
+    // Inside a cage the one plane has no session to name, and none to count what is running.
+    let plane = data.join("sbx/tasks").join(&a_text).join("control.sock");
+    let out = run_view(
+        common::isolated_sbx("")
+            .args(["task", "list", "--json"])
+            .env("XDG_DATA_HOME", data)
+            .env("SBX_TASK_SOCKET", &plane),
+    );
+    let doc = common::json_of(&out);
+    let want = json!({
+        "operations": [db_query(None, None), build(None, 3600, None)],
+        "sessions": [{ "pid": null, "project": null }], "unanswered": [],
+    });
+    if doc != want {
+        wrong.push(format!("in a cage\n  got  {doc}\n  want {want}"));
+    }
+
+    // A name nothing declares is refused as it is without the flag, and `stop` lists nothing.
+    for args in [
+        &["list", "nope", alone[0], alone[1]][..],
+        &["secrets", "nope", alone[0], alone[1]],
+        &["status", "nope", alone[0], alone[1]],
+        &["logs", "nobody", alone[0], alone[1]],
+        &["show", "nope", alone[0], alone[1]],
+        &["stop", "7", alone[0], alone[1]],
+    ] {
+        let out = run(args);
+        if out.status.code() != Some(2) || !out.stdout.is_empty() || out.stderr.is_empty() {
+            wrong.push(format!("{args:?}: {out:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Under `--json`, a session that offers no operation and runs none is an empty list on each
+/// listing, where the table says so in a sentence.
+#[test]
+fn an_empty_listing_of_the_task_plane_is_an_empty_list() {
+    let dir = TmpDir::new("l");
+    let data = dir.path();
+    let nothing: fn(&str) -> String = |_| "ok\n".into();
+    let standin = planned_session(data, None, nothing, nothing);
+    let sessions = json!([{ "pid": standin.pid(), "project": null }]);
+    let empty = json!({ "sessions": sessions, "unanswered": [] });
+    for (verb, rows) in [
+        ("list", "operations"),
+        ("secrets", "credentials"),
+        ("status", "running"),
+        ("logs", "invocations"),
+    ] {
+        let out = run_view(
+            common::isolated_sbx("")
+                .args(["task", verb, "--json"])
+                .env("XDG_DATA_HOME", data)
+                .env_remove("SBX_TASK_SOCKET"),
+        );
+        let mut want = empty.clone();
+        want[rows] = json!([]);
+        if verb == "logs" {
+            want["evicted"] = json!([]);
+        }
+        assert_eq!(common::json_of(&out), want, "{verb}");
+        assert_eq!(out.status.code(), Some(0), "{verb}");
+    }
 }
 
 /// Under `--json`, a refusal of `task result` names the invocation asked for, which the caller has

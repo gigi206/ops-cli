@@ -5,14 +5,14 @@ description: "List and invoke the declared operations a session offers, and read
 # `sbx task`
 
 ```
-sbx task list [<operation>] [--session <id>]
-sbx task secrets [<operation>] [--session <id>]
+sbx task list [<operation>] [--session <id>] [--json]
+sbx task secrets [<operation>] [--session <id>] [--json]
 sbx task run <operation> [-p|--param KEY=VALUE]... [-e|--env KEY=VALUE]... [--detach] [--session <id>] [--json]
 sbx task result <invocation> [--session <id>] [--json]
-sbx task status [<invocation>|<operation>] [--session <id>]
-sbx task show <invocation>|<operation> [--session <id>]
+sbx task status [<invocation>|<operation>] [--session <id>] [--json]
+sbx task show <invocation>|<operation> [--session <id>] [--json]
 sbx task stop <invocation>|<operation> [--session <id>]
-sbx task logs [<invocation>|<operation>] [--session <id>]
+sbx task logs [<invocation>|<operation>] [--session <id>] [--json]
 ```
 
 Use the **declared operations** a session offers: fixed commands sbx runs on a caller's behalf, in
@@ -101,7 +101,7 @@ See also: [`[task]`](../configuration/task) · [`sbx secret list`](secret) ·
 ## `list`
 
 ```
-sbx task list [<operation>] [--session <id>]
+sbx task list [<operation>] [--session <id>] [--json]
 ```
 
 One row per operation. The line above the table says which session answered and what project it runs
@@ -195,12 +195,12 @@ launched from this directory. When several offer some, or when the only one was 
 another directory, a parent of this one included, they list what is running and exit 2.
 
 Name an operation to show only that one. Inside the cage the session is implicit: a caller may only
-reach its own.
+reach its own. `--json` prints the operations as [one document](#the-listings-as-json).
 
 ## `secrets`
 
 ```
-sbx task secrets [<operation>] [--session <id>]
+sbx task secrets [<operation>] [--session <id>] [--json]
 ```
 
 The credentials the operations carry: the variable name, the operation it belongs to, the encoding it
@@ -219,7 +219,8 @@ gh_token    gh-issue   wire -> https://api.github.com  read-only GitHub API toke
 while `wire -> <destination>` means sbx attaches it to the request and the command never holds it at all.
 
 A credential's name is what a substituted value is reported as (`${PGPASSWORD}`) if it ever reaches
-the output, so keep names non-sensitive.
+the output, so keep names non-sensitive. `--json` prints the credentials as
+[one document](#the-listings-as-json).
 
 ## `run`
 
@@ -412,7 +413,7 @@ waited for it, and was never kept here.
 ## `status`
 
 ```
-sbx task status [<invocation>|<operation>] [--session <id>]
+sbx task status [<invocation>|<operation>] [--session <id>] [--json]
 ```
 
 What the session is running **right now**: host-only.
@@ -441,12 +442,12 @@ start to finish.
 **The verbs share one number.** The id `status` shows is the id `stop` takes, the id `result`
 collects a detached one by, the id `logs` carries once the invocation is over, and the id a stopped
 `run` names in its report, so `sbx task status 7` while it runs and `sbx task logs 7` afterwards are
-the same invocation.
+the same invocation. `--json` prints the invocations as [one document](#the-listings-as-json).
 
 ## `show`
 
 ```
-sbx task show <invocation>|<operation> [--session <id>]
+sbx task show <invocation>|<operation> [--session <id>] [--json]
 ```
 
 Everything about **one** of them, host-only. The listings answer "what is there" a line at a time;
@@ -510,7 +511,8 @@ this can reach, so their absence is structural rather than a filter that could b
 shown is their names, which is what a substituted value is reported as anyway. The `command` line is
 the task's own, with this invocation's parameters substituted in: a credential never travels there.
 
-A field with nothing to say is left out rather than printed blank.
+A field with nothing to say is left out rather than printed blank. `--json` prints the fields as
+[one document](#the-listings-as-json).
 
 ## `stop`
 
@@ -552,7 +554,7 @@ as the stopped command left it: partial, and only the next invocation clears it.
 ## `logs`
 
 ```
-sbx task logs [<invocation>|<operation>] [--session <id>]
+sbx task logs [<invocation>|<operation>] [--session <id>] [--json]
 ```
 
 The session's invocation log, **host-only**, because the recorded party does not get to read the
@@ -587,4 +589,69 @@ Name an operation to see only its invocations, or an invocation id to see just t
 Neither the command nor any parameter value is recorded: the command is fixed by the declaration, and
 a value can carry a secret. The log is in-RAM, bounded (512 invocations, and it says how many older
 ones fell out), and dies with the session, unless [`[observe] record`](../configuration/observe)
-keeps it on disk, where [`sbx logs <id>`](logs) reads it once the session is over.
+keeps it on disk, where [`sbx logs <id>`](logs) reads it once the session is over. `--json` prints
+the invocations as [one document](#the-listings-as-json).
+
+## The listings as JSON
+
+On the host, `list`, `secrets`, `status`, `show` and `logs` take `--json`, for a program to read.
+Standard output then holds one document and nothing else. The warnings stay on standard error, and
+the exit code is the one the table has. A name no session is known to declare prints no document,
+and neither do sessions none of which could be read: standard error says why, as it does for the
+table.
+
+```
+$ sbx task status --json
+{
+  "running": [
+    {
+      "elapsed_ms": 42310,
+      "id": 7,
+      "operation": "nightly-dump",
+      "pid": 318204,
+      "session_pid": 318106,
+      "state": "detached"
+    }
+  ],
+  "sessions": [
+    {
+      "pid": 318106,
+      "project": "/home/you/work/api"
+    }
+  ],
+  "unanswered": []
+}
+```
+
+An empty listing is an empty list, never a sentence, and a value there is none of is `null`. Every
+listing names the sessions it is from, those that hold nothing included, and the ones it lacks:
+
+| Key | Value |
+|---|---|
+| `sessions` | the sessions that answered, each with its `pid` and the `project` it was launched from |
+| `unanswered` | the sessions that did not, each with its `pid` and the `error`. While there is one, the listing is partial |
+
+Each row carries the `session_pid` it belongs to, whether or not the table would show a `SESSION`
+column, and its own keys:
+
+| Verb | List | Keys of a row |
+|---|---|---|
+| `list` | `operations` | `name`, `description`, `params` (the names), `timeout_s`, `stdout` and `stderr` (`show` or `hide`), `output` (the directory it writes into), `missing_tools`, `declared_in`, and `running`, how many invocations are live, `null` when the session did not say |
+| `secrets` | `credentials` | `name`, `operation`, `description`, and either `encode`, the form the command's environment carries it in, or `to`, the destination sbx attaches it to; the other is `null` |
+| `status` | `running` | `id`, `operation`, `elapsed_ms`, `pid`, `state` |
+| `logs` | `invocations` | `id` (`null` for a request refused before it was admitted), `operation`, `state`, `started_epoch_ms`, `at_epoch_ms` (when it ended), `elapsed_ms`, `exit` (`null` when nothing ran), `refused` (the reason, or `null`), `redacted`, `truncated`, `timed_out`, `stopped`, `cut`, `detached` |
+
+`logs` adds `evicted`, one `{"pid": …, "count": …}` for each session whose older invocations fell
+out of its log.
+
+`show` answers about one thing, so its document is that thing and not a list:
+
+| Key | Value |
+|---|---|
+| `session_pid`, `project` | the session that answered |
+| `fields` | the lines of the text form, under the same names with `_` for a space. A number is a number, times in milliseconds (`elapsed_ms`, and `at_epoch_ms` for when it ended), `detached` and `nonce` are `true` when they are there, and a list is one text, its items apart by a comma and a space |
+| `parameter_bounds` | what the value of each parameter must satisfy, by name |
+| `spawned_programs` | what each program the command may run may run in turn, by program |
+| `inherited_from` | the ceilings the operation did not set itself, each with where it comes from |
+| `also_declared_in` | the other sessions that declare the same name |
+| `unanswered` | as in the listings |

@@ -1227,13 +1227,17 @@ pub(super) const PAGES: &[Page] = &[
     },
     Page {
         path: &["task", "list"],
-        synopsis: "sbx task list [<operation>] [--session <id>]  (alias: sbx task ls)",
+        synopsis: "sbx task list [<operation>] [--session <id>] [--json]  (alias: sbx task ls)",
         summary: "the operations a session offers, with their parameters and ceilings",
         options: &[
             ("<operation>", "show only this one; omit it for all of them"),
             (
                 "--session <id>",
                 "the session to ask (host-side, when several offer operations)",
+            ),
+            (
+                "--json",
+                "print the operations as one JSON document on stdout (host-side only)",
             ),
         ],
         details: "One row per operation: its name, its parameter names and its timeout. A column appears\n\
@@ -1267,11 +1271,15 @@ pub(super) const PAGES: &[Page] = &[
     },
     Page {
         path: &["task", "secrets"],
-        synopsis: "sbx task secrets [<operation>] [--session <id>]",
+        synopsis: "sbx task secrets [<operation>] [--session <id>] [--json]",
         summary: "the credentials the operations carry — names and descriptions only",
         options: &[
             ("<operation>", "show only what this one carries"),
             ("--session <id>", "the session to ask"),
+            (
+                "--json",
+                "print the credentials as one JSON document on stdout (host-side only)",
+            ),
         ],
         details: "Names, the operation each belongs to, the encoding it is rendered with, and its\n\
             description. Never a value, and never a source locator: what a caller needs to know is\n\
@@ -1376,7 +1384,7 @@ pub(super) const PAGES: &[Page] = &[
     },
     Page {
         path: &["task", "status"],
-        synopsis: "sbx task status [<invocation>|<operation>] [--session <id>]",
+        synopsis: "sbx task status [<invocation>|<operation>] [--session <id>] [--json]",
         summary: "the operations this session is running right now (host-only)",
         options: &[
             (
@@ -1386,6 +1394,10 @@ pub(super) const PAGES: &[Page] = &[
             (
                 "--session <id>",
                 "the session to ask, when several offer operations",
+            ),
+            (
+                "--json",
+                "print the invocations as one JSON document on stdout",
             ),
         ],
         details: "One line per invocation in flight: its id, which operation it is, how long it has been\n\
@@ -1402,7 +1414,7 @@ pub(super) const PAGES: &[Page] = &[
     },
     Page {
         path: &["task", "show"],
-        synopsis: "sbx task show <invocation>|<operation> [--session <id>]",
+        synopsis: "sbx task show <invocation>|<operation> [--session <id>] [--json]",
         summary: "everything about one invocation or one operation (host-only)",
         options: &[
             (
@@ -1412,6 +1424,10 @@ pub(super) const PAGES: &[Page] = &[
             (
                 "--session <id>",
                 "which session to ask, when several declare the same name",
+            ),
+            (
+                "--json",
+                "print what the session says of it as one JSON document on stdout",
             ),
         ],
         details: "The listings answer \"what is there\" a line at a time; this answers \"what is *that*\" in\n\
@@ -1461,7 +1477,7 @@ pub(super) const PAGES: &[Page] = &[
     },
     Page {
         path: &["task", "logs"],
-        synopsis: "sbx task logs [<invocation>|<operation>] [--session <id>]  (alias: sbx task log)",
+        synopsis: "sbx task logs [<invocation>|<operation>] [--session <id>] [--json]  (alias: sbx task log)",
         summary: "a session's invocation log (host-only)",
         options: &[
             (
@@ -1469,6 +1485,10 @@ pub(super) const PAGES: &[Page] = &[
                 "only this invocation id, or only this operation's invocations",
             ),
             ("--session <id>", "the session whose log to read"),
+            (
+                "--json",
+                "print the invocations as one JSON document on stdout",
+            ),
         ],
         details: "One line per invocation: its id, when it finished, which operation, the exit code, how\n\
             many credential values were substituted out, whether the output was truncated, whether\n\

@@ -21,6 +21,9 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use serde_json::{Value, json};
+
+use crate::cli::json_epoch_ms;
 use crate::sandbox::task_control::{TASK_SOCKET_ENV, client};
 use std::io::IsTerminal;
 
@@ -94,6 +97,15 @@ impl Plane {
             diag::visible_path(project),
             pal.reset
         );
+    }
+
+    /// The directory this plane's session was launched from, as a document holds it: none in a
+    /// cage, and none where no record of the session says.
+    fn project(&self) -> Value {
+        match &self.session {
+            Some((_, project)) => said(&project.display().to_string()),
+            None => Value::Null,
+        }
     }
 
     /// This plane's session id as a table cell.
@@ -383,7 +395,11 @@ pub(crate) struct CarriedSecret {
     pub(crate) name: String,
     /// The operation that carries it.
     pub(crate) task: Option<String>,
-    /// How the command is given it: in its environment, or never, for one put on the wire.
+    /// The encoding it is rendered with, for one the command has in its environment.
+    encode: Option<String>,
+    /// Where it is sent, for one put on the wire, which the command never holds.
+    to: Option<String>,
+    /// Which of the two it is, as a reader is told it.
     pub(crate) delivery: String,
     pub(crate) description: String,
 }
@@ -399,14 +415,16 @@ impl CarriedSecret {
         CarriedSecret {
             name,
             task: map.get("task").map(|task| task.to_string()),
+            encode: map.get("encode").map(|form| form.to_string()),
+            to: map.get("to").map(|to| to.to_string()),
             delivery: secret_delivery(&map),
             description,
         }
     }
 }
 
-/// `sbx task list [<operation>] [--session <id>]`: the operations on offer, with their parameters
-/// and ceilings — across every session that offers any, unless one is named.
+/// `sbx task list [<operation>] [--session <id>] [--json]`: the operations on offer, with their
+/// parameters and ceilings — across every session that offers any, unless one is named.
 ///
 /// Only the columns that carry something are printed. Every operation shows its stream dispositions
 /// and none of them declares an output directory in the common case, so fixed columns would spend
@@ -425,14 +443,26 @@ fn task_list(args: &[OsString]) -> ExitCode {
         Ok(found) => found,
         Err(code) => return code,
     };
-    found.announce();
+    if !listing.json {
+        found.announce();
+    }
     let Gathered {
         rows: all,
         answered,
         unread,
     } = found;
+    let document = |rows: Vec<Value>| {
+        let found = json!({ "operations": rows });
+        print_listing("list", found, &answered, &unread, ExitCode::SUCCESS)
+    };
     if all.is_empty() && (unread.is_empty() || listing.operation.is_none()) {
-        return nothing_found(&unread, "no declared operations");
+        if listing.json {
+            return document(Vec::new());
+        }
+        if unread.is_empty() {
+            outln!("no declared operations");
+        }
+        return ExitCode::SUCCESS;
     }
     let rows: Vec<(String, client::TaskRow)> = match &listing.operation {
         None => all,
@@ -454,10 +484,10 @@ fn task_list(args: &[OsString]) -> ExitCode {
 
     let sessions: Vec<String> = rows.iter().map(|(s, _)| s.clone()).collect();
     let inventory: Vec<client::TaskRow> = rows.into_iter().map(|(_, r)| r).collect();
-    let (running, unread) = running_now(&answered);
+    let (running, uncounted) = running_now(&answered);
     // Said, and the listing still exits 0: what it lists, the declared operations, was read whole,
     // and only the count beside them is missing.
-    for (plane, e) in &unread {
+    for (plane, e) in &uncounted {
         let how = if sandbox::lens::unanswered(e) {
             "did not answer in full"
         } else {
@@ -467,6 +497,22 @@ fn task_list(args: &[OsString]) -> ExitCode {
             "task ls: session {} {how} ({e}), so its running invocations are not counted",
             plane.describe()
         ));
+    }
+    if listing.json {
+        // A count is given where a session gave one: none reads as not known, and never as zero.
+        let counted = |session: &str| {
+            let this = |plane: &Plane| plane.cell() == session;
+            answered
+                .iter()
+                .any(|plane| plane.host.is_some() && this(plane))
+                && !uncounted.iter().any(|(plane, _)| this(plane))
+        };
+        let rows = inventory.iter().zip(&sessions).map(|(row, session)| {
+            let count = running.get(&(session.clone(), row.name.clone()));
+            let count = counted(session).then(|| count.copied().unwrap_or(0));
+            operation_row(session, row, count)
+        });
+        return document(rows.collect());
     }
     let mut table = list_table(&inventory, &running, &sessions);
     with_session_column(
@@ -493,6 +539,88 @@ fn task_list(args: &[OsString]) -> ExitCode {
         );
     }
     ExitCode::SUCCESS
+}
+
+/// The session of a row as a document names it, from its cell: `null` in a cage, which reaches the
+/// one plane the environment names.
+fn session_pid(cell: &str) -> Value {
+    cell.parse::<u32>().map_or(Value::Null, Value::from)
+}
+
+/// A text as a document holds it, `null` for one there is none of.
+fn said(text: &str) -> Value {
+    match text {
+        "" => Value::Null,
+        text => text.into(),
+    }
+}
+
+/// The names of a comma-separated field.
+fn names(list: Option<&&str>) -> Vec<String> {
+    let list = list.copied().unwrap_or_default();
+    (list.split(',').filter(|name| !name.is_empty()))
+        .map(str::to_string)
+        .collect()
+}
+
+/// A number the plane wrote, `null` where it wrote none. One wider than the document holds is its
+/// ceiling ([`json_epoch_ms`]).
+fn number(text: &str) -> Value {
+    match (text.parse::<u128>(), text.parse::<i64>()) {
+        (Ok(n), _) => json_epoch_ms(n).into(),
+        (_, Ok(n)) => n.into(),
+        _ => Value::Null,
+    }
+}
+
+/// Print the document of a listing: `found`, its rows under their name, and beside them the
+/// sessions they are from, those that hold none included, and the sessions that are there and did
+/// not give theirs (`unanswered`), so that a partial listing never reads as a whole one. `code` is
+/// the exit the listing earned.
+fn print_listing(
+    verb: &str,
+    mut found: Value,
+    answered: &[&Plane],
+    unread: &Unread,
+    code: ExitCode,
+) -> ExitCode {
+    found["sessions"] = (answered.iter())
+        .map(|plane| json!({ "pid": session_pid(&plane.cell()), "project": plane.project() }))
+        .collect();
+    found["unanswered"] = unanswered(unread);
+    match print_json(&format!("task {verb}"), &found) {
+        Ok(()) => code,
+        Err(code) => code,
+    }
+}
+
+/// The sessions that are there and did not answer, each with why.
+fn unanswered(unread: &Unread) -> Value {
+    unread
+        .iter()
+        .map(|(plane, e)| json!({ "pid": session_pid(&plane.cell()), "error": e.to_string() }))
+        .collect()
+}
+
+/// One operation of `session`, for `list --json`. `running` is how many of its invocations are
+/// live, or none where the session did not say.
+fn operation_row(session: &str, row: &client::TaskRow, running: Option<usize>) -> Value {
+    let (fields, description) = split_fields(&row.fields);
+    let text = |key: &str| said(fields.get(key).copied().unwrap_or_default());
+    let timeout = fields.get("timeout").copied().unwrap_or_default();
+    json!({
+        "session_pid": session_pid(session),
+        "name": row.name,
+        "description": said(&description),
+        "params": names(fields.get("params")),
+        "timeout_s": number(timeout.trim_end_matches('s')),
+        "stdout": text("stdout"),
+        "stderr": text("stderr"),
+        "output": text("output"),
+        "missing_tools": names(fields.get("missing-tools")),
+        "declared_in": text("declared-in"),
+        "running": running,
+    })
 }
 
 /// The inventory laid out in columns, with the two facts the table can only gesture at.
@@ -667,8 +795,8 @@ fn list_table(
     }
 }
 
-/// `sbx task secrets [<operation>] [--session <id>]`: the credentials the operations carry — names
-/// and descriptions only.
+/// `sbx task secrets [<operation>] [--session <id>] [--json]`: the credentials the operations carry
+/// — names and descriptions only.
 fn task_secrets(args: &[OsString]) -> ExitCode {
     let listing = match listing_args(args, "secrets") {
         Ok(l) => l,
@@ -682,10 +810,23 @@ fn task_secrets(args: &[OsString]) -> ExitCode {
         Ok(found) => found,
         Err(code) => return code,
     };
-    found.announce();
+    if !listing.json {
+        found.announce();
+    }
     let Gathered {
-        rows: all, unread, ..
+        rows: all,
+        answered,
+        unread,
     } = found;
+    let document = |rows: Vec<Value>, code: ExitCode| {
+        print_listing(
+            "secrets",
+            json!({ "credentials": rows }),
+            &answered,
+            &unread,
+            code,
+        )
+    };
     let rows: Vec<(String, String)> = match &listing.operation {
         None => all,
         Some(name) => all
@@ -695,19 +836,38 @@ fn task_secrets(args: &[OsString]) -> ExitCode {
             .collect(),
     };
     if rows.is_empty() {
-        return match &listing.operation {
-            Some(name) => empty_or_unknown(
-                &planes,
-                &unread,
-                "secrets",
-                name,
-                &format!("`{}` carries no credentials", diag::visible(name)),
-            ),
-            None => nothing_found(
-                &unread,
-                "no credentials are carried by the declared operations",
-            ),
+        let asked = match &listing.operation {
+            Some(name) => Asked::Operation(name),
+            None => Asked::All,
         };
+        let code = match found_nothing(&planes, &unread, "secrets", asked) {
+            Ok(code) => code,
+            Err(refused) => return refused,
+        };
+        if listing.json {
+            return document(Vec::new(), code);
+        }
+        if unread.is_empty() {
+            match &listing.operation {
+                Some(name) => outln!("`{}` carries no credentials", diag::visible(name)),
+                None => outln!("no credentials are carried by the declared operations"),
+            }
+        }
+        return code;
+    }
+    if listing.json {
+        let rows = rows.iter().map(|(session, row)| {
+            let carried = CarriedSecret::from_row(row);
+            json!({
+                "session_pid": session_pid(session),
+                "name": carried.name,
+                "operation": carried.task,
+                "encode": carried.encode,
+                "to": carried.to,
+                "description": said(&carried.description),
+            })
+        });
+        return document(rows.collect(), ExitCode::SUCCESS);
     }
     let sessions: Vec<String> = rows.iter().map(|(s, _)| s.clone()).collect();
     let rows: Vec<String> = rows.into_iter().map(|(_, r)| r).collect();
@@ -1210,8 +1370,19 @@ fn run_as_json(verb: &str, name: Option<&str>, result: &client::RunResult) -> Ex
     }
 }
 
-/// `sbx task status [<invocation>|<operation>] [--session <id>]`: the invocations running right now,
-/// across every session offering operations unless one is named.
+/// What an invocation in flight is doing. Detached is part of it rather than a fact of its own: a
+/// reader looking at a live invocation wants one answer to "what is this doing", and an invocation
+/// is either being waited for or not. `stopping` still wins — it is the more urgent fact.
+fn state_of(fields: &BTreeMap<&str, &str>) -> &'static str {
+    match (fields.get("stopping"), fields.get("detached")) {
+        (Some(&"1"), _) => "stopping",
+        (_, Some(&"1")) => "detached",
+        _ => "running",
+    }
+}
+
+/// `sbx task status [<invocation>|<operation>] [--session <id>] [--json]`: the invocations running
+/// right now, across every session offering operations unless one is named.
 fn task_status(args: &[OsString]) -> ExitCode {
     let listing = match listing_args(args, "status") {
         Ok(l) => l,
@@ -1225,10 +1396,23 @@ fn task_status(args: &[OsString]) -> ExitCode {
         Ok(found) => found,
         Err(code) => return code,
     };
-    found.announce();
+    if !listing.json {
+        found.announce();
+    }
     let Gathered {
-        rows: all, unread, ..
+        rows: all,
+        answered,
+        unread,
     } = found;
+    let document = |rows: Vec<Value>, code: ExitCode| {
+        print_listing(
+            "status",
+            json!({ "running": rows }),
+            &answered,
+            &unread,
+            code,
+        )
+    };
     let rows: Vec<(String, sandbox::task_control::StatusRow)> = match &listing.operation {
         None => all,
         // An id or a name, the same way `stop` takes either — the id is what a stopped invocation's
@@ -1242,26 +1426,40 @@ fn task_status(args: &[OsString]) -> ExitCode {
         },
     };
     if rows.is_empty() {
-        let Some(target) = &listing.operation else {
-            return nothing_found(&unread, "no operation is running");
+        let asked = listing.asked();
+        let code = match found_nothing(&planes, &unread, "status", asked) {
+            Ok(code) => code,
+            Err(refused) => return refused,
         };
-        // An id names an invocation, which either runs or is over — there is no inventory to check
-        // it against, and where it went is a question the log answers.
-        if target.parse::<u64>().is_ok() {
-            if !unread.is_empty() {
-                return ExitCode::FAILURE;
-            }
-            outln!("invocation {target} is not running");
-            diag::hint("       `sbx task logs` holds it if it has already finished.");
-            return ExitCode::SUCCESS;
+        if listing.json {
+            return document(Vec::new(), code);
         }
-        return empty_or_unknown(
-            &planes,
-            &unread,
-            "status",
-            target,
-            &format!("`{}` is not running", diag::visible(target)),
-        );
+        if unread.is_empty() {
+            match asked {
+                Asked::All => outln!("no operation is running"),
+                Asked::Invocation(id) => {
+                    outln!("invocation {id} is not running");
+                    diag::hint("       `sbx task logs` holds it if it has already finished.");
+                }
+                Asked::Operation(name) => outln!("`{}` is not running", diag::visible(name)),
+            }
+        }
+        return code;
+    }
+    if listing.json {
+        let rows = rows.iter().map(|(session, row)| {
+            let fields = key_values(&row.fields);
+            let field = |key: &str| fields.get(key).copied().unwrap_or_default();
+            json!({
+                "session_pid": session_pid(session),
+                "id": row.id,
+                "operation": said(field("task")),
+                "elapsed_ms": number(field("elapsed_ms")),
+                "pid": number(field("pid")),
+                "state": state_of(&fields),
+            })
+        });
+        return document(rows.collect(), ExitCode::SUCCESS);
     }
     let sessions: Vec<String> = rows.iter().map(|(s, _)| s.clone()).collect();
     let mut table: Vec<Vec<String>> = rows
@@ -1276,14 +1474,7 @@ fn task_status(args: &[OsString]) -> ExitCode {
                     .map(format_elapsed)
                     .unwrap_or_else(|| NONE.to_string()),
                 f.get("pid").copied().unwrap_or(NONE).to_string(),
-                // Detached is part of the state rather than a column of its own: a reader looking at
-                // a live invocation wants one answer to "what is this doing", and an invocation is
-                // either being waited for or not. `stopping` still wins — it is the more urgent fact.
-                match (f.get("stopping"), f.get("detached")) {
-                    (Some(&"1"), _) => "stopping".to_string(),
-                    (_, Some(&"1")) => "detached".to_string(),
-                    _ => "running".to_string(),
-                },
+                state_of(&f).to_string(),
             ]
         })
         .collect();
@@ -1333,7 +1524,62 @@ fn ambiguous_across_sessions(target: &str, answers: usize) -> bool {
     answers > 1 && target.parse::<u64>().is_ok()
 }
 
-/// `sbx task show <invocation>|<operation> [--session <id>]`: everything about one of them.
+/// The fields of `show` that are a number on the plane's side.
+const NUMBERS: [&str; 7] = [
+    "id",
+    "pid",
+    "elapsed_ms",
+    "exit",
+    "redacted",
+    "timeout_s",
+    "max_output",
+];
+
+/// What `plane` says of one thing, for `show --json`: each field as it is, without the rendering
+/// [`shown_fields`] gives it. Three kinds of row are keyed by a name the declaration chose, and
+/// each has an object of its own, so that no such name can read as a field. `also` are the other
+/// sessions that declare it.
+fn show_document(
+    plane: &Plane,
+    fields: &[(String, String)],
+    also: &[String],
+    unread: &Unread,
+) -> Value {
+    let (mut facts, mut inherited) = (serde_json::Map::new(), serde_json::Map::new());
+    let (mut bounds, mut spawns) = (serde_json::Map::new(), serde_json::Map::new());
+    for (key, value) in fields {
+        let text = Value::from(value.as_str());
+        let bound = key.strip_prefix('{').and_then(|key| key.strip_suffix('}'));
+        if let Some(parameter) = bound {
+            bounds.insert(parameter.to_string(), text);
+        } else if let Some(program) = key.strip_suffix(" spawns") {
+            spawns.insert(program.to_string(), text);
+        } else if let Some(ceiling) = key.strip_suffix("_from") {
+            inherited.insert(ceiling.to_string(), text);
+        } else if key == "finished_at" {
+            facts.insert("at_epoch_ms".to_string(), number(value));
+        } else if NUMBERS.contains(&key.as_str()) {
+            facts.insert(key.clone(), number(value));
+        } else if key == "detached" || key == "nonce" {
+            facts.insert(key.clone(), (value == "yes").into());
+        } else {
+            facts.insert(key.replace(' ', "_"), text);
+        }
+    }
+    json!({
+        "session_pid": session_pid(&plane.cell()),
+        "project": plane.project(),
+        "fields": facts,
+        "parameter_bounds": bounds,
+        "spawned_programs": spawns,
+        "inherited_from": inherited,
+        "also_declared_in": also.iter().map(|cell| session_pid(cell)).collect::<Vec<_>>(),
+        "unanswered": unanswered(unread),
+    })
+}
+
+/// `sbx task show <invocation>|<operation> [--session <id>] [--json]`: everything about one of
+/// them.
 ///
 /// The listings answer "what is there" in one line each; this answers "what is *that*" in full — the
 /// command with its parameters substituted in, the ceilings it runs under, what it may reach, and
@@ -1427,6 +1673,13 @@ fn task_show(args: &[OsString]) -> ExitCode {
     // Only an operation name reaches here with more than one answer, so the note below is about a
     // name declared in several sessions — an id that collided was refused above.
     let also: Vec<String> = answers.iter().skip(1).map(|(p, _)| p.cell()).collect();
+    if listing.json {
+        let document = show_document(plane, fields, &also, &unread);
+        return match print_json("task show", &document) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(code) => code,
+        };
+    }
     plane.announce();
     let shown = shown_fields(fields);
     let width = shown.iter().map(|(k, _, _)| k.len()).max().unwrap_or(0);
@@ -1605,8 +1858,8 @@ fn task_stop(args: &[OsString]) -> ExitCode {
     }
 }
 
-/// `sbx task logs [<operation>] [--session <id>]`: the session's invocation log — host-only, by
-/// design.
+/// `sbx task logs [<operation>] [--session <id>] [--json]`: the session's invocation log —
+/// host-only, by design.
 fn task_logs(args: &[OsString]) -> ExitCode {
     let listing = match listing_args(args, "logs") {
         Ok(l) => l,
@@ -1631,19 +1884,27 @@ fn task_logs(args: &[OsString]) -> ExitCode {
         Ok(found) => found,
         Err(code) => return code,
     };
-    found.announce();
+    if !listing.json {
+        found.announce();
+    }
     let Gathered {
         rows: entries,
+        answered,
         unread,
-        ..
     } = found;
+    let document = |rows: Vec<Value>, code: ExitCode| {
+        let evicted: Vec<Value> = (dropped.borrow().iter())
+            .map(|(session, count)| json!({ "pid": session_pid(session), "count": count }))
+            .collect();
+        let found = json!({ "invocations": rows, "evicted": evicted });
+        print_listing("logs", found, &answered, &unread, code)
+    };
     for (session, fell_out) in dropped.borrow().iter() {
         diag::warn(&format!(
             "{fell_out} older invocation(s) fell out of session {session}'s log ring"
         ));
     }
-    let mut rows = Vec::new();
-    let mut sessions = Vec::new();
+    let mut kept = Vec::new();
     for (session, entry) in &entries {
         // An id or an operation name, the same way `status` and `stop` take either — the id in a
         // result is what a reader has in front of them, and the log is where a finished invocation
@@ -1658,29 +1919,40 @@ fn task_logs(args: &[OsString]) -> ExitCode {
             },
         };
         if keeps {
-            rows.push(log_row(entry));
-            sessions.push(session.clone());
+            kept.push((session, entry));
         }
     }
-    if rows.is_empty() {
-        let Some(target) = &listing.operation else {
-            return nothing_found(&unread, "no invocations recorded");
+    if kept.is_empty() {
+        let asked = listing.asked();
+        let code = match found_nothing(&planes, &unread, "logs", asked) {
+            Ok(code) => code,
+            Err(refused) => return refused,
         };
-        if target.parse::<u64>().is_ok() {
-            if !unread.is_empty() {
-                return ExitCode::FAILURE;
-            }
-            outln!("no invocation {target} recorded");
-            return ExitCode::SUCCESS;
+        if listing.json {
+            return document(Vec::new(), code);
         }
-        return empty_or_unknown(
-            &planes,
-            &unread,
-            "logs",
-            target,
-            &format!("no invocation of `{}` recorded", diag::visible(target)),
-        );
+        if unread.is_empty() {
+            match asked {
+                Asked::All => outln!("no invocations recorded"),
+                Asked::Invocation(id) => outln!("no invocation {id} recorded"),
+                Asked::Operation(name) => {
+                    outln!("no invocation of `{}` recorded", diag::visible(name))
+                }
+            }
+        }
+        return code;
     }
+    if listing.json {
+        let rows = kept
+            .iter()
+            .map(|(session, entry)| invocation_row(session, entry));
+        return document(rows.collect(), ExitCode::SUCCESS);
+    }
+    let sessions: Vec<String> = kept
+        .iter()
+        .map(|(session, _)| session.to_string())
+        .collect();
+    let mut rows: Vec<Vec<String>> = kept.iter().map(|(_, entry)| log_row(entry)).collect();
     let mut headers = vec!["ID", "TIME", "OPERATION", "EXIT", "TOOK", "NOTE"];
     let mut align = vec![
         Align::Right,
@@ -1699,6 +1971,30 @@ fn task_logs(args: &[OsString]) -> ExitCode {
     );
     print_table(&headers, &align, &rows);
     ExitCode::SUCCESS
+}
+
+/// One recorded invocation of `session`, for `logs --json`: what the session kept of it, each fact
+/// apart where the table folds them into its note.
+fn invocation_row(session: &str, e: &sandbox::task_control::LogEntry) -> Value {
+    json!({
+        "session_pid": session_pid(session),
+        // The one entry no invocation stands behind: refused before it was ever admitted.
+        "id": (e.seq != 0).then_some(e.seq),
+        "operation": e.task,
+        "state": e.state(),
+        "started_epoch_ms": json_epoch_ms(e.started_epoch_ms),
+        "at_epoch_ms": json_epoch_ms(e.at_epoch_ms),
+        "elapsed_ms": e.elapsed_ms,
+        // A refusal's `-1` is a sentinel, not an exit code.
+        "exit": e.refused.is_none().then_some(e.exit),
+        "refused": e.refused,
+        "redacted": e.redacted,
+        "truncated": e.truncated,
+        "timed_out": e.timed_out,
+        "stopped": e.stopped,
+        "cut": e.cut,
+        "detached": e.detached,
+    })
 }
 
 /// One recorded invocation as a table row.
@@ -1760,12 +2056,34 @@ fn log_row(e: &sandbox::task_control::LogEntry) -> Vec<String> {
 struct Listing {
     operation: Option<String>,
     session: Option<String>,
+    json: bool,
+}
+
+impl Listing {
+    /// What was asked for, on a verb that takes an id or a name. An id names an invocation, and no
+    /// operation is named by a number.
+    fn asked(&self) -> Asked<'_> {
+        match self.operation.as_deref() {
+            None => Asked::All,
+            Some(id) if id.parse::<u64>().is_ok() => Asked::Invocation(id),
+            Some(name) => Asked::Operation(name),
+        }
+    }
+}
+
+/// What a listing is narrowed to.
+#[derive(Clone, Copy)]
+enum Asked<'a> {
+    All,
+    Invocation(&'a str),
+    Operation(&'a str),
 }
 
 fn listing_args(args: &[OsString], verb: &str) -> Result<Listing, ExitCode> {
     let mut listing = Listing {
         operation: None,
         session: None,
+        json: false,
     };
     let mut i = 0;
     while i < args.len() {
@@ -1786,6 +2104,11 @@ fn listing_args(args: &[OsString], verb: &str) -> Result<Listing, ExitCode> {
                         return Err(ExitCode::from(2));
                     }
                 }
+            }
+            // `stop` acts, and has no listing to write.
+            Some("--json") if verb != "stop" => {
+                listing.json = true;
+                i += 1;
             }
             Some(s) if !s.starts_with('-') && listing.operation.is_none() => {
                 listing.operation = Some(s.to_string());
@@ -1833,7 +2156,7 @@ struct Gathered<'a, T> {
     /// The planes the rows are from, those that hold none included.
     answered: Vec<&'a Plane>,
     /// While one of these is left, what the rows lack may be what it holds, so a listing that found
-    /// nothing does not say there is nothing ([`nothing_found`]).
+    /// nothing does not say there is nothing ([`found_nothing`]).
     unread: Unread<'a>,
 }
 
@@ -1855,11 +2178,9 @@ impl<T> Gathered<'_, T> {
 ///
 /// The report is a warning, and the exit status stays the one the listing earned. That is the same
 /// call `task run` makes for a partial result, for the reason written there: an exit code alone
-/// would read as the command having failed on its own. It holds here because every verb that
-/// gathers renders a table for a reader who sees the warning beside it: the two paths that emit
-/// JSON, `task run` and `task result`, address a single plane and never come through here. A
-/// machine consumer of a partial listing would need the partialness in the document rather than in
-/// the status, and there is no such document to put it in.
+/// would read as the command having failed on its own. A reader of the table sees the warning
+/// beside it, and a program reads the partialness in the document, where [`print_listing`] names
+/// each session that is missing.
 fn gather<T>(
     planes: &[Plane],
     read: impl Fn(&Plane) -> std::io::Result<Vec<T>>,
@@ -1901,16 +2222,6 @@ fn gather<T>(
     })
 }
 
-/// End a listing that found nothing: `empty` says so once every session has. While one that is there
-/// did not answer, that sentence would read as it holding nothing, so what stands is the warning
-/// [`gather`] named it with, and the status is still the one the listing earned.
-fn nothing_found(unread: &Unread, empty: &str) -> ExitCode {
-    if unread.is_empty() {
-        outln!("{empty}");
-    }
-    ExitCode::SUCCESS
-}
-
 /// Whether a listing spans more than one session — the one condition under which the rows need to
 /// say which session each came from.
 fn spans_sessions(planes: &[Plane]) -> bool {
@@ -1935,31 +2246,40 @@ fn with_session_column(
     }
 }
 
-/// An empty answer to a narrowed listing, told apart from a misspelled name.
+/// How a listing that found nothing ends, whether it is then written as a sentence or as a
+/// document: the exit it earned, or `Err` with the one of a name that was refused, which has no
+/// listing.
 ///
-/// The two look identical from the filter alone — nothing matched either way — and they are opposite
-/// things: one is a real result, the other is a typo that would otherwise read as one. The inventory
-/// is what separates them, so it is asked for **only** on the empty path, where the answer changes
-/// what to say.
+/// An empty answer and a misspelled name look identical from the filter alone — nothing matched
+/// either way — and they are opposite things: one is a real result, the other is a typo that would
+/// otherwise read as one. The inventory is what separates them, so it is asked for **only** here,
+/// where the answer changes what to say. An invocation either is in the listing or is not, and no
+/// inventory holds it.
 ///
-/// `unread` are the sessions that did not give the listing. While there is one, whether it holds
-/// something of that operation is not known, which is a failure (1) as a session that could not say
-/// what it declares is.
-fn empty_or_unknown(
+/// `unread` are the sessions that are there and did not give the listing. While there is one, no
+/// sentence says that nothing is there: it would read as that session holding nothing, and what
+/// stands is the warning [`gather`] named it with. Whether it holds what was asked for is then not
+/// known, a failure (1) as a session that could not say what it declares is, where a whole listing
+/// keeps the status it earned.
+fn found_nothing(
     planes: &[Plane],
     unread: &Unread,
     verb: &str,
-    operation: &str,
-    empty: &str,
-) -> ExitCode {
-    if let Some(code) = refuse_undeclared(planes, verb, operation) {
-        return code;
+    asked: Asked,
+) -> Result<ExitCode, ExitCode> {
+    match asked {
+        Asked::All => return Ok(ExitCode::SUCCESS),
+        Asked::Invocation(_) => {}
+        Asked::Operation(name) => {
+            if let Some(refused) = refuse_undeclared(planes, verb, name) {
+                return Err(refused);
+            }
+        }
     }
-    if !unread.is_empty() {
-        return ExitCode::FAILURE;
-    }
-    outln!("{empty}");
-    ExitCode::SUCCESS
+    Ok(match unread.is_empty() {
+        true => ExitCode::SUCCESS,
+        false => ExitCode::FAILURE,
+    })
 }
 
 /// Refuse `operation` through [`no_match`] when the planes declare operations and none of them is

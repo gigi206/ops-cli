@@ -309,6 +309,36 @@ fn each_kind_of_test_completes_its_own_flags() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// Each listing of the task plane offers `--json` beside its other flags, and `stop`, which lists
+/// nothing, does not.
+#[test]
+fn the_listings_of_the_task_plane_complete_their_json_flag() {
+    let mut wrong = Vec::new();
+    for (verb, listing) in [
+        ("list", true),
+        ("secrets", true),
+        ("status", true),
+        ("show", true),
+        ("logs", true),
+        ("stop", false),
+    ] {
+        let listed = stdout_of(&sbx(&["__complete", "--", "task", verb, "--"]));
+        let mut offered: Vec<&str> = listed
+            .lines()
+            .filter_map(|line| line.split('\t').next())
+            .collect();
+        offered.sort();
+        let want = match listing {
+            true => &["--help", "--json", "--session"][..],
+            false => &["--help", "--session"],
+        };
+        if offered != want {
+            wrong.push(format!("behind `task {verb}`: {offered:?}, not {want:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// `proc pending` offers its two verbs beside its own flag, and behind either verb the listing's
 /// `--json` is not offered: the verb takes an id and refuses every other word.
 #[test]
