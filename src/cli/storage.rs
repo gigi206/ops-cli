@@ -327,8 +327,7 @@ fn fail_usage(msg: impl std::fmt::Display) -> ExitCode {
 /// when there is no image to mount, saying what brings one: `init`, unless sbx follows this very
 /// volume, whose data an empty one in its place would not bring back.
 fn ensure_mountable(image: &Path) -> Result<(), String> {
-    let base = image.parent().unwrap_or(image);
-    if let Some(blocker) = storage::Preflight::probe(base).mount_blocker() {
+    if let Some(blocker) = storage::mount_blocker() {
         return Err(format!(
             "this host cannot mount a btrfs volume: {blocker}\n\
              \x20      $SBX_DATA_DIR can still point sbx at an existing btrfs mount"
@@ -385,9 +384,7 @@ fn init(args: Vec<OsString>) -> ExitCode {
     let pal = style::Palette::for_stream(std::io::stdout().is_terminal());
     // A volume that cannot be mounted here is still worth creating on request — the user may know
     // more than the probe — so this warns rather than refuses, but says so before the work.
-    if let Some(blocker) =
-        storage::Preflight::probe(image.parent().unwrap_or(&image)).mount_blocker()
-    {
+    if let Some(blocker) = storage::mount_blocker() {
         diag::error(&format!(
             "sbx storage: note: this host cannot mount it — {blocker}"
         ));
@@ -2005,17 +2002,20 @@ fn render(v: &StatusView) {
 // that kept the plain layout.
 // ---------------------------------------------------------------------------------------------
 
-/// The full rule for whether the first-launch step runs, as a pure predicate over its six signals —
-/// so the decision is exercised in tests without a terminal, a data directory or a mount.
+/// The full rule for whether the first-launch step runs, as a predicate over its six signals — so
+/// the decision is exercised in tests without a terminal, a data directory or a mount.
+///
+/// `recommended` is asked last, and only where the others leave the question open: answering it
+/// probes the host, and on a filesystem sbx does not know it writes there.
 fn first_launch_due(
     is_launch: bool,
     is_tty: bool,
     override_set: bool,
     settled: bool,
     already_using_a_volume: bool,
-    recommended: bool,
+    recommended: impl FnOnce() -> bool,
 ) -> bool {
-    is_launch && is_tty && !override_set && !settled && !already_using_a_volume && recommended
+    is_launch && is_tty && !override_set && !settled && !already_using_a_volume && recommended()
 }
 
 /// Whether this invocation is an actual sandbox launch — `sbx run`, or `sbx app run <name>` — as
@@ -2048,7 +2048,8 @@ fn is_launch_invocation(name: &str, rest: &[OsString]) -> bool {
 /// Settle where sbx keeps its data, once, when a launch on an eligible host meets a terminal. Called
 /// for every command, and cheap for one that is no launch, that has no terminal or that names its
 /// data directory: three predicate checks return before the data directory is even resolved. A
-/// launch at a terminal goes on to what the directory holds and what the host can do.
+/// launch at a terminal goes on to what the directory records, and only one whose question is still
+/// open to what the host can do.
 pub(crate) fn maybe_settle_on_launch(name: &str, rest: &[OsString]) {
     let is_launch = is_launch_invocation(name, rest);
     let is_tty = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
@@ -2064,18 +2065,22 @@ pub(crate) fn maybe_settle_on_launch(name: &str, rest: &[OsString]) {
     // An unreadable pointer counts as one: this decides whether to adopt a volume, and adopting
     // one over a pointer that is merely unreadable is how one gets overwritten.
     let has_pointer = !matches!(storage::read_pointer(&default_dir), Ok(None));
-    let pre = storage::Preflight::probe(&default_dir);
-    if !first_launch_due(
+    let mut probed = None;
+    let due = first_launch_due(
         is_launch,
         is_tty,
         override_set,
         settled,
         has_pointer,
-        pre.recommends_volume(),
-    ) {
-        return;
+        || {
+            probed
+                .insert(storage::Preflight::probe(&default_dir))
+                .recommends_volume()
+        },
+    );
+    if let Some(pre) = probed.filter(|_| due) {
+        settle_first_launch(&default_dir, &pre);
     }
-    settle_first_launch(&default_dir, &pre);
 }
 
 /// What the first launch says once a volume is adopted. The image at the default path may be one
@@ -3421,31 +3426,32 @@ mod tests {
     #[test]
     fn the_first_launch_step_needs_every_gate_open() {
         // Every gate open is the one combination that runs it.
-        assert!(first_launch_due(true, true, false, false, false, true));
+        assert!(first_launch_due(true, true, false, false, false, || true));
         // Each gate, closed on its own, keeps it from running — the properties that keep it off
-        // the agent path and out of an unwanted spot.
+        // the agent path and out of an unwanted spot — and answers without the host being probed.
+        let unasked = || -> bool { panic!("the host is probed for a question already settled") };
         assert!(
-            !first_launch_due(false, true, false, false, false, true),
+            !first_launch_due(false, true, false, false, false, unasked),
             "not a launch"
         );
         assert!(
-            !first_launch_due(true, false, false, false, false, true),
+            !first_launch_due(true, false, false, false, false, unasked),
             "not a terminal — the agent/pipe/CI guarantee"
         );
         assert!(
-            !first_launch_due(true, true, true, false, false, true),
+            !first_launch_due(true, true, true, false, false, unasked),
             "the invoker set SBX_DATA_DIR, which settles it"
         );
         assert!(
-            !first_launch_due(true, true, false, true, false, true),
+            !first_launch_due(true, true, false, true, false, unasked),
             "already settled once — never a nag"
         );
         assert!(
-            !first_launch_due(true, true, false, false, true, true),
+            !first_launch_due(true, true, false, false, true, unasked),
             "already using a volume"
         );
         assert!(
-            !first_launch_due(true, true, false, false, false, false),
+            !first_launch_due(true, true, false, false, false, || false),
             "the host is not eligible"
         );
     }
