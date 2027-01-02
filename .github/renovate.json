@@ -44,14 +44,6 @@
       "semanticCommitType": "docs"
     },
     {
-      "description": "The search indexer is a pair: the CLI and its default UI are published together and are only compatible at the same version.",
-      "matchManagers": ["npm"],
-      "matchPackageNames": ["pagefind", "@pagefind/default-ui"],
-      "groupName": "pagefind",
-      "addLabels": ["docs"],
-      "semanticCommitType": "docs"
-    },
-    {
       "description": "The TLS and hashing stack backs the egress proxy's certificates and the trust gate's digests. A major here is a review, not a merge: surface it on the dashboard rather than opening a pull request.",
       "matchManagers": ["cargo"],
       "matchPackageNames": [
