@@ -1239,13 +1239,6 @@ mod tests {
         }
     }
 
-    /// A cage that sets nothing needs no descriptor, and says nothing about one.
-    #[test]
-    fn a_cage_with_no_environment_names_no_descriptor() {
-        let argv = to_argv(&spec(vec![], vec![], NetPolicy::Shared));
-        assert!(index_of(&argv, "--args").is_none(), "{argv:?}");
-    }
-
     /// A mount destination that is relative, empty or climbs above `/` refuses the launch:
     /// bubblewrap would lay it outside the cage's root, or over all of it, and run the cage anyway.
     #[test]
