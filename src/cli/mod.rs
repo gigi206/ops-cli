@@ -7,6 +7,8 @@ pub(crate) mod bundle;
 pub(crate) mod completion;
 pub(crate) mod config;
 pub(crate) mod confirm;
+#[cfg(test)]
+pub(crate) mod dispatchers;
 pub(crate) mod doctor;
 pub(crate) mod fs;
 pub(crate) mod gc;
@@ -1984,222 +1986,6 @@ mod tests {
 
     // ---- the dispatch is answerable to the help table ---------------------------------------
 
-    /// One dispatcher: the command path it routes under, and the tokens its arms accept.
-    struct Head {
-        file: String,
-        path: Vec<String>,
-        verbs: Vec<String>,
-    }
-
-    /// The words of a `&["a", "b"]` slice literal starting at `from`, or `None` if it is not one.
-    fn slice_words(line: &str, from: usize) -> Option<Vec<String>> {
-        let rest = line[from..].strip_prefix("&[")?;
-        let end = rest.find(']')?;
-        let inner = &rest[..end];
-        // A quoted list alternates outside/inside: take the odd positions, and reject anything
-        // with an unquoted token between them (a path built from a variable is not a literal).
-        let mut words = Vec::new();
-        let mut parts = 0;
-        for (idx, part) in inner.split('"').enumerate() {
-            parts = idx + 1;
-            if idx % 2 == 1 {
-                words.push(part.to_string());
-            } else if !part.trim_matches([' ', ',']).is_empty() {
-                return None;
-            }
-        }
-        (!words.is_empty() && parts % 2 == 1).then_some(words)
-    }
-
-    /// The command path a dispatcher runs under, read from what it already writes down: the
-    /// `sbx …` synopsis opening its doc comment, and the page paths its body names. Every
-    /// candidate is checked against the help table and the shortest wins, since a body may also
-    /// name a child's page (`config` names `config show`, `plugins store` names its `add`).
-    fn declared_path(doc: &str, body: &str) -> Option<Vec<String>> {
-        let mut candidates: Vec<Vec<String>> = Vec::new();
-        // From the doc synopsis: take words after "`sbx " while the path stays a known one.
-        if let Some(at) = doc.find("`sbx ") {
-            let mut path: Vec<String> = Vec::new();
-            for word in doc[at + 5..].split_whitespace() {
-                let word = word.trim_end_matches('`');
-                if !word
-                    .chars()
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
-                {
-                    break;
-                }
-                let mut deeper = path.clone();
-                deeper.push(word.to_string());
-                let refs: Vec<&str> = deeper.iter().map(String::as_str).collect();
-                if !crate::help::is_command_path(&refs) {
-                    break;
-                }
-                path = deeper;
-            }
-            if !path.is_empty() {
-                candidates.push(path);
-            }
-        }
-        // From the body: every `&["…"]` slice literal that names a page.
-        for (i, _) in body.match_indices("&[") {
-            if let Some(words) = slice_words(body, i) {
-                let refs: Vec<&str> = words.iter().map(String::as_str).collect();
-                if crate::help::is_command_path(&refs) && !words.is_empty() {
-                    candidates.push(words);
-                }
-            }
-        }
-        candidates.sort_by_key(Vec::len);
-        candidates.into_iter().next()
-    }
-
-    /// Every dispatcher under `src/cli`, found by the idiom they all share — `match` on the first
-    /// argument read as a string — rather than by a list kept here. Finding them is the whole
-    /// point: a list would go stale exactly like the one this replaces.
-    ///
-    /// The corpus comes from [`crate::testutil::cli_sources`], which descends into the verb
-    /// directories: a family split across `<verb>.rs` and `<verb>/` keeps its dispatcher in the
-    /// module root by convention, and this scan is what would have to notice if one ever did not.
-    fn dispatch_heads() -> Vec<Head> {
-        const IDIOM: &str = ".first().and_then(|a| a.to_str())";
-        let mut heads = Vec::new();
-        for file in crate::testutil::cli_sources() {
-            let text = std::fs::read_to_string(&file).expect("a cli source must be readable");
-            let lines: Vec<&str> = text.lines().collect();
-            for (n, line) in lines.iter().enumerate() {
-                let t = line.trim();
-                if !(t.starts_with("match ") && t.contains(IDIOM) && t.ends_with('{')) {
-                    continue;
-                }
-                // The enclosing function, and the doc comment above it.
-                let is_fn = |line: &str| {
-                    let t = line.trim_start();
-                    let t = t.strip_prefix("pub").map_or(t, |r| {
-                        r.split_once(' ').map_or(r, |(vis, rest)| {
-                            if vis.is_empty() || vis.starts_with('(') {
-                                rest
-                            } else {
-                                t
-                            }
-                        })
-                    });
-                    t.starts_with("fn ")
-                };
-                let mut start = n;
-                while start > 0 && !is_fn(lines[start]) {
-                    start -= 1;
-                }
-                let mut doc_from = start;
-                while doc_from > 0 && lines[doc_from - 1].trim_start().starts_with("///") {
-                    doc_from -= 1;
-                }
-                let doc = lines[doc_from..start].join("\n");
-                // The arms of *this* match, and not of one nested inside it: depth is counted
-                // from the match's own brace, and only depth 1 is its own arm list. A nested
-                // match holds a different vocabulary (`config` reads flags in its fallback), and
-                // reading those as routed subcommands is how a hand-rolled scan lies.
-                let mut verbs: Vec<String> = Vec::new();
-                let mut depth = 0i32;
-                let mut body = String::new();
-                for line in &lines[n..] {
-                    let before = depth;
-                    if before == 1
-                        && let Some(arrow) = line.find("=>")
-                        && line.trim_start().starts_with("Some(")
-                    {
-                        let pattern = &line[..arrow];
-                        let mut quoted = pattern.split('"');
-                        quoted.next();
-                        while let Some(word) = quoted.next() {
-                            verbs.push(word.to_string());
-                            if quoted.next().is_none() {
-                                break;
-                            }
-                        }
-                    }
-                    body.push_str(line);
-                    body.push('\n');
-                    depth += line.matches('{').count() as i32;
-                    depth -= line.matches('}').count() as i32;
-                    if depth <= 0 {
-                        break;
-                    }
-                }
-                let Some(path) = declared_path(&doc, &body) else {
-                    panic!(
-                        "{}:{}: this dispatcher names no command path, so nothing can check what \
-                         it routes — open its doc comment with the `sbx <path> …` synopsis it \
-                         dispatches under",
-                        file.display(),
-                        n + 1
-                    )
-                };
-                heads.push(Head {
-                    file: format!("{}:{}", file.display(), n + 1),
-                    path,
-                    verbs,
-                });
-            }
-        }
-        heads.push(root_head());
-        heads
-    }
-
-    /// The root dispatcher, read the same way and answered by the same property.
-    ///
-    /// [`super::dispatch`] takes its verb as an already-extracted `&str` from `main`, so it does
-    /// not spell the idiom the scan above looks for. Left out of the population, a verb wired into
-    /// the root `match` with no page would run, appear in neither `--help` nor completion, and have
-    /// its refusal print a usage line naming something else, with every guard green.
-    fn root_head() -> Head {
-        let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/cli/mod.rs");
-        let text = std::fs::read_to_string(&file).expect("the root dispatcher must be readable");
-        let at = text
-            .find("pub(crate) fn dispatch(name: &str")
-            .expect("the root dispatcher is where its own doc says it is");
-        let body = &text[at..];
-        let start = body
-            .find("\n    match name {")
-            .expect("its match on the verb")
-            + 1;
-        let lines: Vec<&str> = body[start..].lines().collect();
-        let mut verbs = Vec::new();
-        let mut depth = 0i32;
-        for line in &lines {
-            // Depth 1 is this match's own arm list, for the reason the scan above counts it:
-            // a nested match holds another vocabulary.
-            if depth == 1
-                && let Some(arrow) = line.find("=>")
-                && line.trim_start().starts_with('"')
-            {
-                let mut quoted = line[..arrow].split('"');
-                quoted.next();
-                while let Some(word) = quoted.next() {
-                    // A leading `__` is this CLI's mark for a verb sbx invokes on itself: the
-                    // netns holder it re-execs and the completion oracle a shell script calls.
-                    // Neither is a command a user types, so neither has a page, and the help
-                    // sweep does not offer them either.
-                    if !word.starts_with("__") {
-                        verbs.push(word.to_string());
-                    }
-                    if quoted.next().is_none() {
-                        break;
-                    }
-                }
-            }
-            depth += line.matches('{').count() as i32;
-            depth -= line.matches('}').count() as i32;
-            if depth <= 0 {
-                break;
-            }
-        }
-        Head {
-            file: format!("{}: the root dispatcher", file.display()),
-            path: Vec::new(),
-            verbs,
-        }
-    }
-
     /// Whether `verb` has a page of its own under `path`, by any spelling the dispatcher accepts.
     ///
     /// A row of the parent's options does not count. A verb written there answers `sbx help` with
@@ -2228,7 +2014,7 @@ mod tests {
     /// covers, from the other side.
     #[test]
     fn every_routed_subcommand_is_named_by_its_parents_page() {
-        let heads = dispatch_heads();
+        let heads = super::dispatchers::all();
         // The precondition before the property: a scan that matched nothing would satisfy every
         // assertion below by having nothing to assert. The floor sits well under the real count.
         assert!(
@@ -2259,11 +2045,15 @@ mod tests {
         }
         for head in &heads {
             assert!(
-                !head.verbs.is_empty(),
+                !head.arms.is_empty(),
                 "{}: a dispatcher with no arms means the arm scan broke",
-                head.file
+                head.at
             );
-            for verb in &head.verbs {
+            for (at, verb) in head
+                .arms
+                .iter()
+                .flat_map(|arm| arm.names.iter().map(|v| (&arm.at, v)))
+            {
                 let spelled: Vec<&str> = head
                     .path
                     .iter()
@@ -2272,8 +2062,7 @@ mod tests {
                     .collect();
                 assert!(
                     page_names_verb(&head.path, verb),
-                    "{}: `sbx {}` is routed, but has no page of its own — add one",
-                    head.file,
+                    "{at}: `sbx {}` is routed, but has no page of its own — add one",
                     spelled.join(" "),
                 );
             }

@@ -1990,8 +1990,7 @@ pub(crate) fn function_body<'a>(source: &'a str, signature: &str) -> Option<&'a 
 
 /// Every `.rs` source under `src/cli`, sorted, subdirectories included.
 ///
-/// Two guards read the dispatcher sources — the routed-subcommand check in [`crate::cli`] and the
-/// alias check in [`crate::help`] — and both must see the same corpus.
+/// What [`crate::cli::dispatchers`] looks for the dispatchers in.
 pub(crate) fn cli_sources() -> Vec<PathBuf> {
     files_under(
         &Path::new(env!("CARGO_MANIFEST_DIR")).join("src/cli"),

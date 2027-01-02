@@ -1031,261 +1031,23 @@ fn an_alias_resolves_to_the_page_of_the_name_it_stands_for() {
     assert!(!is_command("bogus"));
 }
 
-/// The subcommand spellings one match arm accepts: the string literals left of its `=>`,
-/// flags dropped. `Some("list") | Some("ls") =>` and `Some("list" | "ls") =>` both yield
-/// `["list", "ls"]`; an arm that accepts one name yields one, and carries no alias.
-fn arm_names(line: &str) -> Vec<&str> {
-    let Some((head, _)) = line.split_once("=>") else {
-        return Vec::new();
-    };
-    let mut names = Vec::new();
-    let mut rest = head;
-    while let Some(open) = rest.find('"') {
-        let after = &rest[open + 1..];
-        let Some(close) = after.find('"') else { break };
-        names.push(&after[..close]);
-        rest = &after[close + 1..];
-    }
-    names.retain(|n| !n.starts_with('-'));
-    names
-}
-
-/// Each match arm of `text` as one line, with the line number it starts on: the line holding its
-/// `=>`, joined to the lines of the same pattern above it.
-///
-/// rustfmt breaks a pattern that outgrows the line into one alternative per line, the `=>` on the
-/// last only: `Some("list")` over `| Some("ls") =>`, or `Some(` over `"rm"` over `| "remove",` over
-/// `) =>`. Read line by line, such an arm would offer one spelling and no alias, and a spelling
-/// added to a long arm would pass unchecked. A line belongs to the pattern below it unless it is
-/// where something else ends or opens: a block (`{`, `}`), an arm, an argument list or a struct (a
-/// line ending in `,` that is not a `|` alternative), a comment, or a blank line. rustfmt ends
-/// every arm that is not a block with a `,`, so an arm above is told by that.
-fn logical_arms(text: &str) -> Vec<(usize, String)> {
-    let lines: Vec<&str> = text.lines().collect();
-    let continues = |line: &str| {
-        let t = line.trim();
-        !t.is_empty()
-            && !t.starts_with("//")
-            && !t.ends_with('{')
-            && t != "}"
-            && (!t.ends_with(',') || t.starts_with('|'))
-    };
-    let mut arms = Vec::new();
-    for (i, line) in lines.iter().enumerate() {
-        if !line.contains("=>") {
-            continue;
-        }
-        let mut start = i;
-        while start > 0 && continues(lines[start - 1]) {
-            start -= 1;
-        }
-        arms.push((start, lines[start..=i].join(" ")));
-    }
-    arms
-}
-
-/// A pattern rustfmt broke across lines is read whole, in each of the shapes it breaks one into;
-/// a comment, an argument list or a neighbouring arm above it is not part of it.
-#[test]
-fn an_arm_broken_across_lines_is_read_whole() {
-    let text = "\
-    match args.first().map(String::as_str) {
-        Some(\"list\")
-        | Some(\"ls\")
-        | Some(\"enumerate\") => list(&args[1..]),
-        // The removal verbs: \"rm\" and \"remove\".
-        Some(
-            \"remove\"
-            | \"rm\",
-        ) => rm(&args[1..]),
-        Some(\"show\") => show(
-            \"one\",
-            \"two\",
-        ),
-        Some(\"edit\") => {
-            edit(\"three\")
-        }
-        Some(\"new\") | Some(\"add\") => add(),
-
-        \"session\"
-        | \"sessions\" => session(rest),
-    }";
-    let arms = logical_arms(text);
-    let read: Vec<(usize, Vec<&str>)> =
-        arms.iter().map(|(at, arm)| (*at, arm_names(arm))).collect();
-    assert_eq!(
-        read,
-        [
-            (1, vec!["list", "ls", "enumerate"]),
-            (5, vec!["remove", "rm"]),
-            (9, vec!["show"]),
-            (13, vec!["edit"]),
-            (16, vec!["new", "add"]),
-            (18, vec!["session", "sessions"]),
-        ]
-    );
-}
-
-/// Where every dispatcher lives and what it dispatches below: the source path relative to
-/// `src/cli`, the function, and the command path its match arms are subcommands of. One file may
-/// hold two (`plugins`, and the `store` namespace under it). A dispatcher missing from this list
-/// is not silently unchecked — an alias arm found outside every listed function fails the scan.
-///
-/// The path is relative rather than a bare file name because a verb family split into `<verb>.rs`
-/// beside a `<verb>/` puts more than one `logs.rs` under `src/cli`, and a bare name would key both
-/// of them onto the same row.
-const DISPATCHERS: &[(&str, &str, &[&str])] = &[
-    ("mod.rs", "dispatch", &[]),
-    ("app.rs", "app_cmd", &["app"]),
-    ("fs.rs", "fs_cmd", &["fs"]),
-    ("net.rs", "net_cmd", &["net"]),
-    ("plugins.rs", "plugins_cmd", &["plugins"]),
-    ("plugins.rs", "plugins_store", &["plugins", "store"]),
-    ("proc.rs", "proc_cmd", &["proc"]),
-    ("proc.rs", "proc_pending", &["proc", "pending"]),
-    ("projects.rs", "projects_cmd", &["projects"]),
-    ("secret.rs", "secret_cmd", &["secret"]),
-    ("session.rs", "session_cmd", &["session"]),
-    ("sshagent.rs", "ssh_agent_cmd", &["ssh-agent"]),
-    ("storage.rs", "storage_cmd", &["storage"]),
-    ("task.rs", "task_cmd", &["task"]),
-];
-
-/// The half-open line range a top-level `fn` occupies in `text`: its signature through the
-/// closing brace in column 0.
-///
-/// A range must end at that brace, not run to the end of the file: an unterminated one would
-/// swallow the arms of every function below it, which turns a real mismatch into a pass.
-fn body_lines(text: &str, func: &str) -> std::ops::Range<usize> {
-    let lines: Vec<&str> = text.lines().collect();
-    let signature = format!("fn {func}(");
-    let start = lines
-        .iter()
-        .position(|l| {
-            l.starts_with(&signature) || l.starts_with(&format!("pub(crate) {signature}"))
-        })
-        .unwrap_or_else(|| panic!("no `fn {func}` in the dispatcher sources"));
-    let end = lines[start..]
-        .iter()
-        .position(|l| *l == "}")
-        .map(|at| start + at)
-        .unwrap_or_else(|| panic!("`fn {func}` has no closing brace in column 0"));
-    start..end
-}
-
-/// Every verb the dispatchers accept, read out of their sources: `(parent path, its spellings,
-/// where it was read)`, one entry per match arm, the canonical spelling first.
-///
-/// Two shapes carry a subcommand. A namespace dispatcher matches an `Option<&str>`, so
-/// its arms are recognized by the `Some(` before the `=>` — which also keeps the scan off the
-/// arms that map an *option value* (`--source session|manual`). The top-level dispatcher
-/// matches a plain `&str`, so its arms are read without that marker, from its function alone.
-///
-/// A text scan is a net, not a proof: an alias spelled some third way would slip past it. It
-/// holds the shapes the code actually uses, and fails the moment one of them grows a spelling
-/// the table does not know.
-fn dispatched_arms() -> Vec<(&'static [&'static str], Vec<String>, String)> {
-    let cli = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/cli");
-
-    let mut arms = Vec::new();
-    for source in crate::testutil::cli_sources() {
-        let file = source
-            .strip_prefix(&cli)
-            .unwrap_or(&source)
-            .to_string_lossy()
-            .into_owned();
-        let text = std::fs::read_to_string(&source).expect("a dispatcher source is readable");
-        let dispatchers: Vec<(&[&str], std::ops::Range<usize>)> = DISPATCHERS
-            .iter()
-            .filter(|(f, _, _)| *f == file)
-            .map(|(_, func, parent)| (*parent, body_lines(&text, func)))
-            .collect();
-        // Two dispatchers in one file must not overlap: a range that reached into the next
-        // function would read its arms under the wrong parent, and a mismatch would pass.
-        for (i, (parent, body)) in dispatchers.iter().enumerate() {
-            for (other, next) in &dispatchers[i + 1..] {
-                assert!(
-                    body.end <= next.start || next.end <= body.start,
-                    "in {file}, the bodies read for {parent:?} and {other:?} overlap"
-                );
-            }
-        }
-
-        for (i, line) in logical_arms(&text) {
-            let line = line.as_str();
-            let within = dispatchers.iter().find(|(_, body)| body.contains(&i));
-            // Outside a known dispatcher only the `Some(...)` shape is read, so an arm that
-            // maps an option value to a variant is not mistaken for a subcommand alias.
-            let marked = line
-                .split_once("=>")
-                .is_some_and(|(head, _)| head.contains("Some("));
-            if within.is_none() && !marked {
-                continue;
-            }
-            let names = arm_names(line);
-            if names.is_empty() {
-                continue;
-            }
-            let parent = match within {
-                Some((parent, _)) => *parent,
-                None => {
-                    assert!(
-                        names.len() < 2,
-                        "src/cli/{file}:{} dispatches {names:?} from outside every function \
-                         DISPATCHERS lists — add it, so its aliases are checked too",
-                        i + 1
-                    );
-                    continue;
-                }
-            };
-            arms.push((
-                parent,
-                names.iter().map(|n| (*n).to_string()).collect(),
-                format!("src/cli/{file}:{}", i + 1),
-            ));
-        }
-    }
-    arms
-}
-
 /// Every pair of spellings the dispatchers accept for one verb: `(parent path, first spelling,
-/// second spelling, where it was read)`, from [`dispatched_arms`].
-fn dispatched_alias_pairs() -> Vec<(&'static [&'static str], String, String, String)> {
+/// second spelling, where it was read)`.
+fn dispatched_alias_pairs() -> Vec<(Vec<String>, String, String, String)> {
     let mut pairs = Vec::new();
-    for (parent, names, at) in dispatched_arms() {
-        for other in &names[1..] {
-            pairs.push((parent, names[0].clone(), other.clone(), at.clone()));
+    for dispatcher in crate::cli::dispatchers::all() {
+        for arm in dispatcher.arms {
+            for other in &arm.names[1..] {
+                pairs.push((
+                    dispatcher.path.clone(),
+                    arm.names[0].clone(),
+                    other.clone(),
+                    arm.at.clone(),
+                ));
+            }
         }
     }
     pairs
-}
-
-#[test]
-fn every_verb_a_namespace_dispatcher_runs_has_a_page() {
-    // A verb with no page of its own answers `sbx help <verb>` with "no help for", its `--help`
-    // shows its parent's page, and its completion offers its parent's options: the help, the
-    // error synopses and the completion all derive from the page table.
-    let arms: Vec<_> = dispatched_arms()
-        .into_iter()
-        .filter(|(parent, _, _)| !parent.is_empty())
-        .collect();
-    assert!(
-        arms.len() >= 60,
-        "the scan found only {} namespace arms — its shapes no longer match the dispatchers",
-        arms.len()
-    );
-    let missing: Vec<String> = arms
-        .iter()
-        .filter(|(parent, names, _)| {
-            !names.iter().any(|name| {
-                let mut path = parent.to_vec();
-                path.push(name.as_str());
-                find(&path).is_some()
-            })
-        })
-        .map(|(parent, names, at)| format!("{at}: sbx {} {names:?}", parent.join(" ")))
-        .collect();
-    assert!(missing.is_empty(), "verbs with no page: {missing:#?}");
 }
 
 #[test]
@@ -1303,7 +1065,7 @@ fn every_dispatched_alias_is_declared_in_the_table() {
     );
     for (parent, a, b, at) in &pairs {
         let declared = ALIASES.iter().any(|(p, alias, name)| {
-            p == parent && ((alias == a && name == b) || (alias == b && name == a))
+            **p == parent[..] && ((alias == a && name == b) || (alias == b && name == a))
         });
         assert!(
             declared,
@@ -1312,7 +1074,7 @@ fn every_dispatched_alias_is_declared_in_the_table() {
     }
     for &(parent, alias, name) in ALIASES {
         assert!(
-            pairs.iter().any(|(p, a, b, _)| *p == parent
+            pairs.iter().any(|(p, a, b, _)| parent == &p[..]
                 && ((a == alias && b == name) || (a == name && b == alias))),
             "no dispatcher accepts {alias:?} for {name:?} under {parent:?}"
         );
