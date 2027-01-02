@@ -2190,8 +2190,10 @@ fn describe_app_posture(app: &RawApp) -> Vec<String> {
         lines.push(format!("uses bundles: {}", app.uses.join(", ")));
     }
     if !app.packages.is_empty() {
-        let names: Vec<&str> = app.packages.keys().map(String::as_str).collect();
-        lines.push(format!("packages: {}", names.join(", ")));
+        // Each with where it comes from, which its name does not tell.
+        let declared = app.packages.iter();
+        let declared: Vec<String> = declared.map(|(n, from)| format!("{n} -> {from}")).collect();
+        lines.push(format!("packages: {}", declared.join(", ")));
     }
     if !app.binds.is_empty() {
         let descs: Vec<String> = app.binds.iter().map(describe_raw_bind).collect();

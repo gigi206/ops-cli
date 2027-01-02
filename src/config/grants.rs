@@ -798,8 +798,8 @@ fn delta(before: &Resolved, after: &Resolved, folded: Option<&Folded>, out: &mut
         .map(|p| (p.name.as_str(), p))
         .collect();
     for package in packages.iter().filter(provisioned) {
-        if let Some(why) = package_grant(had.get(package.name.as_str()).copied(), package) {
-            push("packages", package.name.clone(), Risk::Info, &why);
+        if let Some((risk, why)) = package_grant(had.get(package.name.as_str()).copied(), package) {
+            push("packages", package.declared(), risk, &why);
         }
     }
     for name in absent_from(mise_files, &before.mise_files) {
@@ -1187,9 +1187,10 @@ fn files_in_both<'a>(list: &'a [String], beside: &[String]) -> Vec<&'a str> {
 /// rest: its table may list as many as the config holds.
 const LIBS_NAMED: usize = 5;
 
-/// Why `package` is something new to approve over `had`, the one approved under its name, or `None`
-/// where the two are the same. The destructuring is exhaustive for the reason [`delta`] gives.
-fn package_grant(had: Option<&super::Package>, package: &super::Package) -> Option<String> {
+/// Why `package` is something new to approve over `had`, the one approved under its name, and how
+/// much it is flagged, or `None` where the two are the same. The destructuring is exhaustive for
+/// the reason [`delta`] gives.
+fn package_grant(had: Option<&super::Package>, package: &super::Package) -> Option<(Risk, String)> {
     let super::Package {
         name: _,
         backend,
@@ -1198,7 +1199,18 @@ fn package_grant(had: Option<&super::Package>, package: &super::Package) -> Opti
         main,
     } = package;
     let Some(had) = had.filter(|had| had.backend == *backend) else {
-        return Some("built or fetched for the cage".to_string());
+        let (risk, why) = match backend {
+            _ if backend.resolve_command().is_some() => (
+                Risk::Notable,
+                "fetched from the address a command of its own prints",
+            ),
+            super::Backend::Flake(_) => (Risk::Notable, "built as the flake it names says"),
+            super::Backend::FlakeInline { .. } => {
+                (Risk::Notable, "built as the flake it is written as says")
+            }
+            _ => (Risk::Info, "built or fetched for the cage"),
+        };
+        return Some((risk, why.to_string()));
     };
     let mut changed = Vec::new();
     if had.main != *main {
@@ -1215,7 +1227,7 @@ fn package_grant(had: Option<&super::Package>, package: &super::Package) -> Opti
             named => format!("the build now patches against {named}"),
         });
     }
-    (!changed.is_empty()).then(|| changed.join(", "))
+    (!changed.is_empty()).then(|| (Risk::Info, changed.join(", ")))
 }
 
 /// A thing a project's mise files declare, as a review names it.
@@ -3095,7 +3107,7 @@ mod tests {
                 none(),
                 "[packages]\ntool = \"nix:tool\"\n".into(),
                 "packages",
-                "tool",
+                "tool -> nix:tool",
                 Info,
             ),
             (
@@ -4005,7 +4017,11 @@ mod tests {
                 let named: Vec<_> = (got.iter())
                     .map(|g| (g.field, g.what.as_str(), g.risk, g.apps.len()))
                     .collect();
-                let one = ("packages", "x", Risk::Info, usize::from(!app.is_empty()));
+                let from = match after.contains("y.tar.gz") {
+                    true => "x -> tarball:https://a.test/y.tar.gz",
+                    false => "x -> tarball:https://a.test/x.tar.gz",
+                };
+                let one = ("packages", from, Risk::Info, usize::from(!app.is_empty()));
                 assert!(named.iter().all(|named| *named == one), "{named:?}");
                 assert!(named.len() < 2, "{named:?}");
                 got.into_iter().next().map(|g| g.why)
@@ -4037,6 +4053,68 @@ mod tests {
             ] {
                 assert_eq!(why(&after, &text(under, table)).as_deref(), Some(said));
             }
+        }
+    }
+
+    /// A package is named with where it comes from, which its name does not tell, and marked where
+    /// something besides its address decides what is built: a command of its own, or a flake, named
+    /// or written in the config. One whose origin changes under the same name is approved anew, and
+    /// so is one whose command changes, which says nothing of it in its name.
+    #[test]
+    fn a_package_is_named_with_where_it_comes_from() {
+        let built = "built or fetched for the cage";
+        let found = "fetched from the address a command of its own prints";
+        let resolved = |kind: &str| {
+            let declared =
+                format!("[packages]\nx = \"{kind}:resolve\"\n[{kind}.x]\nresolve = [\"a\"]\n");
+            (declared, format!("x -> {kind}:resolve"))
+        };
+        let plain = |from: &str| {
+            (
+                format!("[packages]\nx = \"{from}\"\n"),
+                format!("x -> {from}"),
+            )
+        };
+        let inline = "[flakes.x]\nflake = \"{ outputs = _: {}; }\"\nattr = \"y\"\n";
+        let cases = [
+            (plain("nix:demo"), Risk::Info, built),
+            (plain("mise:npm:demo"), Risk::Info, built),
+            (plain("deb:https://a.test/x.deb"), Risk::Info, built),
+            (
+                (inline.to_string(), "x -> flake:y".to_string()),
+                Risk::Notable,
+                "built as the flake it is written as says",
+            ),
+            (
+                plain("flake:github:someone/demo#x"),
+                Risk::Notable,
+                "built as the flake it names says",
+            ),
+            (resolved("deb"), Risk::Notable, found),
+            (resolved("appimage"), Risk::Notable, found),
+            (resolved("tarball"), Risk::Notable, found),
+            (resolved("binary"), Risk::Notable, found),
+        ];
+        for ((declared, what), risk, why) in cases {
+            for before in ["", "[packages]\nx = \"nix:other\"\n"] {
+                let got = over(before, &declared);
+                let named: Vec<_> = (got.iter())
+                    .map(|g| (g.field, g.what.as_str(), g.risk, g.why.as_str()))
+                    .collect();
+                assert_eq!(
+                    named,
+                    [("packages", what.as_str(), risk, why)],
+                    "{declared}"
+                );
+            }
+        }
+        for kind in ["deb", "appimage", "tarball", "binary"] {
+            let (declared, what) = resolved(kind);
+            let other = declared.replace("[\"a\"]", "[\"b\"]");
+            assert!(over(&declared, &declared).is_empty(), "{kind}");
+            let got = over(&declared, &other);
+            let named: Vec<_> = (got.iter()).map(|g| (g.what.as_str(), g.risk)).collect();
+            assert_eq!(named, [(what.as_str(), Risk::Notable)], "{kind}");
         }
     }
 

@@ -88,9 +88,11 @@ sbx: .sbx.toml changed since it was trusted; trusting it grants:
   !! binds: /home/u/.aws (rw) — writable from the cage
   !! secret: https://api.github.com (Authorization) — a credential is injected here
   !  network: allow https://*.amazonaws.com — every subdomain
+  !  packages: editor -> deb:resolve — fetched from the address a command of its own prints
   !  app claude, forward: 1455 — host loopback port, reachable by every local user
   !  apps claude and codex, binds: /srv/media (ro) — readable from the cage
      network: allow https://registry.npmjs.org
+     packages: jq -> nix:jq — built or fetched for the cage
 --- .sbx.toml
 …
 ```
@@ -107,11 +109,14 @@ listens on, a lifted `deny`, a content scan that reads less of each file, a chan
 limit, a display, a device, an app whose home every project now shares, a file added to
 [`mise_files`](../concepts/trust#other-mise-files-mise_files), or an `env` name
 [reserved](../configuration/env#the-reserved-names) for what it can load or run. Any other
-`env` name is listed unmarked, and the value of either is left to the diff. A package that was
-approved is listed again when its table names another program (`main`) or other libraries to build
-against (`libs`), and its line says which. A `[network]`
-setting is marked `!` when it lets a credential travel further (a `shared_credential` group, a
-`websocket_secret` back to `warn`) or the cage hold more of your machine (a raised
+`env` name is listed unmarked, and the value of either is left to the diff. A package is named with
+where it comes from, and marked `!` when something besides an address decides what the cage gets: a
+`flake:` reference or a flake written under `[flakes]`, built as that flake says, or a `resolve`
+command, which prints the address to fetch. One that was approved is listed again when it comes from
+elsewhere, or when its table names another program (`main`) or other libraries to build against
+(`libs`), and its line says which. A
+`[network]` setting is marked `!` when it lets a credential travel further (a `shared_credential`
+group, a `websocket_secret` back to `warn`) or the cage hold more of your machine (a raised
 `max_connections` or `body_max_mb`), and listed unmarked when it keeps, silences or trusts more
 (`capture`, `mute`, `ca_roots`, `ask_notice`). An unmarked line is a grant with no shape that
 calls for more. A grant that only some apps receive is named under them, on one line for all of

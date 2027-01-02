@@ -4613,7 +4613,7 @@ fn a_profile_declaring_every_explained_section_has_a_line_for_each() {
         "contract: --prompt-file /opt/sbx/contract-summary.md (appended to the command)",
         "home: project",
         "uses bundles: demo-bundle",
-        "packages: hello",
+        "packages: hello -> nix:hello",
         "binds: /etc/hostname",
         "network: (no `mode`: the global config's `deny` or `ask`, else `deny`) — allow \
          example.com — deny example.com/admin — reserve api.example.com for curl, git",

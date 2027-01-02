@@ -238,6 +238,14 @@ pub(crate) struct Package {
     pub(crate) main: String,
 }
 
+impl Package {
+    /// The package as a review names it, with where it comes from: `<name> -> <backend>:<locator>`.
+    pub(crate) fn declared(&self) -> String {
+        let (backend, locator) = (self.backend.label(), self.backend.locator());
+        format!("{} -> {backend}:{locator}", self.name)
+    }
+}
+
 /// A project's mise file as the resolved configuration sees it: the discovered
 /// filename(s) for display, the trust verdict gating it, and the validated bytes
 /// captured at load. The launcher maps a trusted mise `[env]` into the sandbox;
