@@ -441,6 +441,63 @@ fn a_follow_walks_its_cursor_reports_the_gap_and_stops_when_the_session_ends() {
     );
 }
 
+/// The merged view follows several rings, and what one of them let go of between two polls is told
+/// under the name of its feed: the files an agent wrote are not the programs it ran. Under `--json`
+/// standard error says it, as it does at the first read.
+#[test]
+fn a_merged_follow_names_the_feed_whose_ring_let_events_go() {
+    for json in [false, true] {
+        let (data, project) = (TmpDir::new("l"), TmpDir::new("l"));
+        let child = Standin::new();
+        common::write_session_record(data.path(), child.pid(), "project", project.path());
+        let write = |n: u32| format!("event seq={n} at=170000000000{n} kind=write path=f{n}");
+        let exec =
+            |n: u32| format!("event seq={n} at=170000000000{n} pid=42 verdict=observe cmd=p{n}");
+        serve_script(
+            data.path(),
+            "fs",
+            child.pid(),
+            vec![
+                frame(&[&write(1)]),
+                format!("dropped=3\nhead=5\n{}\nok\n", write(5)),
+                "head=5\nok\n".to_string(),
+            ],
+        );
+        serve_script(
+            data.path(),
+            "proc",
+            child.pid(),
+            vec![
+                frame(&[&exec(1)]),
+                "head=1\nok\n".to_string(),
+                format!("dropped=2\nhead=4\n{}\nok\n", exec(4)),
+            ],
+        );
+        let pid = child.pid().to_string();
+        let mut view = common::isolated_sbx("");
+        view.args(["logs", &pid, "--follow"]);
+        view.args(json.then_some("--json"));
+        let out = run_view(view.env("XDG_DATA_HOME", data.path()));
+        assert!(out.status.success(), "{out:?}");
+        let (text, errors) = (
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        for (feed, n) in [("fs", 3), ("proc", 2)] {
+            let said = match json {
+                false => {
+                    format!("{feed}: {n} earlier event(s) evicted from its ring before this poll")
+                }
+                true => format!("logs: {feed}: {n} earlier event(s) of session {pid} were evicted"),
+            };
+            let told = if json { &errors } else { &text };
+            assert_eq!(told.matches(&said).count(), 1, "{said}: {text}{errors}");
+        }
+        let all = text.matches("evicted").count() + errors.matches("evicted").count();
+        assert_eq!(all, 2, "{text}{errors}");
+    }
+}
+
 /// A follow whose session stops answering in full names it on standard error, once each time it
 /// stops, and asks again from the cursor it held: for the single-lens view and for the merged view.
 /// A follow that went quiet there would read exactly like a session with nothing new.

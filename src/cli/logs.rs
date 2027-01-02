@@ -532,6 +532,25 @@ fn warn_evicted(verb: &str, pid: u32, n: u64) {
     }
 }
 
+/// Write, for the merged view, each feed of `evicted` whose ring let events go before this
+/// `asking`, a read or a poll, could see them, with how many. Named as its gaps are: what was lost
+/// of the files an agent wrote says nothing of what was decided about its requests.
+fn write_evicted(
+    out: &mut dyn Write,
+    evicted: &[(&str, u64)],
+    asking: &str,
+    pal: &style::Palette,
+) -> std::io::Result<()> {
+    let (dim, r) = (pal.dim, pal.reset);
+    for (name, n) in evicted {
+        writeln!(
+            out,
+            "  {dim}{name}: {n} earlier event(s) evicted from its ring before this {asking}{r}"
+        )?;
+    }
+    Ok(())
+}
+
 /// Write a line for each gap of a feed ([`crate::sandbox::lens::Gap`]), the time it was found and
 /// what is missing, led by `feed` where a view shows several.
 fn write_gaps(
@@ -1570,13 +1589,7 @@ pub(crate) fn run_merged(args: &[OsString]) -> ExitCode {
                 for name in &truncated {
                     writeln!(out, "  {d}{name}: {}{r}", cut_short("this record"))?;
                 }
-                for (name, n) in &evicted {
-                    writeln!(
-                        out,
-                        "  {d}{name}: {n} earlier event(s) evicted from its ring before this \
-                         read{r}"
-                    )?;
-                }
+                write_evicted(&mut out, &evicted, "read", &pal)?;
                 for (name, gaps) in &gaps {
                     write_gaps(&mut out, &format!("{name}: "), gaps, &pal)?;
                 }
@@ -1736,13 +1749,8 @@ pub(crate) fn run_merged(args: &[OsString]) -> ExitCode {
         }
         let mut out = std::io::stdout().lock();
         let wrote = (|| -> std::io::Result<()> {
-            if round.evicted > 0 && !json {
-                let (dim, r) = (pal.dim, pal.reset);
-                let evicted = round.evicted;
-                writeln!(
-                    out,
-                    "  {dim}({evicted} earlier event(s) evicted from a ring before this poll){r}"
-                )?;
+            if !json {
+                write_evicted(&mut out, &round.evicted, "poll", &pal)?;
             }
             for (name, gaps) in round.gaps.iter().filter(|_| !json) {
                 write_gaps(&mut out, &format!("{name}: "), gaps, &pal)?;
@@ -1760,7 +1768,9 @@ pub(crate) fn run_merged(args: &[OsString]) -> ExitCode {
             return ExitCode::SUCCESS;
         }
         if json {
-            warn_evicted("logs", pid, round.evicted);
+            for (name, n) in &round.evicted {
+                warn_evicted(&format!("logs: {name}"), pid, *n);
+            }
             for (name, gaps) in &round.gaps {
                 warn_gaps(&format!("logs: {name}"), pid, gaps);
             }
@@ -1822,8 +1832,8 @@ struct FollowRound {
     /// carried out of the round rather than written inside it, so a round that also ends the follow
     /// cannot end it without them.
     rows: Vec<Row>,
-    /// Events a ring evicted before this poll could see them, summed across the feeds.
-    evicted: u64,
+    /// The feeds whose ring let events go before this poll could see them, with how many.
+    evicted: Vec<(&'static str, u64)>,
     /// What each feed said for the first time that it did not see.
     gaps: Vec<(&'static str, Vec<Gap>)>,
     /// Set when no feed is left to poll, with the reason.
@@ -1847,7 +1857,7 @@ fn follow_round(
     unanswering: &mut crate::cli::Unanswering<&'static str>,
 ) -> FollowRound {
     let mut rows = Vec::new();
-    let mut evicted = 0;
+    let mut evicted = Vec::new();
     let mut gaps = Vec::new();
     let mut lost_cursor = false;
     let mut stalled = Vec::new();
@@ -1857,7 +1867,9 @@ fn follow_round(
             Answered::Whole(told) => {
                 unanswering.answered(&feed.name);
                 rows.extend(told.rows);
-                evicted += told.evicted;
+                if told.evicted > 0 {
+                    evicted.push((feed.name, told.evicted));
+                }
                 gaps.push((feed.name, new_gaps(&mut feed.gaps, told.gaps)));
                 lost_cursor |= told.head.is_none();
                 feed.cursor = told.head;
