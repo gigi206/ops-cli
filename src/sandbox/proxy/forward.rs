@@ -839,7 +839,7 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         std::thread::spawn(move || {
-            let Ok((sock, _)) = listener.accept() else {
+            let Some(sock) = super::super::tests::accept_one(&listener) else {
                 return;
             };
             let Ok(conn) = ServerConnection::new(server_config) else {

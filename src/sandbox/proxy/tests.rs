@@ -175,7 +175,7 @@ fn open_raw_tunnel(
 /// Bounded because a test joins its stand-in before it reads what the client was answered. A proxy
 /// that refuses a request the test means it to forward connects to no upstream, and an unbounded
 /// wait would keep that refusal, and the reason in it, from ever being shown.
-fn accept_one(listener: &TcpListener) -> Option<TcpStream> {
+pub(super) fn accept_one(listener: &TcpListener) -> Option<TcpStream> {
     listener.set_nonblocking(true).ok()?;
     let deadline = Instant::now() + UPSTREAM_WAIT;
     loop {
