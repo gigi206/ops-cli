@@ -1,9 +1,11 @@
 //! A pseudo-terminal for the suites that drive an interactive launch through its master end.
 //!
-//! Both ends are close-on-exec. `openpty` opens them without the flag, and the suites run their
-//! tests side by side: a launch another test spawned while they were open would carry a copy of
-//! the slave through its exec, and a master whose slave some other process still holds never
-//! reports the session's end. A read that waits for that end then waits out its whole deadline.
+//! Both ends are close-on-exec from the moment they exist. The suites run their tests side by side:
+//! a launch another test spawned while they were open without the flag would carry a copy of the
+//! slave through its exec, and a master whose slave some other process still holds never reports
+//! the session's end. A read that waits for that end then waits out its whole deadline. `openpty`
+//! opens them without the flag, and setting it afterwards leaves a window, so they are opened one
+//! at a time, as sbx opens its own.
 
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
@@ -26,32 +28,26 @@ impl Pty {
             ws_xpixel: 0,
             ws_ypixel: 0,
         });
-        let mut master: libc::c_int = -1;
-        let mut slave: libc::c_int = -1;
-        // SAFETY: `openpty` fills the two descriptors it is handed, and reads no name, no settings,
-        // and the size only where one is given.
-        let rc = unsafe {
-            libc::openpty(
-                &mut master,
-                &mut slave,
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                ws.as_ref().map_or(std::ptr::null(), |ws| ws),
-            )
+        const FLAGS: libc::c_int = libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC;
+        let opened = |fd: libc::c_int, what: &str| {
+            assert!(fd >= 0, "{what}: {}", std::io::Error::last_os_error());
+            // SAFETY: `fd` was just opened by the call named, and is owned here alone.
+            unsafe { OwnedFd::from_raw_fd(fd) }
         };
-        assert_eq!(rc, 0, "openpty: {}", std::io::Error::last_os_error());
-        // SAFETY: both were just opened here, and each is owned once.
-        let (master, slave) =
-            unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
-        for fd in [&master, &slave] {
-            // SAFETY: `fcntl` on a descriptor this process holds, with an integer argument.
-            let set = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
-            assert_ne!(
-                set,
-                -1,
-                "close-on-exec: {}",
-                std::io::Error::last_os_error()
-            );
+        // SAFETY: `posix_openpt` takes flags and returns a fresh descriptor or -1.
+        let master = opened(unsafe { libc::posix_openpt(FLAGS) }, "posix_openpt");
+        let raw = master.as_raw_fd();
+        // SAFETY: both take the master opened above and nothing else.
+        let ready = unsafe { libc::grantpt(raw) == 0 && libc::unlockpt(raw) == 0 };
+        assert!(ready, "the terminal: {}", std::io::Error::last_os_error());
+        // SAFETY: `TIOCGPTPEER` takes the open flags as its integer argument and returns a fresh
+        // descriptor for the master's slave, or -1.
+        let slave = unsafe { libc::ioctl(raw, libc::TIOCGPTPEER, FLAGS) };
+        let slave = opened(slave, "TIOCGPTPEER");
+        if let Some(ws) = &ws {
+            // SAFETY: `TIOCSWINSZ` reads the `struct winsize` it is handed.
+            let set = unsafe { libc::ioctl(raw, libc::TIOCSWINSZ, ws as *const libc::winsize) };
+            assert_eq!(set, 0, "its size: {}", std::io::Error::last_os_error());
         }
         Pty {
             master,
