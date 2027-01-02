@@ -2303,27 +2303,10 @@ mod tests {
         );
     }
 
-    /// A refresh with no notifier wired is a refresh, not a failure: credentials resolve for callers
-    /// that stand no notifier up, and the tests above are two of them.
-    #[test]
-    fn a_refresh_without_a_notifier_still_replaces_the_credential() {
-        let creds = Arc::new(default_creds(
-            vec![injection("Bearer old")],
-            vec![SecretNeedle::named("tok", b"old".to_vec())],
-        ));
-        let refresh = CredentialRefresh::answering(creds.clone(), |_| {
-            Ok((
-                vec![injection("Bearer new")],
-                vec![SecretNeedle::named("tok", b"new".to_vec())],
-            ))
-        });
-        assert!(refresh.on_refusal(&[0]));
-        assert_eq!(creds.snapshot().injections[0].value(), "Bearer new");
-    }
-
     /// A refresh replaces both halves at once, and the value the proxy will inject next is the new
     /// one. This is the whole point of the mechanism: an upstream that refused the old credential
-    /// gets the re-resolved one on the following request.
+    /// gets the re-resolved one on the following request. No notifier is wired, which a caller may
+    /// leave out without the refresh failing for it.
     #[test]
     fn a_refusal_re_resolves_and_the_next_snapshot_carries_the_new_value() {
         let creds = Arc::new(default_creds(
