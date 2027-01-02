@@ -1314,13 +1314,17 @@ pub(crate) fn start(
     // client that loads its store per connection reads all of it each time.
     // `[network] ca_roots = false` buys that back for a cage whose tools are known not to make the
     // check — a preference the splice arm above still overrides.
-    let roots_needed = splices_any || wants_ca_roots;
-    write_session_ca(
-        &ca_file,
-        launched.ca.as_bytes(),
-        ca_bundle.filter(|_| roots_needed),
-    )
-    .map_err(unwind_control)?;
+    let roots = ca_bundle.filter(|_| splices_any || wants_ca_roots);
+    let unread =
+        write_session_ca(&ca_file, launched.ca.as_bytes(), roots).map_err(unwind_control)?;
+    if let Some((roots, why)) = roots.zip(unread) {
+        crate::diag::warn(&format!(
+            "the public CA roots in `{}` cannot be read ({why}), and the cage is given the \
+             session's own certificate alone: a program there refuses the certificate of a \
+             `tcp://` host, and one that checks how many its CA file holds may not start",
+            crate::diag::visible_path(roots)
+        ));
+    }
 
     let proxy_url = format!("http://127.0.0.1:{CAGE_PROXY_PORT}");
     // Exempt loopback from the proxy: an agent's own in-cage service (a dev server, a test
@@ -1964,14 +1968,15 @@ fn read_sops(
 }
 
 /// Write the session's CA bundle at `path`, owner-only: the MITM certificate, then the roots read
-/// from `roots` when one is given and readable.
+/// from `roots` when one is given. The answer is why those could not be read, the bundle holding
+/// the certificate alone then.
 ///
 /// Always a new file. Whatever is at the name is unlinked first, the way the proxy's socket is
 /// cleared before its bind, and the file is created exclusively, without following a link: a
 /// leftover from a crashed predecessor whose pid this launch reuses, or a link placed at the name,
 /// is replaced rather than truncated or written through. A failed write removes what it created, so
 /// no half-written anchor is left for the cage to be handed.
-fn write_session_ca(path: &Path, ca: &[u8], roots: Option<&Path>) -> io::Result<()> {
+fn write_session_ca(path: &Path, ca: &[u8], roots: Option<&Path>) -> io::Result<Option<io::Error>> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
     match std::fs::remove_file(path) {
@@ -1989,9 +1994,10 @@ fn write_session_ca(path: &Path, ca: &[u8], roots: Option<&Path>) -> io::Result<
         .and_then(|()| match roots.map(std::fs::read) {
             Some(Ok(roots)) => {
                 file.write_all(b"\n")?;
-                file.write_all(&roots)
+                file.write_all(&roots).map(|()| None)
             }
-            _ => Ok(()),
+            Some(Err(unread)) => Ok(Some(unread)),
+            None => Ok(None),
         });
     written.inspect_err(|_| {
         let _ = std::fs::remove_file(path);
@@ -2906,7 +2912,11 @@ mod tests {
         let roots = dir.join("roots.pem");
         std::fs::write(&roots, b"ROOTS").unwrap();
 
-        write_session_ca(&ca, b"MITM", Some(&roots)).unwrap();
+        assert!(
+            write_session_ca(&ca, b"MITM", Some(&roots))
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(
             std::fs::read(&victim).unwrap(),
             b"keep",
@@ -2917,12 +2927,18 @@ mod tests {
         assert_eq!(meta.permissions().mode() & 0o777, 0o600);
         assert_eq!(std::fs::read(&ca).unwrap(), b"MITM\nROOTS");
 
-        write_session_ca(&ca, b"NEW", None).unwrap();
-        assert_eq!(
-            std::fs::read(&ca).unwrap(),
-            b"NEW",
-            "a leftover must be replaced whole"
-        );
+        for (given, told) in [
+            (None, None),
+            (Some(dir.join("absent")), Some(io::ErrorKind::NotFound)),
+        ] {
+            let unread = write_session_ca(&ca, b"NEW", given.as_deref()).unwrap();
+            assert_eq!(unread.map(|why| why.kind()), told, "{given:?}");
+            assert_eq!(
+                std::fs::read(&ca).unwrap(),
+                b"NEW",
+                "a leftover must be replaced whole"
+            );
+        }
     }
 
     /// Every path this guard owns goes when the launch ends. A path it holds but does not unlink is
@@ -3208,6 +3224,60 @@ mod tests {
                 "`{entry}` with ca_roots={ca_roots}: base roots appended should be {roots_expected}"
             );
         }
+    }
+
+    /// The cage is given a CA file without the public roots when they cannot be read, and that is
+    /// said, where they were asked for. In a process of its own, for what it writes.
+    #[test]
+    fn public_roots_that_cannot_be_read_are_said() {
+        let ran = crate::testutil::run_alone(concat!(
+            module_path!(),
+            "::a_proxy_started_over_roots_that_are_not_there"
+        ));
+        assert!(ran.ended_well(), "{}{}", ran.stdout, ran.stderr);
+        let (told, silent) = ran
+            .stderr
+            .split_once("sbx-test: without the roots")
+            .expect("the second start is announced");
+        assert!(told.contains("warning: the public CA roots in"), "{told}");
+        assert!(told.contains("absent.pem"), "{told}");
+        assert!(!silent.contains("public CA roots"), "{silent}");
+    }
+
+    #[test]
+    #[ignore = "run alone by public_roots_that_cannot_be_read_are_said"]
+    fn a_proxy_started_over_roots_that_are_not_there() {
+        crate::testutil::when_run_alone(|dir| {
+            let layout = Layout::under(Path::new(dir));
+            std::fs::create_dir_all(layout.data_dir())?;
+            let absent = Path::new(dir).join("absent.pem");
+            for ca_roots in [true, false] {
+                if !ca_roots {
+                    eprintln!("sbx-test: without the roots");
+                }
+                start(
+                    &layout,
+                    tcp_policy(&["api.example.com"]).with_ca_roots(ca_roots),
+                    &[],
+                    Path::new("/"),
+                    Path::new(UNUSED_BWRAP),
+                    None,
+                    false,
+                    Some(&absent),
+                    "-5",
+                    None,
+                    crate::sandbox::redact::MIN_LEN_DEFAULT,
+                    &[],
+                    None,
+                    Plane::Agent,
+                    None,
+                    Unresolved::Abort,
+                    None,
+                    None,
+                )?;
+            }
+            Ok(())
+        });
     }
 
     /// A reservation needs the program behind a connection named as much as a `by` credential does:
