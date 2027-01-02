@@ -699,19 +699,24 @@ fn attest_index(
         }
         crate::diag::note(&first_pin_note(mode, at, &key.fingerprint));
     }
-    if let Some(until) = valid_until(&release)
-        && expired(until)
-    {
-        // A warning, not a refusal. `Valid-Until` is a staleness signal, and this check runs on a
-        // first pin and on `sbx upgrade`, never on the launch hot path — so a machine that has
-        // been offline past the window still resolves, while a repository that has stopped being
-        // republished is named.
-        crate::diag::warn(&format!(
-            "the signed `{file}` at {at} expired on {until}; its signature still holds, but the \
-             repository has not republished it, so what it attests may have been superseded"
-        ));
+    if let Some(note) = expiry_note(&release, file, at, now_seconds()) {
+        crate::diag::warn(&note);
     }
     Ok(Attested::Yes)
+}
+
+/// What is said of the signed `release` served as `file` at `at` when its `Valid-Until` is past at
+/// `now`, in seconds since the epoch.
+///
+/// A warning, not a refusal. `Valid-Until` is a staleness signal, and the check runs on a first pin
+/// and on `sbx upgrade`, never on the launch hot path — so a machine that has been offline past the
+/// window still resolves, while a repository that has stopped being republished is named.
+fn expiry_note(release: &str, file: &str, at: &str, now: u64) -> Option<String> {
+    let until = valid_until(release).filter(|until| expired_at(until, now))?;
+    Some(format!(
+        "the signed `{file}` at {at} expired on {until}; its signature still holds, but the \
+         repository has not republished it, so what it attests may have been superseded"
+    ))
 }
 
 /// What a first pin says: the key that attested the index, by its fingerprint, and what holding the
@@ -760,15 +765,11 @@ fn valid_until(release: &str) -> Option<&str> {
         .filter(|v| !v.is_empty())
 }
 
-/// Whether an apt `Valid-Until` stamp is in the past. The format is fixed by the Debian repository
-/// specification (`Tue, 25 Aug 2026 23:37:43 UTC`), so it is read directly rather than by pulling in
-/// a date parser for one field. An unparseable stamp is **not** expired: this drives a warning, and
-/// a warning that fires on a format sbx failed to read would train the user to ignore it.
-fn expired(stamp: &str) -> bool {
-    expired_at(stamp, now_seconds())
-}
-
-/// The comparison itself, against a caller-supplied clock, so the rule is testable without one.
+/// Whether an apt `Valid-Until` stamp is past at `now`, in seconds since the epoch. The format is
+/// fixed by the Debian repository specification (`Tue, 25 Aug 2026 23:37:43 UTC`), so it is read
+/// directly rather than by pulling in a date parser for one field. An unparseable stamp is **not**
+/// expired: this drives a warning, and a warning that fires on a format sbx failed to read would
+/// train the user to ignore it.
 fn expired_at(stamp: &str, now: u64) -> bool {
     parse_valid_until(stamp).is_some_and(|until| until < now)
 }
@@ -2583,6 +2584,24 @@ SHA256: 3333333333333333333333333333333333333333333333333333333333333333
         let (algorithm, hex, size) =
             signed_digest(&release, ATTESTED_PATH).expect("the padded release still attests");
         assert!(index_matches(ATTESTED_INDEX, algorithm, &hex, size));
+    }
+
+    /// A signed `Release` past its date is named with that date, one still within it is not, and
+    /// neither is one that gives none.
+    #[test]
+    fn a_release_past_its_date_is_named_with_it() {
+        let release = attested_release();
+        let until = parse_valid_until(valid_until(&release).unwrap()).unwrap();
+        let (file, at) = ("InRelease", "https://e/dists/stable/InRelease");
+        assert_eq!(expiry_note(&release, file, at, until), None);
+        let note = expiry_note(&release, file, at, until + 1).expect("it is past");
+        assert!(
+            note.starts_with(&format!(
+                "the signed `{file}` at {at} expired on Tue, 25 Aug 2026 23:37:43 UTC; "
+            )),
+            "{note}"
+        );
+        assert_eq!(expiry_note("Origin: demo\n", file, at, u64::MAX), None);
     }
 
     #[test]

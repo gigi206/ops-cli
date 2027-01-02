@@ -202,14 +202,19 @@ pub(crate) fn adopt_socket(
 }
 
 /// Mark every descriptor past the standard three close-on-exec, in one call where the kernel has
-/// it (5.11), and one at a time below the descriptor limit where it does not. Called between a fork
-/// and an exec, so it reads no directory and allocates nothing: a number that is not open answers
-/// `EBADF`.
+/// it (5.11), and one at a time where it does not ([`mark_one_at_a_time`]). Called between a fork
+/// and an exec.
 fn mark_close_on_exec_past_the_standard_three() {
     // SAFETY: with `CLOSE_RANGE_CLOEXEC` the call closes nothing, it only sets the flag.
-    if unsafe { close_range(3, u32::MAX, libc::CLOSE_RANGE_CLOEXEC) } {
-        return;
+    if !unsafe { close_range(3, u32::MAX, libc::CLOSE_RANGE_CLOEXEC) } {
+        mark_one_at_a_time();
     }
+}
+
+/// Mark every descriptor past the standard three, and below the descriptor limit, close-on-exec,
+/// one call each. Called between a fork and an exec, so it reads no directory and allocates
+/// nothing: a number that is not open answers `EBADF`.
+fn mark_one_at_a_time() {
     let mut limit = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
@@ -606,6 +611,63 @@ mod tests {
         let out = only.output().expect("the child runs");
         assert_eq!(out.stdout, b"handed");
     }
+
+    /// Where the kernel lacks the one call, every descriptor below the limit is marked, the last
+    /// one included, and the standard three are left to the program that is started.
+    ///
+    /// Run in a process of its own, since it marks what the whole process holds.
+    #[test]
+    fn each_descriptor_is_marked_where_the_kernel_lacks_the_one_call() {
+        let ran = crate::testutil::run_alone(concat!(
+            module_path!(),
+            "::the_flags_read_around_the_marking"
+        ));
+        assert!(
+            ran.ended_well(),
+            "the process ended with {}: {}{}",
+            ran.status,
+            ran.stdout,
+            ran.stderr
+        );
+    }
+
+    /// The flags read by [`each_descriptor_is_marked_where_the_kernel_lacks_the_one_call`];
+    /// anywhere else it does nothing.
+    #[test]
+    #[ignore = "run alone, since it marks the descriptors of its process"]
+    fn the_flags_read_around_the_marking() {
+        use std::os::fd::AsRawFd as _;
+        crate::testutil::when_run_alone(|_| {
+            let held = std::fs::File::open("/dev/null").expect("a file");
+            let mut limit = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            let last = 255;
+            // SAFETY: `getrlimit` writes the one `rlimit` it is handed, `setrlimit` reads it, and
+            // `dup2` gives a free number below it a copy of a descriptor this test holds.
+            unsafe {
+                assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit), 0);
+                limit.rlim_cur = 256;
+                assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &limit), 0);
+                assert_eq!(libc::dup2(held.as_raw_fd(), last), last);
+            }
+            // SAFETY: `F_GETFD` and `F_SETFD` take a number and read no memory.
+            let flags = |fd| unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            let all = [0, 1, 2, held.as_raw_fd(), last];
+            for fd in all {
+                // SAFETY: as above.
+                assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFD, 0) }, 0, "{fd}");
+            }
+            super::mark_one_at_a_time();
+            assert_eq!(
+                all.map(flags),
+                [0, 0, 0, libc::FD_CLOEXEC, libc::FD_CLOEXEC]
+            );
+            Ok(())
+        });
+    }
+
     /// [`super::close_range`] marks the range it is given and nothing past it: the descriptor in the
     /// range comes out close-on-exec and still open, and the one above it keeps its flag clear.
     #[test]
