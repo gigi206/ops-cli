@@ -561,8 +561,8 @@ pub(in crate::sandbox) fn through_listening_proxy(
 }
 
 /// Close an intercepted tunnel from the client's side and read until the proxy closes it back, the
-/// way a client that is done with a persistent connection ends one.
-fn close_and_drain(tls: &mut StreamOwned<ClientConnection, UnixStream>) {
+/// way a client that is done with a persistent connection ends one. Returns what was still to read.
+fn close_and_drain(tls: &mut StreamOwned<ClientConnection, UnixStream>) -> Vec<u8> {
     tls.conn.send_close_notify();
     while tls.conn.wants_write() {
         if tls.conn.write_tls(&mut tls.sock).is_err() {
@@ -572,6 +572,7 @@ fn close_and_drain(tls: &mut StreamOwned<ClientConnection, UnixStream>) {
     let _ = tls.sock.flush();
     let mut rest = Vec::new();
     let _ = tls.read_to_end(&mut rest);
+    rest
 }
 
 /// Read exactly one HTTP response off a stream, the way a real client does: the head, then as much
@@ -2879,7 +2880,8 @@ fn the_absolute_form_plane_holds_a_body_to_digest_it_on_the_same_terms() {
 }
 
 /// An absolute-form `https://` forward to a host with no allow rule is refused `403 denied-default`
-/// (the same allowlist verdict a `CONNECT` to that host would get), and never reaches an upstream.
+/// (the same allowlist verdict a `CONNECT` to that host would get), and never reaches an upstream:
+/// the resolver panics if it is asked.
 #[test]
 fn an_absolute_form_https_forward_to_a_denied_host_is_refused() {
     let ctx = Arc::new(
@@ -2888,7 +2890,9 @@ fn an_absolute_form_https_forward_to_a_denied_host_is_refused() {
             policy(&["allowed.test:*"]),
         )
         .unwrap()
-        .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([127, 0, 0, 1])]))),
+        .with_resolver(Box::new(|_| {
+            panic!("resolve must not run for a host no rule allows")
+        })),
     );
     let resp = through_cleartext(
         ctx,
@@ -4280,11 +4284,12 @@ fn an_interim_1xx_is_relayed_and_the_real_response_is_framed_after_it() {
 /// delimit falls back to relaying until the upstream closes — exactly what this path did before
 /// it framed anything. Teeth: the upstream declares BOTH framings (the classic desync
 /// ambiguity) and then closes, and the body still arrives whole rather than being cut or refused.
+/// The body is longer than the length beside it, so neither framing would have let it all through.
 #[test]
 fn an_ambiguously_framed_response_still_relays_whole() {
     let (addr, upstream_ca, up) = spawn_upstream(
         "upstream.test",
-        b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\nhello",
+        b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\nhello, world",
     );
     let proxy_ca = Arc::new(Ca::ephemeral().unwrap());
     let proxy_ca_der = proxy_ca.ca_cert_der();
@@ -4307,7 +4312,10 @@ fn an_ambiguously_framed_response_still_relays_whole() {
     )
     .unwrap();
     up.join().unwrap();
-    assert!(got.ends_with("hello"), "the body relays whole: {got:?}");
+    assert!(
+        got.ends_with("\r\n\r\nhello, world"),
+        "the body relays whole: {got:?}"
+    );
 }
 
 /// What a keep-alive upstream reports back: how many TCP connections it had to accept, the request
@@ -4457,14 +4465,18 @@ fn through_proxy_repeatedly(
         let mut tls = StreamOwned::new(conn, sock);
         tls.write_all(request)?;
         tls.flush().ok();
-        let resp = {
+        // What the proxy sends past the message it framed is part of what this returns, as it is
+        // for [`through_listening_proxy`]: a byte relayed too many shows in the response.
+        let mut resp = {
             let mut br = BufReader::new(&mut tls);
-            read_one_response(&mut br, request)?.text
+            let mut text = read_one_response(&mut br, request)?.text;
+            text.push_str(&String::from_utf8_lossy(br.buffer()));
+            text
         };
         // Then finish with the tunnel and wait for the proxy to let it go. Each request here is
         // meant to arrive on a connection of its own, and the wait is also what orders the run: the
         // upstream is back in the pool before the next request goes looking for it.
-        close_and_drain(&mut tls);
+        resp.push_str(&String::from_utf8_lossy(&close_and_drain(&mut tls)));
         out.push(resp);
     }
     Ok(out)
@@ -5610,7 +5622,9 @@ fn a_later_request_on_a_tunnel_does_not_outlive_the_time_of_its_rule() {
         ],
         false,
         || {
+            let deadline = Instant::now() + UPSTREAM_WAIT;
             while !manual.snapshot().allow.is_empty() {
+                assert!(Instant::now() < deadline, "the rule never ran out");
                 thread::sleep(Duration::from_millis(20));
             }
         },
@@ -7523,6 +7537,7 @@ fn a_first_head_that_never_finished_is_logged_and_answered() {
     let (test_end, cage_end) = UnixStream::pair().unwrap();
     drop(test_end);
     handle_client(cage_end, &ctx).unwrap();
+    ctx.events.as_ref().unwrap().flush();
     assert_eq!(
         log.snapshot(None, None, false).events.len(),
         1,
@@ -8093,6 +8108,11 @@ fn tunnel_ended_as(
     (log.snapshot(None, None, false).events, held)
 }
 
+/// How long [`a_tunnel_whose_handshake_never_finished_is_logged_and_one_that_finished_is_not`] has
+/// a silent client waited for. Spent in full, and long enough that a loaded machine finishes a
+/// handshake within it and ends the thread within twice it.
+const SILENT_CLIENT: Duration = Duration::from_secs(4);
+
 /// A tunnel whose handshake never finished is the same failed attempt as one whose client sent an
 /// alert, whichever way the client stopped, and it is recorded against the tunnel's host. A tunnel
 /// whose handshake finished and which then carried nothing is how a persistent connection ends, and
@@ -8118,8 +8138,8 @@ fn a_tunnel_whose_handshake_never_finished_is_logged_and_one_that_finished_is_no
         // Only the silent client is waited for. The other two stopped at once, so a timeout they
         // cost nothing by is what a second wait would show against.
         let timeout = match end {
-            HandshakeEnd::Silent => Duration::from_secs(1),
-            _ => Duration::from_secs(8),
+            HandshakeEnd::Silent => SILENT_CLIENT,
+            _ => Duration::from_secs(60),
         };
         let (events, held) = tunnel_ended_as(end, timeout);
         assert_eq!(
@@ -8146,7 +8166,7 @@ fn a_tunnel_whose_handshake_never_finished_is_logged_and_one_that_finished_is_no
              into a handshake that never finished"
         );
     }
-    let (events, _) = tunnel_ended_as(HandshakeEnd::FinishesThenSilent, Duration::from_secs(1));
+    let (events, _) = tunnel_ended_as(HandshakeEnd::FinishesThenSilent, SILENT_CLIENT);
     assert!(
         events.is_empty(),
         "a tunnel that finished its handshake and carried nothing is no attempt: {events:?}"
@@ -8796,12 +8816,7 @@ fn a_chunked_body_over_the_ceiling_keeps_its_own_refusal() {
 fn a_chunked_body_that_stops_arriving_is_refused_as_a_timeout_on_every_path() {
     // One chunk that declares sixteen bytes and delivers three, then nothing.
     let stalled = "Transfer-Encoding: chunked\r\n\r\n10\r\nabc";
-    for (plane, held) in [
-        ("tunnel", true),
-        ("tunnel", false),
-        ("forward", true),
-        ("forward", false),
-    ] {
+    let refused = |plane: &str, held: bool| {
         // Reached only on the de-chunking path, which opens the upstream before it reads the body.
         let (addr, upstream_ca, _seen) = spawn_upstream_capturing(
             b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -8814,7 +8829,9 @@ fn a_chunked_body_that_stops_arriving_is_refused_as_a_timeout_on_every_path() {
             .unwrap()
             .with_upstream(Arc::new(client_tls(roots)))
             .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([127, 0, 0, 1])])))
-            .with_timeout(Duration::from_secs(1));
+            // The same wait bounds the connection to the upstream, which two of the four open
+            // first: long enough that a loaded machine opens it within.
+            .with_timeout(Duration::from_secs(5));
         // A signer that digests the body is what makes a plane hold it before anything is opened.
         let ctx = Arc::new(if held {
             ctx.with_injections(vec![digesting_injection()])
@@ -8854,7 +8871,16 @@ fn a_chunked_body_that_stops_arriving_is_refused_as_a_timeout_on_every_path() {
             !resp.contains("os error"),
             "{plane}, {path}: and not in the operating system's words: {resp:?}"
         );
-    }
+    };
+    // Side by side, since each waits for its whole timeout.
+    thread::scope(|s| {
+        for plane in ["tunnel", "forward"] {
+            for held in [true, false] {
+                let refused = &refused;
+                s.spawn(move || refused(plane, held));
+            }
+        }
+    });
 }
 
 /// The launch's own ceiling is the one the de-chunker enforces.
@@ -9148,7 +9174,7 @@ fn the_cleartext_plane_refuses_even_a_chunked_transfer_encoding() {
     )
     .unwrap();
     assert!(
-        resp.contains("400") && resp.contains("bad-request"),
+        resp.contains("400") && resp.contains("bad-request:transfer-encoding"),
         "the plane that does not de-chunk must not forward the coding: {resp:?}"
     );
 }
@@ -9222,7 +9248,7 @@ fn a_chunked_request_body_is_dechunked_and_reframed_with_content_length() {
     )
     .unwrap();
     let head = rx
-        .recv_timeout(std::time::Duration::from_secs(5))
+        .recv_timeout(UPSTREAM_WAIT)
         .expect("the upstream must receive the forwarded request");
     assert!(
         head.contains(&format!("Content-Length: {}", body.len())),
@@ -9280,7 +9306,7 @@ fn a_chunked_request_carrying_a_content_length_is_reframed_without_ambiguity() {
     )
     .unwrap();
     let head = rx
-        .recv_timeout(std::time::Duration::from_secs(5))
+        .recv_timeout(UPSTREAM_WAIT)
         .expect("the upstream must receive the forwarded request");
     // exactly one Content-Length, and it is the real de-chunked length (not the client's `3`).
     assert_eq!(
@@ -10610,8 +10636,8 @@ fn proxy_verdict_matches_the_tester() {
     )
     .unwrap();
     assert!(
-        denied_resp.contains("403"),
-        "proxy must deny /secret: {denied_resp:?}"
+        denied_resp.contains("403") && denied_resp.contains("denied-by-rule"),
+        "proxy must deny /secret, by the rule the tester reads: {denied_resp:?}"
     );
 
     let allowed_resp = through_proxy(
@@ -12256,7 +12282,7 @@ fn the_redaction_does_not_self_trip_on_the_injected_value() {
 #[test]
 fn replaying_the_secret_is_refused_but_a_different_value_is_stripped_and_replaced() {
     // (a) replaying the real secret → refused, before the strip-and-replace
-    let (resp_a, _head_a) = run_with_injections_and_redactions(
+    let (resp_a, head_a) = run_with_injections_and_redactions(
         vec![injection(
             "host.test:*",
             "Authorization",
@@ -12270,6 +12296,7 @@ fn replaying_the_secret_is_refused_but_a_different_value_is_stripped_and_replace
         resp_a.contains("403") && resp_a.contains("outbound-secret"),
         "replaying the real secret must be refused, not stripped+reinjected: {resp_a:?}"
     );
+    assert_eq!(head_a, "", "and nothing of it reaches the upstream");
 
     // (b) a different client auth value → normal strip-and-replace, sbx's value wins
     let (resp_b, head_b) = run_with_injections_and_redactions(
@@ -13659,7 +13686,7 @@ fn one_capture(
     ctx.events.as_ref().expect("a reporting ctx").flush();
     let events = log.snapshot(None, None, false).events;
     assert_eq!(events.len(), 1, "one event expected: {events:?}");
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + UPSTREAM_WAIT;
     loop {
         if let Some(cap) = ring.get(&[events[0].seq]).0.into_iter().next() {
             return cap;
@@ -15243,6 +15270,10 @@ fn a_signer_refusal_answered_into_the_cage_carries_no_credential() {
 /// must not learn a different explanation for the same refusal depending on which protocol version
 /// it happened to speak to the proxy over, as it would with a sentence written on one plane and
 /// dropped on the other.
+///
+/// What is compared here is the two functions the planes take the sentence from. That the HTTP/2
+/// plane sends what its own returns is held in a real cage, by
+/// `an_http2_caller_is_told_why_its_request_was_not_signed` in `tests/run.rs`.
 #[test]
 fn a_refusal_says_the_same_thing_whichever_plane_answers_it() {
     let refusal = super::SignRefusal {
@@ -15517,15 +15548,16 @@ fn each_inspected_plane_keeps_its_own_scheme_proto_and_chunked_rule() {
     assert!(super::Plane::HttpsForward.forwards_chunked());
 }
 
-/// Neither inspected plane chooses between the redacting pump and the plain one itself.
+/// No inspected plane chooses between the redacting pump and the plain one itself.
 ///
 /// With that block written in each — the counting reader, the tee, and the `masks_reflection`
 /// branch — a **security decision** would live in two copies, and a fix could land on one of them
 /// alone. `relay_response_body` is the one definition; this counts the call that would reopen the
 /// split.
 #[test]
-fn neither_inspected_plane_pumps_a_response_body_itself() {
+fn no_inspected_plane_pumps_a_response_body_itself() {
     for (name, source) in [
+        ("cleartext.rs", include_str!("cleartext.rs")),
         ("forward.rs", include_str!("forward.rs")),
         ("tunnel.rs", include_str!("tunnel.rs")),
     ] {
@@ -15538,6 +15570,11 @@ fn neither_inspected_plane_pumps_a_response_body_itself() {
                  `relay_response_body`, where it is made once"
             );
         }
+        assert!(
+            production.contains("relay_response_body("),
+            "{name} no longer relays a response through `relay_response_body`: this list names a \
+             plane that has moved"
+        );
     }
 }
 

@@ -511,7 +511,7 @@ fn the_timeout_kills_a_hanging_task_and_the_cap_truncates_a_loud_one() {
     let Some((engine, _data)) = engine_for(project.path(), "smoke-timeout", |shell| {
         let mut hang = echo_task(shell);
         hang.name = "hang".into();
-        hang.cmd = vec![shell.into(), "-c".into(), "sleep 30".into()];
+        hang.cmd = vec![shell.into(), "-c".into(), "sleep 300".into()];
         hang.params.clear();
         hang.secrets.clear();
         hang.timeout = Duration::from_millis(600);
@@ -549,9 +549,10 @@ fn the_timeout_kills_a_hanging_task_and_the_cap_truncates_a_loud_one() {
     assert!(killed.timed_out, "the timeout must fire");
     assert_ne!(killed.exit, 0, "a killed command does not report success");
     // Of the cage, and not of its launcher alone: a `sleep` that outlived it would hold the streams
-    // open, and the answer would wait for its thirty seconds.
+    // open, and the answer would wait for its five minutes. The bound stands far from both, so a
+    // loaded machine that is slow to start and to end a cage stays under it.
     assert!(
-        killed.elapsed_ms < 15_000,
+        killed.elapsed_ms < 100_000,
         "the command outlived its timeout: {}ms",
         killed.elapsed_ms
     );
@@ -573,9 +574,10 @@ fn the_timeout_kills_a_hanging_task_and_the_cap_truncates_a_loud_one() {
         text(cut.stderr.as_deref())
     );
     assert!(cut.truncated, "the output cap must report the truncation");
-    assert!(
-        cut.stdout.as_deref().map(<[u8]>::len).unwrap_or(0) <= 256,
-        "no more than the declared ceiling is kept"
+    assert_eq!(
+        cut.stdout.as_deref().map(<[u8]>::len),
+        Some(256),
+        "the declared ceiling is kept, and no more"
     );
 }
 
