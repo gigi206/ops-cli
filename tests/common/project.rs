@@ -143,6 +143,13 @@ impl Project {
         std::fs::write(self.proj.path().join(".sbx.toml"), body).unwrap();
     }
 
+    /// The project's tree in the data directory, under the name sbx gives it.
+    pub fn tree(&self) -> PathBuf {
+        let project = std::fs::canonicalize(self.proj.path()).unwrap();
+        let projects = self.data_home.path().join("sbx/projects");
+        projects.join(project_id(&project))
+    }
+
     /// Say that the tree `id` of the data directory is this project's, as a launch in it does, and
     /// hand that tree back.
     pub fn own_tree(&self, id: &str) -> PathBuf {
@@ -227,4 +234,14 @@ impl Project {
             .path()
             .join(format!("sbx/net-groups/{name}.toml"))
     }
+}
+
+/// The name sbx gives the tree of the project at `path`, a canonical path. sbx writes that
+/// derivation out itself, so that no release of std moves it: were std's to, the tests that lay a
+/// tree out under this name would find the project not known and fail.
+pub fn project_id(path: &Path) -> String {
+    use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+    let mut hasher = DefaultHasher::new();
+    path.hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
 }

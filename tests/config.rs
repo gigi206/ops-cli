@@ -466,6 +466,59 @@ fn config_show_says_what_a_packages_own_table_sets() {
     }
 }
 
+/// A `flake:` package is shown at the revision the project's lock holds it to, the project's own
+/// and an app's alike, in the view of the whole configuration and in the app's. One the lock does
+/// not name is said to float.
+#[test]
+fn config_show_gives_the_revision_a_flake_package_is_held_to() {
+    let fx = Project::new("cfg");
+    let declares =
+        |name: &str| format!("[packages]\n{name} = \"flake:github:demo/{name}#default\"\n");
+    fx.write_global(&format!(
+        "{}loose = \"flake:github:demo/loose#default\"\n",
+        declares("base")
+    ));
+    fx.write_profile("demo", &format!("cmd = [\"x\"]\n{}", declares("own")));
+    let held = |name: &str, digit: &str| {
+        let rev = digit.repeat(40);
+        let declared = format!("github:demo/{name}#default");
+        format!("{declared}\t{rev}\tgithub:demo/{name}/{rev}#default\n")
+    };
+    let tree = fx.tree();
+    std::fs::create_dir_all(&tree).unwrap();
+    std::fs::write(
+        tree.join("flake-packages.lock"),
+        held("base", "a") + &held("own", "b"),
+    )
+    .unwrap();
+
+    let text = |args: &[&str]| String::from_utf8(fx.run_ok(args).stdout).unwrap();
+    let line = |text: &str, name: &str| {
+        let start = format!("{name} -> ");
+        let line = text
+            .lines()
+            .find(|line| line.trim_start().starts_with(&start));
+        line.unwrap_or_else(|| panic!("no `{name}` in {text}"))
+            .to_string()
+    };
+    let whole = text(&["config", "show", "--details"]);
+    let of_app = text(&["config", "show", "--app", "demo", "--details"]);
+    for (view, name, rev) in [
+        (&whole, "base", "aaaaaaa"),
+        (&whole, "own", "bbbbbbb"),
+        (&of_app, "own", "bbbbbbb"),
+    ] {
+        let line = line(view, name);
+        assert!(line.contains(&format!("#default  @ {rev} (")), "{line}");
+        assert!(line.ends_with(", pinned)"), "{line}");
+    }
+    let loose = line(&whole, "loose");
+    assert!(
+        !loose.contains(" @ ") && loose.ends_with(", floating)"),
+        "{loose}"
+    );
+}
+
 /// The per-app view inherits every field the app does not set from the baseline, so an ambient
 /// override decides what it is reporting. Read off the raw baseline, it would name a network the
 /// launch does not use.

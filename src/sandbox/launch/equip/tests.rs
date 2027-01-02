@@ -1591,7 +1591,12 @@ fn wrap_flake_equip_quotes_every_path_it_interpolates() {
 
 /// The build the gc root of the package `tool` keeps, under `roots`.
 fn rooted(roots: &Path) -> PathBuf {
-    std::fs::read_link(roots.join("sbx-flake-tool")).expect("the package's gc root")
+    rooted_as(roots, "tool")
+}
+
+/// The build the gc root of the package `key` keeps, under `roots`.
+fn rooted_as(roots: &Path, key: &str) -> PathBuf {
+    std::fs::read_link(roots.join(format!("sbx-flake-{key}"))).expect("the package's gc root")
 }
 
 /// The host's coreutils `env`, whose siblings the wrap invokes by absolute path.
@@ -1834,6 +1839,50 @@ fn wrap_flake_equip_builds_again_after_a_failure_with_no_good_build() {
     assert!(!marker.exists(), "a build that succeeds clears the marker");
     let built = tmp.path().join("built").canonicalize().unwrap();
     assert_eq!(rooted(&roots), built);
+}
+
+/// Every package is built before the command runs, each from its own reference to its own target,
+/// with its own good build and gc root, and the command is handed its own words alone.
+#[test]
+fn wrap_flake_equip_builds_each_package_then_runs_the_command() {
+    let tmp = crate::testutil::TmpDir::new();
+    for name in ["one", "two"] {
+        std::fs::create_dir_all(tmp.path().join("built").join(name).join("bin")).unwrap();
+    }
+    // Leaves the out-link a build does, to the build its reference names.
+    crate::testutil::write_executable(
+        &tmp.path().join("nix"),
+        "#!/bin/sh\nfor last; do :; done\nln -s \"$PWD/built/${2#path:/}\" \"$last\"\n",
+    );
+    let quads = ["one", "two"].map(|name| {
+        (
+            format!("path:/{name}"),
+            PathBuf::from(format!("flake/{name}-deadbeef")),
+            PathBuf::from(format!("flake/{name}")),
+            name.to_string(),
+        )
+    });
+    let argv = wrap_flake_equip(
+        Path::new("./nix"),
+        Path::new("bash"),
+        &host_env_bin(),
+        Path::new("flake"),
+        Path::new("gcroots"),
+        &quads,
+        ["printf", "<%s>", "a b", "c"].map(OsString::from).to_vec(),
+    );
+    let out = crate::testutil::in_own_home(&argv, tmp.path())
+        .output()
+        .expect("run the flake-equip script");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{said}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "<a b><c>", "{said}");
+    for name in ["one", "two"] {
+        let built = tmp.path().join("built").join(name).canonicalize().unwrap();
+        let good = std::fs::read_link(tmp.path().join("flake").join(name));
+        assert_eq!(good.expect("the good build"), built);
+        assert_eq!(rooted_as(&tmp.path().join("gcroots"), name), built);
+    }
 }
 
 #[test]

@@ -372,15 +372,8 @@ fn a_program_of_a_project_launched_before_is_passed_over() {
     );
     std::fs::remove_file(ran("before")).unwrap();
 
-    // The tree a launch leaves, named by the id sbx derives from the project's path. sbx writes that
-    // derivation out itself, so that no release of std moves it: were std's to, this would find the
-    // project not known and fail.
-    let id = {
-        use std::hash::{DefaultHasher, Hash as _, Hasher as _};
-        let mut hasher = DefaultHasher::new();
-        project.hash(&mut hasher);
-        format!("{:016x}", hasher.finish())
-    };
+    // The tree a launch leaves.
+    let id = common::project::project_id(&project);
     std::fs::create_dir_all(data.path().join("sbx/projects").join(&id)).unwrap();
     let out = run(elsewhere.path());
     let stderr = String::from_utf8_lossy(&out.stderr);
