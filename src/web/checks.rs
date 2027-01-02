@@ -120,15 +120,15 @@ impl What {
                     Form::Lines,
                 )
             }
-            What::File { app: of, path } => (
-                [
-                    words(&["test", "fs"]),
-                    app(of)?,
-                    vec![named(path, "a file")?],
-                ]
-                .concat(),
-                Form::Lines,
-            ),
+            What::File { app: of, path } => {
+                let mut line = [words(&["test", "fs"]), app(of)?].concat();
+                // The line is shown to the person, who needs the separator for such a name alone.
+                if path.starts_with('-') {
+                    line.push("--".to_string());
+                }
+                line.push(stated(path, "a file")?);
+                (line, Form::Lines)
+            }
             What::Program {
                 app: of,
                 program,
@@ -165,18 +165,23 @@ impl What {
     }
 }
 
-/// `word`, given to a command as what it is about, or why it is not one: it would be read as an
-/// option, or as nothing.
-fn named(word: &str, what: &str) -> Result<String, String> {
+/// `word`, given to a command as what it is about, or why it is not one: it names nothing.
+fn stated(word: &str, what: &str) -> Result<String, String> {
     if word.trim().is_empty() {
         return Err(format!("{what} has to be named"));
     }
+    Ok(word.to_string())
+}
+
+/// [`stated`], for a word that would be read as an option if it opened with a dash.
+fn named(word: &str, what: &str) -> Result<String, String> {
+    let word = stated(word, what)?;
     if word.starts_with('-') {
         return Err(format!(
             "`{word}` does not name {what}: it begins with a dash, which `sbx` reads as an option"
         ));
     }
-    Ok(word.to_string())
+    Ok(word)
 }
 
 impl Checks {
@@ -327,6 +332,11 @@ mod tests {
             ),
             (
                 "access",
+                json!({ "what": "file", "app": "claude", "path": "--all" }),
+                "test fs --app claude -- --all",
+            ),
+            (
+                "access",
                 json!({ "what": "program", "app": null, "program": "rm", "callers": ["/bin/sh", "make"] }),
                 "test proc --caller /bin/sh --caller make rm",
             ),
@@ -425,8 +435,8 @@ mod tests {
             ),
             (site("-X"), "`-X` does not name an address"),
             (
-                json!({ "what": "file", "app": null, "path": "-x" }),
-                "`-x` does not name a file",
+                json!({ "what": "file", "app": null, "path": " " }),
+                "a file has to be named",
             ),
             (
                 json!({ "what": "program", "app": null, "program": "-x", "callers": [] }),
