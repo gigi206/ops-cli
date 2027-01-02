@@ -1016,25 +1016,21 @@ fn a_sweep_waits_for_a_session_claiming_its_directory() {
     std::fs::write(dir.join(INCARNATION), u64::MAX.to_string()).unwrap();
 
     let claim = sweep_lock(&tasks_dir(data.path())).expect("the sweep lock");
-    let (done, finished) = std::sync::mpsc::channel();
-    let sweeper = {
-        let data = data.path().to_path_buf();
-        std::thread::spawn(move || {
-            let pids = session_pids(&data);
-            let _ = done.send(());
-            pids
-        })
-    };
+    let mut listed = Vec::new();
+    let waited = crate::testutil::waits_for_the_lock_while(
+        claim,
+        || {
+            assert!(dir.exists(), "nothing may be removed under a claim");
+            std::fs::write(dir.join(INCARNATION), ticks.to_string()).unwrap();
+            std::fs::write(dir.join("control.sock"), "not really a socket").unwrap();
+        },
+        || listed = session_pids(data.path()),
+    );
     assert!(
-        finished.recv_timeout(Duration::from_millis(300)).is_err(),
+        waited,
         "a sweep must wait while a session claims its directory"
     );
-    assert!(dir.exists(), "nothing may be removed under a claim");
-
-    std::fs::write(dir.join(INCARNATION), ticks.to_string()).unwrap();
-    std::fs::write(dir.join("control.sock"), "not really a socket").unwrap();
-    drop(claim);
-    assert_eq!(sweeper.join().expect("the sweep"), vec![pid]);
+    assert_eq!(listed, vec![pid]);
     assert!(
         dir.join("control.sock").exists(),
         "a directory claimed by a running session must survive the sweep that waited for it"
@@ -1238,6 +1234,74 @@ fn an_operation_that_takes_seconds_still_answers_the_cage() {
         Some(0),
         "the operation's own exit code must come back: stderr={stderr}"
     );
+}
+
+/// The credential [`runs_with_a_credential`] gives the operation.
+const CREDENTIAL: &str = "a-credential-of-the-host";
+
+/// What an invocation of `probe` answers and what the log of the host holds of it, given
+/// [`CREDENTIAL`] as `DEMO` and declaring `nonce`, when its cage is the script `body`.
+fn runs_with_a_credential(nonce: bool, body: &str) -> Option<(client::RunResult, String)> {
+    let _lock = crate::testutil::env_lock();
+    let _given = crate::testutil::EnvVar::set("SBX_TEST_TASK_CREDENTIAL", CREDENTIAL);
+    let mut task = probe_task();
+    task.nonce = nonce;
+    task.secrets = vec![crate::config::TaskSecret {
+        var: "DEMO".into(),
+        sources: vec![crate::config::SecretSource::Env(
+            "SBX_TEST_TASK_CREDENTIAL".into(),
+        )],
+        encode: crate::config::Encoding::Raw,
+        description: None,
+    }];
+    let (_data, plane, _script) = plane_and_client_with_launcher(vec![task], body)?;
+    let params = BTreeMap::from([("sql".to_string(), AWKWARD.to_string())]);
+    let answer = client::run(
+        &plane.cage_socket,
+        client::Reach::Host,
+        "probe",
+        &params,
+        &BTreeMap::new(),
+    );
+    let log = read_log(&plane.log_socket).expect("the log").concat();
+    Some((answer.expect("the plane answers"), log))
+}
+
+/// An operation that declares `nonce` has each substitution carry the mark drawn for its
+/// invocation, and its answer tells that mark beside the text: a name the command writes in that
+/// form by itself carries another one. Without it, the substitution is the bare name and no mark is
+/// told.
+#[test]
+fn an_operation_that_asks_for_a_mark_has_its_substitutions_carry_it() {
+    let prints = format!("printf 'tok={CREDENTIAL}'\n");
+    for nonce in [true, false] {
+        let Some((ran, _)) = runs_with_a_credential(nonce, &prints) else {
+            skip_incapable!("skipping: bash, socat or head is not on PATH");
+            return;
+        };
+        let told = String::from_utf8(ran.stdout.clone().expect("the stream is shown")).unwrap();
+        let expected = match &ran.nonce {
+            Some(mark) => format!("tok=${{DEMO@{mark}}}"),
+            None => "tok=${DEMO}".to_string(),
+        };
+        assert_eq!((ran.nonce.is_some(), &told), (nonce, &expected), "{ran:?}");
+        assert_eq!(ran.redacted, 1, "{ran:?}");
+    }
+}
+
+/// The log of the host tells a cage that ended before its command started in the words written
+/// there, which are substituted as the output of a command is: what sets the cage up is handed the
+/// credential too.
+#[test]
+fn a_cage_that_never_started_is_told_without_the_credential_it_names() {
+    let fails = format!("echo 'bwrap: cannot use {CREDENTIAL}' >&2\nexit 1");
+    let Some((ran, log)) = runs_with_a_credential(false, &fails) else {
+        skip_incapable!("skipping: bash, socat or head is not on PATH");
+        return;
+    };
+    assert!(ran.error.is_some(), "nothing ran: {ran:?}");
+    assert!(log.contains("cannot use ${DEMO}"), "{log}");
+    assert!(!log.contains(CREDENTIAL), "{log}");
 }
 
 /// Poll `f` until it answers, or give up. The invocation ids these tests work with cannot be
@@ -1635,7 +1699,8 @@ fn an_invocation_whose_caller_is_gone_is_stopped() {
         let started = eventually(|| read_status(&host).expect("status").into_iter().next())
             .expect("the invocation runs while its caller waits");
         // The request is written and its direction closed by then: an end of that kind is not a
-        // caller that left, so the invocation is still there a while later.
+        // caller that left, so the invocation is still there a while later. The rule itself is held
+        // by `a_caller_is_gone_once_it_closed_both_directions`, which waits for nothing.
         std::thread::sleep(Duration::from_millis(500));
         assert_eq!(read_status(&host).expect("status").len(), 1, "{what}");
 

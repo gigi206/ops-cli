@@ -1020,12 +1020,14 @@ fn engine_at(data: &Path, tasks: Vec<TaskSpec>) -> TaskEngine {
         pool: None,
         ..engine_with_pool(Path::new("/nonexistent/pool"), tasks)
     };
-    // The skeleton a task cage inherits carries the *agent's* hosts file; a networked task must
-    // land on top of it.
-    engine.base_mounts.push(Mount::RoBind {
-        src: PathBuf::from("/host/etc/hosts"),
-        dest: PathBuf::from("/etc/hosts"),
-    });
+    // The skeleton a task cage inherits carries the *agent's* hosts file and ssh configuration; a
+    // networked task's own must land on top of them.
+    for (_, _, dest) in OWN_FILES {
+        engine.base_mounts.push(Mount::RoBind {
+            src: PathBuf::from(format!("/host{dest}")),
+            dest: PathBuf::from(dest),
+        });
+    }
     std::fs::create_dir_all(data.join("egress")).expect("the egress directory");
     engine
 }
@@ -2190,6 +2192,24 @@ fn a_second_session_of_the_project_is_refused_the_directory_while_the_first_hold
     unsafe { libc::close(copy) };
 }
 
+/// What an invocation writes for the destinations its `network` declares: a rule that has it
+/// written, the kind its name starts with, and where the cage reads it.
+const OWN_FILES: [(&str, &str, &str); 2] = [
+    ("tcp://db.internal:5432", "hosts", "/etc/hosts"),
+    // A privileged port, which nothing in a cage can listen on.
+    (
+        "tcp://db.internal:22",
+        "sshcfg",
+        super::super::binds::SSH_CONFIG_INCAGE,
+    ),
+];
+
+/// The mounts of `spec` at `dest`, in the order they are made.
+fn mounts_at<'a>(spec: &'a SandboxSpec, dest: &str) -> Vec<&'a Mount> {
+    let at = |m: &&Mount| m.dest() == Path::new(dest);
+    spec.mounts().iter().filter(at).collect()
+}
+
 /// A destination plan for one `tcp://` rule, built the way a launch builds it.
 fn tcp_plan(rule: &str) -> (Vec<crate::allowlist::Rule>, super::super::egress::TcpPlan) {
     let rules = vec![crate::allowlist::classify(rule).expect("a valid rule")];
@@ -2197,66 +2217,63 @@ fn tcp_plan(rule: &str) -> (Vec<crate::allowlist::Rule>, super::super::egress::T
     (rules, super::super::egress::tcp_destinations(&policy))
 }
 
-/// A networked task resolves names through a hosts file of **its own**, bound over the one it
-/// inherited. The inherited file maps the agent's destinations; a task's `network` is its own
-/// declaration, so reading the agent's would let a task reach a name it never declared — and
-/// miss the ones it did.
+/// A networked task reaches its destinations through files of **its own**, each bound over the one
+/// it inherited: a hosts file, and for a privileged port an ssh configuration. The inherited ones
+/// name the agent's destinations; a task's `network` is its own declaration, so reading the agent's
+/// would let a task reach a name it never declared — and miss the ones it did.
 #[test]
-fn a_networked_task_resolves_through_a_hosts_file_of_its_own() {
-    let data = crate::testutil::TmpDir::new();
-    let (rules, tcp) = tcp_plan("tcp://db.internal:5432");
-    let mut networked = task();
-    networked.network = rules;
-    let engine = engine_at(data.path(), vec![networked.clone()]);
+fn a_networked_task_reaches_its_destinations_through_files_of_its_own() {
+    for (rule, kind, dest) in OWN_FILES {
+        let data = crate::testutil::TmpDir::new();
+        let (rules, tcp) = tcp_plan(rule);
+        let mut networked = task();
+        networked.network = rules;
+        let engine = engine_at(data.path(), vec![networked.clone()]);
 
-    let spec = engine
-        .build_spec(
-            vec![OsString::from("psql")],
-            &engine.base_env,
-            &networked,
-            &Invocation {
-                number: 7,
-                proxy_binds: &[],
-                tcp: &tcp,
-                output: None,
-            },
-        )
-        .expect("the spec");
+        let spec = engine
+            .build_spec(
+                vec![OsString::from("psql")],
+                &engine.base_env,
+                &networked,
+                &Invocation {
+                    number: 7,
+                    proxy_binds: &[],
+                    tcp: &tcp,
+                    output: None,
+                },
+            )
+            .expect("the spec");
 
-    let hosts_mounts: Vec<_> = spec
-        .mounts()
-        .iter()
-        .enumerate()
-        .filter(|(_, m)| m.dest() == Path::new("/etc/hosts"))
-        .collect();
-    assert_eq!(
-        hosts_mounts.len(),
-        2,
-        "the task's own hosts file must be bound over the inherited one, not replace it in \
-         place: {:?}",
-        spec.mounts()
-    );
-    let (_, last) = hosts_mounts.last().expect("the winning mount");
-    let src = match last {
-        Mount::RoBind { src, .. } => src.clone(),
-        other => panic!("the hosts file must be read-only in the cage: {other:?}"),
-    };
-    assert!(
-        src.starts_with(data.join("egress")),
-        "the task's hosts file belongs with the invocation's other runtime files, so gc \
-         sweeps it: {src:?}"
-    );
-    let body = std::fs::read_to_string(&src).expect("the hosts file");
-    assert!(
-        body.contains("db.internal"),
-        "the declared destination must be mapped: {body}"
-    );
+        for (_, other, at) in OWN_FILES {
+            assert_eq!(
+                mounts_at(&spec, at).len(),
+                if other == kind { 2 } else { 1 },
+                "{rule}: the task's own file must be bound over the inherited one, not replace it \
+                 in place, and no other is written: {:?}",
+                spec.mounts()
+            );
+        }
+        let src = match mounts_at(&spec, dest).last().expect("the winning mount") {
+            Mount::RoBind { src, .. } => src.clone(),
+            other => panic!("{rule}: the file must be read-only in the cage: {other:?}"),
+        };
+        assert_eq!(
+            src,
+            engine.invocation_file(kind, 7),
+            "{rule}: the file belongs with the invocation's other runtime files, so gc sweeps it"
+        );
+        let body = std::fs::read_to_string(&src).expect("the file");
+        assert!(
+            body.contains("db.internal"),
+            "{rule}: the declared destination must be named: {body}"
+        );
+    }
 }
 
 /// A task that declares no `tcp://` destination has nothing of its own to map, and keeps the
-/// inherited file rather than being handed an emptier one.
+/// inherited files rather than being handed emptier ones.
 #[test]
-fn a_task_with_nothing_to_map_keeps_the_inherited_hosts_file() {
+fn a_task_with_nothing_to_map_keeps_the_inherited_files() {
     let data = crate::testutil::TmpDir::new();
     let plain = task();
     let engine = engine_at(data.path(), vec![plain.clone()]);
@@ -2273,54 +2290,51 @@ fn a_task_with_nothing_to_map_keeps_the_inherited_hosts_file() {
             },
         )
         .expect("the spec");
-    assert_eq!(
-        spec.mounts()
-            .iter()
-            .filter(|m| m.dest() == Path::new("/etc/hosts"))
-            .count(),
-        1,
-        "no destination to map means no second hosts file: {:?}",
-        spec.mounts()
-    );
+    for (_, kind, dest) in OWN_FILES {
+        assert_eq!(
+            mounts_at(&spec, dest).len(),
+            1,
+            "no destination to map means no second {kind} file: {:?}",
+            spec.mounts()
+        );
+    }
 }
 
-/// If that file cannot be written the launch is refused — never run against the inherited
-/// mapping, under which a declared name silently resolves elsewhere or not at all. The message
-/// names the file, so an operator can see which directory failed them.
+/// If one of those files cannot be written the launch is refused — never run against the inherited
+/// one, under which a declared name silently resolves elsewhere or not at all, and a privileged
+/// port is dialled where nothing listens. The message names the file, so an operator can see which
+/// directory failed them.
 #[test]
-fn a_hosts_file_that_cannot_be_written_refuses_the_task() {
-    let data = crate::testutil::TmpDir::new();
-    let (rules, tcp) = tcp_plan("tcp://db.internal:5432");
-    let mut networked = task();
-    networked.network = rules;
-    let engine = engine_at(data.path(), vec![networked.clone()]);
+fn a_file_of_its_own_that_cannot_be_written_refuses_the_task() {
+    for (rule, kind, _) in OWN_FILES {
+        let data = crate::testutil::TmpDir::new();
+        let (rules, tcp) = tcp_plan(rule);
+        let mut networked = task();
+        networked.network = rules;
+        let engine = engine_at(data.path(), vec![networked.clone()]);
 
-    // A directory where the file goes: the write then fails for any uid, root included. The
-    // invocation number is this test's alone — the pid in the name is shared with every other
-    // test in the binary.
-    let invocation = 9_000_001;
-    let planted = data
-        .join("egress")
-        .join(format!("hosts-{}.t{invocation}", std::process::id()));
-    std::fs::create_dir(&planted).expect("the planted directory");
+        // A directory where the file goes: the write then fails for any uid, root included.
+        let planted = engine.invocation_file(kind, 9);
+        std::fs::create_dir(&planted).expect("the planted directory");
 
-    let err = engine
-        .build_spec(
-            vec![OsString::from("psql")],
-            &engine.base_env,
-            &networked,
-            &Invocation {
-                number: invocation,
-                proxy_binds: &[],
-                tcp: &tcp,
-                output: None,
-            },
-        )
-        .expect_err("a hosts file that cannot be written must refuse the launch");
-    assert!(
-        err.contains(&planted.display().to_string()),
-        "the message must name the file it could not write: {err}"
-    );
+        let err = engine
+            .build_spec(
+                vec![OsString::from("psql")],
+                &engine.base_env,
+                &networked,
+                &Invocation {
+                    number: 9,
+                    proxy_binds: &[],
+                    tcp: &tcp,
+                    output: None,
+                },
+            )
+            .expect_err("a file that cannot be written must refuse the launch");
+        assert!(
+            err.contains(&planted.display().to_string()),
+            "{rule}: the message must name the file it could not write: {err}"
+        );
+    }
 }
 
 /// An engine whose store lies away from `/nix/store`, as sbx's own does, with what programs of it
@@ -2482,36 +2496,49 @@ fn a_cage_path_climbing_out_of_its_mount_has_no_host_counterpart() {
     );
 }
 
-/// The hosts file a networked invocation writes is one its files guard removes: the two derive the
-/// path from one place, and the file goes when the guard does.
+/// A file an invocation writes for its destinations is one its files guard removes: the two derive
+/// the path from one place, and the file goes when the guard does.
 #[test]
-fn the_hosts_file_of_an_invocation_goes_when_it_ends() {
-    let data = crate::testutil::TmpDir::new();
-    let (rules, tcp) = tcp_plan("tcp://db.internal:5432");
-    let mut networked = task();
-    networked.network = rules;
-    let engine = engine_at(data.path(), vec![networked.clone()]);
-    std::fs::create_dir_all(data.join("egress")).expect("the egress directory");
-    // This test's own number: the pid in the name is shared with every other test in the binary.
-    let invocation = 9_000_002;
-    let files = engine.invocation_files(invocation);
-    engine
-        .build_spec(
-            vec![OsString::from("psql")],
-            &engine.base_env,
-            &networked,
-            &Invocation {
-                number: invocation,
-                proxy_binds: &[],
-                tcp: &tcp,
-                output: None,
-            },
-        )
-        .expect("the spec");
-    let hosts = engine.invocation_file("hosts", invocation);
-    assert!(hosts.exists(), "the spec writes the hosts file");
-    drop(files);
-    assert!(!hosts.exists(), "the guard removes it");
+fn the_files_of_an_invocation_go_when_it_ends() {
+    for (rule, kind, _) in OWN_FILES {
+        let data = crate::testutil::TmpDir::new();
+        let (rules, tcp) = tcp_plan(rule);
+        let mut networked = task();
+        networked.network = rules;
+        let engine = engine_at(data.path(), vec![networked.clone()]);
+        let files = engine.invocation_files(10);
+        engine
+            .build_spec(
+                vec![OsString::from("psql")],
+                &engine.base_env,
+                &networked,
+                &Invocation {
+                    number: 10,
+                    proxy_binds: &[],
+                    tcp: &tcp,
+                    output: None,
+                },
+            )
+            .expect("the spec");
+        let written = engine.invocation_file(kind, 10);
+        assert!(written.exists(), "the spec writes the {kind} file");
+        drop(files);
+        assert!(!written.exists(), "the guard removes it");
+    }
+}
+
+/// A caller that sent its request and closed that direction is still there, waiting for its answer;
+/// one that closed the whole of its end is gone.
+#[test]
+fn a_caller_is_gone_once_it_closed_both_directions() {
+    let (caller, served) = UnixStream::pair().expect("a pair of sockets");
+    assert!(!hung_up(&served), "one that is still writing");
+    caller
+        .shutdown(std::net::Shutdown::Write)
+        .expect("the request is over");
+    assert!(!hung_up(&served), "one that waits for its answer");
+    drop(caller);
+    assert!(hung_up(&served), "one that left");
 }
 
 /// A task that declares a tool gets the pool — read-only, at the path the install used — and
