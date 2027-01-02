@@ -360,6 +360,10 @@ pub(crate) fn read_log_within(
             if let Some(ev) = events.iter_mut().find(|e| e.seq == seq) {
                 ev.caller = Some(exe);
             }
+        } else if let Some(seq) = parse_not_renewed_line(&line) {
+            if let Some(ev) = events.iter_mut().find(|e| e.seq == seq) {
+                ev.credential_not_renewed = true;
+            }
         } else if let Some((seq, sighting)) = parse_sighting_line(&line) {
             // A sighting follows its own event on the wire, so the event it belongs to is already in
             // hand. One that arrives without it (an evicted event) is dropped rather than invented
@@ -610,6 +614,9 @@ pub(crate) fn read_record(path: &Path) -> io::Result<crate::sandbox::lens::Recor
             seq: u64,
             exe: String,
         },
+        NotRenewed {
+            seq: u64,
+        },
     }
 
     let parsed = crate::sandbox::lens::read_record_with(path, |line| {
@@ -632,6 +639,9 @@ pub(crate) fn read_record(path: &Path) -> io::Result<crate::sandbox::lens::Recor
         }
         if let Some((seq, exe)) = parse_caller_line(line) {
             return Some(Line::Caller { seq, exe });
+        }
+        if let Some(seq) = parse_not_renewed_line(line) {
+            return Some(Line::NotRenewed { seq });
         }
         parse_event_line(line).map(|ev| Line::Event(Box::new(ev)))
     })?;
@@ -661,6 +671,11 @@ pub(crate) fn read_record(path: &Path) -> io::Result<crate::sandbox::lens::Recor
                     ev.caller = Some(exe);
                 }
             }
+            Line::NotRenewed { seq } => {
+                if let Some(ev) = out.events.iter_mut().rev().find(|e| e.seq == seq) {
+                    ev.credential_not_renewed = true;
+                }
+            }
         }
     }
     Ok(out)
@@ -672,6 +687,11 @@ fn parse_caller_line(line: &str) -> Option<(u64, String)> {
     let rest = line.strip_prefix("by seq=")?;
     let (seq, exe) = rest.split_once(" exe=")?;
     Some((seq.parse().ok()?, exe.to_string()))
+}
+
+/// The event sequence a `not-renewed seq=…` line is about, or `None` if it is another line.
+fn parse_not_renewed_line(line: &str) -> Option<u64> {
+    line.strip_prefix("not-renewed seq=")?.parse().ok()
 }
 
 /// Parse one `seen seq=… way=… name=…` line into the event sequence it belongs to and the sighting,
@@ -763,6 +783,7 @@ fn parse_event_line(line: &str) -> Option<LogEvent> {
         noted_seq: None,
         awaiting_capture: false,
         secrets_seen: Vec::new(),
+        credential_not_renewed: false,
         caller: None,
     })
 }
@@ -1571,6 +1592,7 @@ mod tests {
             noted_seq: None,
             awaiting_capture: false,
             secrets_seen: Vec::new(),
+            credential_not_renewed: false,
         };
         let line = format_event_line(&ev);
         let parsed = parse_event_line(line.trim()).expect("a well-formed line parses");
@@ -1602,6 +1624,7 @@ mod tests {
             noted_seq: None,
             awaiting_capture: false,
             secrets_seen: Vec::new(),
+            credential_not_renewed: false,
         };
         let parsed = parse_event_line(format_event_line(&bare).trim()).unwrap();
         assert_eq!(
@@ -1641,6 +1664,7 @@ mod tests {
                 noted_seq: None,
                 awaiting_capture: false,
                 secrets_seen: Vec::new(),
+                credential_not_renewed: false,
             };
             let parsed = parse_event_line(format_event_line(&ev).trim()).unwrap();
             assert_eq!(
@@ -1712,6 +1736,7 @@ mod tests {
             noted_seq: None,
             awaiting_capture: false,
             secrets_seen: Vec::new(),
+            credential_not_renewed: false,
         };
         ev.secrets_seen.push(SecretSighting {
             name: "my api token".into(),
@@ -1756,6 +1781,7 @@ mod tests {
             noted_seq: None,
             awaiting_capture: false,
             secrets_seen: Vec::new(),
+            credential_not_renewed: false,
         };
         assert!(format_sighting_lines(&ev).is_empty());
     }

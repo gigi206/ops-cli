@@ -1545,8 +1545,17 @@ enum GivenUp {
 /// holds. Dropping it lets the next one be admitted: when the re-resolution ends, when it panics,
 /// or when it never began because no thread could run it.
 pub(crate) struct Started {
+    /// Every position the proxy named, one given up before included.
+    named: Vec<usize>,
     refused: std::collections::BTreeSet<usize>,
     state: std::sync::Arc<std::sync::Mutex<RefreshState>>,
+}
+
+impl Started {
+    /// The positions the proxy named, as [`CredentialRefresh::gives_up`] is asked about them.
+    pub(super) fn named(&self) -> &[usize] {
+        &self.named
+    }
 }
 
 impl Drop for Started {
@@ -1600,6 +1609,7 @@ impl CredentialRefresh {
     pub(crate) fn start(&self, refused: &[usize]) -> Option<Started> {
         let current = self.credentials.snapshot();
         let mut state = self.state.lock().ok()?;
+        let named = refused.to_vec();
         let refused: std::collections::BTreeSet<usize> = refused
             .iter()
             .copied()
@@ -1619,16 +1629,33 @@ impl CredentialRefresh {
         state.last_attempt = Some(std::time::Instant::now());
         state.running = true;
         Some(Started {
+            named,
             refused,
             state: std::sync::Arc::clone(&self.state),
         })
     }
 
+    /// Whether one of the credentials at the positions `refused` is given up and is not among the
+    /// `renewed`, which have a new value the set in force does not hold yet: what sbx puts on its
+    /// requests goes on being the value that was refused. Asked whatever became of the refusal,
+    /// since a credential given up is refused again on every request, inside the gap or not.
+    pub(crate) fn gives_up(&self, refused: &[usize], renewed: &[usize]) -> bool {
+        self.state.lock().is_ok_and(|state| {
+            let given_up = |at: &usize| state.given_up.contains_key(at) && !renewed.contains(at);
+            refused.iter().any(given_up)
+        })
+    }
+
     /// Run the re-resolution `started` admitted, and offer the new set to `hand` in the form the
-    /// proxy is handed it, `hand` saying whether the proxy was. Whether a set was offered: `false`
+    /// proxy is handed it, with what [`Self::gives_up`] says of the credentials the proxy named,
+    /// `hand` saying whether the proxy was. Whether a set was offered: `false`
     /// covers every no-op, no value came back changed or the set cannot make the crossing. A
     /// credential whose refusal brought this and whose value stays is given up.
-    pub(crate) fn finish(&self, started: Started, hand: impl FnOnce(Transfer) -> bool) -> bool {
+    pub(crate) fn finish(
+        &self,
+        started: Started,
+        hand: impl FnOnce(Transfer, bool) -> bool,
+    ) -> bool {
         let refused = &started.refused;
         let current = self.credentials.snapshot();
         let mut watched = crate::sandbox::locks::locked(&self.watched).clone();
@@ -1722,7 +1749,7 @@ impl CredentialRefresh {
         // would compare the next re-resolution against a value the proxy never injected, find it
         // unchanged, and give the credential up. Dropped here, the set takes with it the plugins the
         // re-resolution started, and the copy keeps the ones in force.
-        if !hand(handed) {
+        if !hand(handed, self.gives_up(&started.named, &changed)) {
             return true;
         }
         let replaced = replaced_plugins(&current, &set);
@@ -1783,7 +1810,7 @@ impl CredentialRefresh {
     #[cfg(test)]
     pub(crate) fn on_refusal(&self, refused: &[usize]) -> bool {
         self.start(refused)
-            .is_some_and(|started| self.finish(started, |_| true))
+            .is_some_and(|started| self.finish(started, |_, _| true))
     }
 
     /// Shorten the gap between two attempts, so a test can make a second one.
@@ -2424,16 +2451,17 @@ mod tests {
             self.source.lock().unwrap()[at] = value;
         }
 
-        /// Ask over `link`, as the proxy does, on the account of the credential at `at`. Whether a
-        /// set came back, once the supervisor has settled its own copy: it does so after it answers.
-        fn asked_over(&self, link: &super::super::link::Link, at: usize) -> bool {
-            let renewed = link.refresh(vec![at]).is_some();
+        /// Ask over `link`, as the proxy does, on the account of the credentials at `refused`: says
+        /// whether a set came back, and whether one of them is given up, once the supervisor has
+        /// settled its own copy, which it does after it answers.
+        fn asked_over(&self, link: &super::super::link::Link, refused: &[usize]) -> (bool, bool) {
+            let renewal = link.refresh(refused.to_vec());
             let by = std::time::Instant::now() + std::time::Duration::from_secs(30);
             while self.refresh.state.lock().unwrap().running {
                 assert!(std::time::Instant::now() < by, "the renewal never ended");
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
-            renewed
+            (renewal.set.is_some(), renewal.given_up)
         }
 
         /// How often each source was asked since the last call.
@@ -2550,13 +2578,63 @@ mod tests {
     fn the_link_carries_which_credential_was_refused() {
         let two = Two::new();
         let (link, _supervisor) = super::super::link::refreshing(Arc::clone(&two.refresh));
-        assert!(!two.asked_over(&link, 0), "the first has no other value");
+        let (given_up, renewed) = ((false, true), (true, false));
+        assert_eq!(two.asked_over(&link, &[0]), given_up, "no other value");
         two.holds(1, Some("value-b-2"));
-        assert!(two.asked_over(&link, 1), "the second has one");
+        assert_eq!(two.asked_over(&link, &[1]), renewed, "the second has one");
         assert_eq!(two.in_force(), ["value-a-1", "value-b-2"]);
         two.holds(0, Some("value-a-2"));
-        assert!(two.asked_over(&link, 1));
+        let other = (true, true);
+        assert_eq!(two.asked_over(&link, &[1]), other, "the first, this time");
         assert_eq!(two.in_force(), ["value-a-2", "value-b-2"]);
+    }
+
+    /// Whoever had a credential refused is told whether it is given up, on every refusal and not on
+    /// the first alone: when the set that comes back renews another, while a re-resolution runs,
+    /// and for a source that fails as for one with nothing newer. One that a new value takes up
+    /// again is not, nor one that was not named.
+    #[test]
+    fn a_refusal_is_told_whether_its_credential_is_given_up() {
+        let two = Two::new();
+        let (link, _supervisor) = super::super::link::refreshing(Arc::clone(&two.refresh));
+        two.holds(1, Some("value-b-2"));
+        assert_eq!(two.asked_over(&link, &[0, 1]), (true, true), "the first");
+        assert_eq!(two.in_force(), ["value-a-1", "value-b-2"]);
+        assert_eq!(two.asked_over(&link, &[0]), (false, true), "once more");
+        assert_eq!(two.asked(), [1, 1], "without asking its source again");
+        two.holds(1, Some("value-b-3"));
+        assert_eq!(
+            two.asked_over(&link, &[0, 1]),
+            (true, true),
+            "beside one that is renewed"
+        );
+
+        let running = two.refresh.start(&[1]).expect("the second is admitted");
+        let asked = |refused: &[usize]| {
+            let renewal = link.refresh(refused.to_vec());
+            (renewal.set.is_some(), renewal.given_up)
+        };
+        assert_eq!(asked(&[0, 1]), (false, true), "while one runs");
+        assert_eq!(asked(&[1, 0]), (false, true), "in any order");
+        assert_eq!(asked(&[1]), (false, false), "which says nothing of its own");
+        assert_eq!(asked(&[7]), (false, false), "no such credential");
+        drop(running);
+
+        two.holds(0, Some("value-a-2"));
+        two.holds(1, Some("value-b-4"));
+        assert_eq!(
+            two.asked_over(&link, &[0, 1]),
+            (true, false),
+            "both renewed"
+        );
+        assert_eq!(two.in_force(), ["value-a-2", "value-b-4"]);
+
+        two.holds(0, None);
+        assert_eq!(
+            two.asked_over(&link, &[0]),
+            (false, true),
+            "a broken source"
+        );
     }
 
     /// What a refused request asks to have renewed: the credentials it carried that a refusal can
@@ -4168,7 +4246,7 @@ mod tests {
         })
         .with_retire_after(std::time::Duration::ZERO);
         let started = refresh.start(&[0]).expect("a first refusal re-resolves");
-        assert!(refresh.finish(started, |_| false), "a set was offered");
+        assert!(refresh.finish(started, |_, _| false), "a set was offered");
 
         match &creds.snapshot().injections[1].form {
             Form::Signed(Signed { key, .. }) => assert_eq!(key, "key-one"),

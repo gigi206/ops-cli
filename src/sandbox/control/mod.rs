@@ -1121,9 +1121,9 @@ pub(crate) struct LogEvent {
     /// the `amended=` reply line).
     pub(crate) amend_seq: Option<u64>,
     /// The amendment sequence of the last amendment every view shows ([`Amended::Noted`]): a
-    /// secret seen crossing the tunnel, or the program named as holding the connection. `None`
-    /// while there has been none, whatever a status or a capture has since done to `amend_seq`.
-    /// Server-side only.
+    /// secret seen crossing the tunnel, the program named as holding the connection, or a
+    /// credential given up. `None` while there has been none, whatever a status or a capture has
+    /// since done to `amend_seq`. Server-side only.
     pub(crate) noted_seq: Option<u64>,
     /// Whether a traffic capture is still being filled in for this exchange. While it is, an
     /// arriving status fills the field but does **not** amend: the capture is what completes the
@@ -1144,6 +1144,9 @@ pub(crate) struct LogEvent {
     /// inside the cage. Named only in a launch holding something for named programs (`[secret] by`
     /// or `[network.reserve]`), which asks who holds every connection; `None` everywhere else.
     pub(crate) caller: Option<String>,
+    /// Whether the credential sbx put on this request was refused and is given up: its source
+    /// failed, or had nothing newer.
+    pub(crate) credential_not_renewed: bool,
 }
 
 impl LogEvent {
@@ -1507,6 +1510,7 @@ impl LogRing {
             noted_seq: None,
             awaiting_capture: false,
             secrets_seen: Vec::new(),
+            credential_not_renewed: false,
             caller: None,
         };
         // Before the lock too: it asks the launch's policy about each refusal. A muted one is taken
@@ -1641,23 +1645,44 @@ impl LogRing {
     pub(crate) fn set_caller(&self, seq: u64, exe: &str) {
         // The proxy reports the path, and is held to what it reports like every logged field.
         let exe = super::sanitize(exe);
-        let recorded = {
+        let line = format_caller_line(seq, &exe);
+        self.note(seq, line, |ev| match ev.caller {
+            Some(_) => false,
+            None => {
+                ev.caller = Some(exe);
+                true
+            }
+        });
+    }
+
+    /// Note that the credential sbx put on the request of event `seq` was refused and is given up,
+    /// and amend the event so a `--follow` reader shows it. Said once of an event, and of none that
+    /// was evicted.
+    pub(crate) fn credential_not_renewed(&self, seq: u64) {
+        let line = format_not_renewed_line(seq);
+        self.note(seq, line, |ev| {
+            !std::mem::replace(&mut ev.credential_not_renewed, true)
+        });
+    }
+
+    /// Amend event `seq` with something every view shows ([`Amended::Noted`]): `note` writes it on
+    /// the event and says whether that was new, and `line` is then what the session's record gets.
+    fn note(&self, seq: u64, line: String, note: impl FnOnce(&mut LogEvent) -> bool) {
+        {
             let mut guard = locked(&self.inner);
             let g = &mut *guard;
             let Some(ev) = g.events.iter_mut().rev().find(|e| e.seq == seq) else {
                 return;
             };
-            if ev.caller.is_some() {
+            if !note(ev) {
                 return;
             }
-            ev.caller = Some(exe.clone());
             ev.amend_seq = Some(g.next_amend);
             ev.noted_seq = Some(g.next_amend);
             g.noted_head = g.next_amend;
             g.next_amend += 1;
-            self.record.as_ref().map(|_| format_caller_line(seq, &exe))
-        };
-        self.write_record(recorded);
+        }
+        self.write_record(Some(line));
     }
 
     /// Note that a configured secret was seen crossing the tunnel of the event `filed` finds, and
@@ -2507,6 +2532,9 @@ fn dispatch(
                 if let Some(exe) = &ev.caller {
                     out.push_str(&format_caller_line(ev.seq, exe));
                 }
+                if ev.credential_not_renewed {
+                    out.push_str(&format_not_renewed_line(ev.seq));
+                }
                 if let Some(cap) = captures.iter().find(|c| c.seq == ev.seq) {
                     out.push_str(&format_capture_lines(cap));
                 }
@@ -2688,6 +2716,12 @@ fn format_capture_lines(cap: &Capture) -> String {
 /// `exe` is emitted last and read as the rest of the line, since a path may hold a space.
 pub(super) fn format_caller_line(seq: u64, exe: &str) -> String {
     format!("by seq={seq} exe={exe}\n")
+}
+
+/// The line saying that the credential of event `seq` was refused and is given up, for the wire and
+/// the session record alike.
+pub(super) fn format_not_renewed_line(seq: u64) -> String {
+    format!("not-renewed seq={seq}\n")
 }
 
 /// Format an event's secret sightings, one `seen` line each, or nothing when it has none.
@@ -5898,8 +5932,8 @@ mod tests {
     }
 
     /// A follow whose view shows neither a status nor the traffic is sent an event again for what
-    /// every view shows, a secret seen crossing the tunnel and the program that held the
-    /// connection, once each, and for nothing else.
+    /// every view shows, a secret seen crossing the tunnel, the program that held the connection
+    /// and a credential given up, once each, and for nothing else.
     #[test]
     fn a_follow_with_no_flag_is_sent_again_only_what_every_view_shows() {
         let ring = LogRing::new(8);
@@ -5934,6 +5968,58 @@ mod tests {
         let named = read(told.amend_head);
         assert_eq!(shown(&named), [2], "so does the program that held it");
         assert_eq!(named.events[0].caller.as_deref(), Some("/bin/curl"));
+        assert!(!named.events[0].credential_not_renewed);
+
+        ring.credential_not_renewed(2);
+        let refused = read(named.amend_head);
+        assert_eq!(shown(&refused), [2], "and a credential given up");
+        assert!(refused.events[0].credential_not_renewed);
+        ring.credential_not_renewed(2);
+        assert_eq!(shown(&read(refused.amend_head)), [0u64; 0], "once");
+    }
+
+    /// What is noted of an event is read back from the wire and from the record alike, on the event
+    /// it is about.
+    #[test]
+    fn a_credential_given_up_reads_back_on_its_own_event() {
+        let dir = crate::testutil::TmpDir::new();
+        let wiring = crate::sandbox::lens::RecordWiring::new(
+            Path::new("/work/shop"),
+            None,
+            Default::default(),
+        )
+        .expect("a path that is text has a record");
+        let ring = LogRing::new(8).with_record(wiring.open(dir.path()));
+        for host in ["a.test", "b.test", "c.test"] {
+            push_event(&ring, host, LogVerdict::Allow, "allowed");
+        }
+        ring.credential_not_renewed(2);
+        ring.credential_not_renewed(2);
+        let noted = |events: &[LogEvent]| -> Vec<(u64, bool)> {
+            let of = |ev: &LogEvent| (ev.seq, ev.credential_not_renewed);
+            events.iter().map(of).collect()
+        };
+        let want = [(1, false), (2, true), (3, false)];
+
+        let record = crate::sandbox::lens::records_in(dir.path()).remove(0).path;
+        let text = std::fs::read_to_string(&record).unwrap();
+        assert_eq!(text.matches("not-renewed seq=").count(), 1, "{text}");
+        assert_eq!(noted(&super::read_record(&record).unwrap().events), want);
+
+        let (state, manual) = (PendingState::new(), Arc::new(ManualRules::new()));
+        let answer = dispatch("LOG", &state, &manual, &ring, &FlowRegistry::new(), None);
+        let socket = dir.join("s");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let session = thread::spawn(move || {
+            let (mut asker, _) = listener.accept().unwrap();
+            BufReader::new(&asker)
+                .read_line(&mut String::new())
+                .unwrap();
+            asker.write_all(answer.as_bytes()).unwrap();
+        });
+        let read = super::read_log(&socket, None, None, false, false, None).unwrap();
+        session.join().unwrap();
+        assert_eq!(noted(&read.events), want);
     }
 
     /// A session that ends waits for a `--follow` reader that has not read its last change, and the

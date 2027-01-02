@@ -163,8 +163,13 @@ enum ToProxy<S = Transfer, C = OwnedFd> {
     /// The answer to the request the proxy parked as `id`.
     Answer { id: u64, verdict: Verdict },
     /// The answer to the refresh the proxy asked for as `id`: the re-resolved set, or nothing when
-    /// the supervisor declined or found nothing new.
-    Refreshed { id: u64, set: Option<S> },
+    /// the supervisor declined or found nothing new, and whether a credential it was asked about is
+    /// given up.
+    Refreshed {
+        id: u64,
+        set: Option<S>,
+        given_up: bool,
+    },
     /// Apply everything reported so far, then say so under the same `id`.
     Flush { id: u64 },
     /// The request checked as `id` may connect.
@@ -211,9 +216,14 @@ impl<S, C> ToProxy<S, C> {
         Ok(match self {
             ToProxy::Overlay { version, overlay } => ToProxy::Overlay { version, overlay },
             ToProxy::Answer { id, verdict } => ToProxy::Answer { id, verdict },
-            ToProxy::Refreshed { id, set: s } => ToProxy::Refreshed {
+            ToProxy::Refreshed {
+                id,
+                set: s,
+                given_up,
+            } => ToProxy::Refreshed {
                 id,
                 set: s.map(set).transpose()?,
+                given_up,
             },
             ToProxy::Flush { id } => ToProxy::Flush { id },
             ToProxy::Checked { id } => ToProxy::Checked { id },
@@ -335,10 +345,20 @@ enum ToSupervisor {
     },
 }
 
+/// What came of a refresh the proxy asked for.
+#[derive(Default)]
+pub(crate) struct Renewal {
+    /// The re-resolved set, or nothing when the supervisor declined or found nothing new.
+    pub(crate) set: Option<Transfer>,
+    /// Whether one of the credentials it was asked about is given up
+    /// ([`CredentialRefresh::gives_up`]).
+    pub(crate) given_up: bool,
+}
+
 /// An answer the proxy waits for, handed to the request that asked.
 enum Reply {
     Verdict(Verdict),
-    Refreshed(Option<Transfer>),
+    Refreshed(Renewal),
     Checked,
     Connected(TcpStream, usize, usize),
     Refused(ConnectRefusal),
@@ -475,12 +495,12 @@ impl Link {
     }
 
     /// Ask the supervisor to re-resolve the credentials at the positions `refused` of the set in
-    /// force, and wait for the set it hands back: nothing when it declined, found nothing new, or
-    /// cannot answer.
-    pub(crate) fn refresh(&self, refused: Vec<usize>) -> Option<Transfer> {
+    /// force, and wait for what came of it: no set, and none of them given up, when it cannot
+    /// answer.
+    pub(crate) fn refresh(&self, refused: Vec<usize>) -> Renewal {
         match self.ask(|id| ToSupervisor::Refresh { id, refused }) {
-            Some(Reply::Refreshed(set)) => set,
-            _ => None,
+            Some(Reply::Refreshed(renewal)) => renewal,
+            _ => Renewal::default(),
         }
     }
 
@@ -1005,7 +1025,9 @@ fn read_supervisor(side: &ProxySide, flushes: &Sender<u64>) {
                 let _ = side.say(&ToSupervisor::Installed { version: installed }, None);
             }
             ToProxy::Answer { id, verdict } => hand_over(side, id, Reply::Verdict(verdict)),
-            ToProxy::Refreshed { id, set } => hand_over(side, id, Reply::Refreshed(set)),
+            ToProxy::Refreshed { id, set, given_up } => {
+                hand_over(side, id, Reply::Refreshed(Renewal { set, given_up }))
+            }
             ToProxy::Checked { id } => hand_over(side, id, Reply::Checked),
             ToProxy::Connected { id, at, of, stream } => {
                 hand_over(side, id, Reply::Connected(TcpStream::from(stream), at, of));
@@ -1370,15 +1392,15 @@ fn refuse(side: &SupervisorSide, id: u64, refusal: ConnectRefusal) {
 
 /// Hand a refresh the proxy asked for, the credentials at the positions `refused` having been
 /// refused, to the refresh thread, or decline at once: nothing to re-resolve, the refresher's bounds
-/// refuse it ([`CredentialRefresh::start`]), or no refresh thread
-/// could be started.
+/// refuse it ([`CredentialRefresh::start`]), or no refresh thread could be started. Declined, the
+/// proxy is still told whether one of them is given up ([`CredentialRefresh::gives_up`]).
 fn serve_refresh(side: &SupervisorSide, id: u64, refused: &[usize]) {
     let Some(refresh) = &side.refresh else {
-        refreshed(side, id, None);
+        refreshed(side, id, None, false);
         return;
     };
     let Some(started) = refresh.start(refused) else {
-        refreshed(side, id, None);
+        refreshed(side, id, None, refresh.gives_up(refused, &[]));
         return;
     };
     // A refresh that cannot be handed over drops its admission with it, so the next is admitted.
@@ -1386,7 +1408,7 @@ fn serve_refresh(side: &SupervisorSide, id: u64, refused: &[usize]) {
         .as_ref()
         .is_some_and(|jobs| jobs.send((id, started)).is_ok());
     if !queued {
-        refreshed(side, id, None);
+        refreshed(side, id, None, false);
     }
 }
 
@@ -1397,15 +1419,18 @@ fn run_refreshes(
     queued: &Receiver<(u64, Started)>,
 ) {
     for (id, started) in queued {
+        let named = started.named().to_vec();
         // A resolver that panics is answered like one that failed: the proxy waits for this answer,
         // and nothing else will send it. A panic after the set was offered answers a second time,
         // which finds nobody waiting.
         let offered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            refresh.finish(started, |set| refreshed(side, id, Some(set)))
+            refresh.finish(started, |set, given_up| {
+                refreshed(side, id, Some(set), given_up)
+            })
         }))
         .unwrap_or(false);
         if !offered {
-            refreshed(side, id, None);
+            refreshed(side, id, None, refresh.gives_up(&named, &[]));
         }
     }
 }
@@ -1417,13 +1442,14 @@ fn answer(side: &SupervisorSide, id: u64, verdict: Verdict) {
 
 /// Answer the refresh the proxy asked for as `id` with `set`, or with nothing when `set` cannot be
 /// sent (it names more plugins than one message hands over, or the send fails): the proxy waits for
-/// an answer, and nothing else will send it. Whether `set` itself was sent, which is what the
-/// supervisor's copy is replaced on ([`CredentialRefresh::finish`]).
-fn refreshed(side: &SupervisorSide, id: u64, set: Option<Transfer>) -> bool {
-    if send(side, ToProxy::Refreshed { id, set }).is_ok() {
+/// an answer, and nothing else will send it. `given_up` goes with either. Whether `set` itself was
+/// sent, which is what the supervisor's copy is replaced on ([`CredentialRefresh::finish`]).
+fn refreshed(side: &SupervisorSide, id: u64, set: Option<Transfer>, given_up: bool) -> bool {
+    let answer = |set| ToProxy::Refreshed { id, set, given_up };
+    if send(side, answer(set)).is_ok() {
         return true;
     }
-    let _ = send(side, ToProxy::Refreshed { id, set: None });
+    let _ = send(side, answer(None));
     false
 }
 
@@ -1907,7 +1933,7 @@ mod tests {
         let (tx, rx) = channel();
         let link = Arc::clone(link);
         std::thread::spawn(move || {
-            let _ = tx.send(link.refresh(vec![0]).map(injected));
+            let _ = tx.send(link.refresh(vec![0]).set.map(injected));
         });
         rx.recv_timeout(ANSWER_WAIT)
             .expect("the supervisor answers a refresh")
@@ -1986,7 +2012,7 @@ mod tests {
         let link = Arc::new(refreshing(Arc::new(refresh)).0);
         let first = {
             let link = Arc::clone(&link);
-            std::thread::spawn(move || link.refresh(vec![0]).map(injected))
+            std::thread::spawn(move || link.refresh(vec![0]).set.map(injected))
         };
         running
             .recv_timeout(ANSWER_WAIT)
@@ -1995,7 +2021,7 @@ mod tests {
         {
             let link = Arc::clone(&link);
             std::thread::spawn(move || {
-                let _ = tx.send(link.refresh(vec![0]).is_none());
+                let _ = tx.send(link.refresh(vec![0]).set.is_none());
             });
         }
         assert_eq!(
@@ -2056,7 +2082,7 @@ mod tests {
         {
             let link = Arc::clone(&link);
             std::thread::spawn(move || {
-                let _ = tx.send(link.refresh(vec![0]).is_none());
+                let _ = tx.send(link.refresh(vec![0]).set.is_none());
             });
         }
         assert_eq!(
@@ -2277,7 +2303,7 @@ mod tests {
         {
             let link = Arc::clone(&link);
             std::thread::spawn(move || {
-                let _ = tx.send(link.refresh(vec![0]).map(Transfer::into_parts));
+                let _ = tx.send(link.refresh(vec![0]).set.map(Transfer::into_parts));
             });
         }
         let asked = supervisor.recv_up().unwrap().unwrap();
@@ -2287,7 +2313,9 @@ mod tests {
         let (_read, write) = std::io::pipe().unwrap();
         let write = OwnedFd::from(write);
         let set = Transfer::from_parts(b"{\"set\":1}".to_vec(), vec![write.try_clone().unwrap()]);
-        let (doc, fds) = ToProxy::Refreshed { id, set: Some(set) }.encode().unwrap();
+        let (set, given_up) = (Some(set), false);
+        let answer = ToProxy::Refreshed { id, set, given_up };
+        let (doc, fds) = answer.encode().unwrap();
         supervisor.send_down(&doc, &fds).unwrap();
         let (doc, fds) = handed
             .recv_timeout(ANSWER_WAIT)
@@ -2318,12 +2346,20 @@ mod tests {
                 &supervisor.side,
                 7,
                 Some(Transfer::from_parts(b"{}".to_vec(), many)),
+                false,
             ),
             "the set itself is not sent"
         );
         let (message, fds) = next_down(&proxy);
         assert!(
-            matches!(message, ToProxy::Refreshed { id: 7, set: None }),
+            matches!(
+                message,
+                ToProxy::Refreshed {
+                    id: 7,
+                    set: None,
+                    ..
+                }
+            ),
             "the refresh is answered as none"
         );
         assert_eq!(fds, 0);
@@ -2392,7 +2428,8 @@ mod tests {
                 message,
                 ToProxy::Refreshed {
                     id: 2,
-                    set: Some(_)
+                    set: Some(_),
+                    given_up: false
                 }
             ),
             "the next refresh hands the set over"

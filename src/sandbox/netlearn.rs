@@ -732,6 +732,7 @@ mod tests {
             noted_seq: None,
             awaiting_capture: false,
             secrets_seen: Vec::new(),
+            credential_not_renewed: false,
         }
     }
 
@@ -2134,6 +2135,7 @@ mod tests {
             noted_seq: None,
             awaiting_capture: false,
             secrets_seen: Vec::new(),
+            credential_not_renewed: false,
         };
         for ev in [
             tap_event(

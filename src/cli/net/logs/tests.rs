@@ -29,6 +29,7 @@ fn log_event(
         noted_seq: None,
         awaiting_capture: false,
         secrets_seen: Vec::new(),
+        credential_not_renewed: false,
     }
 }
 
@@ -1226,6 +1227,24 @@ fn a_credential_that_went_out_in_the_clear_is_said_under_its_request() {
         "{clear}"
     );
     assert_eq!(said("allowed"), "");
+}
+
+/// A refused credential that is given up is said under its request, and in its document.
+#[test]
+fn a_credential_given_up_is_said_under_its_request() {
+    use sandbox::control::LogVerdict::Allow;
+    let mut e = log_event(1, "api.test", Some("GET"), Some("/a"), Allow, "allowed");
+    let p = style::Palette::plain();
+    let told = |e: &_| log_event_json(e, 7, None, None, &LogView::default(), None);
+    assert_eq!(render_sightings(&e, &p), "");
+    assert_eq!(told(&e)["credential_not_renewed"], false);
+    e.credential_not_renewed = true;
+    assert_eq!(
+        render_sightings(&e, &p),
+        "      ! the destination refused the credential sbx put on this request, and sbx could not \
+         renew it\n"
+    );
+    assert_eq!(told(&e)["credential_not_renewed"], true);
 }
 
 /// A muted refusal a session holds stays out of the default view and shows under `--all`.

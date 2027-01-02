@@ -128,6 +128,8 @@ pub(crate) enum ProxyEvent<C = Masked> {
     /// The program the supervisor named as holding the connection of the exchange logged as `id`,
     /// by its executable inside the cage.
     Caller { id: u64, exe: String },
+    /// The credential sbx put on the request logged as `id` was refused, and is given up.
+    CredentialNotRenewed { id: u64 },
     /// A permitted tunnel opened, numbered `id` by the proxy for its later reports
     /// ([`super::flows`]).
     FlowOpened {
@@ -156,7 +158,9 @@ impl ProxyEvent {
             } => host.len() + method.as_ref().map_or(0, String::len) + reason.len(),
             ProxyEvent::Signer { detail, .. } => detail.len(),
             ProxyEvent::Logged { entry, .. } => entry.weight(),
-            ProxyEvent::Status { .. } | ProxyEvent::CaptureExpected { .. } => 0,
+            ProxyEvent::Status { .. }
+            | ProxyEvent::CaptureExpected { .. }
+            | ProxyEvent::CredentialNotRenewed { .. } => 0,
             ProxyEvent::CaptureFiled { capture, .. } | ProxyEvent::CaptureGrew { capture, .. } => {
                 capture.weight()
             }
@@ -205,6 +209,7 @@ impl<C> ProxyEvent<C> {
             },
             ProxyEvent::SecretSeen { id, name, way } => ProxyEvent::SecretSeen { id, name, way },
             ProxyEvent::Caller { id, exe } => ProxyEvent::Caller { id, exe },
+            ProxyEvent::CredentialNotRenewed { id } => ProxyEvent::CredentialNotRenewed { id },
             ProxyEvent::FlowOpened {
                 id,
                 host,
@@ -836,6 +841,11 @@ impl Applier {
                     && exe.len() <= MAX_FIELD
                 {
                     log.set_caller(seq, &exe);
+                }
+            }
+            ProxyEvent::CredentialNotRenewed { id } => {
+                if let (Some(log), Some(seq)) = (&sinks.log, self.seq(id)) {
+                    log.credential_not_renewed(seq);
                 }
             }
             // One registry serves one proxy, so the proxy's own numbers key it: a proxy can open,
@@ -1682,6 +1692,21 @@ mod tests {
         assert_eq!(kept, (4..=last).collect::<Vec<_>>());
     }
 
+    /// What the proxy says of a credential given up is noted on the decision it numbers.
+    #[test]
+    fn a_credential_given_up_is_noted_on_its_own_decision() {
+        let (mut applier, ring) = applying_to(LOG_RING_CAP);
+        for id in 1..=2 {
+            applier.apply(logged(id, "api.example.com"));
+        }
+        for id in [2, 9] {
+            applier.apply(ProxyEvent::CredentialNotRenewed { id });
+        }
+        let events = ring.snapshot(None, None, false).events;
+        let noted = events.iter().map(|event| event.credential_not_renewed);
+        assert_eq!(noted.collect::<Vec<_>>(), [false, true]);
+    }
+
     /// The program a request came from and the secret seen crossing a tunnel are noted on their
     /// decision, and one longer than any the proxy can have read is noted nowhere.
     #[test]
@@ -2143,6 +2168,7 @@ mod tests {
                 id: 7,
                 exe: "/nix/store/abc-gh/bin/gh".into(),
             },
+            ProxyEvent::CredentialNotRenewed { id: 7 },
             ProxyEvent::FlowOpened {
                 id: 3,
                 host: "db.internal".into(),
@@ -2168,6 +2194,7 @@ mod tests {
             ProxyEvent::CaptureGrew { .. } => "capture-grew",
             ProxyEvent::SecretSeen { .. } => "secret-seen",
             ProxyEvent::Caller { .. } => "caller",
+            ProxyEvent::CredentialNotRenewed { .. } => "credential-not-renewed",
             ProxyEvent::FlowOpened { .. } => "flow-opened",
             ProxyEvent::FlowCounts(_) => "flow-counts",
             ProxyEvent::FlowClosed { .. } => "flow-closed",
@@ -2180,7 +2207,7 @@ mod tests {
     fn every_kind_of_event_crosses_the_channel_unchanged() {
         let sent = one_of_each();
         let kinds: std::collections::BTreeSet<_> = sent.iter().map(kind).collect();
-        assert_eq!(kinds.len(), 13, "one event of each kind: {kinds:?}");
+        assert_eq!(kinds.len(), 14, "one event of each kind: {kinds:?}");
 
         let mut stream = Vec::new();
         for event in one_of_each() {
@@ -2494,6 +2521,7 @@ mod tests {
             )
                 .prop_map(|(id, name, way)| ProxyEvent::SecretSeen { id, name, way }),
             (numbers(), text()).prop_map(|(id, exe)| ProxyEvent::Caller { id, exe }),
+            numbers().prop_map(|id| ProxyEvent::CredentialNotRenewed { id }),
             (numbers(), text(), any::<u16>(), protos()).prop_map(|(id, host, port, proto)| {
                 ProxyEvent::FlowOpened {
                     id,

@@ -1056,7 +1056,9 @@ fn net_rows(e: crate::sandbox::control::LogEvent) -> Vec<Row> {
             .iter()
             .map(|seen| row(SECRET, format!("{destination}  {}", secret_crossing(seen)))),
     );
-    rows.extend(credential_in_clear(&e).map(|said| row(SECRET, format!("{destination}  {said}"))));
+    let credential = [credential_in_clear(&e), credential_given_up(&e)];
+    let said = credential.into_iter().flatten();
+    rows.extend(said.map(|said| row(SECRET, format!("{destination}  {said}"))));
     rows[0].about = Some(About::Request(Box::new(e)));
     rows
 }
@@ -1066,6 +1068,14 @@ fn net_rows(e: crate::sandbox::control::LogEvent) -> Vec<Row> {
 pub(crate) fn credential_in_clear(e: &crate::sandbox::control::LogEvent) -> Option<&'static str> {
     (e.reason == crate::sandbox::control::CREDENTIAL_IN_CLEAR).then_some(
         "a credential went out unencrypted: `http://` lets anyone on the way to this host read it",
+    )
+}
+
+/// What every view says of a request whose credential was refused and is given up, `None` for any
+/// other event. Why is in the warning the launch printed, which names the credential.
+pub(crate) fn credential_given_up(e: &crate::sandbox::control::LogEvent) -> Option<&'static str> {
+    e.credential_not_renewed.then_some(
+        "the destination refused the credential sbx put on this request, and sbx could not renew it",
     )
 }
 
@@ -1952,6 +1962,9 @@ mod tests {
         push("b.test", "GET", "/x?token=abc", LogVerdict::Deny, "no-rule");
         let clear = crate::sandbox::control::CREDENTIAL_IN_CLEAR;
         push("c.test", "GET", "/y", LogVerdict::Allow, clear);
+        let refused = push("d.test", "GET", "/z", LogVerdict::Allow, "allowed");
+        ring.set_status(refused.seq, 401);
+        ring.credential_not_renewed(refused.seq);
 
         let record = crate::sandbox::lens::records_in(dir.path());
         let read = record_net_rows(&record[0].path).expect("the record reads back");
@@ -1981,6 +1994,13 @@ mod tests {
                     Tone::Asked,
                     "c.test:443  a credential went out unencrypted: `http://` lets anyone on the way \
                      to this host read it"
+                ),
+                ("allow", Tone::Let, "d.test:443  GET /z  401"),
+                (
+                    "secret",
+                    Tone::Asked,
+                    "d.test:443  the destination refused the credential sbx put on this request, and \
+                     sbx could not renew it"
                 ),
             ]
         );

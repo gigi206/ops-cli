@@ -885,8 +885,9 @@ fn render_log_line(
     )
 }
 
-/// Render the configured secrets seen crossing an exchange's WebSocket tunnel, one line each, and
-/// the credential a cleartext request carried, or nothing when there was none.
+/// Render the configured secrets seen crossing an exchange's WebSocket tunnel, one line each, the
+/// credential a cleartext request carried and the one that was refused and given up, or nothing
+/// when there was none.
 ///
 /// Shown on every view, not behind `--with-headers`/`--with-body`: a capture is a debugging
 /// convenience the reader opts into, while a credential crossing a tunnel is a fact about the
@@ -903,6 +904,9 @@ fn render_sightings(e: &sandbox::control::LogEvent, pal: &style::Palette) -> Str
         ));
     }
     if let Some(said) = crate::cli::logs::credential_in_clear(e) {
+        out.push_str(&format!("      {warn}! {said}{r}\n"));
+    }
+    if let Some(said) = crate::cli::logs::credential_given_up(e) {
         out.push_str(&format!("      {warn}! {said}{r}\n"));
     }
     out
@@ -1072,6 +1076,8 @@ fn log_event_json(
         // The executable inside the cage the supervisor named as holding the connection, or null
         // where nothing asked (only a launch with a `[secret] by` or a `[network.reserve]` does).
         "caller": e.caller,
+        // Whether the credential sbx put on this request was refused and is not renewed any more.
+        "credential_not_renewed": e.credential_not_renewed,
     });
     if view.with_status {
         obj["status"] = e

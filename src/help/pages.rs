@@ -4025,6 +4025,11 @@ pub(super) const PAGES: &[Page] = &[
             tunnel adds at most two lines per configured secret on top of the four below. It runs\n\
             whenever a secret is configured, whether or not the launch captures.\n\
             \n\
+            A `!` line also says that the destination refused (`401`) the credential sbx put on a\n\
+            request and that sbx could not renew it: its source failed or had nothing newer, as the\n\
+            launch's own warning says, so the next request meets the same refusal. Under `--json`\n\
+            that is `credential_not_renewed`.\n\
+            \n\
             Every inspected path is covered: HTTPS, inspected cleartext, HTTP/2 and gRPC\n\
             (`[network] http2` — its head is rendered rather than copied, keeping the real\n\
             pseudo-header names and no invented reason phrase), and a WebSocket (its handshake\n\

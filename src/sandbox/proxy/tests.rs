@@ -12170,6 +12170,57 @@ fn a_401_from_an_injection_target_re_resolves_the_credential() {
     }
 }
 
+/// A credential whose source has nothing newer is noted on the request that was refused, on both
+/// HTTP/1.1 planes, and one that was renewed is not.
+#[test]
+fn a_401_that_gives_the_credential_up_is_noted_on_its_request() {
+    use crate::sandbox::control::{LOG_RING_CAP, LogRing};
+    for (way, next, given_up) in [
+        (Way::Tunnel, "Bearer stale", true),
+        (Way::Absolute, "Bearer stale", true),
+        (Way::Tunnel, "Bearer new", false),
+    ] {
+        let (addr, upstream_ca, _rx) = spawn_upstream_capturing(
+            b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        let mut roots = RootCertStore::empty();
+        roots.add(upstream_ca).unwrap();
+        let ca = Arc::new(Ca::ephemeral().unwrap());
+        let ca_der = ca.ca_cert_der();
+        let holding = |value| vec![injection("host.test:*", "Authorization", value)];
+        let credentials = || {
+            let floor = crate::sandbox::redact::MIN_LEN_DEFAULT;
+            Arc::new(Credentials::new(
+                holding("Bearer stale"),
+                Vec::new(),
+                floor,
+                Vec::new(),
+            ))
+        };
+        let source = move |_: &[HeaderInjection]| Ok((holding(next), Vec::new()));
+        let refresh = CredentialRefresh::answering(credentials(), source);
+        let log = Arc::new(LogRing::new(LOG_RING_CAP));
+        let ctx = ProxyCtx::new(ca, policy(&["host.test:*"]))
+            .unwrap()
+            .with_upstream(Arc::new(client_tls(roots)))
+            .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([127, 0, 0, 1])])))
+            .with_events(super::events::for_log(log.clone(), None))
+            .unwrap()
+            .with_shared_credentials(credentials())
+            .with_refresh(Arc::new(refresh));
+        let ctx = Arc::new(ctx);
+        let settle = super::events::Settle(ctx.events.clone());
+        let request = b"GET / HTTP/1.1\r\nHost: host.test\r\n\r\n";
+        let resp = way.asks(ctx, ca_der, "host.test", addr.port(), request);
+        assert!(resp.starts_with("HTTP/1.1 401"), "{resp:?}");
+        drop(settle);
+        let events = log.snapshot(None, None, false).events;
+        let noted = events.iter().map(|e| (e.status, e.credential_not_renewed));
+        let noted: Vec<_> = noted.collect();
+        assert_eq!(noted, [(Some(401), given_up)], "{next}: {events:?}");
+    }
+}
+
 /// A `200` is not a signal about the credential. Re-resolving on anything but a refusal would spend
 /// a resolver run — a bwrap spawn for a plugin source — on every successful request.
 #[test]

@@ -180,7 +180,8 @@ launching a sandboxed plugin:
 
 Giving one credential up says nothing about the others, which go on being
 re-resolved. A warning names the destination and the header of the one given up,
-and never its value: it stays in force, so its requests go on being refused. To
+and never its value: it stays in force, so its requests go on being refused. Each
+of them says so in [`sbx net logs`](../networking/observability#a-credential-that-was-refused). To
 start again from its source, end the session and launch another.
 
 A `401` from a host carrying no injection is never a signal. Otherwise any

@@ -1765,7 +1765,8 @@ fn injected_names(injected: &[(String, String)]) -> Vec<&str> {
 /// ([`inject::refused_in_force`]), so a refusal from a host sbx injects nothing into can never make
 /// an in-cage agent drive sbx's resolver, a host whose credential is signed per request never spends
 /// a resolver run on a value that cannot be stale, and a late answer to a request that carried the
-/// value before is not taken for a refusal of the one in force.
+/// value before is not taken for a refusal of the one in force. A credential given up is noted on
+/// the event: nothing else ties the refusals that go on to the warning that said so once.
 ///
 /// Each inspected plane still decides *when* it holds a final status, because they read it from
 /// different places: the two HTTP/1.1 planes parse a status line and skip the interim `1xx` they
@@ -1782,8 +1783,8 @@ fn note_final_status(
     code: u16,
 ) {
     ctx.set_status(seq, code);
-    if code == 401 {
-        ctx.credentials_refused(creds, injected_ids);
+    if code == 401 && ctx.credentials_refused(creds, injected_ids) {
+        ctx.credential_not_renewed(seq);
     }
 }
 

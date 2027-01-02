@@ -633,6 +633,14 @@ impl ProxyCtx {
         }
     }
 
+    /// Note on the event `id` that the credential sbx put on its request was refused and is given
+    /// up. A no-op as [`Self::set_status`] is one.
+    pub(super) fn credential_not_renewed(&self, id: Option<u64>) {
+        if let (Some(events), Some(id)) = (self.logged(), id) {
+            events.send(super::events::ProxyEvent::CredentialNotRenewed { id });
+        }
+    }
+
     /// Mask any configured secret value occurring verbatim in `text`, the method or the path of a
     /// request, with an equal-length run of `*`, so a token that rode in either never enters the
     /// event ring in the clear. A method is masked like a path because it is as free a string: the
@@ -784,20 +792,25 @@ impl ProxyCtx {
     ///
     /// A signer the new set keeps is asked through the conversation already open with it
     /// ([`super::inject::CredentialSet::decode_over`]).
+    ///
+    /// Whether one of them is given up, so that the next request meets the same refusal: what the
+    /// supervisor says of it, and nothing of its own.
     pub(super) fn credentials_refused(
         &self,
         sent: &super::inject::CredentialSet,
         carried: &[usize],
-    ) {
+    ) -> bool {
         let refused = super::inject::refused_in_force(sent, &self.credentials.snapshot(), carried);
         if refused.is_empty() {
-            return;
+            return false;
         }
-        if let Some(set) = self.link.refresh(refused).and_then(|handed| {
+        let renewal = self.link.refresh(refused);
+        if let Some(set) = renewal.set.and_then(|handed| {
             super::inject::CredentialSet::decode_over(handed, &self.credentials.snapshot()).ok()
         }) {
             self.credentials.replace(set);
         }
+        renewal.given_up
     }
 
     /// Set the injections alone, keeping the needles. **Tests only**, and deliberately so: the
@@ -1251,7 +1264,10 @@ mod wiring_tests {
         .unwrap()
         .with_shared_credentials(Arc::clone(&proxys))
         .with_refresh(refresh);
-        ctx.credentials_refused(&proxys.snapshot(), &[0]);
+        assert!(
+            !ctx.credentials_refused(&proxys.snapshot(), &[0]),
+            "renewed"
+        );
         let after = proxys.snapshot();
         assert_eq!(
             after.injections[0].value(),

@@ -545,6 +545,21 @@ closes the tunnel instead: see below.)
 Under `--json` the same fact rides on every event as `secrets_seen`, a possibly-empty list of
 `{"name": …, "way": "out"|"back"}`.
 
+#### A credential that was refused
+
+When a destination answers `401` to a credential sbx put on the request, sbx
+[asks its source again](../secrets/injection#when-the-upstream-refuses-the-credential). A source
+that fails, or that has nothing newer, leaves the refused value in force, and the line of that
+request, like that of every one refused after it, says so with no flag asked for:
+
+```
+  3786263  08:12:31  https/h1  api.example.com:443  GET /v1/models  allow
+      ! the destination refused the credential sbx put on this request, and sbx could not renew it
+```
+
+The warning the launch printed names the credential and the cause. Under `--json` the same fact is
+`credential_not_renewed`. `sbx logs` shows it as a `secret` line.
+
 #### Which program made the request
 
 For a connection to a destination something is held for named programs at, a

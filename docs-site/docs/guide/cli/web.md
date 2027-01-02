@@ -422,8 +422,9 @@ are the ones [`sbx logs`](logs#what-it-shows) uses.
 
 New lines arrive every second and the last one stays in view. Scroll up and the page stays where
 you are, with a button that counts what came since and goes back to the end. The buttons above the
-lines keep one feed, **Refused or asked only** keeps what was refused or waited for an answer, and a
-secret seen crossing a WebSocket, and the search keeps the lines that hold a text.
+lines keep one feed, **Refused or asked only** keeps what was refused or waited for an answer, a
+secret seen crossing a WebSocket and a credential that was refused and could not be renewed, and the
+search keeps the lines that hold a text.
 
 Above the lines, a strip shows when they happened, with a row for each feed. What was refused stands
 as tall as its row, what was asked about is hollow, and a hatched mark stands where events went by

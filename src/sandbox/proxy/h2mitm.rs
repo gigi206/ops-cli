@@ -5023,6 +5023,46 @@ mod tests {
         );
     }
 
+    /// A credential given up is noted on the stream that was refused, as on the two HTTP/1.1
+    /// planes.
+    #[test]
+    fn a_401_that_gives_the_credential_up_is_noted_on_its_stream() {
+        use crate::sandbox::proxy::{CredentialRefresh, Credentials, HeaderInjection};
+        let trace = Arc::new(H2Trace::default());
+        let reply = UpstreamReply {
+            status: StatusCode::UNAUTHORIZED,
+            ..UpstreamReply::grpc("")
+        };
+        let (addr, upstream_ca) =
+            spawn_h2_upstream(1, vec![b"h2".to_vec()], reply, Arc::clone(&trace));
+        let holding = || {
+            let rule = crate::allowlist::classify("grpc.test:*").unwrap();
+            vec![HeaderInjection::fixed(
+                rule,
+                "authorization",
+                "Bearer stale",
+            )]
+        };
+        let credentials = || {
+            let floor = crate::sandbox::redact::MIN_LEN_DEFAULT;
+            Arc::new(Credentials::new(holding(), Vec::new(), floor, Vec::new()))
+        };
+        let source = move |_: &[HeaderInjection]| Ok((holding(), Vec::new()));
+        let refresh = CredentialRefresh::answering(credentials(), source);
+        let (ctx, _stats, log, _dir) = relaying_ctx(upstream_ca);
+        let ctx = ctx
+            .with_shared_credentials(credentials())
+            .with_refresh(Arc::new(refresh));
+        let port = addr.port();
+        let request = grpc_request(&[]);
+        let answer = through_h2_proxy(&ctx, "grpc.test", port, request, None, &trace);
+        assert_eq!(answer.status, StatusCode::UNAUTHORIZED);
+        drop(crate::sandbox::proxy::events::Settle(ctx.events.clone()));
+        let events = log.snapshot(None, None, false).events;
+        let noted: Vec<_> = events.iter().map(|e| e.credential_not_renewed).collect();
+        assert_eq!(noted, [true], "{events:?}");
+    }
+
     /// One credential state serves a whole h2 stream, as one serves a whole HTTP/1.1 exchange.
     ///
     /// The tripwire scans a stream's head under the state taken when the stream arrived, and the
