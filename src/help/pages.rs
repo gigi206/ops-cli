@@ -29,6 +29,14 @@ const EGRESS_SESSION_OPT: &str = "load the rule into the live overlay of the run
 /// programs alike.
 const HELD_FOR_OPT: &str = "with `--session`, hold the rule for this long (`90s`, `10m`, `1h`) instead of until the session ends. Given again, the time asked last counts; a rule already held until the session ends stays so";
 
+/// The option texts `proc pending allow` and `proc pending deny` share.
+const PARKED_EXEC_OPT: &str = "the parked exec, `<session-pid>.<notif-id>` as `sbx proc pending` lists it, or `<session-pid>.*` for every exec parked in that session, which keeps no rule";
+const REMEMBER_EXEC_FOR_OPT: &str = "with `--session`, remember the answer for this long (`90s`, `10m`, `1h`) instead of until the session ends; not with `--save`, which keeps a rule";
+const SAVE_EXEC_LOCAL_OPT: &str =
+    "with `--save`: write the .sbx.toml of the project the session runs in (the default)";
+const SAVE_EXEC_GLOBAL_OPT: &str = "with `--save`: write the global sbx.toml";
+const PARKED_EXEC_APP_OPT: &str = "assert that the id is a session of this app; with `--save`, write under its `[app.<name>.proc]`, where the rule of an app with a `[proc]` of its own goes in any case";
+
 /// The `--session` option text of the verbs that take a rule back out: `net unallow`, `undeny` and
 /// `unmute`, `proc unallow` and `undeny`.
 const TAKE_BACK_OPT: &str = "take the rule back from the running session(s) instead of a config file (writes nothing, no re-trust): one loaded with `--session`, or kept from an answer with `--session`. Scopes to the current project by default";
@@ -595,7 +603,7 @@ pub(super) const PAGES: &[Page] = &[
     },
     Page {
         path: &["proc", "pending"],
-        synopsis: "sbx proc pending [-a <app>] [--json] | sbx proc pending allow|deny <id>",
+        synopsis: "sbx proc pending [-a <app>] [--json] | sbx proc pending allow|deny <id> [-a <app>] [--session ...] [--save ...]",
         summary: "list and decide the execs an ask-mode session has parked",
         options: &[
             (
@@ -619,31 +627,68 @@ pub(super) const PAGES: &[Page] = &[
     },
     Page {
         path: &["proc", "pending", "allow"],
-        synopsis: "sbx proc pending allow <id>",
-        summary: "let a parked exec run",
-        options: &[(
-            "<id>",
-            "the parked exec, `<session-pid>.<notif-id>` as `sbx proc pending` lists it, or \
-             `<session-pid>.*` for every exec parked in that session",
-        )],
+        synopsis: "sbx proc pending allow <id> [-a <app>] [--session [--for <duration>]] [--save [-l|-g]]",
+        summary: "let a parked exec run (optionally remembering or saving a rule)",
+        options: &[
+            ("<id>", PARKED_EXEC_OPT),
+            (
+                "--session",
+                "also have the session let this program run from now on without asking",
+            ),
+            ("--for <duration>", REMEMBER_EXEC_FOR_OPT),
+            (
+                "--save",
+                "also write an allow rule for it to a config file, for the launches to come (scope below)",
+            ),
+            ("-l, --local", SAVE_EXEC_LOCAL_OPT),
+            ("-g, --global", SAVE_EXEC_GLOBAL_OPT),
+            ("-a, --app <name>", PARKED_EXEC_APP_OPT),
+        ],
         details: "The parked exec continues as if no rule had stopped it. The answer is for that\n\
-            exec alone and writes nothing: `sbx proc allow` writes a rule. An id the session no\n\
-            longer holds is refused: decided already, auto-denied after two minutes, or left by a\n\
-            program that is gone.",
+            exec alone unless a rule is kept with it. An id the session no longer holds is\n\
+            refused: decided already, auto-denied after two minutes, or left by a program that is\n\
+            gone.\n\
+            \n\
+            `--session` and `--save` keep a rule that names the path the exec is listed at and no\n\
+            other: `sbx proc allow` writes one that names every program of a name. They combine.\n\
+            Whatever refuses the rule does so before the answer is given, and the program goes on\n\
+            waiting: an exec listed with its program behind it, as a script is, has no rule of its\n\
+            own, and a config file takes no rule its `[proc]` would not read. A project that\n\
+            leaves `[proc]` to the global config is one of those, and `-g` writes there.\n\
+            \n\
+            The rule goes to the `[proc]` that the session's launches read: the one of the app it\n\
+            runs where that app has its own, the one of the config otherwise. Where the rule still\n\
+            does not decide the program, a `deny` standing over it for instance, a warning names\n\
+            the `sbx test proc` command that says what does. A program under `/nix/store` changes\n\
+            path when its package is updated, and its rule no longer names it then.",
     },
     Page {
         path: &["proc", "pending", "deny"],
-        synopsis: "sbx proc pending deny <id>",
-        summary: "refuse a parked exec (EPERM, never running)",
-        options: &[(
-            "<id>",
-            "the parked exec, `<session-pid>.<notif-id>` as `sbx proc pending` lists it, or \
-             `<session-pid>.*` for every exec parked in that session",
-        )],
+        synopsis: "sbx proc pending deny <id> [-a <app>] [--session [--for <duration>]] [--save [-l|-g]]",
+        summary: "refuse a parked exec (optionally remembering or saving a rule)",
+        options: &[
+            ("<id>", PARKED_EXEC_OPT),
+            (
+                "--session",
+                "also have the session refuse this program from now on without asking",
+            ),
+            ("--for <duration>", REMEMBER_EXEC_FOR_OPT),
+            (
+                "--save",
+                "also write a deny rule for it to a config file, for the launches to come (scope below)",
+            ),
+            ("-l, --local", SAVE_EXEC_LOCAL_OPT),
+            ("-g, --global", SAVE_EXEC_GLOBAL_OPT),
+            ("-a, --app <name>", PARKED_EXEC_APP_OPT),
+        ],
         details: "The parked exec fails with EPERM and never runs. The answer is for that exec\n\
-            alone and writes nothing: `sbx proc deny` writes a rule. An id the session no longer\n\
-            holds is refused: decided already, auto-denied after two minutes, or left by a program\n\
-            that is gone.",
+            alone unless a rule is kept with it. An id the session no longer holds is refused:\n\
+            decided already, auto-denied after two minutes, or left by a program that is gone.\n\
+            \n\
+            `--session` and `--save` keep the rule `sbx proc pending allow --help` describes, which\n\
+            names the path the exec is listed at and no other, in the same places and under the\n\
+            same conditions: the same program at another path still runs or asks. `sbx proc deny`\n\
+            writes one that refuses every program of a name.",
     },
     Page {
         path: &["proc", "allow"],

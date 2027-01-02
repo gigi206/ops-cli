@@ -65,12 +65,12 @@ the exception the other way: they answer an unknown operation or invocation with
 every refusal of theirs gets, because 2 is a code the command they wrap can return itself. An
 argument to `result` that is not an invocation id at all exits 2.
 
-An `--app` that filters live sessions is not a name to look up. `sbx net pending`, `sbx net
-logs`, `sbx net stats`, `sbx proc rules` and `sbx net rules --source session` show what the
-sessions of that app hold, so an app with none running, whatever its name, is an empty answer at
-0, and `sbx net live --json` streams empty snapshots for it until it is stopped. Where `--app`
-reads the config instead, as `sbx net rules` and `sbx config show` do, it names a declared app,
-and one that is not declared exits 2.
+An `--app` that filters live sessions is not a name to look up. `sbx net pending`, `sbx proc
+pending`, `sbx net logs`, `sbx net stats`, `sbx proc rules` and `sbx net rules --source session`
+show what the sessions of that app hold, so an app with none running, whatever its name, is an empty
+answer at 0, and `sbx net live --json` streams empty snapshots for it until it is stopped. Where
+`--app` reads the config instead, as `sbx net rules` and `sbx config show` do, it names a declared
+app, and one that is not declared exits 2.
 
 ## A listing that could not read a session exits 1
 
@@ -89,8 +89,8 @@ does the same for a feed that did not answer in full: it shows the others, names
 
 A listing narrowed to the current project or to an app with `-a` learns which sessions those are
 from the session registry, and one that cannot read the registry says so and exits 1 rather than
-showing an empty answer: `sbx net rules --source session`, `sbx proc rules` (which takes every
-session it lists from the registry, `--all` included), `sbx net pending -a` and `sbx net logs -a`.
+showing an empty answer: `sbx net rules --source session`, `sbx proc rules` and `sbx proc pending`
+(which take every session they list from the registry), `sbx net pending -a` and `sbx net logs -a`.
 So does a drain, `sbx net pending allow|deny --all`, that `-a` narrows or that saves its rules,
 since the app a session runs says where they go: it exits 1 before it answers anything. The views
 that run until stopped differ here from the way they treat a session that does not answer: `sbx net
@@ -116,7 +116,9 @@ older `sbx` refuses the rule, and one that already holds it until it ends counts
 it exits 2, as the [`sbx net pending`](../cli/net#sbx-net-pending) answers do, and so does one
 that could not be asked whether it took the rule. A `sbx net pending allow|deny` answer, by id or
 `--all`, that reached a session and did not get its whole answer names it and exits 2 as well:
-the verdict may have landed before the cut, and what was answered is not known.
+the verdict may have landed before the cut, and what was answered is not known. So does a `sbx proc
+pending allow|deny` answer, which also exits 2, and answers nothing, when the rule `--session` or
+`--save` is to keep with it is refused.
 
 A view given no session id reads the session of the project it runs in: `sbx logs`, `sbx proc
 ls|live|logs`, `sbx fs logs` and `sbx ssh-agent logs`. When that project has no session to

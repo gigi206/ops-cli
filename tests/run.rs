@@ -6442,7 +6442,8 @@ fn a_parked_request_waits_for_the_answer_given_to_its_own_method() {
 /// A program no rule decides waits in the cage under `[proc] mode = "ask"`, and the person is told,
 /// here on stderr since no desktop shows a notification. It runs once the host allows it, on one
 /// answer although its name is looked up through a `PATH` whose first entries do not hold it. One
-/// the host refuses is not run, and what asked for it is told so.
+/// the host refuses is not run, and what asked for it is told so. An answer kept with `--session`
+/// and `--save` is asked for no more, in that session nor in the launches to come.
 ///
 /// Skips (never fails) when the host cannot sandbox or the binary cache is unreachable.
 #[test]
@@ -6479,7 +6480,10 @@ fn a_parked_program_is_announced_and_runs_only_once_it_is_allowed() {
         sbx_session_in(project.path(), data.path(), state.path())
             // `env` looks the name up by running each candidate in turn, which a shell does not.
             .args(["run", "--", "sh", "-c"])
-            .arg("env basename /a/it-ran; env dirname /it-ran/a; echo \"refused: $?\"")
+            .arg(
+                "env basename /a/it-ran; env basename /a/unasked; env dirname /it-ran/a; \
+                 echo \"refused: $?\"",
+            )
             .stdin(std::process::Stdio::null())
             .stdout(std::fs::File::create(file("stdout")).unwrap())
             .stderr(std::fs::File::create(file("stderr")).unwrap())
@@ -6502,8 +6506,8 @@ fn a_parked_program_is_announced_and_runs_only_once_it_is_allowed() {
         );
         std::thread::sleep(std::time::Duration::from_millis(100));
     };
-    let answer = |verb: &str, id: &str| {
-        let answered = sbx_here(&["proc", "pending", verb, id]);
+    let answer = |verb: &str, id: &str, kept: &[&str]| {
+        let answered = sbx_here(&[&["proc", "pending", verb, id], kept].concat());
         assert!(
             answered.status.success(),
             "{verb} {id}: {}",
@@ -6512,9 +6516,9 @@ fn a_parked_program_is_announced_and_runs_only_once_it_is_allowed() {
     };
     let id = waits("/basename");
     assert_eq!(read("stdout"), "", "it ran before it was allowed");
-    answer("allow", &id);
+    answer("allow", &id, &["--session", "--save"]);
     let id = waits("/dirname");
-    answer("deny", &id);
+    answer("deny", &id, &[]);
     while session.0.try_wait().unwrap().is_none() {
         assert!(
             std::time::Instant::now() < deadline,
@@ -6526,7 +6530,7 @@ fn a_parked_program_is_announced_and_runs_only_once_it_is_allowed() {
     // `env` says of a program it finds and may not run that it exits with 126.
     assert_eq!(
         read("stdout"),
-        "it-ran\nrefused: 126\n",
+        "it-ran\nunasked\nrefused: 126\n",
         "{}",
         read("stderr")
     );
@@ -6539,6 +6543,17 @@ fn a_parked_program_is_announced_and_runs_only_once_it_is_allowed() {
         line.contains("/basename: the program waits for your answer")
             && line.ends_with("answer it: sbx proc pending"),
         "{line}"
+    );
+
+    let mut later = sbx_session_in(project.path(), data.path(), state.path());
+    later.args(["run", "--", "env", "basename", "/a/later"]);
+    let limit = std::time::Duration::from_secs(60);
+    let later = common::procs::output_within(&mut later, limit).expect("the saved rule decides it");
+    assert_eq!(
+        String::from_utf8_lossy(&later.stdout),
+        "later\n",
+        "{}",
+        String::from_utf8_lossy(&later.stderr)
     );
 }
 

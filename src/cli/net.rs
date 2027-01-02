@@ -39,7 +39,7 @@ use groups::{net_groups_export, net_groups_import, net_groups_list, net_groups_r
 use live::net_live;
 use logs::net_logs;
 pub(crate) use logs::{display_log_path, render_bytes};
-pub(crate) use pending::group_pending;
+pub(crate) use pending::{Launches, app_assertion, group_pending, save_base};
 use pending::{net_pending_answer, net_pending_list, net_pending_watch};
 use rules::{net_add_rule, net_remove_rule, net_rules};
 use stats::net_stats;

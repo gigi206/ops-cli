@@ -312,7 +312,8 @@ real signal.
   (`allow`/`deny`/`ask`, `absent` for a refused file that was not there, or `observe` for a
   non-enforcing run).
 - [`sbx proc pending`](../cli/proc#pending): list, and `allow`/`deny`, the `execve`s an `ask`
-  session has parked.
+  session has parked, and [keep the answer](../cli/proc#keeping-the-answer) for the session or in a
+  config file.
 
 ## Example
 

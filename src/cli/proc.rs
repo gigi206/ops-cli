@@ -23,6 +23,7 @@ use crate::{
     config, config_cwd, diag, help, layout_or_fail, live_sessions, observe, proc_policy, sandbox,
     style,
 };
+use config::manage::{ProcList, Scope};
 use sandbox::given::Held;
 
 /// `sbx proc <subcommand>`: observe what a running sandbox is doing inside its cage. `ls` snapshots
@@ -629,39 +630,50 @@ fn render_parked(parked: &[Parked], pal: &style::Palette) -> String {
 }
 
 /// Decide one (or, with `*`, all) parked `execve` by id `<session-pid>.<notif-id>`.
+///
+/// `--session` has the session decide that program by itself from then on, and `--save` writes the
+/// rule for the launches to come. An answer cannot be taken back, so whatever can refuse one of the
+/// two is met before it is given ([`Answer::keeping`]), and the program still waits after such a
+/// refusal.
 fn proc_pending_answer(args: &[OsString], allow: bool) -> ExitCode {
-    let Some(first) = args.first() else {
-        diag::error(&format!(
-            "sbx: proc pending {}: an id is required (`<session-pid>.<notif-id>`, or `<session-pid>.*`)",
-            if allow { "allow" } else { "deny" }
-        ));
-        return ExitCode::from(2);
+    let list = match allow {
+        true => ProcList::Allow,
+        false => ProcList::Deny,
     };
-    // A token that is not UTF-8 was typed, so it is named rather than reported as missing.
-    let Some(id) = first.to_str() else {
-        diag::error(&format!(
-            "sbx: proc pending {}: {first:?} is not an id (`<session-pid>.<notif-id>`, or `<session-pid>.*`)",
-            if allow { "allow" } else { "deny" }
-        ));
-        return ExitCode::from(2);
+    let verb = list.key();
+    let refuse = |why: &str| {
+        diag::error(&format!("sbx: proc pending {verb}: {why}"));
+        ExitCode::from(2)
     };
-    // Every further token, flag-shaped or not: a second id or a mistyped flag would otherwise be
-    // dropped and the command would answer one exec while reading as if it had answered both.
-    if let Some(extra) = args.get(1) {
-        diag::error(&format!(
-            "sbx: proc pending {}: takes a single id, so {} is not honoured",
-            if allow { "allow" } else { "deny" },
-            match extra.to_str() {
-                Some(tok) => format!("`{}`", diag::visible(tok)),
-                None => format!("{extra:?}"),
-            }
-        ));
-        diag::hint(&format!(
-            "       usage: {}",
-            help::synopsis_of(&["proc", "pending", if allow { "allow" } else { "deny" }])
-        ));
-        return ExitCode::from(2);
-    }
+    let (time, rest) = match split_for_flag(args) {
+        Ok(split) => split,
+        Err(e) => return refuse(&e),
+    };
+    let (session, rest) = crate::split_flag(&rest, "--session");
+    let (save, rest) = crate::split_flag(&rest, "--save");
+    let parsed = match split_scope_without_trust(&rest) {
+        Ok(parsed) => parsed,
+        Err(e) => return refuse(&e),
+    };
+    let id = match parsed.positionals.as_slice() {
+        [id] => id.as_str(),
+        [] => {
+            return refuse("an id is required (`<session-pid>.<notif-id>`, or `<session-pid>.*`)");
+        }
+        // A second id would otherwise be dropped, and the command would answer one exec while
+        // reading as if it had answered both.
+        [_, extra, ..] => {
+            let code = refuse(&format!(
+                "takes a single id, so `{}` is not honoured",
+                diag::visible(extra)
+            ));
+            diag::hint(&format!(
+                "       usage: {}",
+                help::synopsis_of(&["proc", "pending", verb])
+            ));
+            return code;
+        }
+    };
     let Some((pid_s, notif_s)) = id.split_once('.') else {
         diag::error(
             "sbx: proc pending: id must be `<session-pid>.<notif-id>` (from `sbx proc pending`)",
@@ -675,55 +687,397 @@ fn proc_pending_answer(args: &[OsString], allow: bool) -> ExitCode {
         ));
         return ExitCode::from(2);
     };
+    let one = match notif_s {
+        "*" => None,
+        _ => match notif_s.parse::<u64>() {
+            Ok(notif_id) => Some(notif_id),
+            Err(_) => {
+                diag::error(&format!(
+                    "sbx: proc pending: `{}` is not a notification id",
+                    diag::visible(notif_s)
+                ));
+                return ExitCode::from(2);
+            }
+        },
+    };
+    if one.is_none() && (session || save) {
+        return refuse(&format!(
+            "`{id}` answers every exec parked there and keeps no rule: name one of them with \
+             --session or --save"
+        ));
+    }
+    if time.is_some() && (save || !session) {
+        return refuse(
+            "--for only applies with --session (it is how long the session remembers the answer), \
+             and not with --save, which keeps a rule",
+        );
+    }
+    match parsed.scope {
+        Scope::File(_) => {
+            return refuse("takes --local or --global (with `--save`), not `-c <file>`");
+        }
+        Scope::Local if parsed.scope_explicit && !save => {
+            return refuse("--local only applies with --save (it names where the rule is written)");
+        }
+        Scope::Global if !save => {
+            return refuse(
+                "--global only applies with --save (it names where the rule is written)",
+            );
+        }
+        Scope::Local | Scope::Global => {}
+    }
+
     let layout = match layout_or_fail() {
         Ok(l) => l,
         Err(code) => return code,
     };
-    let socket = sandbox::proc_control::proc_control_socket(layout.data_dir(), pid);
-    let verb = if allow { "allowed" } else { "denied" };
-    if notif_s == "*" {
-        match sandbox::proc_control::answer_all_pending(&socket, allow) {
+    let data_dir = layout.data_dir();
+    if let Some(name) = parsed.app.as_deref() {
+        let recorded = crate::session_app_of(data_dir, pid);
+        match super::net::app_assertion(recorded, id, name, save) {
+            Ok(None) => {}
+            Ok(Some(why)) => crate::say_unread_registry(data_dir, &why),
+            Err((code, message)) => {
+                diag::error(&message);
+                return ExitCode::from(code);
+            }
+        }
+    }
+    let answer = Answer {
+        socket: sandbox::proc_control::proc_control_socket(data_dir, pid),
+        pid,
+        id,
+        list,
+    };
+    let Some(notif_id) = one else {
+        return answer.every();
+    };
+    let asked = Asked {
+        session: session.then(|| time.unwrap_or(Held::Session)),
+        save: save.then_some(&parsed),
+    };
+    let kept = match asked.session.is_some() || save {
+        true => match answer.keeping(notif_id, &asked, data_dir) {
+            Ok(kept) => Some(kept),
+            Err(code) => return code,
+        },
+        false => None,
+    };
+    answer.give(notif_id, kept.as_ref(), time.is_some())
+}
+
+/// An answer to what session `pid` has parked, under the `id` that was typed.
+struct Answer<'a> {
+    socket: PathBuf,
+    pid: u32,
+    id: &'a str,
+    list: ProcList,
+}
+
+/// What an answer is asked to leave behind.
+struct Asked<'a> {
+    /// How long the session is to go on deciding the program as it was answered.
+    session: Option<Held>,
+    /// The scope and the app the rule is saved to, where it is.
+    save: Option<&'a crate::ScopeArgs>,
+}
+
+/// What an answer leaves behind, once nothing refused it.
+struct Kept {
+    /// The rule of the program, which is the path it was listed at.
+    rule: String,
+    /// How its session holds the rule.
+    held: Option<Held>,
+    save: Option<Saving>,
+}
+
+impl Answer<'_> {
+    fn allow(&self) -> bool {
+        self.list == ProcList::Allow
+    }
+
+    /// How the answer reads once given: `allowed`, `denied`.
+    fn done(&self) -> &'static str {
+        match self.allow() {
+            true => "allowed",
+            false => "denied",
+        }
+    }
+
+    /// Say that nothing was answered, and why.
+    fn refuse(&self, why: &str) -> ExitCode {
+        diag::error(&format!(
+            "sbx: proc pending {}: {why}, so nothing was answered",
+            self.list.key()
+        ));
+        ExitCode::from(2)
+    }
+
+    /// Say that the id names nothing parked.
+    fn not_parked(&self) -> ExitCode {
+        diag::error(&format!(
+            "sbx: proc pending: no parked exec `{}` (already decided, timed out, or its program is \
+             gone)",
+            self.id
+        ));
+        ExitCode::from(2)
+    }
+
+    /// Say that the session did not decide `what`.
+    fn failed(&self, what: &str, e: &std::io::Error) -> ExitCode {
+        diag::error(&answer_failure(self.pid, what, e));
+        ExitCode::from(2)
+    }
+
+    /// Answer everything the session has parked.
+    fn every(&self) -> ExitCode {
+        match sandbox::proc_control::answer_all_pending(&self.socket, self.allow()) {
             Ok(paths) if !paths.is_empty() => {
                 for p in paths {
-                    outln!("{verb} {p}");
+                    outln!("{} {p}", self.done());
                 }
                 ExitCode::SUCCESS
             }
             Ok(_) => {
                 diag::error(&format!(
-                    "sbx: proc pending: nothing parked in session {pid}"
+                    "sbx: proc pending: nothing parked in session {}",
+                    self.pid
                 ));
                 ExitCode::from(2)
             }
-            Err(e) => {
-                diag::error(&answer_failure(pid, "its parked execs", &e));
-                ExitCode::from(2)
-            }
+            Err(e) => self.failed("its parked execs", &e),
         }
-    } else {
-        let Ok(notif_id) = notif_s.parse::<u64>() else {
-            diag::error(&format!(
-                "sbx: proc pending: `{}` is not a notification id",
-                diag::visible(notif_s)
-            ));
-            return ExitCode::from(2);
+    }
+
+    /// The rule the program parked as `notif_id` is to leave behind, in force in its session where
+    /// that is `asked`, and with the place it is saved to settled; or the exit code once the reason
+    /// it cannot be kept has been said. The rule is the path that was listed, the one a person
+    /// read, and no wider one.
+    ///
+    /// The save is settled ahead of the session's rule, since a refusal there leaves nothing
+    /// behind.
+    fn keeping(&self, notif_id: u64, asked: &Asked, data_dir: &Path) -> Result<Kept, ExitCode> {
+        use sandbox::proc_control::{InjectOutcome, inject_proc_rule, read_pending};
+        let named = format!("`{}`", self.id);
+        let rows = read_pending(&self.socket).map_err(|e| match sandbox::lens::unanswered(&e) {
+            true => self.refuse(&format!(
+                "session {} did not list in full what it has parked ({e})",
+                self.pid
+            )),
+            false => self.failed(&named, &e),
+        })?;
+        let listed = rows.into_iter().find(|row| row.id == notif_id);
+        let listed = listed.ok_or_else(|| self.not_parked())?.path;
+        let path = sandbox::ProcGranularity::Path;
+        let rule = sandbox::proclearn::rule_for_listed(&listed, path)
+            .map_err(|why| {
+                self.refuse(&format!(
+                    "no rule names `{}` alone ({why})",
+                    diag::visible(&listed)
+                ))
+            })?
+            .to_string();
+        let save = match asked.save {
+            Some(to) => Some(self.saving(&rule, to, data_dir)?),
+            None => None,
         };
-        match sandbox::proc_control::answer_pending(&socket, notif_id, allow) {
-            Ok(Some(path)) => {
-                outln!("{verb} {path}");
-                ExitCode::SUCCESS
-            }
-            Ok(None) => {
-                diag::error(&format!(
-                    "sbx: proc pending: no parked exec `{id}` (already decided, timed out, or its program is gone)"
+        let mut held = None;
+        if let Some(wanted) = asked.session {
+            let verdict = match self.allow() {
+                true => proc_policy::Verdict::Allow,
+                false => proc_policy::Verdict::Deny,
+            };
+            held = match inject_proc_rule(&self.socket, verdict, &rule, wanted) {
+                Ok(InjectOutcome::Loaded) => Some(wanted),
+                Ok(InjectOutcome::Kept) => Some(Held::Session),
+                Ok(_) => {
+                    return Err(self.refuse(&format!(
+                        "session {} refused to remember it{}",
+                        self.pid,
+                        match wanted {
+                            Held::Session => "",
+                            Held::For(_) => " for a time, which an older sbx does",
+                        }
+                    )));
+                }
+                Err(e) if sandbox::lens::unanswered(&e) => {
+                    return Err(self.refuse(&format!(
+                        "session {} did not confirm that it remembers the answer to {named} ({e}): \
+                         run the command again",
+                        self.pid
+                    )));
+                }
+                Err(e) => return Err(self.failed(&named, &e)),
+            };
+        }
+        Ok(Kept { rule, held, save })
+    }
+
+    /// Where the rule is saved, once its write would not be refused; or the exit code once the
+    /// reason it would be has been said, with the global file named where the posture is declared
+    /// there and the project's file was not asked for by name.
+    fn saving(
+        &self,
+        rule: &str,
+        to: &crate::ScopeArgs,
+        data_dir: &Path,
+    ) -> Result<Saving, ExitCode> {
+        let named = to.app.as_deref();
+        let refused = |(code, why): (u8, String)| {
+            diag::error(&format!(
+                "sbx: proc pending {}: nothing was answered, as the rule cannot be saved: {why}",
+                self.list.key()
+            ));
+            ExitCode::from(code)
+        };
+        let scope = match to.scope {
+            Scope::Global => Scope::Global,
+            _ => Scope::Local,
+        };
+        let saving = Saving::of(data_dir, self.pid, self.list, scope, named)
+            .map_err(|why| refused((1, why)))?;
+        saving.admitted(rule).map_err(|why| {
+            let code = refused(why);
+            if !to.scope_explicit
+                && let Ok(above) = Saving::of(data_dir, self.pid, self.list, Scope::Global, named)
+                && above.is_read_as_it_stands()
+                && let Ok(target) = above.admitted(rule)
+            {
+                diag::hint(&format!(
+                    "       with `-g`, the rule goes to {target}, which every project reads"
                 ));
-                ExitCode::from(2)
             }
+            code
+        })?;
+        Ok(saving)
+    }
+
+    /// Give the answer, and then write the rule it leaves behind where one is saved. `timed` says
+    /// that the session was to hold the rule for a time.
+    fn give(&self, notif_id: u64, kept: Option<&Kept>, timed: bool) -> ExitCode {
+        let held = kept.and_then(|kept| kept.held);
+        let remembered = held.map(crate::remembered);
+        let saves = kept.is_some_and(|kept| kept.save.is_some());
+        match sandbox::proc_control::answer_pending(&self.socket, notif_id, self.allow()) {
+            Ok(Some(path)) => match remembered {
+                Some(how) => outln!("{} {path} (remembered{how})", self.done()),
+                None => outln!("{} {path}", self.done()),
+            },
+            // The program left while its rule was being put in force, which its next start meets.
+            Ok(None) => match kept.zip(remembered) {
+                Some((kept, how)) => outln!(
+                    "{} {}{how}; {} itself was no longer waiting (it timed out, or another answer \
+                     came first)",
+                    self.done(),
+                    kept.rule,
+                    self.id
+                ),
+                None => {
+                    let code = self.not_parked();
+                    if saves {
+                        diag::hint("       its rule was not saved");
+                    }
+                    return code;
+                }
+            },
             Err(e) => {
-                diag::error(&answer_failure(pid, &format!("`{id}`"), &e));
-                ExitCode::from(2)
+                let code = self.failed(&format!("`{}`", self.id), &e);
+                if let Some(how) = remembered {
+                    diag::hint(&format!("       the session remembers the answer{how}"));
+                }
+                if saves {
+                    diag::hint("       its rule was not saved");
+                }
+                return code;
             }
         }
+        if timed && matches!(held, Some(Held::Session)) {
+            diag::warn(&already_held(self.list.key(), &[self.pid]));
+        }
+        match kept.and_then(|kept| Some((&kept.rule, kept.save.as_ref()?))) {
+            Some((rule, save)) => save.write(rule, self.done()),
+            None => ExitCode::SUCCESS,
+        }
+    }
+}
+
+/// Where the rule of an answer is saved, settled before the answer is given.
+struct Saving {
+    list: ProcList,
+    scope: Scope,
+    /// The directory a project's file is resolved against.
+    base: PathBuf,
+    /// The launches the rule is for, which say whose `[proc]` takes it.
+    launches: super::net::Launches,
+}
+
+impl Saving {
+    /// The place for an answer to session `pid`: in `scope`, for the app `named` with `-a` or the
+    /// one the session runs where that app has a `[proc]` of its own. `Err` says what about the
+    /// session is not known.
+    fn of(
+        data_dir: &Path,
+        pid: u32,
+        list: ProcList,
+        scope: Scope,
+        named: Option<&str>,
+    ) -> Result<Saving, String> {
+        let sessions = crate::asked_sessions(data_dir);
+        let base = super::net::save_base(&sessions, pid, &scope, std::env::current_dir().ok())?;
+        let asking = sessions.iter().flatten().find(|s| s.pid == pid);
+        let own = |app: &config::ResolvedApp| app.proc.is_some();
+        let launches = super::net::Launches::of(asking, &scope, named, own);
+        Ok(Saving {
+            list,
+            scope,
+            base,
+            launches,
+        })
+    }
+
+    /// Whether the launches the rule is for run under the `[proc]` the global files give them,
+    /// which their project leaves as it is.
+    fn is_read_as_it_stands(&self) -> bool {
+        let of = |read| self.launches.policy(read).map(|under| under.proc);
+        of(config::Source::All).is_some_and(|all| Some(all) == of(config::Source::Global))
+    }
+
+    /// The file the write of `rule` lands in, as a message names it, or why it would be refused.
+    fn admitted(&self, rule: &str) -> Result<String, (u8, String)> {
+        let table = self.launches.table.as_deref();
+        crate::admitted_proc_rule(self.list, rule, &self.scope, table, &self.base)
+    }
+
+    /// Write `rule` and say so. The answer before it, `done`, stands whatever becomes of the write,
+    /// so a failure is a warning, with the code of the failure.
+    fn write(&self, rule: &str, done: &str) -> ExitCode {
+        let table = self.launches.table.as_deref();
+        let written = persist_proc_rule(self.list, rule, &self.scope, table, &self.base);
+        let message = match written {
+            Ok(message) => message,
+            Err(failed) => {
+                diag::warn(&failed.after_answer(|why| {
+                    crate::exec_rule_left(why, self.list, rule, &self.scope, table, &self.base)
+                }));
+                return ExitCode::from(failed.code);
+            }
+        };
+        let code = report_rule_write(Ok::<_, (u8, String)>(message));
+        if rule.starts_with("/nix/store/") {
+            diag::note(&format!(
+                "the path of this program changes when its package is updated, and the rule no \
+                 longer names it then; one of its name alone, `{}`, still would, with every other \
+                 program called that",
+                diag::visible(proc_policy::basename(rule))
+            ));
+        }
+        let allow = self.list == ProcList::Allow;
+        let under = self.launches.policy(config::Source::All);
+        if under.is_some_and(|under| !under.proc.settles(allow, rule)) {
+            let test = format!("proc {}", config::view::shell_word(&diag::visible(rule)));
+            diag::warn(&self.launches.still_not(rule, done, &test));
+        }
+        code
     }
 }
 

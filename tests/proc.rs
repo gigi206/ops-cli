@@ -8,7 +8,9 @@
 mod common;
 use common::fixture::TmpDir;
 use common::procs::Reaped;
+use common::project::Project;
 use common::sandbox_probe;
+use common::standin::{Reply, StandIn};
 
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
@@ -96,6 +98,481 @@ fn proc_ls_rejects_a_second_id() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(2), "stderr: {err}");
     assert!(err.contains("at most one session id"), "got: {err}");
+}
+
+/// A session with two programs parked, `path` listed last, under the id returned with the session.
+/// It answers what it is asked after that listing with `then`, in order.
+fn parked(fx: &Project, path: &str, then: &[&str]) -> (StandIn, String) {
+    let pid = std::process::id();
+    let listed = format!(
+        "pending id=6 pid=39 waiting=4 path=/usr/bin/rm\n\
+         pending id=7 pid=40 waiting=3 path={path}\nok\n"
+    );
+    let replies: Vec<Reply> = std::iter::once(listed.as_str())
+        .chain(then.iter().copied())
+        .map(|reply| Reply::Bytes(reply.as_bytes()))
+        .collect();
+    (
+        StandIn::serve_on(fx, "proc", pid, &replies),
+        format!("{pid}.7"),
+    )
+}
+
+/// What a session answers for the program of these tests once it has decided it.
+const ANSWERED: &str = "ok path=/usr/bin/jq\n";
+
+/// `--session` has the session hold the rule of the program before the answer is given, for as long
+/// as was asked, and the answer says so. Alone, an answer asks for nothing more than itself.
+#[test]
+fn an_answer_has_the_session_remember_the_program_for_as_long_as_asked() {
+    let alone = Project::new("proc");
+    let pid = std::process::id();
+    let session = StandIn::serve_on(&alone, "proc", pid, &[Reply::Bytes(ANSWERED.as_bytes())]);
+    let out = alone.run_ok(&["proc", "pending", "allow", &format!("{pid}.7")]);
+    assert_eq!(common::stdout_of(&out), "allowed /usr/bin/jq\n");
+    assert_eq!(session.asked(), ["ALLOW 7"]);
+
+    for (args, took, rule, said, warned) in [
+        (
+            &["allow", "--session"][..],
+            "ok\n",
+            "REMEMBER ALLOW /usr/bin/jq",
+            "allowed /usr/bin/jq (remembered for this session)\n",
+            false,
+        ),
+        (
+            &["deny", "--session", "--for", "10m"],
+            "ok\n",
+            "REMEMBER FOR 600 DENY /usr/bin/jq",
+            "denied /usr/bin/jq (remembered for 10m00s)\n",
+            false,
+        ),
+        (
+            &["allow", "--session", "--for", "10m"],
+            "ok kept\n",
+            "REMEMBER FOR 600 ALLOW /usr/bin/jq",
+            "allowed /usr/bin/jq (remembered for this session)\n",
+            true,
+        ),
+    ] {
+        let fx = Project::new("proc");
+        let (session, id) = parked(&fx, "/usr/bin/jq", &[took, ANSWERED]);
+        let out = fx.run_ok(&[&["proc", "pending", args[0], &id], &args[1..]].concat());
+        assert_eq!(common::stdout_of(&out), said, "{args:?}");
+        let answer = format!("{} 7", args[0].to_uppercase());
+        assert_eq!(session.asked(), ["LIST", rule, &answer], "{args:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            err.contains("--for changed nothing there"),
+            warned,
+            "{args:?}: {err}"
+        );
+    }
+}
+
+/// An answer cannot be taken back, so what keeps its rule from being kept is met before it is
+/// given: the program goes on waiting, and the refusal says why.
+#[test]
+fn an_answer_whose_rule_cannot_be_kept_is_not_given() {
+    const SESSION: &[&str] = &["--session"];
+    for (path, then, args, says) in [
+        (
+            "/w/run.sh (/bin/sh)",
+            &[][..],
+            SESSION,
+            "no rule names `/w/run.sh (/bin/sh)` alone (it is not listed as one program)",
+        ),
+        ("/w/a*b", &[], &["--save"], "no rule names `/w/a*b` alone"),
+        (
+            "/usr/bin/jq",
+            &["err inert\n"],
+            SESSION,
+            "refused to remember it, so nothing was answered",
+        ),
+        (
+            "/usr/bin/jq",
+            &["err bad-request\n"],
+            &["--session", "--for", "10m"],
+            "refused to remember it for a time, which an older sbx does, so nothing was answered",
+        ),
+        (
+            "/usr/bin/jq",
+            &[""],
+            SESSION,
+            "did not confirm that it remembers the answer",
+        ),
+    ] {
+        for verb in ["allow", "deny"] {
+            let fx = Project::new("proc");
+            let (session, id) = parked(&fx, path, then);
+            let out = fx.run(&[&["proc", "pending", verb, &id], args].concat());
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(2), "{verb} {path} {args:?}: {err}");
+            assert!(err.contains(says), "{verb} {path} {args:?}: {err}");
+            let asked = session.asked();
+            assert!(
+                !asked.iter().any(|command| command.ends_with(" 7")),
+                "{verb} {path} {args:?} was answered: {asked:?}"
+            );
+            assert_eq!(common::stdout_of(&out), "", "{verb} {path} {args:?}");
+        }
+    }
+    // What the session has parked is asked for first: an id it does not list, and a listing cut
+    // short, which may have held it.
+    for (listed, says) in [
+        ("ok\n", "no parked exec `"),
+        (
+            "pending id=6 pid=39 waiting=4 path=/usr/bin/rm\nok\n",
+            "no parked exec `",
+        ),
+        (
+            "pending id=7 pid=40 waiting=3 path=/usr/bin/jq\n",
+            "did not list in full what it has parked",
+        ),
+        ("err bad-request\n", "decides no parked exec"),
+    ] {
+        let fx = Project::new("proc");
+        let pid = std::process::id();
+        let session = StandIn::serve_on(&fx, "proc", pid, &[Reply::Bytes(listed.as_bytes())]);
+        let id = format!("{pid}.7");
+        let out = fx.run(&["proc", "pending", "allow", &id, "--session"]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{listed:?}: {err}");
+        assert!(err.contains(says), "{listed:?}: {err}");
+        assert_eq!(session.asked(), ["LIST"], "{listed:?}");
+    }
+}
+
+/// What does not go together is refused before the session is asked anything.
+#[test]
+fn an_answer_to_a_parked_program_refuses_what_it_cannot_honour_before_it_asks() {
+    let fx = Project::new("proc");
+    let pid = std::process::id();
+    let session = StandIn::serve_on(&fx, "proc", pid, &[Reply::Bytes(b"ok\n")]);
+    common::write_session_record(fx.data_home.path(), pid, "global-app:demo", fx.proj.path());
+    let one = format!("{pid}.7");
+    let every = format!("{pid}.*");
+    for (args, says) in [
+        (&[&every, "--session"][..], "keeps no rule"),
+        (&[&every, "--save"], "keeps no rule"),
+        (&[&one, "--for", "10m"], "--for only applies with --session"),
+        (
+            &[&one, "--session", "--save", "--for", "10m"],
+            "not with --save",
+        ),
+        (&[&one, "--local"], "--local only applies with --save"),
+        (
+            &[&one, "-g", "--session"],
+            "--global only applies with --save",
+        ),
+        (&[&one, "--save", "-c", "x.toml"], "not `-c <file>`"),
+        (&[&one, "--save", "--trust"], "unknown flag `--trust`"),
+        (&[&one, "--json"], "unknown flag `--json`"),
+        (
+            &[&one, "-a", "other"],
+            "is a session of app `demo`, not `other`",
+        ),
+        (&["--session"], "an id is required"),
+        (
+            &[&one, "12.9"],
+            "`12.9` is not honoured\n       usage: sbx proc pending ",
+        ),
+    ] {
+        for verb in ["allow", "deny"] {
+            let out = fx.run(&[&["proc", "pending", verb], args].concat());
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(2), "{verb} {args:?}: {err}");
+            assert!(err.contains(says), "{verb} {args:?}: {err}");
+        }
+    }
+    assert!(session.left_alone(), "the session was asked something");
+}
+
+/// A program may be gone by the time the answer reaches it. The rule its session took meanwhile
+/// decides its next start, and is said for what it is; without one, nothing was done and nothing is
+/// saved.
+#[test]
+fn an_answer_that_comes_too_late_says_what_it_left() {
+    const LATE: &str = "err not-found\n";
+    let trusted = || {
+        let fx = Project::new("proc");
+        fx.write_project("[proc]\nmode = \"ask\"\n");
+        fx.run_ok(&["trust", "--yes"]);
+        fx
+    };
+    let saved = |fx: &Project| {
+        std::fs::read_to_string(fx.proj.path().join(".sbx.toml"))
+            .unwrap()
+            .contains("/usr/bin/jq")
+    };
+
+    let fx = trusted();
+    let (session, id) = parked(&fx, "/usr/bin/jq", &["ok\n", LATE]);
+    let out = fx.run_ok(&["proc", "pending", "allow", &id, "--session", "--save"]);
+    session.asked();
+    let said = common::stdout_of(&out);
+    assert!(
+        said.starts_with(&format!(
+            "allowed /usr/bin/jq for this session; {id} itself was no longer waiting"
+        )),
+        "{said}"
+    );
+    assert!(saved(&fx), "the rule is still worth keeping");
+
+    // The answer that is not known to have landed is the other way to be too late.
+    for (then, says) in [
+        (&[LATE][..], "no parked exec `"),
+        (&["ok path="], "did not answer in full"),
+    ] {
+        let fx = trusted();
+        let (session, id) = parked(&fx, "/usr/bin/jq", then);
+        let out = fx.run(&["proc", "pending", "allow", &id, "--save"]);
+        session.asked();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{then:?}: {err}");
+        assert!(
+            err.contains(says) && err.contains("its rule was not saved"),
+            "{then:?}: {err}"
+        );
+        assert!(!saved(&fx), "{then:?}");
+    }
+    let fx = trusted();
+    let (session, id) = parked(&fx, "/usr/bin/jq", &["ok\n", "ok path="]);
+    let out = fx.run(&["proc", "pending", "deny", &id, "--session"]);
+    session.asked();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("the session remembers the answer for this session"),
+        "{err}"
+    );
+}
+
+/// `--save` writes the rule where the launches of the session that asked read it, whichever
+/// directory the command is run from: its project's file, the global one, or the table of its app
+/// where that app has its own.
+#[test]
+fn a_saved_answer_writes_the_rule_where_its_session_reads_it() {
+    const ASK: &str = "[proc]\nmode = \"ask\"\n";
+    const OWN: &str = "[app.demo]\ncmd = \"demo\"\n\n[app.demo.proc]\nmode = \"ask\"\n";
+    for (project, app, runtime, args, file, table) in [
+        (ASK, "", "project", &[][..], "project", &["proc"][..]),
+        (ASK, "", "project", &["-l"], "project", &["proc"]),
+        (
+            ASK,
+            "cmd = \"demo\"\n",
+            "global-app:demo",
+            &[],
+            "project",
+            &["proc"],
+        ),
+        (
+            &[ASK, OWN].join("\n"),
+            "",
+            "project-app:demo",
+            &[],
+            "project",
+            &["app", "demo", "proc"],
+        ),
+        ("", "", "project", &["-g"], "global", &["proc"]),
+        (
+            "",
+            &["cmd = \"demo\"\n", ASK].join("\n"),
+            "global-app:demo",
+            &["--global"],
+            "profile",
+            &["proc"],
+        ),
+    ] {
+        for (verb, list) in [("allow", "allow"), ("deny", "deny")] {
+            let at = format!("{verb} {args:?} for {runtime} over {project:?} and {app:?}");
+            let fx = Project::new("proc");
+            fx.write_global(ASK);
+            if !app.is_empty() {
+                fx.write_profile("demo", app);
+            }
+            if !project.is_empty() {
+                fx.write_project(project);
+                fx.run_ok(&["trust", "--yes"]);
+            }
+            let pid = std::process::id();
+            common::write_session_record(fx.data_home.path(), pid, runtime, fx.proj.path());
+            let (session, id) = parked(&fx, "/usr/bin/jq", &[ANSWERED]);
+            let elsewhere = fx.scratch();
+            let out = fx.run_in(
+                elsewhere,
+                &[&["proc", "pending", verb, &id, "--save"], args].concat(),
+            );
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{at}: {err}");
+            assert!(!err.contains("is still not"), "{at}: {err}");
+            session.asked();
+            let of = |name: &str| match name {
+                "project" => fx.proj.path().join(".sbx.toml"),
+                "global" => fx.global_path(),
+                _ => fx.profile_path("demo"),
+            };
+            let rules = common::table_at(&of(file), table);
+            assert_eq!(
+                rules[list].as_array().unwrap(),
+                &vec![toml::Value::from("/usr/bin/jq")],
+                "{at}"
+            );
+            for other in ["project", "global", "profile"] {
+                let text = std::fs::read_to_string(of(other)).unwrap_or_default();
+                assert_eq!(text.contains("/usr/bin/jq"), other == file, "{at}: {other}");
+            }
+        }
+    }
+}
+
+/// A save a config file refuses is refused before the answer, with its reason, and the global file
+/// is named where the posture comes from it, as it does over a project file that is not trusted,
+/// nobody named the project's, and the global file takes the rule.
+#[test]
+fn a_save_no_file_takes_leaves_the_program_waiting() {
+    const ASK: &str = "[proc]\nmode = \"ask\"\n";
+    const ENFORCE: &str = "proc = \"enforce\"\n";
+    const DENIES: &str = "[proc]\nmode = \"enforce\"\ndeny = [\"curl\"]\n";
+    let hint = "with `-g`, the rule goes to the global config, which every project reads";
+    for (global, project, trusted, args, says, hinted) in [
+        (ASK, ASK, false, &["--save"][..], "sbx trust", true),
+        (
+            ASK,
+            "gpu = false\n",
+            true,
+            &["--save"],
+            "replace the posture",
+            true,
+        ),
+        (
+            ASK,
+            "gpu = false\n",
+            true,
+            &["--save", "-l"],
+            "replace the posture",
+            false,
+        ),
+        (
+            DENIES,
+            "gpu = false\n",
+            true,
+            &["--save"],
+            "replace the posture",
+            false,
+        ),
+        (
+            ENFORCE,
+            "gpu = false\n",
+            true,
+            &["--save"],
+            "`sbx config set proc ask`",
+            false,
+        ),
+        (
+            ASK,
+            ENFORCE,
+            true,
+            &["--save"],
+            "`sbx config set proc ask`",
+            false,
+        ),
+        (
+            "",
+            ENFORCE,
+            true,
+            &["--save"],
+            "`sbx config set proc ask`",
+            false,
+        ),
+    ] {
+        let at = format!("{args:?} over {global:?} and {project:?}, trusted: {trusted}");
+        let fx = Project::new("proc");
+        fx.write_global(global);
+        fx.write_project(project);
+        if trusted {
+            fx.run_ok(&["trust", "--yes"]);
+        }
+        let pid = std::process::id();
+        common::write_session_record(fx.data_home.path(), pid, "project", fx.proj.path());
+        let (session, id) = parked(&fx, "/usr/bin/jq", &[]);
+        let before = std::fs::read_to_string(fx.proj.path().join(".sbx.toml")).unwrap();
+        let out = fx.run(&[&["proc", "pending", "allow", &id, "--session"], args].concat());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{at}: {err}");
+        assert!(
+            err.contains("nothing was answered, as the rule cannot be saved") && err.contains(says),
+            "{at}: {err}"
+        );
+        assert_eq!(err.contains(hint), hinted, "{at}: {err}");
+        assert_eq!(err.contains("the rule goes to"), hinted, "{at}: {err}");
+        assert_eq!(session.asked(), ["LIST"], "{at}");
+        let after = std::fs::read_to_string(fx.proj.path().join(".sbx.toml")).unwrap();
+        assert_eq!(after, before, "{at}");
+    }
+}
+
+/// A rule saved for an answer may not be enough: a `deny` stands over it, and the command that says
+/// so is named. That of a program of the store holds until its package is updated, which is said.
+#[test]
+fn a_saved_answer_says_what_its_rule_does_not_do() {
+    const STORED: &str = "/nix/store/abc-jq-1.7/bin/jq";
+    for (path, deny, undecided, moves) in [
+        ("/usr/bin/jq", "[]", false, false),
+        ("/usr/bin/jq", "[\"jq\"]", true, false),
+        (STORED, "[]", false, true),
+    ] {
+        let fx = Project::new("proc");
+        fx.write_project(&format!("[proc]\nmode = \"ask\"\ndeny = {deny}\n"));
+        fx.run_ok(&["trust", "--yes"]);
+        let pid = std::process::id();
+        common::write_session_record(fx.data_home.path(), pid, "project", fx.proj.path());
+        let (session, id) = parked(&fx, path, &[&format!("ok path={path}\n")]);
+        let out = fx.run_ok(&["proc", "pending", "allow", &id, "--save"]);
+        session.asked();
+        let err = String::from_utf8_lossy(&out.stderr);
+        let warning = format!(
+            "`{path}` is still not allowed in the launches to come: the rule saved does not decide \
+             it there, and `sbx test proc {path}` says what does"
+        );
+        assert_eq!(err.contains(&warning), undecided, "{path} {deny}: {err}");
+        assert_eq!(
+            err.contains("changes when its package is updated")
+                && err.contains("its name alone, `jq`"),
+            moves,
+            "{path} {deny}: {err}"
+        );
+    }
+}
+
+/// A save that fails once the answer is given leaves the answer as it is, and names the command
+/// that writes the rule. Run as it is named, it does.
+#[test]
+fn a_save_that_fails_after_the_answer_names_the_rule_left_to_write() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let fx = Project::new("proc");
+    fx.write_global("[proc]\nmode = \"ask\"\n");
+    let (session, id) = parked(&fx, "/usr/bin/jq", &[ANSWERED]);
+    let dir = fx.global_path().parent().unwrap().to_path_buf();
+    let mode = |mode| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode));
+    mode(0o555).unwrap();
+    let through = std::fs::write(dir.join("probe"), "").is_ok();
+    let out = (!through).then(|| fx.run(&["proc", "pending", "allow", &id, "--save", "-g"]));
+    mode(0o755).unwrap();
+    let Some(out) = out else {
+        skip_incapable!("skipping: this user writes in a directory that is closed to writes");
+        return;
+    };
+    session.asked();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    assert_eq!(common::stdout_of(&out), "allowed /usr/bin/jq\n");
+    let left = "`sbx proc allow /usr/bin/jq -g`";
+    assert!(
+        err.contains("answered, but could not save the rule: ") && err.contains(left),
+        "{err}"
+    );
+    fx.run_ok(&["proc", "allow", "/usr/bin/jq", "-g"]);
+    assert!(fx.global_config().contains("/usr/bin/jq"));
 }
 
 /// A token that is not UTF-8 is named in the refusal rather than read as nothing.
@@ -2024,8 +2501,6 @@ fn deny_session_loads_a_rule_into_a_running_enforcing_cage() {
 // ---------------------------------------------------------------------------
 // `sbx test proc` — the exec-policy tester. Host-side: no cage, no nix.
 // ---------------------------------------------------------------------------
-
-use common::project::Project;
 
 #[test]
 fn test_proc_reports_the_verdict_the_policy_would_reach() {

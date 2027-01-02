@@ -4749,6 +4749,18 @@ pub(crate) fn add_proc_rule(
     })
 }
 
+/// The refusal [`add_proc_rule`] would meet, with nothing written.
+pub(crate) fn check_proc_rule(
+    path: &Path,
+    app: Option<&str>,
+    list: ProcList,
+    rule: &str,
+    below: &ProcPolicy,
+) -> Result<(), ManageError> {
+    let mut doc = read_or_empty(path)?;
+    lay_proc_rule(path, &mut doc, app, list, rule, below).map(drop)
+}
+
 /// [`add_proc_rule`] short of the write, as [`lay_egress_rule`] is.
 pub(crate) fn lay_proc_rule(
     path: &Path,

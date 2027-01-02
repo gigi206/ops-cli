@@ -2051,6 +2051,39 @@ fn proc_below(
         .unwrap_or(resolved.proc)
 }
 
+/// The file [`persist_proc_rule`] would write `rule` to, as its success line names it, or the
+/// refusal it would meet, with nothing written: for a rule saved with an answer, which cannot be
+/// taken back once its save is refused. The write judges the file again, as it then stands.
+fn admitted_proc_rule(
+    list: config::manage::ProcList,
+    rule: &str,
+    scope: &config::manage::Scope,
+    app: Option<&str>,
+    base: &Path,
+) -> Result<String, (u8, String)> {
+    let verb = list.key();
+    let writing = open_rule_write("proc", verb, NO_TRUST_STORE_ON_ADD, true, scope, app, base)?;
+    let below = proc_below(scope, app, base);
+    config::manage::check_proc_rule(&writing.path, writing.app_key, list, rule, &below)
+        .map_err(|e| (2, writing.reach.refusal(e)))?;
+    Ok(writing.target)
+}
+
+/// [`rules_left`] for the one exec `rule` an answer could not save.
+fn exec_rule_left(
+    why: &str,
+    list: config::manage::ProcList,
+    rule: &str,
+    scope: &config::manage::Scope,
+    app: Option<&str>,
+    base: &Path,
+) -> String {
+    left_to_write(why, scope, app, Some(base), |flags, _| {
+        let rule = config::view::shell_word(&diag::visible(rule));
+        vec![format!("sbx proc {} {rule}{flags}", list.key())]
+    })
+}
+
 /// Persist a process/exec `rule` to the scoped config file's `[proc]` list, trust-gating a project
 /// write and re-trusting it after — the proc sibling of [`persist_egress_rule`]. Returns the success
 /// line to print, or why there is none: a refusal (a `-c` file scope, an untrusted project config,

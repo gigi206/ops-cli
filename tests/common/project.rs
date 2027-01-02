@@ -130,12 +130,17 @@ impl Project {
     /// string would satisfy an assertion that a verb left the global config alone.
     #[track_caller]
     pub fn global_config(&self) -> String {
-        let path = self.config_home.path().join("sbx/sbx.toml");
+        let path = self.global_path();
         match std::fs::read_to_string(&path) {
             Ok(body) => body,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(e) => panic!("the global config {}: {e}", path.display()),
         }
+    }
+
+    /// Where the global `sbx.toml` is, whether or not it is there.
+    pub fn global_path(&self) -> PathBuf {
+        self.config_home.path().join("sbx/sbx.toml")
     }
 
     /// Write the project's `.sbx.toml`.

@@ -358,10 +358,19 @@ fn the_listings_of_the_task_plane_complete_their_json_flag() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// `proc pending` offers its two verbs beside its own flags, and behind either verb neither flag of
-/// the listing is offered: the verb takes an id and refuses every other word.
+/// `proc pending` offers its two verbs beside its own flags, and behind either verb those it takes
+/// are offered, `--json` of the listing left out.
 #[test]
 fn each_proc_pending_verb_completes_its_own_words() {
+    const KEEPING: &[&str] = &[
+        "--app",
+        "--for",
+        "--global",
+        "--help",
+        "--local",
+        "--save",
+        "--session",
+    ];
     let names = |args: &[&str]| -> Vec<String> {
         let mut argv = vec!["__complete", "--"];
         argv.extend_from_slice(args);
@@ -378,8 +387,8 @@ fn each_proc_pending_verb_completes_its_own_words() {
             &["proc", "pending", ""][..],
             &["--app", "--help", "--json", "-a", "allow", "deny"][..],
         ),
-        (&["proc", "pending", "allow", "--"], &["--help"]),
-        (&["proc", "pending", "deny", "--"], &["--help"]),
+        (&["proc", "pending", "allow", "--"], KEEPING),
+        (&["proc", "pending", "deny", "--"], KEEPING),
     ] {
         let offered = names(line);
         if offered != want {

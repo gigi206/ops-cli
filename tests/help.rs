@@ -350,7 +350,7 @@ fn each_proc_pending_verb_has_a_page_of_its_own() {
         }
         let out = sbx(&["proc", "pending", verb, "999999.1", "extra"]);
         let said = String::from_utf8_lossy(&out.stderr);
-        let usage = format!("usage: sbx proc pending {verb} <id>\n");
+        let usage = format!("usage: sbx proc pending {verb} <id> [-a <app>] [--session ");
         if out.status.code() != Some(2) || !said.contains(&usage) {
             wrong.push(format!(
                 "a second id behind `{verb}` does not quote its synopsis:\n{said}"

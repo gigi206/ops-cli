@@ -9,8 +9,8 @@ sbx proc ls [<id>] [--json]
 sbx proc live [<id>] [-i|--interval <secs>] [--json]
 sbx proc logs [<id>] [-n|--lines <N>] [-f|--follow] [--json]
 sbx proc pending [-a|--app <name>] [--json]
-sbx proc pending allow <id>
-sbx proc pending deny <id>
+sbx proc pending allow <id> [-a|--app <name>] [--session [--for <duration>]] [--save [-l|-g]]
+sbx proc pending deny <id> [-a|--app <name>] [--session [--for <duration>]] [--save [-l|-g]]
 sbx proc allow <rule> [-l|--local|-g|--global] [-a|--app <name>] [--session [--for <duration>] [--all]]
 sbx proc deny <rule> [-l|--local|-g|--global] [-a|--app <name>] [--session [--for <duration>] [--all]]
 sbx proc unallow <rule> [-l|--local|-g|--global] [-a|--app <name>] [--session [--all]]
@@ -189,8 +189,8 @@ that stopped something.
 
 ```
 sbx proc pending [-a|--app <name>] [--json]
-sbx proc pending allow <id>
-sbx proc pending deny <id>
+sbx proc pending allow <id> [-a|--app <name>] [--session [--for <duration>]] [--save [-l|-g]]
+sbx proc pending deny <id> [-a|--app <name>] [--session [--for <duration>]] [--save [-l|-g]]
 ```
 
 `--json` on the listing emits each parked `execve` as an object carrying the `id` that
@@ -214,6 +214,11 @@ that holds it, and not about each `PATH` entry tried before it.
 | `-a`, `--app <name>` | list those of one app's session(s) |
 | `allow <id>` / `deny <id>` | decide one parked `execve` by its `<session-pid>.<notif-id>` id |
 | `allow <pid>.*` / `deny <pid>.*` | decide **every** parked `execve` in session `<pid>` at once |
+| `--session` | have the session decide that program the same way from then on, without asking |
+| `--for <duration>` | with `--session`, for this long (`90s`, `10m`, `1h`) instead of until the session ends |
+| `--save` | write the rule to a config file, for the launches to come |
+| `-l`, `--local` / `-g`, `--global` | with `--save`, which file: the one of the project the session runs in (the default), or the global one |
+| `-a`, `--app <name>` | with an id, refuse one that is not a session of this app |
 
 A session that is reached and does not answer in full is named on standard error, the listing does
 not say nothing is parked, and it exits 1 ([exit codes](../reference/exit-codes#a-listing-that-could-not-read-a-session-exits-1)).
@@ -236,8 +241,44 @@ sbx proc pending
 sbx proc pending deny 12345.4211      # refuse it (EPERM)
 ```
 
-The **Requests** page of the [web console](web#requests) lists and answers the same `execve`s, and
-can have the session remember the answer, or [save the rule](web#always) for later launches.
+### Keeping the answer
+
+An answer is for one `execve`, and the next start of the same program asks again. `--session` has
+the running session go on deciding it as you did, and `--save` writes the rule for the launches to
+come; they combine.
+
+```sh
+sbx proc pending allow 12345.4213 --session          # this program, until the session ends
+sbx proc pending allow 12345.4213 --session --for 1h
+sbx proc pending deny 12345.4214 --session --save    # and in the project's config
+```
+
+The rule names the path the `execve` is listed at, the one you read, and no other program:
+[`sbx proc allow`/`deny`](#allow--deny) write one that names every program called `<name>`. A
+program under `/nix/store` changes path when its package is updated, so a rule saved for one no
+longer names it then, and the command says so.
+
+An answer cannot be taken back, so whatever refuses the rule does so first: nothing is answered, the
+program goes on waiting, and the command exits 2 or, when a file or the session registry is the
+cause, 1. That is the case of:
+
+- an `execve` listed with its program behind it, as a script is, or under a name that was cut or
+  cleaned: no rule names it alone;
+- a session that does not confirm that it remembers the rule;
+- a config file that does not take it: a project that is not trusted, a `[proc]` whose
+  [mode](../configuration/proc) does not read that list, or a project that declares no `[proc]` and
+  runs under the global one, which a table of its own would replace. `-g` writes the rule there.
+
+`<pid>.*` keeps no rule: name one `execve`.
+
+The rule is saved in the `[proc]` that the session's launches read, the one of its app where that
+app has its own. Where the rule does not decide the program all the same, because a `deny` stands
+over it for instance, a warning names the [`sbx test proc`](test#sbx-test-proc) command that says
+what does. Once the answer is given it stands: a save that fails after it is a warning that names
+the command left to run, and the exit code is the one of that failure.
+
+The **Requests** page of the [web console](web#requests) lists and answers the same `execve`s, with
+the same two ways to keep the answer.
 
 A parked `execve` that is not decided within two minutes is auto-denied (fail-closed), so a process
 tree never hangs indefinitely on a stalled decision. The delay is fixed. A session holds at most 256
