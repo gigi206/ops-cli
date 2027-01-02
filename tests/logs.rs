@@ -3328,6 +3328,45 @@ fn an_empty_listing_of_the_task_plane_is_an_empty_list() {
     }
 }
 
+/// A refused `run` says under which number the session's log keeps it, attached or detached, and
+/// says nothing of a number when the request was declined before it had one.
+#[test]
+fn a_refused_run_names_the_invocation_the_log_keeps_it_under() {
+    let dir = TmpDir::new("l");
+    let data = dir.path();
+    let standin = Standin::new();
+    let refuses: fn(&str) -> String = |command| match command.rsplit_once(' ') {
+        Some((_, "late")) => "id 41\nerr no such value\n".into(),
+        _ => "err this session's task quota is exhausted\n".into(),
+    };
+    serve_task_socket(data, standin.pid(), "log.sock", refuses);
+    serve_task_socket(data, standin.pid(), "control.sock", refuses);
+    let pid = standin.pid().to_string();
+    for how in [&[][..], &["--detach"]] {
+        let said = |name: &str| {
+            let out = run_view(
+                common::isolated_sbx("")
+                    .args(["task", "run", name, "--session", &pid])
+                    .args(how)
+                    .env("XDG_DATA_HOME", data)
+                    .env_remove("SBX_TASK_SOCKET"),
+            );
+            assert_eq!(out.status.code(), Some(125), "{how:?}: {out:?}");
+            assert!(out.stdout.is_empty(), "{how:?}: {out:?}");
+            String::from_utf8_lossy(&out.stderr).into_owned()
+        };
+        let late = said("late");
+        assert!(late.contains("sbx: task run: no such value\n"), "{late}");
+        assert!(
+            late.contains("recorded as invocation 41, which `sbx task logs 41` shows"),
+            "{how:?}: {late}"
+        );
+        let early = said("early");
+        assert!(early.contains("quota is exhausted"), "{how:?}: {early}");
+        assert!(!early.contains("recorded as"), "{how:?}: {early}");
+    }
+}
+
 /// Under `--json`, a refusal of `task result` names the invocation asked for, which the caller has
 /// to match it with: the plane's refusal carries no id, and a null one is what `task run` gives
 /// when no invocation exists.

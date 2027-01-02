@@ -1037,8 +1037,7 @@ fn run_detached(
         };
     }
     if let Some(error) = &result.error {
-        diag::error(&format!("sbx: task run: {error}"));
-        return ExitCode::from(REFUSED_EXIT);
+        return refused("run", result.id, error);
     }
     // The id alone on stdout, so `id=$(sbx task run --detach <name>)` is the whole of it. Everything
     // else a person needs goes to stderr, where it cannot end up in that variable.
@@ -1147,6 +1146,24 @@ fn invocation_operation(socket: &std::path::Path, target: &str) -> Option<String
         })
 }
 
+/// Report that the plane answered `verb` with `error` instead of a result.
+///
+/// The number of the invocation follows when there is one, the way `sbx task logs` takes it: the
+/// log keeps the whole reason, and what else the session was asked. A request declined before it
+/// was admitted has no number, and its line in the log shows none.
+fn refused(verb: &str, id: u64, error: &str) -> ExitCode {
+    diag::error(&format!("sbx: task {verb}: {error}"));
+    if id != 0 {
+        diag::note(&format!(
+            "recorded as invocation {id}, which `sbx task logs {id}` shows"
+        ));
+    }
+    // Not 2: that is a plausible exit code for the wrapped command itself, and a caller must be
+    // able to tell "sbx refused to run it" from "it ran and exited 2". 125 is the convention
+    // `env`/`docker` use for exactly this — the runner refused, nothing was executed.
+    ExitCode::from(REFUSED_EXIT)
+}
+
 /// Print one invocation's result — as prose on the real streams, or as one JSON document.
 ///
 /// `verb` names the subcommand a refusal is reported under: the same answer reaches this from `run`
@@ -1162,11 +1179,7 @@ fn render_result(
         return run_as_json(verb, name, result);
     }
     if let Some(error) = &result.error {
-        diag::error(&format!("sbx: task {verb}: {error}"));
-        // Not 2: that is a plausible exit code for the wrapped command itself, and a caller must be
-        // able to tell "sbx refused to run it" from "it ran and exited 2". 125 is the convention
-        // `env`/`docker` use for exactly this — the runner refused, nothing was executed.
-        return ExitCode::from(REFUSED_EXIT);
+        return refused(verb, result.id, error);
     }
     // Streams go to their own channels, so a caller can pipe stdout while still seeing stderr.
     // Written as bytes: a redirect holds exactly what the command printed, text or not.
