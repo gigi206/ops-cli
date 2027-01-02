@@ -4557,6 +4557,47 @@ fn the_import_report_names_the_secret_defaults_of_a_profile() {
     assert_eq!(line("ordre = [\"env\"]"), None);
 }
 
+/// A value dropped for its shape is dropped with the shape it should have had, and the example the
+/// warning gives is one the same check takes.
+#[test]
+fn a_value_dropped_for_its_shape_is_told_the_shape() {
+    let warned = |toml: &str| {
+        let raw = toml::from_str::<RawConfig>(toml).expect("the layer parses");
+        resolve_no_plugins(raw, None).warnings
+    };
+    for (wrong, key, examples) in [
+        (
+            "[limits]\nmemory_high = \"lots\"\n",
+            "memory_high",
+            &["90%", "16G", "infinity"][..],
+        ),
+        (
+            "[limits]\nmemory_max = \"16GiB\"\n",
+            "memory_max",
+            &["90%", "16G", "infinity"][..],
+        ),
+        (
+            "[limits]\ntasks_max = \"many\"\n",
+            "tasks_max",
+            &["infinity"][..],
+        ),
+    ] {
+        let said = warned(wrong);
+        assert_eq!(said.len(), 1, "{said:?}");
+        for example in examples {
+            assert!(said[0].contains(&format!("`{example}`")), "{said:?}");
+            let taken = warned(&format!("[limits]\n{key} = \"{example}\"\n"));
+            assert!(taken.is_empty(), "{key} {example}: {taken:?}");
+        }
+    }
+    let said = warned("distro = \"Debian 12\"\n");
+    assert_eq!(said.len(), 1, "{said:?}");
+    let example = "oci:docker.io/library/debian:12-slim";
+    assert!(said[0].contains(&format!("(`{example}`)")), "{said:?}");
+    let taken = warned(&format!("distro = \"{example}\"\n"));
+    assert!(taken.is_empty(), "{taken:?}");
+}
+
 /// Every name `undescribed_sections` treats as explained is a **serialized** key, so a profile
 /// declaring all of them appends nothing.
 ///

@@ -176,7 +176,9 @@ pub(super) fn validate_memory_limit(
     }
     if !cgroup::is_valid_memory_value(&token) {
         warnings.push(format!(
-            "{source}: ignoring invalid `limits.{field}` value `{token}`"
+            "{source}: ignoring invalid `limits.{field}` value `{token}`: it is a percentage \
+             (`90%`), a size with an uppercase `K`, `M`, `G`, `T`, `P` or `E` (`16G`), or \
+             `infinity`"
         ));
         return None;
     }
@@ -345,7 +347,8 @@ pub(super) fn validate_distro(
     };
     if !super::is_valid_distro_source(&locator) {
         warnings.push(format!(
-            "{source_label}: ignoring malformed distro locator `{locator}`"
+            "{source_label}: ignoring malformed distro locator `{locator}`: it names an image of a \
+             registry, by tag or by digest (`oci:docker.io/library/debian:12-slim`)"
         ));
         return None;
     }
