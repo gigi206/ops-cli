@@ -1032,14 +1032,30 @@ function useHeroVideo(src: string): React.RefObject<HTMLVideoElement | null> {
   return video;
 }
 
+/** What the copy button shows for a moment, and what a screen reader is told of it. */
+const COPY_OUTCOME = {
+  copied: 'The commands are copied.',
+  'not copied': 'The commands could not be copied: select them and copy them by hand.',
+};
+
 function Command(): ReactNode {
-  const [copied, setCopied] = useState(false);
+  const [outcome, setOutcome] = useState<keyof typeof COPY_OUTCOME>();
 
   useEffect(() => {
-    if (!copied) return;
-    const id = window.setTimeout(() => setCopied(false), 1600);
+    if (!outcome) return;
+    const id = window.setTimeout(() => setOutcome(undefined), 1600);
     return () => window.clearTimeout(id);
-  }, [copied]);
+  }, [outcome]);
+
+  const copy = async (): Promise<void> => {
+    try {
+      await navigator.clipboard.writeText(COMMAND.join('\n'));
+      setOutcome('copied');
+    } catch {
+      // Refused by the browser, or absent from a page that did not come over https.
+      setOutcome('not copied');
+    }
+  };
 
   return (
     <div className="home__command">
@@ -1055,15 +1071,14 @@ function Command(): ReactNode {
         type="button"
         className="home__command-copy"
         aria-label="Copy the commands"
-        onClick={() => {
-          navigator.clipboard?.writeText(COMMAND.join('\n')).then(
-            () => setCopied(true),
-            () => undefined,
-          );
-        }}
+        onClick={() => void copy()}
       >
-        {copied ? 'copied' : 'copy'}
+        {outcome ?? 'copy'}
       </button>
+      {/* The button's name stays what it does, so what it did is said beside it. */}
+      <span className="sr-only" role="status">
+        {outcome && COPY_OUTCOME[outcome]}
+      </span>
     </div>
   );
 }
