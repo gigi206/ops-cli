@@ -35,7 +35,7 @@ use std::process::ExitCode;
 
 use crate::{config, sandbox, style};
 
-use groups::{net_groups_export, net_groups_import, net_groups_list};
+use groups::{net_groups_export, net_groups_import, net_groups_list, net_groups_rm};
 use live::net_live;
 use logs::net_logs;
 pub(crate) use logs::{display_log_path, render_bytes};
@@ -95,13 +95,14 @@ fn net_pending(args: &[OsString]) -> ExitCode {
 }
 
 /// `sbx net groups` — the reusable-egress-group surface. `export`/`import` move groups between
-/// configs (they are reserved subcommand verbs, so a group named `export`/`import` is listable and
-/// referenceable as `@export` but not resolvable by bare name — use the listing); anything else is
-/// the list/resolve reader ([`net_groups_list`]).
+/// configs and `rm` removes them (they are reserved subcommand verbs, so a group named `export`,
+/// `import` or `rm` is listable and referenceable as `@export` but not resolvable by bare name —
+/// use the listing); anything else is the list/resolve reader ([`net_groups_list`]).
 fn net_groups(args: &[OsString]) -> ExitCode {
     match args.first().and_then(|a| a.to_str()) {
         Some("export") => net_groups_export(&args[1..]),
         Some("import") => net_groups_import(&args[1..]),
+        Some("rm") => net_groups_rm(&args[1..]),
         _ => net_groups_list(args),
     }
 }

@@ -45,110 +45,35 @@ pub(crate) fn bundle_cmd(args: &[OsString]) -> ExitCode {
 /// nothing runs short of what it named. Saying it here is saying it while they can still change
 /// their mind.
 fn bundle_rm(args: &[OsString]) -> ExitCode {
-    let mut names: Vec<&str> = Vec::new();
-    for arg in args {
-        match arg.to_str() {
-            Some(s) if s.starts_with('-') => {
-                diag::error(&format!(
-                    "sbx: bundle rm: unknown option `{}`",
-                    diag::visible(s)
-                ));
-                diag::error(&format!(
-                    "sbx: usage: {}",
-                    help::synopsis_of(&["bundle", "rm"])
-                ));
-                return ExitCode::from(2);
-            }
-            Some(s) => names.push(s),
-            None => {
-                diag::error("sbx: bundle rm: a bundle name must be valid UTF-8");
-                return ExitCode::from(2);
-            }
-        }
-    }
-    if names.is_empty() {
-        diag::error(&format!(
-            "sbx: usage: {}",
-            help::synopsis_of(&["bundle", "rm"])
-        ));
-        return ExitCode::from(2);
-    }
-    for name in &names {
-        if !config::is_valid_bundle_name(name) {
-            diag::error(&format!(
-                "sbx: '{}' is not a valid bundle name",
-                diag::visible(name)
-            ));
-            return ExitCode::from(2);
-        }
-    }
-    crate::cli::dedupe_names(&mut names);
-
-    let Some(dir) = config::bundles_dir() else {
-        diag::error("sbx: cannot locate the config directory (set $HOME or $XDG_CONFIG_HOME)");
-        return ExitCode::FAILURE;
+    let bundles = crate::cli::NamedFiles {
+        path: &["bundle", "rm"],
+        noun: "bundle",
+        is_valid_name: config::is_valid_bundle_name,
+        dir: config::bundles_dir,
+        found: "a bundle lives as a file under bundles/<name>.toml; `sbx bundle` lists the \
+                declared ones",
     };
-    let pal = style::Palette::for_stream(std::io::stdout().is_terminal());
-    let mut had_error = false;
-    let mut absent = false;
-    for name in &names {
-        // Asked BEFORE the file goes away: the answer is read out of the profiles, and a reader
-        // would still get it afterwards, but naming the apps in the same breath as the removal is
-        // the point of saying it at all.
-        let (users, unread) = config::apps_using_bundle(name);
-        let path = dir.join(format!("{name}.toml"));
-        match std::fs::remove_file(&path) {
-            Ok(()) => {
-                crate::cli::drop_replaced_copy(&dir, name);
-                outln!(
-                    "{}",
-                    crate::cli::confirm::render_removed(Some("bundle"), name, &pal)
-                );
-                if !users.is_empty() {
-                    diag::warn(&format!(
-                        "app profile(s) still name `{name}` in `use`: {} — none of them launches \
-                         until the bundle is imported again or dropped from its `use`. A \
-                         project's own `[app.<name>] use` is not searched here.",
-                        users.join(", ")
-                    ));
-                }
-                // A profile that could not be read is in neither list: say so, or an empty
-                // answer reads as "no app uses it".
-                if !unread.is_empty() {
-                    for w in &unread {
-                        diag::warn_config(w);
-                    }
-                    diag::warn(&format!(
-                        "not every app profile could be read, so one that still names `{name}` \
-                         in `use` may be missing from this answer"
-                    ));
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                diag::error(&format!(
-                    "sbx: no bundle '{name}' (a bundle lives as a file under \
-                     bundles/<name>.toml; `sbx bundle` lists the declared ones)"
-                ));
-                absent = true;
-            }
-            Err(e) => {
-                diag::error(&format!(
-                    "sbx: cannot remove {}: {e}",
-                    diag::visible_path(&path)
-                ));
-                had_error = true;
-            }
+    bundles.remove(args, config::apps_using_bundle, |name, (users, unread)| {
+        if !users.is_empty() {
+            diag::warn(&format!(
+                "app profile(s) still name `{name}` in `use`: {} — none of them launches until the \
+                 bundle is imported again or dropped from its `use`. A project's own \
+                 `[app.<name>] use` is not searched here.",
+                users.join(", ")
+            ));
         }
-    }
-    // A name with nothing to remove is a usage error (2); a removal that failed is a run that failed
-    // (1), and it is the one that says so when a batch holds both.
-    if had_error {
-        ExitCode::FAILURE
-    } else if absent {
-        ExitCode::from(2)
-    } else {
-        ExitCode::SUCCESS
-    }
+        // A profile that could not be read is in neither list: say so, or an empty answer reads as
+        // "no app uses it".
+        if !unread.is_empty() {
+            for w in &unread {
+                diag::warn_config(w);
+            }
+            diag::warn(&format!(
+                "not every app profile could be read, so one that still names `{name}` in `use` \
+                 may be missing from this answer"
+            ));
+        }
+    })
 }
 
 /// `sbx bundle [<name>…] [--json]`: list the tool bundles declared in the global config, or show

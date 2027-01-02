@@ -581,7 +581,7 @@ fn the_console_answers_for_every_verb_or_the_guide_leaves_it_to_the_terminal() {
             ],
         ),
         ("rules", &["net rules", "proc rules"]),
-        ("remove", &["bundle rm"]),
+        ("remove", &["bundle rm", "net groups rm"]),
         (
             "import",
             &["app import", "bundle import", "net groups import"],

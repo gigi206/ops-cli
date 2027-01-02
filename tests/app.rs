@@ -2800,7 +2800,7 @@ fn no_verb_files_or_removes_an_entry_under_a_project_configs_name() {
         text(&out)
     );
     assert!(!sbx.join("apps").exists());
-    for dir in ["apps", "bundles"] {
+    for dir in ["apps", "bundles", "net-groups"] {
         std::fs::create_dir_all(sbx.join(dir)).unwrap();
         std::fs::write(sbx.join(dir).join(".sbx.toml"), "gpu = true\n").unwrap();
     }
@@ -2819,11 +2819,12 @@ fn no_verb_files_or_removes_an_entry_under_a_project_configs_name() {
         &["app", "rm", ".sbx"][..],
         &["app", "rm", ".sbx", "--purge"][..],
         &["bundle", "rm", ".sbx"][..],
+        &["net", "groups", "rm", ".sbx"][..],
     ] {
         let out = fx.run(rm);
         assert!(!out.status.success(), "{rm:?}: {}", text(&out));
     }
-    for dir in ["apps", "bundles"] {
+    for dir in ["apps", "bundles", "net-groups"] {
         assert!(sbx.join(dir).join(".sbx.toml").exists(), "{dir}");
     }
 

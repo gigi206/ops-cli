@@ -57,16 +57,17 @@ catch-all spellings](../networking/rules#the-catch-all-spellings).
 sbx net groups [<name>…] [--json]
 sbx net groups export [<name>…] [-o|--out <file>] [--out-dir <dir>]
 sbx net groups import <file> [--as <new-name>] [-f|--force]
+sbx net groups rm <name>...
 ```
 
 An egress group is a named set of egress entries declared once beside the global config and
 referenced by `@<name>`. `sbx net groups` lists them; `sbx net groups <name>` resolves one;
-`export`/`import` move them between machines. Global-only (no scope flag). An export with no
-group to write exits 1, and one that names a group there is none of exits 2. An import that
-leaves an app unable to launch names it, as
-[`sbx bundle import`](bundle#the-launches-an-import-stops) does. A group named `export` or `import` is
-listed and referenced as `@export`/`@import`, but cannot be resolved by bare name, since those
-words are the subcommands. See [Egress groups](../networking/groups).
+`export`/`import` move them between machines; `rm` removes them, and says what still names one.
+Global-only (no scope flag). An export with no group to write exits 1, and one that names a group
+there is none of exits 2, as a removal does. An import that leaves an app unable to launch names
+it, as [`sbx bundle import`](bundle#the-launches-an-import-stops) does. A group named `export`,
+`import` or `rm` is listed and referenced as `@export`, `@import` or `@rm`, but cannot be resolved
+by bare name, since those words are the subcommands. See [Egress groups](../networking/groups).
 
 ## sbx net allow and deny
 
@@ -507,6 +508,7 @@ sbx net groups ci                      # what @ci expands to
 sbx net allow @ci -a codex             # reference it from an app
 sbx net groups export ci -o ci.toml    # move it to another machine
 sbx net groups import ci.toml          # …file it under net-groups/ci.toml there
+sbx net groups rm ci                   # remove it, and say what still names @ci
 ```
 
 Groups are global-only, which is why this verb has no scope flag.

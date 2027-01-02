@@ -34,6 +34,7 @@ pub(crate) mod web;
 
 use crate::diag;
 use std::ffi::{OsStr, OsString};
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -658,6 +659,110 @@ pub(crate) fn drop_replaced_copy(dir: &Path, name: &str) {
     let _ = std::fs::remove_file(dir.join(format!("{name}{KEPT_SUFFIX}")));
 }
 
+/// The files one command removes by name, `sbx bundle rm` or `sbx net groups rm`: what differs
+/// between the two.
+pub(crate) struct NamedFiles {
+    /// The command, as its page is found.
+    pub(crate) path: &'static [&'static str],
+    /// What a message calls one of them.
+    pub(crate) noun: &'static str,
+    pub(crate) is_valid_name: fn(&str) -> bool,
+    pub(crate) dir: fn() -> Option<PathBuf>,
+    /// Where they are and what lists them, for a name that has none.
+    pub(crate) found: &'static str,
+}
+
+impl NamedFiles {
+    /// Remove the file of each name in `args`, and the copy a forced import kept of it.
+    ///
+    /// `before` is asked of each name while its file is there, and `after` says what the answer
+    /// means once it is gone: what the removal costs belongs beside the line that says it is done.
+    pub(crate) fn remove<T>(
+        &self,
+        args: &[OsString],
+        before: impl Fn(&str) -> T,
+        after: impl Fn(&str, T),
+    ) -> ExitCode {
+        let (verb, noun) = (self.path.join(" "), self.noun);
+        let usage = || {
+            diag::error(&format!(
+                "sbx: usage: {}",
+                crate::help::synopsis_of(self.path)
+            ));
+            ExitCode::from(2)
+        };
+        let mut names: Vec<&str> = Vec::new();
+        for arg in args {
+            match arg.to_str() {
+                Some(s) if s.starts_with('-') => {
+                    diag::error(&format!(
+                        "sbx: {verb}: unknown option `{}`",
+                        diag::visible(s)
+                    ));
+                    return usage();
+                }
+                Some(s) => names.push(s),
+                None => {
+                    diag::error(&format!("sbx: {verb}: a {noun} name must be valid UTF-8"));
+                    return ExitCode::from(2);
+                }
+            }
+        }
+        if names.is_empty() {
+            return usage();
+        }
+        for name in &names {
+            if !(self.is_valid_name)(name) {
+                diag::error(&format!(
+                    "sbx: '{}' is not a valid {noun} name",
+                    diag::visible(name)
+                ));
+                return ExitCode::from(2);
+            }
+        }
+        dedupe_names(&mut names);
+
+        let Some(dir) = (self.dir)() else {
+            diag::error("sbx: cannot locate the config directory (set $HOME or $XDG_CONFIG_HOME)");
+            return ExitCode::FAILURE;
+        };
+        let pal = crate::style::Palette::for_stream(std::io::stdout().is_terminal());
+        let mut had_error = false;
+        let mut absent = false;
+        for name in &names {
+            let answer = before(name);
+            let path = dir.join(format!("{name}.toml"));
+            match std::fs::remove_file(&path) {
+                Ok(()) => {
+                    drop_replaced_copy(&dir, name);
+                    outln!("{}", confirm::render_removed(Some(noun), name, &pal));
+                    after(name, answer);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    diag::error(&format!("sbx: no {noun} '{name}' ({})", self.found));
+                    absent = true;
+                }
+                Err(e) => {
+                    diag::error(&format!(
+                        "sbx: cannot remove {}: {e}",
+                        diag::visible_path(&path)
+                    ));
+                    had_error = true;
+                }
+            }
+        }
+        // A name with nothing to remove is a usage error (2); a removal that failed is a run that
+        // failed (1), and it is the one that says so when a batch holds both.
+        if had_error {
+            ExitCode::FAILURE
+        } else if absent {
+            ExitCode::from(2)
+        } else {
+            ExitCode::SUCCESS
+        }
+    }
+}
+
 /// One imported config file that a forced import replaced: the bytes that were there, and where
 /// they were kept.
 pub(crate) struct ReplacedFile {
@@ -702,24 +807,24 @@ impl Installed {
 }
 
 /// What becomes of an app whose egress entries name a group nothing defines, as each import that
-/// sees the reference says it: what leaving an entry out costs is the list's, and the loader stops
-/// a launch on the two whose loss opens something.
+/// sees the reference and the removal of a group say it: what leaving an entry out costs is the
+/// list's, and the loader stops a launch on the two whose loss opens something.
 pub(crate) const WITHOUT_ITS_GROUP: &str = "leaves out the entries naming what is missing: it \
      reaches less than it names, or does not launch where one is a `deny` or a reservation";
 
-/// What a launch from the working directory read before an import, for the import to name what it
-/// changes of it ([`crate::config::Introduced`]): each refusal it adds, as a bundle whose `deny`
-/// entries have no table to land in under an app that uses it, or a group left short of an entry a
-/// `deny` relies on, and each credential or task the load leaves out, as a secret no layer gives a
-/// `header`. Only a load of the configuration the file joins sees one, and nothing else says it
-/// before the launch.
+/// What a launch from the working directory read before an import or the removal of a group, for
+/// the command to name what it changes of it ([`crate::config::Introduced`]): each refusal it adds,
+/// as a bundle whose `deny` entries have no table to land in under an app that uses it, or a group
+/// left short of an entry a `deny` relies on, and each credential or task the load leaves out, as a
+/// secret no layer gives a `header`. Only a load of the configuration the file joins sees one, and
+/// nothing else says it before the launch.
 pub(crate) struct LaunchesBefore {
     /// The directory and what it resolved to, or nothing when it cannot be told.
     read: Option<(PathBuf, crate::config::Resolved)>,
 }
 
 impl LaunchesBefore {
-    /// Read before the import writes. The `app` whose profile is imported is read as having no
+    /// Read before the command writes. The `app` whose profile is imported is read as having no
     /// refusal and nothing left out, since its import says what that app launches with, and so all
     /// of both, whether or not the profile it replaces had the same.
     pub(crate) fn read(app: Option<&str>) -> Self {
@@ -878,7 +983,7 @@ pub(crate) fn refuse_unknown_app(
     ExitCode::from(2)
 }
 
-/// Fold a name repeated in one multi-name removal (`sbx app rm`, `sbx bundle rm`, `sbx plugins rm`,
+/// Fold a name repeated in one multi-name removal (`sbx app rm`, [`NamedFiles`], `sbx plugins rm`,
 /// `sbx projects rm`) down to a single removal, keeping the order the user typed. Without this the
 /// second pass over a name finds nothing left to remove and reports a phantom failure over work
 /// that in fact succeeded.

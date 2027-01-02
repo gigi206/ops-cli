@@ -2504,7 +2504,8 @@ pub(crate) fn apps_using_bundle(bundle: &str) -> (Vec<String>, Vec<String>) {
 
 /// What names the network group `group` as `@<group>` in its rules, among the settings of every
 /// project, the app profiles, the bundles and the project at `project`; and what the read of them
-/// warned of, as [`apps_using_bundle`] gives it and for the same reason.
+/// warned of, as [`apps_using_bundle`] gives it and for the same reason. The name of an app the
+/// project declares is as its file writes it: a caller shows it through [`crate::diag::visible`].
 pub(crate) fn naming_net_group(group: &str, project: &Path) -> (Vec<String>, Vec<String>) {
     let is = |entry: &String| super::group_ref(entry) == Some(group);
     let ruled = |field: &Option<NetworkField>| match field {

@@ -133,6 +133,21 @@ its `@name` origin.
 
 ---
 
+## Removing a group
+
+```bash
+sbx net groups rm ci-hosts
+```
+
+`rm` deletes `net-groups/<name>.toml`, and the copy a forced import kept beside it. It refuses
+nothing because the group is still named: it says where, and what a launch does from then on. An
+`allow` or a `mute` entry whose group is gone is left out, so the launch reaches less than it names.
+A launch whose `deny` or whose reservation names it does not start, since leaving that entry out
+would open something. Only the global config and this project are searched: there is no register of
+every project on the machine.
+
+---
+
 ## Moving groups between machines
 
 Export and import let you share a curated group set:

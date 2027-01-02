@@ -1,8 +1,8 @@
 //! `sbx net groups` — the reusable egress groups.
 //!
 //! Listing the groups in force and resolving what each expands to, exporting them as a portable
-//! fragment, importing one back with the replaced copy kept beside it, entry validation, and the
-//! group presenter.
+//! fragment, importing one back with the replaced copy kept beside it, removing them, entry
+//! validation, and the group presenter.
 
 use std::ffi::OsString;
 use std::io::IsTerminal;
@@ -269,6 +269,52 @@ fn write_group_file(path: &Path, name: &str, text: &str) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// `sbx net groups rm <name>...`: delete one or more group files from the global config.
+///
+/// The removal half of the cycle `import` opens, as `sbx bundle rm` is for a bundle. What still
+/// names the group is reported rather than refused: the removal is the stated intent, and the load
+/// drops an entry whose group is gone, or stops the launch where that would open something.
+pub(super) fn net_groups_rm(args: &[OsString]) -> ExitCode {
+    let groups = crate::cli::NamedFiles {
+        path: &["net", "groups", "rm"],
+        noun: "group",
+        is_valid_name: config::is_valid_group_name,
+        dir: config::net_groups_dir,
+        found: "a group lives as a file under net-groups/<name>.toml; `sbx net groups` lists the \
+                defined ones",
+    };
+    let project = std::env::current_dir().unwrap_or_default();
+    let before = |name: &str| {
+        (
+            config::naming_net_group(name, &project),
+            crate::cli::LaunchesBefore::read(None),
+        )
+    };
+    groups.remove(args, before, |name, ((users, unread), launches)| {
+        if !users.is_empty() {
+            diag::warn(&format!(
+                "`@{name}` is still named in the rules of {}: until the group is imported again or \
+                 no longer named there, a launch under them {}. The rules of another project are \
+                 not searched here.",
+                diag::visible(&users.join(", ")),
+                crate::cli::WITHOUT_ITS_GROUP
+            ));
+        }
+        // A file that could not be read is in neither list: say so, or an empty answer reads as
+        // "nothing names it".
+        if !unread.is_empty() {
+            for w in &unread {
+                diag::warn_config(w);
+            }
+            diag::warn(&format!(
+                "not every config file could be read, so one that still names `@{name}` may be \
+                 missing from this answer"
+            ));
+        }
+        launches.warn_of_introduced(&unread);
+    })
 }
 
 /// `sbx net groups import <file> [--as <name>] [-f|--force]`: file a portable egress group under

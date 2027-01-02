@@ -1674,6 +1674,7 @@ const NOT_SWEPT: &[(&str, &str)] = &[
     ("net allow", WRITES),
     ("net deny", WRITES),
     ("net groups import", WRITES),
+    ("net groups rm", WRITES),
     ("net mute", WRITES),
     ("net pending allow", ANSWERS),
     ("net pending deny", ANSWERS),

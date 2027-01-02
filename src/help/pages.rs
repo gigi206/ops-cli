@@ -3346,7 +3346,7 @@ pub(super) const PAGES: &[Page] = &[
     },
     Page {
         path: &["net", "groups"],
-        synopsis: "sbx net groups [<name>…] [--json] | sbx net groups export|import …",
+        synopsis: "sbx net groups [<name>…] [--json] | sbx net groups export|import|rm …",
         summary: "list reusable egress groups, or resolve one to its entries",
         options: &[
             (
@@ -3361,8 +3361,9 @@ pub(super) const PAGES: &[Page] = &[
             `net-groups/<name>.toml`, named by that file. Groups are global-only, so this command has\n\
             no scope flag. `sbx net groups` lists the\n\
             groups; `sbx net groups <name>` shows what `@<name>` expands to; `export`/`import` move\n\
-            groups between machines. A malformed or nested entry is flagged. Add a reference with\n\
-            `sbx net allow @<name>`. Read-only (except `import`), no launch.",
+            groups between machines and `rm` removes them. A malformed or nested entry is flagged.\n\
+            Add a reference with `sbx net allow @<name>`. Read-only (except `import` and `rm`), no\n\
+            launch.",
     },
     Page {
         path: &["net", "groups", "export"],
@@ -3416,6 +3417,24 @@ pub(super) const PAGES: &[Page] = &[
             \n\
             A forced overwrite keeps the file it replaced beside it as `<name>.toml.replaced`, and\n\
             names both what the incoming group no longer declares and what it declares on top.",
+    },
+    Page {
+        path: &["net", "groups", "rm"],
+        synopsis: "sbx net groups rm <name>...",
+        summary: "delete one or more egress groups from the global config",
+        options: &[(
+            "<name>...",
+            "the group(s) to remove, as `sbx net groups` lists them",
+        )],
+        details: "Deletes `net-groups/<name>.toml`, the removal half of the cycle `sbx net groups import`\n\
+            opens, and the `<name>.toml.replaced` a forced import kept beside it.\n\
+            \n\
+            Rules that still name the group as `@<name>` are reported, not refused: the removal is\n\
+            what you asked for. The warning names the settings, the apps and the bundles that hold\n\
+            one, in the global config and in this project, and what each launch that stops is\n\
+            refused for. An `allow` or a `mute` entry whose group is gone is left out, and a launch\n\
+            does not start where a `deny` or a reservation names it. The rules of another project\n\
+            are not searched, since there is no register of every project on the machine.",
     },
     Page {
         path: &["net", "allow"],

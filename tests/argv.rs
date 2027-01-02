@@ -479,6 +479,7 @@ fn a_name_that_names_nothing_is_a_usage_error() {
         &["bundle", "rm", "nope"],
         &["net", "groups", "nope"],
         &["net", "groups", "export", "nope"],
+        &["net", "groups", "rm", "nope"],
         &["session", "stop", "999999"],
         &["session", "logs", "nope"],
         &["session", "logs", "999999"],
@@ -691,6 +692,10 @@ fn a_token_a_parser_refuses_is_written_out() {
         (&["bundle", "export", flag], "bundle export: unknown flag"),
         (&["net", "groups", flag], "net groups: unknown flag"),
         (
+            &["net", "groups", "rm", flag],
+            "net groups rm: unknown option",
+        ),
+        (
             &["net", "groups", "export", flag],
             "net groups export: unknown flag",
         ),
@@ -814,6 +819,7 @@ fn a_value_refused_for_its_form_is_written_out() {
     );
     let cases: &[(&[&str], &str)] = &[
         (&["bundle", "rm", word], "is not a valid bundle name"),
+        (&["net", "groups", "rm", word], "is not a valid group name"),
         (
             &["session", "stop", "--delay", word, "1"],
             "--delay must be a whole number",

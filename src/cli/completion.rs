@@ -1046,7 +1046,8 @@ fn kind_of_metavar(name: &str, path: &[&str]) -> Option<ValueKind> {
         return Some(ValueKind::Bundles);
     }
     if path.starts_with(&["net", "groups"]) && name == "name" {
-        // `net groups [<name>…]`, `net groups export [<name>…]`: an egress group.
+        // `net groups [<name>…]`, `net groups export [<name>…]`, `net groups rm <name>...`: an
+        // egress group.
         return Some(ValueKind::Groups);
     }
     if path == ["app", "rm"] && name == "name" {
@@ -3215,6 +3216,10 @@ mod tests {
         );
         assert_eq!(
             cursor_value_kind(&["net", "groups", "export"], &[]),
+            Some(ValueKind::Groups)
+        );
+        assert_eq!(
+            cursor_value_kind(&["net", "groups", "rm"], &[]),
             Some(ValueKind::Groups)
         );
     }

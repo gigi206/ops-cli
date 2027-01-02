@@ -1322,6 +1322,166 @@ fn net_groups_export_import_round_trips_between_configs() {
     );
 }
 
+/// A group removed by name goes with the copy a forced import kept of it, whatever its name, and a
+/// name there is no group of is refused without keeping the others from being removed.
+#[test]
+fn net_groups_rm_deletes_the_file_and_the_copy_an_import_kept() {
+    let fx = Project::new("net");
+    for name in ["ci", "other", "rm"] {
+        fx.write_group(name, &["https://api.example.com"]);
+    }
+    let kept = fx.group_path("ci").with_extension("toml.replaced");
+    std::fs::write(&kept, "entries = []\n").unwrap();
+
+    // A name given twice is one removal, and a group named as the verb is removed like another.
+    let out = fx.run(&["net", "groups", "rm", "ci", "ci", "rm"]);
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert_eq!(
+        stdout, "removed group 'ci'\nremoved group 'rm'\n",
+        "one line for each"
+    );
+    assert_eq!(stderr, "", "nothing names either");
+    assert!(!fx.group_path("ci").exists() && !fx.group_path("rm").exists());
+    assert!(!kept.exists(), "the copy belongs to the file that is gone");
+    let listed = fx.run_ok(&["net", "groups", "--json"]);
+    let listed = common::json_of(&listed);
+    let names: Vec<&serde_json::Value> = listed["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|group| &group["name"])
+        .collect();
+    assert_eq!(names, ["other"], "and no other is touched");
+
+    // A name there is no group of beside one there is: the one is removed, and the other refused.
+    let out = fx.run(&["net", "groups", "rm", "ci", "other"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("sbx: no group 'ci'") && stderr.contains("`sbx net groups` lists"),
+        "{stderr}"
+    );
+    assert!(!fx.group_path("other").exists());
+
+    let out = fx.run(&["net", "groups", "rm"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("usage: sbx net groups rm <name>..."),
+        "no name is no request to remove every group"
+    );
+}
+
+/// The removal is what was asked for: what still names the group is told with what a launch does
+/// without it, and the launch it stops is named with its refusal.
+#[test]
+fn net_groups_rm_says_what_still_names_the_group() {
+    let fx = Project::new("net");
+    for name in ["ci", "unused"] {
+        fx.write_group(name, &["https://api.example.com"]);
+    }
+    fx.write_global("[network]\nallow = [\"@ci\"]\n");
+    fx.write_profile(
+        "closed",
+        "cmd = [\"true\"]\n[network]\nallow = [\"https://example.org\"]\ndeny = [\"@ci\"]\n",
+    );
+    fx.write_profile("open", "cmd = [\"true\"]\n");
+    fx.write_bundle("tool", "allow = [\"@ci\"]\n");
+
+    let out = fx.run(&["net", "groups", "rm", "unused"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert_eq!(stderr, "", "nothing names it, and no launch changes");
+
+    let out = fx.run(&["net", "groups", "rm", "ci"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "the removal is not refused: {stderr}"
+    );
+    let (named, rest): (Vec<&str>, Vec<&str>) = stderr
+        .lines()
+        .partition(|line| line.contains("`@ci` is still named in the rules of"));
+    assert_eq!(named.len(), 1, "said once: {stderr}");
+    for holder in [
+        "the settings of every project",
+        "the app closed",
+        "the bundle tool",
+        "reaches less than it names, or does not launch",
+    ] {
+        assert!(named[0].contains(holder), "{holder}: {stderr}");
+    }
+    assert!(!named[0].contains("the app open"), "{stderr}");
+    assert!(
+        rest.iter()
+            .any(|line| line.contains("`closed`") && line.contains("ci")),
+        "the launch it stops is named: {stderr}"
+    );
+    // Which is what a launch then does.
+    let refused = fx.run(&["test", "net", "--app", "closed", "https://example.org"]);
+    assert_eq!(refused.status.code(), Some(2));
+}
+
+/// The project the removal is run in is searched too, for the apps it declares as well. The name
+/// of one is shown with what it holds written out, since nobody has approved that file.
+#[test]
+fn net_groups_rm_names_an_app_of_the_project_with_its_name_written_out() {
+    let fx = Project::new("net");
+    fx.write_group("ci", &["https://api.example.com"]);
+    fx.write_project("[app.\"a\\u001b[2J\\nb\".network]\nallow = [\"@ci\"]\n");
+
+    let out = fx.run(&["net", "groups", "rm", "ci"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains("the rules of the app a\\x1b[2J\\x0ab in this project:"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains('\u{1b}'), "{stderr:?}");
+}
+
+/// A config file that could not be read is not searched, and the removal says so rather than read
+/// as one nothing was naming.
+#[test]
+fn net_groups_rm_says_when_a_file_it_could_not_read_may_still_name_the_group() {
+    let fx = Project::new("net");
+    fx.write_group("ci", &["https://api.example.com"]);
+    // Not TOML: the array is never closed.
+    fx.write_profile("broken", "cmd = [\"true\"\n");
+
+    let out = fx.run(&["net", "groups", "rm", "ci"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains("broken.toml") && stderr.contains("may be missing from this answer"),
+        "{stderr}"
+    );
+    assert!(!fx.group_path("ci").exists());
+}
+
+/// The name of an app a project declares is text that project chose: the warning gives it with its
+/// control characters written out.
+#[test]
+fn net_groups_rm_writes_out_the_name_a_project_gives_an_app() {
+    let fx = Project::new("net");
+    fx.write_group("ci", &["https://api.example.com"]);
+    fx.write_project(
+        "[app.\"a\\u001b[2Kb\"]\ncmd = [\"true\"]\n[app.\"a\\u001b[2Kb\".network]\nallow = [\"@ci\"]\n",
+    );
+
+    let out = fx.run(&["net", "groups", "rm", "ci"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains(r"the app a\x1b[2Kb in this project") && !stderr.contains('\u{1b}'),
+        "{stderr:?}"
+    );
+}
+
 /// An egress group is policy: an entry added by hand on this machine widens or narrows what an app
 /// may reach, and `--force` replaces the whole group. It must name what the incoming fragment no
 /// longer declares, and keep the previous group in the portable form that imports back — the same
