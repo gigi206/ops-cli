@@ -25,6 +25,11 @@ use std::time::{Duration, Instant};
 const FAKE_SBX: &str = "#!/bin/sh\ncase \"$1\" in\n  --version) echo \"sbx 9.9.9\" ;;\n  \
                         doctor) echo \"doctor ran\"; exit \"${FAKE_DOCTOR_RC:-0}\" ;;\nesac\n";
 
+/// What [`FAKE_SBX`] is in an earlier release.
+fn earlier_sbx() -> String {
+    FAKE_SBX.replace("9.9.9", "1.0.0")
+}
+
 /// The Lima template a fake release publishes for macOS. The script hands it to `limactl` and
 /// never reads it.
 const FAKE_TEMPLATE: &str = "vmType: \"vz\"\n";
@@ -129,6 +134,19 @@ impl Release {
         Self {
             root: TmpDir::prefixed("install", "rel"),
         }
+    }
+
+    /// A release to install over an `sbx` of an earlier one, which a run that stops leaves there.
+    fn over_an_earlier_one() -> Self {
+        let fx = Self::new();
+        put_executable(&fx.installed(), &earlier_sbx());
+        fx
+    }
+
+    /// Whether the `sbx` of [`Release::over_an_earlier_one`] is as it was, with nothing beside it.
+    fn keeps_the_earlier_one(&self) -> bool {
+        std::fs::read_to_string(self.installed()).is_ok_and(|held| held == earlier_sbx())
+            && entries(&self.home().join(".local/bin")) == ["sbx"]
     }
 
     fn home(&self) -> PathBuf {
@@ -689,12 +707,12 @@ fn with_no_stable_release_nothing_is_installed_and_the_way_out_is_named() {
     );
     assert!(!fx.installed().exists());
 
-    let fx = Release::new();
+    let fx = Release::over_an_earlier_one();
     put(&fx.root.join("api/latest"), "{\"message\": \"odd\"}\n");
     let run = fx.run(&script(), &[], &[]);
     assert_ne!(run.code, Some(0), "{}", run.text);
     assert!(run.text.contains("named no tag"), "{}", run.text);
-    assert!(!fx.installed().exists());
+    assert!(fx.keeps_the_earlier_one());
 
     // A tag that is no tag would be spliced into the addresses.
     fx.announce("../v2");
@@ -702,7 +720,7 @@ fn with_no_stable_release_nothing_is_installed_and_the_way_out_is_named() {
     assert_eq!(run.code, Some(1), "{}", run.text);
     let said = "the newest release's tag is not a release tag: '../v2'";
     assert!(run.text.contains(said), "{}", run.text);
-    assert!(!fx.installed().exists());
+    assert!(fx.keeps_the_earlier_one());
 }
 
 #[test]
@@ -714,7 +732,7 @@ fn a_version_is_installed_when_asked_for_and_refused_when_it_is_not_a_tag() {
     assert_eq!(run.code, Some(0), "{}", run.text);
     assert!(run.text.contains("(latest)"), "{}", run.text);
 
-    let fx = Release::new();
+    let fx = Release::over_an_earlier_one();
     for bad in ["../v2", "v2 0", "v2/x"] {
         let run = fx.run(&script(), &[("SBX_VERSION", bad)], &[]);
         assert_ne!(run.code, Some(0), "{bad}: {}", run.text);
@@ -724,7 +742,7 @@ fn a_version_is_installed_when_asked_for_and_refused_when_it_is_not_a_tag() {
             run.text
         );
     }
-    assert!(!fx.installed().exists());
+    assert!(fx.keeps_the_earlier_one());
 }
 
 /// A `.sha256` that names a file names the asset, `*` marking binary mode or not; one naming
@@ -737,12 +755,15 @@ fn a_checksum_naming_another_file_installs_nothing() {
         (format!("{digest} *sbx-linux-x86_64"), true),
         (format!("{digest}  sbx-linux-aarch64"), false),
     ] {
-        let fx = Release::new();
+        let fx = Release::over_an_earlier_one();
         fx.announce("v2.0.0");
         fx.publish("v2.0.0", "sbx-linux-x86_64", FAKE_SBX, Some(&named));
         let run = fx.run(&script(), &[], &[&fx.fake_uname("Linux", "x86_64")]);
-        assert_eq!(fx.installed().exists(), installs, "{named}: {}", run.text);
-        if !installs {
+        if installs {
+            let held = std::fs::read_to_string(fx.installed()).unwrap();
+            assert_eq!(held, FAKE_SBX, "{named}: {}", run.text);
+        } else {
+            assert!(fx.keeps_the_earlier_one(), "{named}: {}", run.text);
             assert!(
                 run.text.contains("names another file"),
                 "{named}: {}",
@@ -754,7 +775,7 @@ fn a_checksum_naming_another_file_installs_nothing() {
 
 #[test]
 fn a_download_that_does_not_match_its_checksum_installs_nothing() {
-    let fx = Release::new();
+    let fx = Release::over_an_earlier_one();
     fx.announce("v2.0.0");
     fx.publish(
         "v2.0.0",
@@ -762,9 +783,6 @@ fn a_download_that_does_not_match_its_checksum_installs_nothing() {
         FAKE_SBX,
         Some(&"0".repeat(64)),
     );
-    // One that is installed already stays as it is.
-    let before = FAKE_SBX.replace("9.9.9", "1.0.0");
-    put_executable(&fx.installed(), &before);
     let run = fx.run(&script(), &[], &[&fx.fake_uname("Linux", "x86_64")]);
     assert_ne!(run.code, Some(0), "{}", run.text);
     assert!(
@@ -772,11 +790,9 @@ fn a_download_that_does_not_match_its_checksum_installs_nothing() {
         "{}",
         run.text
     );
-    assert_eq!(std::fs::read_to_string(fx.installed()).unwrap(), before);
-    let left = entries(&fx.home().join(".local/bin"));
-    assert_eq!(left, ["sbx"], "no partial file is left in the directory");
+    assert!(fx.keeps_the_earlier_one());
 
-    let fx = Release::new();
+    let fx = Release::over_an_earlier_one();
     fx.announce("v2.0.0");
     fx.publish("v2.0.0", "sbx-linux-x86_64", FAKE_SBX, None);
     let sum = fx.root.join("download/v2.0.0/sbx-linux-x86_64.sha256");
@@ -788,10 +804,10 @@ fn a_download_that_does_not_match_its_checksum_installs_nothing() {
         "{}",
         run.text
     );
-    assert!(!fx.installed().exists());
+    assert!(fx.keeps_the_earlier_one());
 
     for malformed in ["abc", &"G".repeat(64), ""] {
-        let fx = Release::new();
+        let fx = Release::over_an_earlier_one();
         fx.announce("v2.0.0");
         fx.publish("v2.0.0", "sbx-linux-x86_64", FAKE_SBX, Some(malformed));
         let run = fx.run(&script(), &[], &[&fx.fake_uname("Linux", "x86_64")]);
@@ -801,7 +817,7 @@ fn a_download_that_does_not_match_its_checksum_installs_nothing() {
             "{malformed:?}: {}",
             run.text
         );
-        assert!(!fx.installed().exists());
+        assert!(fx.keeps_the_earlier_one(), "{malformed:?}");
     }
 }
 
