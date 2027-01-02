@@ -240,13 +240,15 @@ fn resolve_engine_bin(name: &str, layout: Option<&Layout>) -> Result<PathBuf, En
     {
         crate::sandbox::resolver::warn_once(&unplaced("nix", dir, &e));
     }
+    let on_path = OnPath::default();
     pick_engine_bin(
         name,
         override_nix.as_deref(),
         owned_dir.as_deref(),
         &|p| engine_probe(p),
-        &|n| crate::pathfind::find_all_on_path(n),
+        &|n| on_path.programs(n),
     )
+    .inspect_err(|_| on_path.tell("store engine"))
 }
 
 /// The warning for the `engine` this binary carries when it cannot be laid into `dir`. Resolution goes
@@ -455,12 +457,15 @@ pub(crate) fn host_exec_verdict(file_uid: u32, mode: u32, euid: u32) -> Result<(
 /// Same posture and same limit as the engine tiers: a `stat` then an `execve` is defence in depth,
 /// not a TOCTOU-proof gate. Against a same-uid attacker nothing at this layer is a boundary.
 pub(crate) fn find_trusted_on_path(name: &str) -> Option<std::path::PathBuf> {
+    trusted_among(name, crate::pathfind::find_all_on_path(name))
+}
+
+/// The scan of [`find_trusted_on_path`] over `candidates`, the programs found under `name`.
+fn trusted_among(name: &str, candidates: Vec<PathBuf>) -> Option<PathBuf> {
     // SAFETY: `geteuid` reads process-owned state through no pointer; it is the identity every
     // candidate's owner is weighed against.
     let euid = unsafe { libc::geteuid() };
-    let (found, refused) = first_trusted(crate::pathfind::find_all_on_path(name), &|cand| {
-        host_tool_refusal(cand, euid)
-    });
+    let (found, refused) = first_trusted(candidates, &|cand| host_tool_refusal(cand, euid));
     for (cand, why) in refused {
         crate::diag::warn(&skipped_candidate(&cand, name, &why));
     }
@@ -748,32 +753,15 @@ pub(crate) fn try_resolve_bwrap(layout: Option<&Layout>) -> Result<BwrapChoice, 
         crate::sandbox::resolver::warn_once(&unplaced("bwrap", dir, &e));
     }
     let apparmor_restricted = apparmor_userns_restricted();
-    let shims = std::cell::RefCell::new(Vec::new());
+    let on_path = OnPath::default();
     let (path, source) = pick_bwrap(
         apparmor_restricted,
         override_bin.as_deref(),
         owned_dir.as_deref(),
         &|p| engine_probe(p),
-        &|n| {
-            let found = crate::pathfind::find_all_on_path(n).into_iter();
-            let (shim, programs) = found.partition(|p| is_mise_shim(p));
-            shims.replace(shim);
-            programs
-        },
+        &|n| on_path.programs(n),
     )
-    .inspect_err(|miss| {
-        // Said only where the shim is all there was: with another engine found, nothing is missing.
-        if *miss == EngineMiss::NotFound {
-            for shim in shims.borrow().iter() {
-                errln!(
-                    "sbx: {} is a mise shim, which is not used as the sandbox engine: mise would \
-                     run on the host before each cage, and pick the engine from the mise files of \
-                     the current directory",
-                    crate::diag::visible_path(shim)
-                );
-            }
-        }
-    })?;
+    .inspect_err(|_| on_path.tell("sandbox engine"))?;
     Ok(BwrapChoice {
         path,
         source,
@@ -781,10 +769,47 @@ pub(crate) fn try_resolve_bwrap(layout: Option<&Layout>) -> Result<BwrapChoice, 
     })
 }
 
+/// A look for an engine on `PATH`, and the mise shims it passed over ([`is_mise_shim`]).
+#[derive(Default)]
+struct OnPath {
+    shims: std::cell::RefCell<Vec<PathBuf>>,
+}
+
+impl OnPath {
+    /// The programs `name` on `PATH`, in its order, without the shims.
+    fn programs(&self, name: &str) -> Vec<PathBuf> {
+        let (programs, shims) = apart_from_shims(crate::pathfind::find_all_on_path(name));
+        self.shims.borrow_mut().extend(shims);
+        programs
+    }
+
+    /// Name the shims, once the look has come to nothing for the engine `what`: with a program
+    /// found, nothing is missing. An override that is refused ends the search ahead of `PATH`, and
+    /// leaves none to name.
+    fn tell(&self, what: &str) {
+        for shim in self.shims.borrow().iter() {
+            crate::sandbox::resolver::warn_once(&format!(
+                "`{}` is a mise shim, which is not used as the {what}: mise would run on the host \
+                 before each cage, and pick the engine from the mise files of the current \
+                 directory",
+                crate::diag::visible_path(shim)
+            ));
+        }
+    }
+}
+
+/// The `candidates` that are programs, then those that are mise shims ([`is_mise_shim`]), each in
+/// the order they came.
+fn apart_from_shims(candidates: Vec<PathBuf>) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    candidates
+        .into_iter()
+        .partition(|candidate| !is_mise_shim(candidate))
+}
+
 /// Whether `candidate` is a mise shim: a link to the `mise` program under another program's name.
 ///
-/// Run as the engine, it would start mise on the host ahead of every cage, in the directory the
-/// launch runs from: mise reads that directory's files to choose which `bwrap` it runs, a project's
+/// Run as an engine, it would start mise on the host ahead of every cage, in the directory the
+/// launch runs from: mise reads that directory's files to choose which version it runs, a project's
 /// `.tool-versions` without asking, and refuses to run one at all over a `mise.toml` it does not
 /// trust.
 fn is_mise_shim(candidate: &Path) -> bool {
@@ -888,16 +913,23 @@ fn pick_bwrap(
     }
 }
 
-/// Locate the `git` binary that fetches a remote plugin store. Resolved from `PATH`;
-/// needed only by `sbx plugins store` (a remote store is a git repository), not by a
-/// launch — so its absence is a feature gap, never a boundary failure.
+/// Locate the host's `git`, on `PATH`. `sbx plugins store` needs it, a remote store being a git
+/// repository, and a launch asks it what it reads in the project's repositories. A launch runs
+/// without one, so its absence is a feature gap, never a boundary failure.
 ///
 /// Trusted rather than merely found ([`find_trusted_on_path`]): this binary is handed a remote URL
 /// and writes the tree the plugin loader then reads, so an untrusted early match is named and
 /// skipped in favour of a later sound one. `None` keeps the meaning its caller already handles —
 /// no remote store can be fetched — and `sbx doctor` names the same three causes.
+///
+/// A mise shim comes after every program of the name, and is taken where there is no other, unlike
+/// for the engines ([`is_mise_shim`]): a launch asks git which files the host's git reads in a
+/// repository the cage writes, and with no git to ask it would take the host to have none and
+/// protect none of them.
 pub(crate) fn resolve_git() -> Option<PathBuf> {
-    find_trusted_on_path("git")
+    let (mut candidates, shims) = apart_from_shims(crate::pathfind::find_all_on_path("git"));
+    candidates.extend(shims);
+    trusted_among("git", candidates)
 }
 
 #[cfg(test)]

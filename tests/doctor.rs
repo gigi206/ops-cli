@@ -175,15 +175,16 @@ fn doctor_prints_the_preflight_structure() {
     verdict(&out);
 }
 
-/// A mise shim named `bwrap` ahead on `PATH` is not the engine: the next one is, and where the shim
-/// is all there is, the engine is missing and the shim is named with the reason. There is no nix
-/// there either, and what to install is said of each.
+/// A mise shim named `bwrap` or `nix` ahead on `PATH` is not the engine: the next one is, and where
+/// the shim is all there is, the engine is missing and the shim is named with the reason. What to
+/// install is said of each. One named `git` gives way to the next one too, and is the git where
+/// there is no other: a launch has to ask one what the host's git reads.
 ///
-/// The next one is a program of the fixture's, which the engine's check takes on its owner and its
-/// mode without running it: that check then names it on every host, whatever the checks after it
-/// make of a `bwrap` that sandboxes nothing.
+/// The next ones are programs of the fixture's, which the checks take on their owner and their
+/// mode: they then name them on every host, whatever the checks after them make of a `bwrap` that
+/// sandboxes nothing.
 #[test]
-fn a_mise_shim_is_never_the_sandbox_engine() {
+fn a_mise_shim_is_never_an_engine() {
     use std::os::unix::fs::PermissionsExt as _;
     let data = TmpDir::new("dr");
     let tools = TmpDir::new("dr-mise");
@@ -192,12 +193,15 @@ fn a_mise_shim_is_never_the_sandbox_engine() {
     std::fs::set_permissions(&mise, std::fs::Permissions::from_mode(0o755)).unwrap();
     let shims = tools.path().join("shims");
     std::fs::create_dir(&shims).unwrap();
-    let shim = shims.join("bwrap");
-    std::os::unix::fs::symlink(&mise, &shim).unwrap();
-    let shim = shim.display().to_string();
-    let next = tools.path().join("bin").join("bwrap");
     std::fs::create_dir(tools.path().join("bin")).unwrap();
-    common::write_executable(&next, "#!/bin/sh\nexit 0\n");
+    let [(shim, next), (nix_shim, next_nix), (git_shim, next_git)] =
+        ["bwrap", "nix", "git"].map(|name| {
+            let shim = shims.join(name);
+            std::os::unix::fs::symlink(&mise, &shim).unwrap();
+            let next = tools.path().join("bin").join(name);
+            common::write_executable(&next, "#!/bin/sh\nexit 0\n");
+            (shim.display().to_string(), next.display().to_string())
+        });
     let mut ahead = shims.clone().into_os_string();
     ahead.push(":");
     ahead.push(tools.path().join("bin"));
@@ -217,8 +221,25 @@ fn a_mise_shim_is_never_the_sandbox_engine() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         let engine = the_check(&stdout, "bubblewrap");
         assert!(!engine.text.contains(&shim), "{stdout}");
+        let git = the_check(&stdout, "git");
+        let first = if alone { &git_shim } else { &next_git };
+        assert_eq!(
+            (git.tag, detail(git.text, "git")),
+            ("ok", Some(first.as_str())),
+            "{stdout}"
+        );
+        let nix = the_check(&stdout, "nix");
+        if !alone && !cfg!(feature = "bundled-nix") {
+            assert!(
+                nix.text.contains(&next_nix) && !stderr.contains("mise shim"),
+                "the program behind the shim is the engine: {stdout}{stderr}"
+            );
+        }
         if alone && !cfg!(feature = "bundled-nix") {
-            let nix = the_check(&stdout, "nix");
+            assert!(
+                stderr.contains(&format!("`{nix_shim}` is a mise shim")),
+                "{stderr}"
+            );
             assert_eq!(
                 (nix.tag, detail(nix.text, "nix")),
                 ("FAIL", Some("not found"))
@@ -236,7 +257,7 @@ fn a_mise_shim_is_never_the_sandbox_engine() {
             assert_eq!(engine.tag, "FAIL", "{stdout}");
             assert_eq!(verdict(&out), 1, "{stdout}");
             for said in [
-                &format!("{shim} is a mise shim"),
+                &format!("`{shim}` is a mise shim"),
                 "install bubblewrap (the sandbox engine)",
             ] {
                 assert!(stderr.contains(said), "{stderr}");
@@ -244,7 +265,7 @@ fn a_mise_shim_is_never_the_sandbox_engine() {
         } else {
             assert_eq!(engine.tag, "ok", "{stdout}");
             assert!(
-                engine.text.contains(&next.display().to_string()),
+                engine.text.contains(&next),
                 "the program behind the shim is the engine: {stdout}"
             );
         }

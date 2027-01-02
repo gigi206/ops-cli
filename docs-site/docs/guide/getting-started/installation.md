@@ -127,7 +127,8 @@ Before `sbx` can launch anything it needs:
   passed over for the next one on `PATH`: mise would run on the host before each cage
   and pick the engine from the mise files of the current directory.
 - **The `nix` binary**: drives the user-owned store. A release can embed its own
-  static `nix`; otherwise the host's is used.
+  static `nix`; otherwise the host's is used, and a mise shim is passed over for the
+  same reason.
 
 Run [`sbx doctor`](doctor) to check all of these at once. On a restricted
 Ubuntu 24.04+ host, user namespaces may exist but be stripped of capabilities;
