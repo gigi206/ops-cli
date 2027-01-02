@@ -3611,257 +3611,81 @@ mod tests {
         assert_eq!(short_hash("sha256-ab"), "ab");
     }
 
+    /// What a roll of each kind of prebuilt package came to: none declared, some withheld, each
+    /// outcome on a line that names the kind, and the withheld note after a roll that did happen.
     #[test]
-    fn prebuilt_upgrade_summary_distinguishes_the_outcomes_for_deb() {
+    fn a_prebuilt_upgrade_summary_distinguishes_the_outcomes_of_each_kind() {
         use sandbox::PrebuiltUpgrade::*;
-
-        // an empty roll (no deb: packages) says so plainly; an untrusted one names the withheld
-        let empty = prebuilt_upgrade_summary(
-            sandbox::RollMode::Apply,
-            "deb",
-            &[],
-            0,
-            &style::Palette::plain(),
-        )
-        .join("\n");
-        assert!(empty.starts_with("sbx upgrade — deb packages"));
-        assert!(empty.contains("no deb: packages"));
-        let withheld = prebuilt_upgrade_summary(
-            sandbox::RollMode::Apply,
-            "deb",
-            &[],
-            1,
-            &style::Palette::plain(),
-        )
-        .join("\n");
-        assert!(withheld.contains("1 deb: package(s) withheld (untrusted)"));
-        assert!(!withheld.contains("no deb: packages"));
-
         let h_a = "sha256-jBGtMS5lpJWVXe+KzQgRSho8BcaEzGvONzIbAWled0w=";
         let h_b = "sha256-XH0ykkcZdoyYdI7tQAS55CsvPwv96Tlr2lYF30qltkE=";
-        let text = prebuilt_upgrade_summary(
-            sandbox::RollMode::Apply,
-            "deb",
-            &[
+        let (plain, colored) = (style::Palette::plain(), style::Palette::colored());
+        for (kind, end) in [
+            ("deb", "deb"),
+            ("appimage", "AppImage"),
+            ("tarball", "tar.gz"),
+            ("binary", "bin"),
+        ] {
+            let url = |name: &str| format!("https://e/{name}.{end}");
+            let told = |outcomes: &[sandbox::PrebuiltUpgrade], withheld, pal: &style::Palette| {
+                prebuilt_upgrade_summary(sandbox::RollMode::Apply, kind, outcomes, withheld, pal)
+                    .join("\n")
+            };
+            let none = format!("no {kind}: packages");
+            let withheld = |n| format!("{n} {kind}: package(s) withheld (untrusted)");
+
+            let empty = told(&[], 0, &plain);
+            let titled = empty.starts_with(&format!("sbx upgrade — {kind} packages"));
+            assert!(titled && empty.contains(&none), "{empty}");
+            let kept = told(&[], 1, &plain);
+            assert!(
+                kept.contains(&withheld(1)) && !kept.contains(&none),
+                "{kept}"
+            );
+
+            let outcomes = [
                 Unchanged {
-                    url: "https://e/a.deb".into(),
+                    url: url("a"),
                     hash: h_a.into(),
                 },
                 Rolled {
-                    url: "https://e/b.deb".into(),
+                    url: url("b"),
                     from: h_a.into(),
                     to: h_b.into(),
                 },
                 Pinned {
-                    url: "https://e/c.deb".into(),
+                    url: url("c"),
                     hash: h_b.into(),
                 },
-                Pruned {
-                    url: "https://e/old.deb".into(),
-                },
+                Pruned { url: url("old") },
                 Failed {
-                    url: "https://e/d.deb".into(),
+                    url: url("d"),
                     error: "prefetch unreachable".into(),
                 },
-            ],
-            0,
-            &style::Palette::plain(),
-        )
-        .join("\n");
-        assert!(text.contains("deb:https://e/a.deb: jBGtMS5l — unchanged"));
-        assert!(text.contains("deb:https://e/b.deb: jBGtMS5l → XH0ykkcZ — rolled forward"));
-        assert!(text.contains("deb:https://e/c.deb: XH0ykkcZ — newly pinned"));
-        assert!(text.contains("deb:https://e/old.deb: removed from the lock"));
-        assert!(text.contains("deb:https://e/d.deb: re-resolve failed — prefetch unreachable"));
+            ];
+            let text = told(&outcomes, 0, &plain);
+            for (name, outcome) in [
+                ("a", "jBGtMS5l — unchanged"),
+                ("b", "jBGtMS5l → XH0ykkcZ — rolled forward"),
+                ("c", "XH0ykkcZ — newly pinned"),
+                ("old", "removed from the lock"),
+                ("d", "re-resolve failed — prefetch unreachable"),
+            ] {
+                let line = format!("{kind}:{}: {outcome}", url(name));
+                assert!(text.contains(&line), "{line}\n{text}");
+            }
 
-        // The withheld note also rides *after* a roll that did happen, not only in place of the
-        // "none declared" line. Colored: the URL rides the name span, the note rides warn.
-        let p = style::Palette::colored();
-        let colored = prebuilt_upgrade_summary(
-            sandbox::RollMode::Apply,
-            "deb",
-            &[Pinned {
-                url: "https://e/c.deb".into(),
-                hash: h_b.into(),
-            }],
-            2,
-            &p,
-        )
-        .join("\n");
-        assert!(colored.contains(&format!("{}deb:https://e/c.deb{}", p.name, p.reset)));
-        assert!(colored.contains(&format!("{}newly pinned.{}", p.ok, p.reset)));
-        assert!(colored.contains(&format!(
-            "{}2 deb: package(s) withheld (untrusted){}",
-            p.warn, p.reset
-        )));
-    }
-
-    #[test]
-    fn prebuilt_upgrade_summary_distinguishes_the_outcomes_for_appimage() {
-        use sandbox::PrebuiltUpgrade::*;
-
-        // an empty roll (no appimage: packages) says so plainly; an untrusted one names the withheld
-        let empty = prebuilt_upgrade_summary(
-            sandbox::RollMode::Apply,
-            "appimage",
-            &[],
-            0,
-            &style::Palette::plain(),
-        )
-        .join("\n");
-        assert!(empty.starts_with("sbx upgrade — appimage packages"));
-        assert!(empty.contains("no appimage: packages"));
-        let withheld = prebuilt_upgrade_summary(
-            sandbox::RollMode::Apply,
-            "appimage",
-            &[],
-            1,
-            &style::Palette::plain(),
-        )
-        .join("\n");
-        assert!(withheld.contains("1 appimage: package(s) withheld (untrusted)"));
-        assert!(!withheld.contains("no appimage: packages"));
-
-        let h_a = "sha256-jBGtMS5lpJWVXe+KzQgRSho8BcaEzGvONzIbAWled0w=";
-        let h_b = "sha256-XH0ykkcZdoyYdI7tQAS55CsvPwv96Tlr2lYF30qltkE=";
-        let text = prebuilt_upgrade_summary(
-            sandbox::RollMode::Apply,
-            "appimage",
-            &[
-                Unchanged {
-                    url: "https://e/a.AppImage".into(),
-                    hash: h_a.into(),
-                },
-                Rolled {
-                    url: "https://e/b.AppImage".into(),
-                    from: h_a.into(),
-                    to: h_b.into(),
-                },
-                Pinned {
-                    url: "https://e/c.AppImage".into(),
-                    hash: h_b.into(),
-                },
-                Pruned {
-                    url: "https://e/old.AppImage".into(),
-                },
-                Failed {
-                    url: "https://e/d.AppImage".into(),
-                    error: "prefetch unreachable".into(),
-                },
-            ],
-            0,
-            &style::Palette::plain(),
-        )
-        .join("\n");
-        assert!(text.contains("appimage:https://e/a.AppImage: jBGtMS5l — unchanged"));
-        assert!(
-            text.contains("appimage:https://e/b.AppImage: jBGtMS5l → XH0ykkcZ — rolled forward")
-        );
-        assert!(text.contains("appimage:https://e/c.AppImage: XH0ykkcZ — newly pinned"));
-        assert!(text.contains("appimage:https://e/old.AppImage: removed from the lock"));
-        assert!(
-            text.contains(
-                "appimage:https://e/d.AppImage: re-resolve failed — prefetch unreachable"
-            )
-        );
-
-        // The withheld note also rides *after* a roll that did happen, not only in place of the
-        // "none declared" line.
-        let trailing = prebuilt_upgrade_summary(
-            sandbox::RollMode::Apply,
-            "appimage",
-            &[Pinned {
-                url: "https://e/c.AppImage".into(),
-                hash: h_b.into(),
-            }],
-            2,
-            &style::Palette::plain(),
-        )
-        .join("\n");
-        assert!(trailing.contains("appimage:https://e/c.AppImage: XH0ykkcZ — newly pinned"));
-        assert!(trailing.contains("2 appimage: package(s) withheld (untrusted)"));
-    }
-
-    #[test]
-    fn prebuilt_upgrade_summary_distinguishes_the_outcomes_for_tarball() {
-        use sandbox::PrebuiltUpgrade::*;
-
-        // an empty roll (no tarball: packages) says so plainly; an untrusted one names the withheld
-        let empty = prebuilt_upgrade_summary(
-            sandbox::RollMode::Apply,
-            "tarball",
-            &[],
-            0,
-            &style::Palette::plain(),
-        )
-        .join("\n");
-        assert!(empty.starts_with("sbx upgrade — tarball packages"));
-        assert!(empty.contains("no tarball: packages"));
-        let withheld = prebuilt_upgrade_summary(
-            sandbox::RollMode::Apply,
-            "tarball",
-            &[],
-            1,
-            &style::Palette::plain(),
-        )
-        .join("\n");
-        assert!(withheld.contains("1 tarball: package(s) withheld (untrusted)"));
-        assert!(!withheld.contains("no tarball: packages"));
-
-        let h_a = "sha256-jBGtMS5lpJWVXe+KzQgRSho8BcaEzGvONzIbAWled0w=";
-        let h_b = "sha256-XH0ykkcZdoyYdI7tQAS55CsvPwv96Tlr2lYF30qltkE=";
-        let text = prebuilt_upgrade_summary(
-            sandbox::RollMode::Apply,
-            "tarball",
-            &[
-                Unchanged {
-                    url: "https://e/a.tar.gz".into(),
-                    hash: h_a.into(),
-                },
-                Rolled {
-                    url: "https://e/b.tar.gz".into(),
-                    from: h_a.into(),
-                    to: h_b.into(),
-                },
-                Pinned {
-                    url: "https://e/c.tar.gz".into(),
-                    hash: h_b.into(),
-                },
-                Pruned {
-                    url: "https://e/old.tar.gz".into(),
-                },
-                Failed {
-                    url: "https://e/d.tar.gz".into(),
-                    error: "prefetch unreachable".into(),
-                },
-            ],
-            0,
-            &style::Palette::plain(),
-        )
-        .join("\n");
-        assert!(text.contains("tarball:https://e/a.tar.gz: jBGtMS5l — unchanged"));
-        assert!(text.contains("tarball:https://e/b.tar.gz: jBGtMS5l → XH0ykkcZ — rolled forward"));
-        assert!(text.contains("tarball:https://e/c.tar.gz: XH0ykkcZ — newly pinned"));
-        assert!(text.contains("tarball:https://e/old.tar.gz: removed from the lock"));
-        assert!(
-            text.contains("tarball:https://e/d.tar.gz: re-resolve failed — prefetch unreachable")
-        );
-
-        // The withheld note also rides *after* a roll that did happen, not only in place of the
-        // "none declared" line.
-        let trailing = prebuilt_upgrade_summary(
-            sandbox::RollMode::Apply,
-            "tarball",
-            &[Pinned {
-                url: "https://e/c.tar.gz".into(),
-                hash: h_b.into(),
-            }],
-            2,
-            &style::Palette::plain(),
-        )
-        .join("\n");
-        assert!(trailing.contains("tarball:https://e/c.tar.gz: XH0ykkcZ — newly pinned"));
-        assert!(trailing.contains("2 tarball: package(s) withheld (untrusted)"));
+            // Coloured: the address rides the name's span, and each note its own.
+            let p = &colored;
+            let after = told(&outcomes[2..3], 2, p);
+            for (span, said) in [
+                (p.name, format!("{kind}:{}", url("c"))),
+                (p.ok, "newly pinned.".to_string()),
+                (p.warn, withheld(2)),
+            ] {
+                let painted = format!("{span}{said}{}", p.reset);
+                assert!(after.contains(&painted), "{said}\n{after}");
+            }
+        }
     }
 
     /// A mise file that cannot be read is named as such, not as a tool whose resolution failed,
