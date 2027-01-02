@@ -1634,6 +1634,44 @@ fn stand_in_prepared(
     }
 }
 
+/// An optional layer is provisioned under the posture that asks for it alone, with the launch's own
+/// engine, store and packages channel, and one that cannot be is explained and left out.
+#[test]
+fn an_optional_layer_is_provisioned_where_asked_for_or_left_out() {
+    let dir = TmpDir::new();
+    let cfg = crate::testutil::resolved_channels(None, None);
+    let userland = stand_in_userland(PathBuf::from("/bin/sh"), PathBuf::from("/nonexistent/mise"));
+    let mut prep = stand_in_prepared(dir.path(), cfg, userland);
+    prep.nixpkgs = "the-channel".to_string();
+    let layer = |wanted, answer: io::Result<u8>| {
+        let (mut asked, mut explained) = (None, None);
+        let layer = optional_layer(
+            &prep,
+            wanted,
+            |nix, layout, nixpkgs| {
+                let data = layout.data_dir().to_path_buf();
+                asked = Some((nix.to_path_buf(), data, nixpkgs.to_string()));
+                answer
+            },
+            |e| {
+                explained = Some(e.to_string());
+                "the layer is left out".to_string()
+            },
+        );
+        (layer, asked, explained)
+    };
+    let with = Some((
+        prep.nix.clone(),
+        prep.layout.data_dir().to_path_buf(),
+        "the-channel".to_string(),
+    ));
+    assert_eq!(layer(false, Ok(7)), (None, None, None));
+    assert_eq!(layer(true, Ok(7)), (Some(7), with.clone(), None));
+    let refused = || io::Error::other("no build");
+    let why = Some(refused().to_string());
+    assert_eq!(layer(true, Err(refused())), (None, with, why));
+}
+
 /// A launch roots its builds in its runtime's directory: an app's in the app's own, the project's
 /// default shell in the project's. The `nix:` and the prebuilt provisioners are both handed the
 /// runtime's app, and each makes the directory before it asks the engine for the build, which

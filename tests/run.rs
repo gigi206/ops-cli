@@ -13359,6 +13359,53 @@ fn fs_masks_close_a_project_path_while_its_name_stays_visible() {
     assert!(!p.join("stolen.key").exists());
 }
 
+/// A launch that cannot lock its project's store, or cannot stand its task plane up, ends there and
+/// says which, and runs nothing. A collection of that store ends the same way.
+#[test]
+fn a_launch_that_cannot_lock_its_store_or_serve_its_tasks_runs_nothing() {
+    let (_home, h) = control_plane_home("cpl");
+    let roots = [DATA_REL, STATE_REL, CONFIG_REL].map(|rel| h.join(rel));
+    let homes = [&*roots[0], &*roots[1], &*roots[2]];
+    let (project, config) = (h.join("project"), roots[2].join("sbx"));
+    for dir in [&project, &config] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::write(config.join("sbx.toml"), "[task.open]\ncmd = [\"true\"]\n").unwrap();
+    let launches = || sh_with_roots(&project, homes, "echo RAN", &[]);
+    probe_or_skip!("a launch that cannot lock its store", launches());
+
+    let data = roots[0].join("sbx");
+    let lock = data
+        .join("projects")
+        .join(common::project::project_id(&project))
+        .join("store.lock");
+    let stops = |out: Output, why: &str| {
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{said}");
+        let last = said.lines().last().unwrap_or_default();
+        assert!(last.starts_with(why), "no `{why}` at the end of: {said}");
+        assert!(out.stdout.is_empty(), "{said}");
+    };
+    std::fs::remove_file(&lock).expect("the lock the launch left");
+    std::fs::create_dir(&lock).unwrap();
+    stops(launches(), "sbx: cannot lock the project's store: ");
+    let mut gc = sbx();
+    gc.args(["gc", "--prune"])
+        .current_dir(&project)
+        .env("XDG_DATA_HOME", homes[0])
+        .env("XDG_STATE_HOME", homes[1])
+        .env("XDG_CONFIG_HOME", homes[2]);
+    stops(
+        gc.output().expect("spawn sbx gc"),
+        "sbx gc: cannot lock the project's store: ",
+    );
+    std::fs::remove_dir(&lock).unwrap();
+
+    std::fs::remove_dir_all(data.join("tasks")).expect("the plane the launch left");
+    std::fs::write(data.join("tasks"), "").unwrap();
+    stops(launches(), "sbx: cannot start the task control plane: ");
+}
+
 /// A launch names the task whose program is a file of the project the agent can replace, and not one
 /// whose program `[fs] readonly` holds. From sbx's own configuration directory, which the cage is
 /// given read-only, it names neither.

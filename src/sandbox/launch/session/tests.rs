@@ -70,6 +70,45 @@ fn session_verb_confirmations_are_plain_text_when_uncolored() {
     );
 }
 
+/// An attach that finds no process to enter says which of three things stopped it: a cage it could
+/// not hold, an environment it may not read, with the process and the error, or a session with
+/// nothing running yet or any more.
+#[test]
+fn a_session_that_cannot_be_entered_says_what_stopped_it() {
+    use crate::sandbox::attach::NoEntry;
+    let denied = || io::Error::from_raw_os_error(libc::EACCES);
+    let holds = |why: NoEntry, words: &[&str]| {
+        let said = render_no_entry("42", &why);
+        assert!(
+            said.starts_with("sbx session attach: ") && said.contains("session '42'"),
+            "{said}"
+        );
+        for word in words {
+            assert!(said.contains(word), "no `{word}` in: {said}");
+        }
+    };
+    let error = denied().to_string();
+    holds(
+        NoEntry::Handle(denied()),
+        &["cannot open a handle to the cage", &error],
+    );
+    holds(
+        NoEntry::Environ {
+            pid: 4242,
+            error: denied(),
+        },
+        &["(pid 4242) cannot be read", &error, "Only root reads"],
+    );
+    holds(
+        NoEntry::Empty,
+        &[
+            "a launch still starting",
+            "it has exited",
+            "`sbx session ls`",
+        ],
+    );
+}
+
 #[test]
 fn a_stop_that_left_something_running_outranks_an_id_that_matched_nothing() {
     // Nothing wrong is a plain success; an id that named no live session is the long-standing
