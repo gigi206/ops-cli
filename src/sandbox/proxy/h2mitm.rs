@@ -4727,7 +4727,8 @@ mod tests {
 
     /// What is held for named programs is held on this plane too: a destination reserved for them
     /// is refused to any other, and so is one whose credential is theirs under `by_other = "deny"`.
-    /// Under `bare` the other program's request leaves, without the credential.
+    /// Under `bare` the other program's request leaves, without the credential. The line of each
+    /// names the program.
     #[test]
     fn a_program_that_is_not_named_gets_neither_the_destination_nor_the_credential() {
         use super::super::tests::named;
@@ -4780,18 +4781,23 @@ mod tests {
             let answer =
                 through_h2_proxy_as(&ctx, &who, "grpc.test", port, vec![request], &trace).remove(0);
 
+            ctx.events.as_ref().unwrap().flush();
             let events = log.snapshot(None, None, false).events;
-            let told: Vec<_> = events.iter().map(|e| (e.verdict, &*e.reason)).collect();
+            let told: Vec<_> = (events.iter())
+                .map(|e| (e.verdict, &*e.reason, e.caller.as_deref()))
+                .collect();
             if relayed {
                 assert_eq!(answer.status, StatusCode::OK, "{case}");
                 let seen = trace.seen_one();
                 assert_eq!(seen.header("authorization"), credential, "{case}");
-                assert_eq!(told, [(LogVerdict::Allow, "allowed")], "{case}");
+                let allow = (LogVerdict::Allow, "allowed", Some(program));
+                assert_eq!(told, [allow], "{case}");
             } else {
                 assert_eq!(answer.status, StatusCode::FORBIDDEN, "{case}");
                 let reason = answer.header("x-sbx-egress-reason");
                 assert_eq!(reason, Some(BY_MISMATCH), "{case}");
-                assert_eq!(told, [(LogVerdict::Blocked, BY_MISMATCH)], "{case}");
+                let refusal = (LogVerdict::Blocked, BY_MISMATCH, Some(program));
+                assert_eq!(told, [refusal], "{case}");
                 let dialed = trace.upstream_tcp.load(Ordering::Relaxed);
                 assert_eq!(dialed, 0, "{case}: the upstream is not asked");
             }

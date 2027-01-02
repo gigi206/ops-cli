@@ -15917,6 +15917,150 @@ pub(super) fn named(exe: &str) -> super::link::Named {
     }
 }
 
+/// The line of an allowed request names the program behind it on the two planes that open no TLS, a
+/// raw tunnel and a request in the clear, as it does over HTTPS. One nobody named stays without.
+#[test]
+fn an_allowed_request_outside_tls_names_its_program() {
+    use crate::sandbox::control::Proto;
+    for (program, proto) in [
+        (Some("/usr/bin/gh"), Proto::Tcp),
+        (Some("/usr/bin/gh"), Proto::Http),
+        (None, Proto::Tcp),
+        (None, Proto::Http),
+    ] {
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = upstream.local_addr().unwrap().port();
+        let log = Arc::new(crate::sandbox::control::LogRing::new(8));
+        let ctx = ProxyCtx::new(
+            Arc::new(Ca::ephemeral().unwrap()),
+            policy(&[
+                &format!("tcp://raw.test:{port}"),
+                &format!("http://clear.test:{port}"),
+            ]),
+        )
+        .unwrap()
+        .with_events(crate::sandbox::proxy::events::for_log(log.clone(), None))
+        .unwrap()
+        .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([127, 0, 0, 1])])));
+        let who = match program {
+            Some(program) => Who::named_as(named(program)),
+            None => Who::nobody(),
+        };
+        // The client is gone and the upstream takes the connection and closes it, so both planes
+        // end by themselves once the decision is recorded.
+        let taken = thread::spawn(move || drop(accept_one(&upstream)));
+        let (client, _) = UnixStream::pair().unwrap();
+        let _ = match proto {
+            Proto::Tcp => splice_l4(client, "raw.test", port, &ctx, &who),
+            _ => {
+                let target = format!("http://clear.test:{port}/");
+                let sent = format!("GET {target} HTTP/1.1\r\nHost: clear.test:{port}\r\n\r\n");
+                let head = parse_head(sent.as_bytes()).unwrap();
+                handle_cleartext(client, &head, sent.as_bytes(), "GET", &target, &ctx, &who)
+            }
+        };
+        taken.join().unwrap();
+        ctx.events.as_ref().unwrap().flush();
+        let logged: Vec<_> = (log.snapshot(None, None, false).events.into_iter())
+            .filter(|e| e.verdict == crate::sandbox::control::LogVerdict::Allow)
+            .map(|e| (e.proto, e.caller))
+            .collect();
+        assert_eq!(logged, [(proto, program.map(str::to_string))]);
+    }
+}
+
+/// Over HTTPS/1.1 the line of a request names the program behind it, sent through a tunnel or in
+/// the absolute form, allowed or refused for a credential held for another program. One nobody
+/// named stays without.
+#[test]
+fn a_request_over_https_names_its_program() {
+    use crate::config::ByOther;
+    use crate::sandbox::control::{LogRing, LogVerdict};
+    let asked_by = [Some("/usr/bin/gh"), Some("/usr/bin/curl"), None];
+    for (tunneled, program) in [true, false]
+        .into_iter()
+        .flat_map(|tunneled| asked_by.map(|program| (tunneled, program)))
+    {
+        let case = format!("tunneled: {tunneled}, asked by {program:?}");
+        let (addr, upstream_ca, upstream) = spawn_upstream(
+            "host.test",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        let port = addr.port();
+        let mut roots = RootCertStore::empty();
+        roots.add(upstream_ca).unwrap();
+        let ca = Arc::new(Ca::ephemeral().unwrap());
+        let ca_der = ca.ca_cert_der();
+        let log = Arc::new(LogRing::new(8));
+        let held = injection("host.test:*", "Authorization", "Bearer sbx-secret");
+        let ctx = ProxyCtx::new(ca, policy(&["host.test:*"]))
+            .unwrap()
+            .with_upstream(Arc::new(client_tls(roots)))
+            .with_events(super::events::for_log(log.clone(), None))
+            .unwrap()
+            .with_resolver(Box::new(|_| Ok(vec![IpAddr::from([127, 0, 0, 1])])))
+            .with_injections(vec![held.for_programs(&["gh".to_string()], ByOther::Deny)]);
+        let who = match program {
+            Some(program) => Who::named_as(named(program)),
+            None => Who::nobody(),
+        };
+        let (client, cage) = UnixStream::pair().unwrap();
+        for end in [&client, &cage] {
+            end.set_read_timeout(Some(UPSTREAM_WAIT)).unwrap();
+        }
+        let answer = thread::scope(|threads| {
+            let (ctx, who) = (&ctx, &who);
+            threads.spawn(move || {
+                if tunneled {
+                    let tls = ServerConnection::new(ctx.server_config.clone()).unwrap();
+                    let tunnel = Box::new(BufReader::new(StreamOwned::new(tls, client)));
+                    let _ = serve_tunneled_request(tunnel, ctx, who, "host.test", port);
+                } else {
+                    let target = format!("https://host.test:{port}/");
+                    let sent = format!("GET {target} HTTP/1.1\r\nHost: host.test:{port}\r\n\r\n");
+                    let head = parse_head(sent.as_bytes()).unwrap();
+                    let bytes = sent.as_bytes();
+                    let _ = handle_https_forward(client, &head, bytes, "GET", &target, ctx, who);
+                }
+            });
+            let mut answer = Vec::new();
+            if tunneled {
+                let mut roots = RootCertStore::empty();
+                roots.add(ca_der).unwrap();
+                let name = ServerName::try_from("host.test").unwrap();
+                let conn = ClientConnection::new(Arc::new(client_tls(roots)), name).unwrap();
+                let mut tls = StreamOwned::new(conn, cage);
+                let sent = format!(
+                    "GET / HTTP/1.1\r\nHost: host.test:{port}\r\nConnection: close\r\n\r\n"
+                );
+                tls.write_all(sent.as_bytes()).unwrap();
+                let _ = tls.read_to_end(&mut answer);
+            } else {
+                let _ = (&cage).read_to_end(&mut answer);
+            }
+            String::from_utf8_lossy(&answer).into_owned()
+        });
+        // A refused request reaches no upstream: the stand-in is let go by a connection of the
+        // test's own.
+        let allowed = program == Some("/usr/bin/gh");
+        if !allowed {
+            drop(TcpStream::connect(addr).unwrap());
+        }
+        upstream.join().unwrap();
+        let status = if allowed { " 200 " } else { " 403 " };
+        assert!(answer.contains(status), "{case}: {answer:?}");
+        ctx.events.as_ref().unwrap().flush();
+        let logged: Vec<_> = (log.snapshot(None, None, false).events.into_iter())
+            .map(|e| (e.verdict, e.caller))
+            .collect();
+        let verdict = match allowed {
+            true => LogVerdict::Allow,
+            false => LogVerdict::Blocked,
+        };
+        assert_eq!(logged, [(verdict, program.map(str::to_string))], "{case}");
+    }
+}
+
 /// A program a reservation names may have its destination; one it does not is refused, and so is
 /// one that only some of several reservations covering the destination name.
 #[test]

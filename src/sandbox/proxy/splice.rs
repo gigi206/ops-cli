@@ -113,7 +113,7 @@ pub(super) fn splice_l4(
     // Recorded once the upstream is open and before the client is told: the allow is what was
     // decided and dialed, and a client gone before its `200` arrived left a connection made on its
     // behalf that the log would otherwise never show.
-    ctx.outcome(
+    let allow_seq = ctx.outcome(
         crate::sandbox::control::Proto::Tcp,
         connect_host,
         port,
@@ -122,6 +122,7 @@ pub(super) fn splice_l4(
         StatKind::Allow,
         "allowed",
     );
+    ctx.set_caller(allow_seq, who);
     // Accept the tunnel — from here every byte is raw and uninspected.
     write_all_str(&mut client, "HTTP/1.1 200 Connection established\r\n\r\n")?;
     // Register the raw tunnel for `sbx net live` for its whole lifetime: `splice_copy` joins both

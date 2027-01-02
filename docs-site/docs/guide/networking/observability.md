@@ -548,7 +548,7 @@ For a connection to a destination something is held for named programs at, a
 [`[secret]` with `by`](../configuration/secret#held-for-named-programs-by) or a
 [`[network.reserve]` entry](../configuration/network#destinations-reserved-for-named-programs-reserve),
 the supervisor names the program holding it as soon as the proxy reads its first head, and the line
-of an allowed HTTPS request, or of a `by-mismatch` refusal on any plane, ends with it:
+of an allowed request, or of a `by-mismatch` refusal, ends with it, whatever the plane:
 
 ```
   3786263  07:56:46  https/h1  api.github.com:443  GET /user  allow  by /nix/store/…-gh-2.62.0/bin/gh

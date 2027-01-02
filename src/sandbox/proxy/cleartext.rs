@@ -219,6 +219,7 @@ pub(super) fn handle_cleartext(
         StatKind::Allow,
         reason,
     );
+    ctx.set_caller(allow_seq, who);
 
     // Register the open cleartext tunnel for `sbx net live` until this function returns (the tunnel
     // closes). This is inspected cleartext, so the byte counters reflect application data.
