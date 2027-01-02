@@ -119,6 +119,8 @@ export default function SearchBar(): ReactNode {
   }, [baseUrl]);
 
   useEffect(() => {
+    const wrapper = wrapperRef.current;
+
     function onKeyDown(event: KeyboardEvent) {
       const input = mountRef.current?.querySelector('input');
       if (!input) return;
@@ -128,24 +130,37 @@ export default function SearchBar(): ReactNode {
       if (event.key === 'k' && (event.metaKey || event.ctrlKey)) {
         event.preventDefault();
         input.focus();
-      } else if (event.key === 'Escape' && document.activeElement === input) {
+      } else if (event.key === 'Escape' && wrapperRef.current?.contains(document.activeElement)) {
+        // From a result, back to the field; from the field, out of it. Focusing the
+        // field opens the panel, so it is closed after.
+        if (document.activeElement === input) input.blur();
+        else input.focus();
         setOpen(false);
-        input.blur();
       }
     }
 
     // The widget keeps its result panel up for as long as the query stands, so
-    // dismissing it on an outside click is the theme's job. The query is left
-    // alone: focusing the field again brings the same results back.
+    // dismissing it on an outside click is the theme's job, and so is dismissing it
+    // when the keyboard walks out of it. The query is left alone: focusing the field
+    // again brings the same results back.
     function onPointerDown(event: PointerEvent) {
       if (!wrapperRef.current?.contains(event.target as Node)) setOpen(false);
     }
 
+    // Nothing takes the focus when the window loses it, or when the widget redraws
+    // the result that held it: the panel stays.
+    function onFocusOut(event: FocusEvent) {
+      const to = event.relatedTarget as Node | null;
+      if (to && !wrapper?.contains(to)) setOpen(false);
+    }
+
     document.addEventListener('keydown', onKeyDown);
     document.addEventListener('pointerdown', onPointerDown);
+    wrapper?.addEventListener('focusout', onFocusOut);
     return () => {
       document.removeEventListener('keydown', onKeyDown);
       document.removeEventListener('pointerdown', onPointerDown);
+      wrapper?.removeEventListener('focusout', onFocusOut);
     };
   }, []);
 
