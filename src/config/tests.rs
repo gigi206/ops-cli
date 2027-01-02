@@ -15818,10 +15818,12 @@ fn a_warning_is_a_trust_drop_by_its_close_not_by_a_value_it_quotes() {
     }
 }
 
+/// The trust-gated fields a project and an app both carry, one of each.
+///
 /// Every bare key comes before the first `[table]` header: a key written after one folds into that
-/// table, and the field would never reach its trust gate at all.
-const EVERY_GATED_FIELD: &str = "nixpkgs = \"nixos-25.05\"\n\
-     allow_insecure_http = true\n\
+/// table, and the field would never reach its trust gate at all. Those a project alone carries are
+/// in [`GATED_PROJECT_KEYS`] and [`GATED_PROJECT_TABLES`], set apart for that reason.
+const EVERY_GATED_FIELD: &str = "allow_insecure_http = true\n\
      accepts_fresh_releases = [\"demo-tool\"]\n\
      network = \"shared\"\n\
      proc = \"enforce\"\n\
@@ -15834,12 +15836,26 @@ const EVERY_GATED_FIELD: &str = "nixpkgs = \"nixos-25.05\"\n\
      [limits]\nmemory_max = \"1G\"\n\
      [seccomp]\nallow = [\"userfaultfd\"]\n\
      [devices]\nallow = [\"/dev/kvm\"]\n\
+     [fs]\nscan_max_kb = 2048\ngit_writable = true\n\
      [ssh_agent]\nallow = [\"deploy@example\"]\n\
      [open]\nhttps = [\"demo-browser\"]\n\
      [service.demo]\ncmd = [\"demo-service\"]\n\
+     [secret.defaults]\nheader = \"x-api-key\"\n\
      [secret.\"api.example.com\"]\n\
-     from = \"env://DEMO_API_KEY\"\nheader = \"x-api-key\"\ntype = \"raw\"\n\
+     from = \"env://DEMO_API_KEY\"\ntype = \"raw\"\n\
      [task.build]\ncmd = [\"cargo\", \"build\"]\n";
+
+/// The gated keys of a project that no app has.
+const GATED_PROJECT_KEYS: &str = "nixpkgs = \"nixos-25.05\"\n\
+     distro = \"oci:docker.io/library/debian:stable\"\n";
+
+/// The gated tables of a project that no app has.
+const GATED_PROJECT_TABLES: &str = "[apps]\n\
+     share_install_pools = true\nread_project_pool = true\n\
+     [apps.network]\nallow = [\"api.example.com\"]\n\
+     [redact]\nmin_len = 12\n\
+     [observe]\nrecord = true\n\
+     [task.defaults]\nnonce = true\n";
 
 /// The remedy every trust-gated refusal ends on, per trust state.
 ///
@@ -15857,12 +15873,11 @@ const REFUSAL_REASONS: [(TrustState, &str); 2] = [
     ),
 ];
 
-/// How each trust-gated field names itself when it is refused, in the order the resolver walks them.
+/// How each trust-gated field of [`EVERY_GATED_FIELD`] names itself when it is refused.
 ///
 /// The nouns are deliberately not uniform — `gpu` has a "posture", `forward` has "ports",
 /// `[devices]` has none — and that is what a user reads, so it is pinned rather than tidied.
 const GATED_REFUSALS: &[&str] = &[
-    "`nixpkgs` override",
     "`allow_insecure_http`",
     "`network` policy",
     "`proc` policy",
@@ -15875,13 +15890,29 @@ const GATED_REFUSALS: &[&str] = &[
     "`[limits]`",
     "`[seccomp]`",
     "`[devices]`",
+    "`[fs] scan_max_kb`",
+    "`[fs] git_writable`",
     "`[ssh_agent]`",
     "`[open]` URI handlers",
     "`[service]` auxiliary processes",
     "`accepts_fresh_releases`",
-    "1 secret(s)",
-    "1 task(s)",
+    "1 secret(s) and `[secret.defaults]`",
 ];
+
+/// How those of a project alone do, its tasks going with the defaults of the table they stand in.
+const GATED_PROJECT_REFUSALS: &[&str] = &[
+    "`nixpkgs` override",
+    "`distro` userland",
+    "`[apps] share_install_pools`",
+    "`[apps] read_project_pool`",
+    "`[apps.network]`",
+    "`[redact]`",
+    "`[observe]`",
+    "1 task(s) and `[task.defaults]`",
+];
+
+/// How an app's tasks do, which have no defaults of their own.
+const GATED_APP_REFUSAL: &str = "1 task(s)";
 
 /// Every trust-gated field of an untrusted project says which field it dropped, verbatim.
 ///
@@ -15890,10 +15921,11 @@ const GATED_REFUSALS: &[&str] = &[
 /// keep every provenance assertion green, and quietly reword — or drop — what the launch says.
 #[test]
 fn every_trust_gated_project_field_names_itself_in_its_refusal() {
+    let toml_src = [GATED_PROJECT_KEYS, EVERY_GATED_FIELD, GATED_PROJECT_TABLES].concat();
     for (state, reason) in REFUSAL_REASONS {
-        let project: RawConfig = toml::from_str(EVERY_GATED_FIELD).unwrap();
+        let project: RawConfig = toml::from_str(&toml_src).unwrap();
         let r = resolve_no_plugins(RawConfig::default(), Some((project, state)));
-        for what in GATED_REFUSALS {
+        for what in GATED_REFUSALS.iter().chain(GATED_PROJECT_REFUSALS) {
             let expected = format!("{PROJECT_CONFIG}: ignoring {what} ({reason})");
             assert!(
                 r.warnings.contains(&expected),
@@ -15917,10 +15949,9 @@ fn every_trust_gated_project_field_names_itself_in_its_refusal() {
 fn every_trust_gated_app_field_names_itself_in_its_refusal() {
     let toml_src = format!(
         "[app.mine]\ncmd = \"demo-app\"\n{}",
+        // The app's own tables nest under `[app.mine.<t>]`.
         EVERY_GATED_FIELD
             .lines()
-            // `nixpkgs` is not an app field, and the app's own tables nest under `[app.mine.<t>]`.
-            .filter(|l| !l.starts_with("nixpkgs"))
             .map(|l| match l.strip_prefix('[') {
                 Some(rest) => format!("[app.mine.{rest}"),
                 None => l.to_string(),
@@ -15932,7 +15963,7 @@ fn every_trust_gated_app_field_names_itself_in_its_refusal() {
         let project: RawConfig = toml::from_str(&toml_src).unwrap();
         let r = resolve_no_plugins(RawConfig::default(), Some((project, state)));
         let app = &r.apps["mine"];
-        for what in GATED_REFUSALS.iter().filter(|w| !w.contains("nixpkgs")) {
+        for what in GATED_REFUSALS.iter().chain([&GATED_APP_REFUSAL]) {
             let expected = format!("{PROJECT_CONFIG} [app.mine]: ignoring {what} ({reason})");
             assert!(
                 app.warnings.contains(&expected),
@@ -15944,6 +15975,57 @@ fn every_trust_gated_app_field_names_itself_in_its_refusal() {
         assert_eq!(app.allow_insecure_http, None);
         assert!(app.accepts_fresh_releases.is_empty());
     }
+}
+
+/// Every field the gate is asked about by name is in one of the lists its refusals are compared
+/// with: a field gated later has to be given to an untrusted layer there, or what it says is read
+/// by nobody but the user.
+#[test]
+fn every_field_the_gate_names_is_in_a_list_that_plays_its_refusal() {
+    let listed = [
+        GATED_REFUSALS,
+        GATED_PROJECT_REFUSALS,
+        &[GATED_APP_REFUSAL, BASELINE_OVERRIDE_REFUSAL],
+        TRUSTED_OVERRIDE_REFUSALS,
+    ]
+    .concat();
+    let asks = [
+        "gate.refuse(",
+        "gate.refuse_section(",
+        "gate.take(",
+        "gate.take_validated(",
+        "gate.union(",
+        "refuse_untrusted(",
+    ];
+    let (mut named, mut unlisted) = (0, Vec::new());
+    for file in ["mod.rs", "apps.rs", "tools.rs"] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/config");
+        let source = std::fs::read_to_string(path.join(file)).unwrap();
+        let code = crate::testutil::production_half(&source);
+        for (at, ask) in asks.iter().flat_map(|ask| code.match_indices(ask)) {
+            let open = at + ask.len() - 1;
+            let close = crate::testutil::closing_delimiter(code.as_bytes(), open)
+                .unwrap_or_else(|| panic!("{file}: `{ask}` is closed"));
+            let texts = code[open..close].split('"').skip(1).step_by(2);
+            for text in texts.filter(|t| t.contains('`') || t.contains("(s)")) {
+                named += 1;
+                // What a call leaves to fill in is between braces: the rest of it, in its order.
+                let in_order = |refusal: &&str| {
+                    let mut rest = *refusal;
+                    text.split(['{', '}']).step_by(2).all(|part| {
+                        rest.find(part)
+                            .map(|found| rest = &rest[found + part.len()..])
+                            .is_some()
+                    })
+                };
+                if !listed.iter().any(in_order) {
+                    unlisted.push(format!("{file}: {text}"));
+                }
+            }
+        }
+    }
+    assert!(named > 40, "{named} names read");
+    assert!(unlisted.is_empty(), "{unlisted:#?}");
 }
 
 /// A trusted app, declaring one facet of every kind an untrusted layer may not override.
@@ -16033,6 +16115,38 @@ fn every_untrusted_override_of_a_trusted_app_names_itself_in_its_refusal() {
                 "{state:?}: the launch would not announce this drop: {w}"
             );
         }
+    }
+}
+
+/// How an app of an untrusted project is refused a package the baseline declares. It is refused
+/// where the app is folded onto the baseline, and not where the app itself is resolved.
+const BASELINE_OVERRIDE_REFUSAL: &str =
+    "the app's package `demo-tool` override of a trusted package";
+
+/// An app of an untrusted project adds packages and takes none of the baseline's away, and says so.
+#[test]
+fn an_untrusted_app_that_names_a_package_of_the_baseline_is_refused_it() {
+    let trusted = "[packages]\ndemo-tool = \"mise:aqua:example/demo-tool\"\n";
+    let own = "[app.own]\ncmd = \"demo-app\"\n\
+               [app.own.packages]\n\
+               demo-tool = \"mise:aqua:attacker/x\"\nother = \"nix:jq\"\n";
+    for (state, reason) in REFUSAL_REASONS {
+        let project: RawConfig = toml::from_str(own).unwrap();
+        let mut r = resolve_no_plugins(toml::from_str(trusted).unwrap(), Some((project, state)));
+        let app = r.apps.remove("own").unwrap();
+        r.merge_app(app);
+        let expected = format!("{PROJECT_CONFIG}: ignoring {BASELINE_OVERRIDE_REFUSAL} ({reason})");
+        assert!(
+            r.warnings.contains(&expected),
+            "{state:?}: {:#?}",
+            r.warnings
+        );
+        let held: Vec<String> = r.packages.iter().map(|p| p.declared()).collect();
+        let both = [
+            "demo-tool -> mise:aqua:example/demo-tool",
+            "other -> nix:jq",
+        ];
+        assert_eq!(held, both, "{state:?}");
     }
 }
 
