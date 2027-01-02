@@ -1265,6 +1265,19 @@ mod tests {
         assert_eq!(replies(said), "");
     }
 
+    /// A title is chosen by the program, for the one line a tab has: it holds no control character,
+    /// and no more than its length.
+    #[test]
+    fn a_title_is_one_line_of_a_bounded_length() {
+        let title = |of: &str| {
+            let screen = screen(4, 1, &format!("\x1b]2;{of}\x1b\\"));
+            screen.title().to_string()
+        };
+        assert_eq!(title("one\u{85}two\u{9b}2J"), "onetwo2J");
+        assert_eq!(title(&"é".repeat(TITLE_MAX)), "é".repeat(TITLE_MAX));
+        assert_eq!(title(&"é".repeat(TITLE_MAX + 50)), "é".repeat(TITLE_MAX));
+    }
+
     /// The page paints the ground a program is told of.
     #[test]
     fn the_colours_told_are_the_ones_of_the_page() {

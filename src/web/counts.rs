@@ -198,7 +198,7 @@ pub(super) mod tests {
     use std::os::fd::AsRawFd as _;
 
     use super::super::api::tests::Desk;
-    use super::super::live::tests::Machine;
+    use super::super::live::tests::{Machine, TRAP, written_out};
     use super::*;
     use crate::sandbox::egress_stats::{EgressStats, StatKind};
     use crate::testutil::TmpDir;
@@ -515,6 +515,23 @@ pub(super) mod tests {
             }
         }
         std::fs::write(dir.join(format!("stats-{}-2-{n}", u32::MAX)), file).unwrap();
+    }
+
+    /// An address is what a sandbox asked for. The file it is counted in is read as it is, and the
+    /// page is given the address written out.
+    #[test]
+    fn an_address_is_written_out_for_the_page() {
+        let desk = Desk::new();
+        desk.approved("[network]\nmode = \"allow\"\n");
+        let machine = Machine::on(&desk.project());
+        let hosts = [(TRAP, Some(60)), ("known.test", None)];
+        let_out(machine.data.path(), &desk.project(), 1, &hosts);
+        for name in ["counts", "fresh"] {
+            let told = machine.get(name, json!({ "project": desk.project() }));
+            let hosts = told["hosts"].as_array().unwrap();
+            let at = hosts.iter().position(|row| row["host"] != "known.test");
+            written_out(&told, &[&format!("/hosts/{}/host", at.unwrap())], &[]);
+        }
     }
 
     #[test]

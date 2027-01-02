@@ -212,7 +212,7 @@ fn row_json(row: &Row, live: bool) -> Json {
 #[cfg(test)]
 mod tests {
     use super::super::finished::tests::Was;
-    use super::super::live::tests::{Machine, bound, registered};
+    use super::super::live::tests::{Machine, TRAP, bound, registered, written_out};
     use super::*;
     use crate::sandbox::control::{HttpVer, LogVerdict, Plane, Proto, RpcKind, control_socket};
     use crate::sandbox::{control, fs_control, lens, task_control};
@@ -466,6 +466,11 @@ mod tests {
         let told = row_json(&row, true);
         assert_eq!(told["token"], "write\\x1b[2J");
         assert_eq!(told["subject"], "/tmp/\\u{202e}tig");
+        let gap = Gap {
+            at_epoch_ms: 1,
+            said: format!("`{TRAP}` is not watched"),
+        };
+        written_out(&gaps_json(&[gap]), &["/0/said"], &[]);
     }
 
     #[test]

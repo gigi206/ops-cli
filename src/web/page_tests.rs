@@ -38,7 +38,7 @@ use crate::sandbox::fs_control::{FsKind, FsRing, fs_control_dir, fs_control_sock
 use crate::sandbox::lens::record_path;
 use crate::sandbox::task_control::tests::plane_at;
 use crate::session::{Kind, Registry, Session, SessionRuntime, read_start_ticks};
-use crate::testutil::TmpDir;
+use crate::testutil::{Spawned, TmpDir};
 
 /// A console on a project of its own, and the browser its page is open in.
 struct Stage {
@@ -1204,7 +1204,7 @@ fn a_page_and_what_can_be_done_are_found_from_anywhere() {
             "Import apps, bundles or network groups action",
             "#/import",
         ),
-        ("agent", "agent app", "#/edit/app/agent/command"),
+        ("agent", "agent app", "#/edit/app/agent/"),
     ] {
         stage.browser.goes("#/trust");
         stage.browser.press("Ctrl+k");
@@ -1214,11 +1214,7 @@ fn a_page_and_what_can_be_done_are_found_from_anywhere() {
             .browser
             .until(&format!("{found}.startsWith({first:?})"));
         stage.browser.press("Enter");
-        let there =
-            format!("location.hash.startsWith({leads:?}) || {leads:?}.startsWith(location.hash)");
-        stage
-            .browser
-            .until(&format!("location.hash !== '#/trust' && ({there})"));
+        stage.browser.until(&format!("location.hash === {leads:?}"));
         stage.browser.settles();
     }
 
@@ -3411,7 +3407,7 @@ fn a_launch_in_the_background_leads_to_what_its_session_prints() {
     }) else {
         return;
     };
-    let mut child = child.unwrap();
+    let child = child.unwrap();
     let starts = |stage: &mut Stage| {
         stage.browser.goes("#/start");
         stage.browser.presses("In the background");
@@ -3427,8 +3423,6 @@ fn a_launch_in_the_background_leads_to_what_its_session_prints() {
     holds_back(&mut stage.browser, "leave");
     starts(&mut stage);
     stays_elsewhere(&mut stage.browser);
-    child.kill().unwrap();
-    child.wait().unwrap();
 }
 
 /// What a program prints with no end of line is one line, which would grow for as long as the page
@@ -3444,7 +3438,7 @@ fn a_line_that_never_ends_is_cut_and_says_so() {
     }) else {
         return;
     };
-    let mut child = child.unwrap();
+    let child = child.unwrap();
     within(&mut stage.browser, child.id(), "Follow what it does");
     stage.browser.presses("Output");
     let line = "document.querySelector('.journal').lastElementChild";
@@ -3470,8 +3464,6 @@ fn a_line_that_never_ends_is_cut_and_says_so() {
     stage
         .browser
         .until(&format!("{line}.textContent === 'next'"));
-    child.kill().unwrap();
-    child.wait().unwrap();
 }
 
 /// Have the page wait for the answers of the call `name` until `answers()` lets them come.
@@ -3884,9 +3876,10 @@ fn files_are_brought_in_and_given_out_from_the_page() {
     assert_eq!(held(&stage, "bundles/tools.toml"), newer);
 }
 
-/// A session in the background, which is `sleep`, and what it is said to have printed.
-fn asleep(data: &std::path::Path, project: PathBuf, text: &str) -> std::process::Child {
-    let child = Command::new("sleep").arg("120").spawn().expect("sleep");
+/// A session in the background, which is `sleep`, and what it is said to have printed. It ends with
+/// the test, if not before.
+fn asleep(data: &std::path::Path, project: PathBuf, text: &str) -> Spawned {
+    let child = Spawned(Command::new("sleep").arg("120").spawn().expect("sleep"));
     let session = Session {
         project,
         pid: child.id(),

@@ -1075,15 +1075,7 @@ pub(super) mod tests {
         }
 
         pub(in crate::web) fn call(&self, name: &str, args: Json) -> (u16, Json) {
-            let body = args.to_string();
-            let answer = api::call(
-                name,
-                body.as_bytes(),
-                &api::State::new(Some(self.data.path().into())),
-            )
-            .expect("the call exists");
-            let status = answer.status();
-            (status, serde_json::from_slice(answer.body()).unwrap())
+            call(self.data.path(), name, args)
         }
 
         /// The answer of a call that is let through.
@@ -1103,6 +1095,63 @@ pub(super) mod tests {
         pub(in crate::web) fn waiting(&self) -> Vec<u64> {
             self.programs.list().iter().map(|(id, ..)| *id).collect()
         }
+    }
+
+    /// What the page is answered to the call `name`, about what runs under `data_dir`.
+    pub(in crate::web) fn call(data_dir: &Path, name: &str, args: Json) -> (u16, Json) {
+        let body = args.to_string();
+        let state = api::State::new(Some(data_dir.into()));
+        let answer = api::call(name, body.as_bytes(), &state).expect("the call exists");
+        let status = answer.status();
+        (status, serde_json::from_slice(answer.body()).unwrap())
+    }
+
+    /// A text that clears a screen and turns the reading order around, which no session of sbx puts
+    /// in an answer: each one cleans what it repeats.
+    pub(in crate::web) const TRAP: &str = "a\u{1b}[2J\u{202e}b";
+
+    /// Serve `socket` as a session that cleans nothing. Each question is answered with the text
+    /// beside the first of `answers` it starts with.
+    pub(in crate::web) fn says(socket: &Path, answers: Vec<(&'static str, String)>) {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        let listener = bound(socket);
+        std::thread::spawn(move || {
+            for client in listener.incoming().flatten() {
+                let mut lines = BufReader::new(&client).lines().map_while(Result::ok);
+                let Some(question) = lines.next() else {
+                    continue;
+                };
+                // The one question of several lines, the last of which is `run`.
+                if question.starts_with("DETACH ") {
+                    let _ = lines.find(|line| line == "run");
+                }
+                let asked = |(verb, _): &&(&str, String)| question.starts_with(verb);
+                if let Some((_, answer)) = answers.iter().find(asked) {
+                    let _ = (&client).write_all(answer.as_bytes());
+                }
+            }
+        });
+    }
+
+    /// Hold that each of `fields` of `told` is [`TRAP`] written out, and that no other text of it
+    /// alters the line it is put on but those under `raw`, which the page sends back.
+    pub(in crate::web) fn written_out(told: &Json, fields: &[&str], raw: &[&str]) {
+        fn altering(told: &Json, raw: &[&str]) -> bool {
+            match told {
+                Json::String(text) => text.contains(diag::alters_its_line),
+                Json::Array(of) => of.iter().any(|one| altering(one, raw)),
+                Json::Object(of) => of
+                    .iter()
+                    .any(|(key, one)| !raw.contains(&key.as_str()) && altering(one, raw)),
+                _ => false,
+            }
+        }
+        for field in fields {
+            let text = told.pointer(field).and_then(Json::as_str);
+            let text = text.unwrap_or_else(|| panic!("no text at {field}: {told}"));
+            assert!(text.contains("a\\x1b[2J\\u{202e}b"), "{field}: {text:?}");
+        }
+        assert!(!altering(told, raw), "{told}");
     }
 
     /// This process as a session of `project` registered under `data_dir`.
@@ -1525,6 +1574,45 @@ pub(super) mod tests {
             machine.flows.close(id);
         }
         assert_eq!(inside()["open"], json!([]));
+    }
+
+    /// What a session repeats of its sandbox is written out for the page, whether or not the
+    /// session cleaned it. The rule a program would be given is the one text left as it is: it
+    /// names a file.
+    #[test]
+    fn what_waits_and_what_is_open_is_written_out_for_the_page() {
+        let data = TmpDir::new();
+        let me = registered(data.path(), Path::new("/work/shop"));
+        let request = format!(
+            "pending seq=1 inc=7 port=443 waiting=0 host={TRAP} method={TRAP} path=/{TRAP}\nok\n"
+        );
+        let flow = format!("flow proto=tcp port=5432 start=1 up=0 down=0 host={TRAP}\nok\n");
+        says(
+            &control::control_socket(data.path(), me.pid),
+            vec![("LIST", request), ("RULES", "ok\n".into()), ("FLOWS", flow)],
+        );
+        let program = format!("pending id=7 pid=1 waiting=0 path=/{TRAP}\nok\n");
+        says(
+            &proc_control_socket(data.path(), me.pid),
+            vec![("LIST", program), ("RULES", "ok\n".into())],
+        );
+
+        let (status, told) = call(data.path(), "live", json!({}));
+        assert_eq!(status, 200, "{told}");
+        written_out(
+            &told,
+            &[
+                "/requests/0/host",
+                "/requests/0/method",
+                "/requests/0/path",
+                "/programs/0/path",
+            ],
+            &["rules"],
+        );
+        let about = json!({ "pid": me.pid, "start": me.start_ticks.to_string() });
+        let (status, told) = call(data.path(), "inside", about);
+        assert_eq!(status, 200, "{told}");
+        written_out(&told, &["/open/0/host"], &[]);
     }
 
     /// What waits is let go before anything is shown, and the rule shown is for what that was.

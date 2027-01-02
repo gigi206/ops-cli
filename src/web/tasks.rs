@@ -245,6 +245,10 @@ pub(super) fn result(data_dir: &Path, args: &Run) -> Answer {
         ("stderr", left.stderr.take()),
     ];
     left.error = left.error.as_deref().map(diag::visible);
+    for refusal in &mut left.refused.named {
+        refusal.caller = diag::visible(&refusal.caller);
+        refusal.target = diag::visible(&refusal.target);
+    }
     let mut view = json!(run_view(None, &left));
     for (name, stream) in streams {
         view[name] = json!(told(stream));
@@ -271,7 +275,7 @@ pub(super) fn halt(data_dir: &Path, args: &Run) -> Answer {
 
 #[cfg(test)]
 pub(super) mod tests {
-    use super::super::live::tests::Machine;
+    use super::super::live::tests::{Machine, TRAP, call, registered, says, written_out};
     use super::*;
     use crate::config::{
         ByOther, Encoding, HeaderSecret, HeaderShape, ParamBound, TaskParam, TaskSecret, TaskSpec,
@@ -279,6 +283,7 @@ pub(super) mod tests {
     use crate::sandbox::task_control::TaskPlane;
     use crate::sandbox::task_control::tests::{plane_at, probe_task};
     use crate::session::read_start_ticks;
+    use crate::testutil::TmpDir;
     use std::io::{BufRead as _, BufReader, Write as _};
     use std::os::unix::net::UnixListener;
     use std::time::{Duration, Instant};
@@ -540,6 +545,88 @@ pub(super) mod tests {
         assert!(!told.to_string().contains(GIVEN), "{told}");
         assert_eq!(told["over"][3]["refused"], "parameter `table` is required");
         assert_eq!(told["over"][3]["state"], "refused");
+    }
+
+    /// What a session says of its tasks and of their runs is written out for the page, whether or
+    /// not the session cleaned it.
+    #[test]
+    fn what_a_session_says_of_its_tasks_is_written_out_for_the_page() {
+        let data = TmpDir::new();
+        let pid = registered(data.path(), Path::new("/work/shop")).pid;
+        says(
+            &task_control::cage_socket(data.path(), pid),
+            vec![
+                (
+                    "LIST",
+                    format!("task dump\tmissing-tools={TRAP}\t{TRAP}\nok\n"),
+                ),
+                (
+                    "SECRETS",
+                    format!("secret {TRAP}\ttask=dump\tto={TRAP}\t{TRAP}\nok\n"),
+                ),
+            ],
+        );
+        let over = format!("event seq=2 cur=1 at=1 exit=-1 task={TRAP} refused={TRAP}");
+        says(
+            &task_control::log_socket(data.path(), pid),
+            vec![
+                ("TAKES", "ok\n".into()),
+                (
+                    "INFO",
+                    format!("field command\t{TRAP}\nfield command_from\t{TRAP}\nok\n"),
+                ),
+                ("STATUS", format!("running 3\ttask={TRAP}\nok\n")),
+                ("LOG", format!("{over}\nok\n")),
+                ("DETACH", format!("err {TRAP}\n")),
+                ("STOP", format!("err {TRAP}\n")),
+                (
+                    "RESULT",
+                    format!("refused-exec {TRAP} {TRAP}\nerr {TRAP}\n"),
+                ),
+            ],
+        );
+
+        let run = json!({ "id": 2 });
+        let asked = json!({ "task": "dump", "params": {}, "env": {} });
+        let fields: [(&str, Json, u16, &[&str]); 6] = [
+            (
+                "tasks",
+                json!({}),
+                200,
+                &["/tasks/0/description", "/tasks/0/missing"],
+            ),
+            (
+                "task",
+                json!({ "task": "dump" }),
+                200,
+                &[
+                    "/facts/0/1",
+                    "/facts/0/2",
+                    "/secrets/0/name",
+                    "/secrets/0/to",
+                    "/secrets/0/description",
+                ],
+            ),
+            (
+                "invocations",
+                json!({}),
+                200,
+                &["/running/0/task", "/over/0/task", "/over/0/refused"],
+            ),
+            ("invoke", asked, 422, &["/error"]),
+            ("halt", run.clone(), 422, &["/error"]),
+            (
+                "result",
+                run,
+                200,
+                &["/error", "/refused/0/caller", "/refused/0/target"],
+            ),
+        ];
+        for (name, args, status, fields) in fields {
+            let (got, told) = call(data.path(), name, about(args));
+            assert_eq!(got, status, "{name}: {told}");
+            written_out(&told, fields, &[]);
+        }
     }
 
     /// What runs is asked for first, and a run that ends before the other answer is listed as running

@@ -307,7 +307,7 @@ fn told(tried: Tried, silent: Vec<String>, cut: bool) -> Json {
 mod tests {
     use super::super::api::tests::Desk;
     use super::super::finished::tests::Was;
-    use super::super::live::tests::{Launched, Machine, bound};
+    use super::super::live::tests::{Launched, Machine, TRAP, bound, written_out};
     use super::*;
     use crate::sandbox::control::{HttpVer, LogRing, RpcKind};
     use crate::session::{Kind, SessionRuntime};
@@ -382,6 +382,45 @@ mod tests {
         desk.approved(SAVED);
         let machine = Machine::on(&desk.project());
         (desk, machine)
+    }
+
+    /// What a sandbox asked for, and the names a past session holds, are written out for the page.
+    #[test]
+    fn what_was_asked_for_is_written_out_for_the_page() {
+        let change = Change {
+            app: Some(TRAP.into()),
+            to: TRAP.into(),
+            method: TRAP.into(),
+            was: Fate::Allowed,
+            will: Fate::Refused,
+            by: Some(TRAP.into()),
+        };
+        let tried = Tried {
+            changes: [(change, 1)].into(),
+            gone: [TRAP.to_string()].into(),
+            ..Tried::default()
+        };
+        let mut elsewhere = Session::current(
+            PathBuf::from(format!("/work/{TRAP}")),
+            Kind::Run,
+            SessionRuntime::Project,
+        )
+        .unwrap();
+        elsewhere.pid = 7;
+        let silent = |paths: Vec<PathBuf>| vec![None; paths.len()];
+        let (_, untold) = those_of(Path::new("/work/shop"), vec![elsewhere], silent);
+        written_out(
+            &told(tried, untold, false),
+            &[
+                "/changes/0/app",
+                "/changes/0/to",
+                "/changes/0/method",
+                "/changes/0/by",
+                "/gone/0",
+                "/silent/0",
+            ],
+            &[],
+        );
     }
 
     /// Each request whose answer changes is told once, with how many times it was asked for, and
