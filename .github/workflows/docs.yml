@@ -57,6 +57,13 @@ jobs:
       - name: Install the docs-site dependencies
         run: npm ci
 
+      # The heading numbers keep the anchors of every page; a release of Docusaurus
+      # that hands the plugin another tree would move them with a build still green.
+      - name: Test the plugins of the site and check its types
+        run: |
+          npm test
+          npm run typecheck
+
       # Also run by `npm run build` as its prebuild step; named here so a stale
       # generated page or a page nothing links to reads as its own failed step
       # rather than as a build that died before webpack started.
