@@ -54,10 +54,12 @@
 //!   with `LimitsExceeded` and forwarded nowhere. The legitimate case it refuses is stated rather
 //!   than implied: an `image-data` icon of 512 by 512 RGBA pixels no longer fits, where a 256 by
 //!   256 one takes a quarter of the ceiling. What *is* ruled on hint by hint is which hints cross
-//!   at all ([`RELAYED_HINTS`]) and, for two of them, which value ([`capped_urgency`],
-//!   [`theme_name`]). The trigger to revisit: a hint of the specification the cage can make the host
-//!   daemon persist or execute, or one that decides something the arguments above were held to,
-//!   where the question stops being size.
+//!   at all ([`RELAYED_HINTS`]) and, for some, which value: an urgency below critical
+//!   ([`capped_urgency`]), a sound by its theme name ([`theme_name`]), a text of one short line
+//!   like the identity fields ([`APP_IDENTITY_MAX`]), an image that holds the pixels it says
+//!   ([`is_whole_image`]). The trigger to revisit: a hint of the specification the cage can make
+//!   the host daemon persist or execute, or one that decides something the arguments above were
+//!   held to, where the question stops being size.
 //!
 //!   Nor does it decide how many toasts there are: ten may follow one another, and then one a
 //!   second is relayed and the others are refused ([`RAISED_BURST`]).
@@ -690,13 +692,48 @@ const RELAYED_HINTS: &[&str] = &[
     "y",
 ];
 
-/// The in-band pixel hints, which carry an image ([`IMAGE_DATA`]) and cross whole: the one
-/// structured value a relayed hint may have.
+/// The in-band pixel hints, which carry an image ([`IMAGE_DATA`]) and cross whole when it is one
+/// ([`is_whole_image`]): the one structured value a relayed hint may have.
 const PIXEL_HINTS: &[&str] = &["image-data", "image_data", "icon_data"];
 
 /// The signature of an image's pixels: width, height, row stride, whether there is an alpha channel,
 /// bits per sample, channels, and the bytes. Of what it holds, nothing is text.
 const IMAGE_DATA: &str = "(iiibiiay)";
+
+/// Whether `hint` is an image that holds the pixels it says: 8 bits a sample, three channels or
+/// four with alpha, and as many bytes as its rows take, the last one without the padding of the
+/// others.
+///
+/// A daemon reads the rows by the figures beside them, in the user's own session. One that trusts
+/// them would read past the end of an image that says more than it holds, so none crosses.
+fn is_whole_image(hint: &zbus::Variant<'_>) -> bool {
+    use zbus::Variant;
+    if hint.value_signature() != IMAGE_DATA {
+        return false;
+    }
+    let Variant::Structure(image) = hint else {
+        return false;
+    };
+    let [
+        Variant::I32(width),
+        Variant::I32(height),
+        Variant::I32(stride),
+        Variant::Bool(alpha),
+        Variant::I32(8),
+        Variant::I32(channels),
+        Variant::Array(pixels),
+    ] = image.fields()
+    else {
+        return false;
+    };
+    let size = |n: &i32| usize::try_from(*n).ok().filter(|n| *n > 0);
+    let held = || {
+        let row = size(width)?.checked_mul(size(channels)?)?;
+        let stride = size(stride).filter(|stride| *stride >= row)?;
+        (size(height)? - 1).checked_mul(stride)?.checked_add(row)
+    };
+    *channels == if *alpha { 4 } else { 3 } && held().is_some_and(|bytes| bytes <= pixels.len())
+}
 
 /// The capabilities of the host daemon a caged app is told of: the ones whose feature works through
 /// the relay.
@@ -959,9 +996,10 @@ impl Served {
         .0
     }
 
-    /// The hints of [`RELAYED_HINTS`] that cross, by the type of their value: a string, redacted
-    /// like the summary; a number or a boolean, which carries no text; and under the name of an
-    /// in-band pixel hint ([`PIXEL_HINTS`]), an image and nothing else. Anything else — an array, a
+    /// The hints of [`RELAYED_HINTS`] that cross, by the type of their value: a string, redacted,
+    /// folded to one line and cut like an identity field; a number or a boolean, which carries no
+    /// text; and under the name of an in-band pixel hint ([`PIXEL_HINTS`]), an image and nothing
+    /// else ([`is_whole_image`]). Anything else — an array, a
     /// dictionary, a variant wrapping a string, an object path — is dropped: each is a place a
     /// credential could ride past a redaction that reads strings alone, and no hint of the
     /// specification is one.
@@ -975,14 +1013,15 @@ impl Served {
             .filter(|(name, _)| RELAYED_HINTS.contains(&name.as_str()))
             .filter_map(|(name, value)| {
                 if PIXEL_HINTS.contains(&name.as_str()) {
-                    return (value.value_signature() == IMAGE_DATA).then_some((name, value));
+                    return is_whole_image(&value).then_some((name, value));
                 }
                 match &*value {
                     Variant::Str(text) => {
                         if name == "sound-name" && theme_name(text) != text.as_str() {
                             return None;
                         }
-                        let clean = self.redacted(text.to_string());
+                        let clean = diag::one_line(&self.redacted(text.to_string()));
+                        let clean = bounded(clean, APP_IDENTITY_MAX);
                         if clean == text.as_str() {
                             return Some((name, value));
                         }
@@ -3115,6 +3154,83 @@ mod tests {
         for (name, icon) in [("Claude", "dialog-information"), ("", "")] {
             let whole = (relayed_app_name(name), icon.to_string());
             assert_eq!(relays(name, icon), whole, "an ordinary call is untouched");
+        }
+    }
+
+    /// An image crosses when it holds the pixels it says, and its hint alone is dropped otherwise:
+    /// the notification still does. The last row may lack the padding of the others, which is how
+    /// an image library hands one over.
+    #[test]
+    fn an_image_that_does_not_hold_its_own_pixels_does_not_cross() {
+        let crosses = |image: (i32, i32, i32, bool, i32, i32, Vec<u8>)| {
+            let host = FakeHost::default();
+            let hint = zbus::Variant::from(image).try_to_owned().unwrap();
+            let hints = HashMap::from([("image-data".to_string(), hint)]);
+            notify_as(&served(&host), "app", 0, "", hints);
+            let calls = locked(&host.calls);
+            calls.last().expect("a forwarded call").hints.len() == 1
+        };
+        let of = |bytes: usize| vec![0u8; bytes];
+        for (image, what) in [
+            ((2, 3, 8, true, 8, 4, of(24)), "with alpha"),
+            ((2, 3, 6, false, 8, 3, of(18)), "without alpha"),
+            (
+                (2, 3, 8, false, 8, 3, of(22)),
+                "a last row without its padding",
+            ),
+            ((2, 3, 8, false, 8, 3, of(24)), "every row with its padding"),
+        ] {
+            assert!(crosses(image), "{what}");
+        }
+        for (image, what) in [
+            ((2, 3, 8, false, 8, 3, of(21)), "a byte short"),
+            ((2, 3, 7, true, 8, 4, of(24)), "rows that overlap"),
+            ((0, 3, 8, true, 8, 4, of(24)), "no width"),
+            ((2, 0, 8, true, 8, 4, of(24)), "no height"),
+            ((-2, 3, 8, true, 8, 4, of(24)), "a negative width"),
+            ((2, -3, 8, true, 8, 4, of(24)), "a negative height"),
+            ((2, 3, -8, true, 8, 4, of(24)), "a negative stride"),
+            ((2, 3, 16, true, 16, 4, of(48)), "another depth"),
+            ((2, 3, 8, true, 8, 3, of(24)), "alpha without its channel"),
+            (
+                (2, 3, 8, false, 8, 4, of(24)),
+                "a fourth channel without alpha",
+            ),
+            ((i32::MAX, i32::MAX, i32::MAX, false, 8, 3, of(24)), "huge"),
+            (
+                (1, i32::MAX, i32::MAX, false, 8, 3, of(24)),
+                "rows that only together are huge",
+            ),
+        ] {
+            assert!(!crosses(image), "{what}");
+        }
+    }
+
+    /// A hint's text is the cage's like an identity field is, and is held to the same: one line, of
+    /// a bounded length, cut after what is redacted from it.
+    #[test]
+    fn a_hints_text_is_one_bounded_line() {
+        let host = FakeHost::default();
+        let relay = served_with_needle(&host, "gh_token", "ghp-abcdefghij");
+        for (sent, relayed) in [
+            ("im.received".to_string(), "im.received".to_string()),
+            ("im\nFAKE".to_string(), "im FAKE".to_string()),
+            (
+                "c".repeat(APP_IDENTITY_MAX * 4),
+                "c".repeat(APP_IDENTITY_MAX),
+            ),
+            (
+                "c".repeat(APP_IDENTITY_MAX - 3) + "ghp-abcdefghij",
+                "c".repeat(APP_IDENTITY_MAX - 3) + "${g",
+            ),
+        ] {
+            let hint = zbus::Variant::from(sent).try_to_owned().unwrap();
+            let hints = HashMap::from([("category".to_string(), hint)]);
+            notify_as(&relay, "app", 0, "", hints);
+            let calls = locked(&host.calls);
+            let call = calls.last().expect("a forwarded call");
+            let crossed = call.hints["category"].downcast_ref::<&str>().unwrap();
+            assert_eq!(crossed, relayed);
         }
     }
 
