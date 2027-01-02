@@ -378,7 +378,7 @@ fn spawn_accept_with(
 /// The ceiling and the accept-error policy are [`super::conncap`]'s, not this loop's own: the slot
 /// is taken by the operation that tests it ([`super::conncap::ConnCap::take`]), and an accept that
 /// fails for anything but "nothing pending" names this plane and pauses
-/// ([`super::conncap::accept_backoff`]) instead of being folded into the idle case, where a listener
+/// ([`super::conncap::Faults`]) instead of being folded into the idle case, where a listener
 /// that had stopped accepting read as an idle port for the rest of the session. `most` is that
 /// ceiling, [`MAX_CONCURRENT_CONNS`] outside a test.
 fn accept_loop(listener: TcpListener, sock: PathBuf, shutdown: Arc<AtomicBool>, most: usize) {
@@ -387,12 +387,12 @@ fn accept_loop(listener: TcpListener, sock: PathBuf, shutdown: Arc<AtomicBool>, 
     // Shared by this listener's connections, each on its own thread, so a run of failures is said
     // once per interval rather than once per connection.
     let failures = Arc::new(std::sync::Mutex::new(super::conncap::Refusals::new()));
+    let mut faults = super::conncap::Faults::of("forward");
     loop {
         if shutdown.load(Ordering::Relaxed) {
             return;
         }
-        let stream = match listener.accept() {
-            Ok((s, _)) => s,
+        let accepted = match listener.accept() {
             // The listener is non-blocking, so "nothing pending" is the ordinary idle state: wait
             // on the listener itself, then re-read the shutdown flag. It is matched first because
             // it is the only error this loop is entitled to swallow.
@@ -404,8 +404,8 @@ fn accept_loop(listener: TcpListener, sock: PathBuf, shutdown: Arc<AtomicBool>, 
             //
             // Its result is deliberately not inspected. A timeout, an `EINTR` and a readable
             // listener all lead to the same next step, and an error condition on the listener is
-            // left to the `accept` below to report through [`super::conncap::accept_backoff`], so
-            // this stays one place where an accept failure is named rather than two.
+            // left to the next `accept` to report through [`super::conncap::Faults`], so this stays
+            // one place where an accept failure is named rather than two.
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 let mut pfd = libc::pollfd {
                     fd: listener.as_raw_fd(),
@@ -421,10 +421,10 @@ fn accept_loop(listener: TcpListener, sock: PathBuf, shutdown: Arc<AtomicBool>, 
             // when a machine can least afford a spinning thread. Every other plane in this tree
             // says so on stderr; a silent one leaves a forward that answers TCP and carries nothing
             // with no diagnosis anywhere.
-            Err(e) => {
-                super::conncap::accept_backoff("forward", &e);
-                continue;
-            }
+            accepted => accepted,
+        };
+        let Some((stream, _)) = faults.past(accepted) else {
+            continue;
         };
         // The accepted stream inherits nothing from the non-blocking listener on Linux, but make it
         // explicit: the bridge uses a simple blocking read/write loop.

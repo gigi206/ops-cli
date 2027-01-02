@@ -2275,15 +2275,10 @@ pub(crate) fn start(
         // What a refusal at the ceiling is recorded as, and when ([`super::conncap::Refusals`]).
         const CEILING: &str = "broker's concurrency ceiling";
         let mut refusals = super::conncap::Refusals::new();
+        let mut faults = super::conncap::Faults::of("broker");
         for conn in listener.incoming() {
-            let conn = match conn {
-                Ok(c) => c,
-                // A bare `continue` kept the listener alive but spun this thread flat out for as
-                // long as the error lasted, and the error that lasts is host fd exhaustion.
-                Err(e) => {
-                    super::conncap::accept_backoff("broker", &e);
-                    continue;
-                }
+            let Some(conn) = faults.past(conn) else {
+                continue;
             };
             // Before the slot, on this thread: the connections behind this one wait in the
             // backlog, holding nothing, while the pace is kept.
@@ -5346,7 +5341,7 @@ printf '{"ok":false,"error":"this build brokers nothing"}\n'"#,
     fn the_accept_loop_waits_for_its_pace_before_it_takes_a_slot() {
         let source = crate::testutil::production_half(include_str!("broker.rs"));
         let at = source
-            .find(r#"accept_backoff("broker""#)
+            .find(r#"Faults::of("broker""#)
             .expect("the broker's accept loop");
         let rest = &source[at..];
         let slot = rest.find("cap.take()").expect("the loop takes a slot");

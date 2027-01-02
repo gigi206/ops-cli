@@ -311,10 +311,10 @@ fn sbx_in(exe: &Path, project: &Path) -> Command {
 /// [`take`] each of `streams`, the connections made to `console`. One that could not be taken is
 /// told, and the next one waited for.
 fn take_each(console: &Arc<Console>, streams: impl Iterator<Item = std::io::Result<TcpStream>>) {
+    let mut faults = crate::sandbox::conncap::Faults::of("web");
     for stream in streams {
-        match stream {
-            Ok(stream) => take(console, stream),
-            Err(e) => crate::sandbox::conncap::accept_backoff("web", &e),
+        if let Some(stream) = faults.past(stream) {
+            take(console, stream);
         }
     }
 }

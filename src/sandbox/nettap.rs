@@ -1143,13 +1143,10 @@ fn serve_dns_udp(sock: &std::net::UdpSocket, table: &Mutex<FakeIps>, reporter: &
 /// the peer closes; serving only the first is a hang for every client that reuses the connection.
 fn serve_dns_tcp(listener: &TcpListener, table: &Arc<Mutex<FakeIps>>, reporter: &Arc<Reporter>) {
     let cap = super::conncap::ConnCap::new(MAX_CONCURRENT_CONNS);
+    let mut faults = super::conncap::Faults::of("net-tap-dns");
     loop {
-        let (stream, _) = match listener.accept() {
-            Ok(pair) => pair,
-            Err(e) => {
-                super::conncap::accept_backoff("net-tap-dns", &e);
-                continue;
-            }
+        let Some((stream, _)) = faults.past(listener.accept()) else {
+            continue;
         };
         // At the ceiling the connection is let go rather than queued: a resolver that answers late
         // is a client that hangs, and the client's own retry is the better wait.
@@ -1211,15 +1208,12 @@ fn serve_captured(
     uds: &Path,
 ) {
     let cap = super::conncap::ConnCap::new(MAX_CONCURRENT_CONNS);
+    let mut faults = super::conncap::Faults::of("net-tap");
     loop {
         // The address the client connected from, which the tap states to the proxy so the program
         // behind the connection can be named ([`TAP_SOURCE_HEADER`]).
-        let (stream, source) = match listener.accept() {
-            Ok((stream, from)) => (stream, Some(from)),
-            Err(e) => {
-                super::conncap::accept_backoff("net-tap", &e);
-                continue;
-            }
+        let Some((stream, source)) = faults.past(listener.accept()) else {
+            continue;
         };
         let dest = match original_dst(&stream) {
             Ok(dest) => dest,
@@ -1244,7 +1238,7 @@ fn serve_captured(
         let uds = uds.to_path_buf();
         super::conncap::spawn_conn("net-tap", move || {
             let _slot = slot;
-            let outcome = serve_capture(stream, dest, source, &table, &uds, CONNECT_TIMEOUT);
+            let outcome = serve_capture(stream, dest, Some(source), &table, &uds, CONNECT_TIMEOUT);
             // Two audiences. The egress record gets what [`Capture::report`] judges it is owed, and
             // is the only one a launch has: the configurer stops reading this process's standard
             // error once the tap serves, so that no line of it lands on the session's terminal. A

@@ -2064,29 +2064,14 @@ fn accept_each<F>(
 {
     let dispatch = Arc::new(dispatch);
     let cap = super::conncap::ConnCap::new(super::conncap::CONTROL_CONNS);
+    let mut faults = super::conncap::Faults::of(who);
     for stream in listener.incoming() {
         // See [`super::proxy::serve`]: the owner sets this and pokes the socket to unpark `accept`.
         if stop.load(std::sync::atomic::Ordering::SeqCst) {
             return;
         }
-        let stream = match stream {
-            Ok(s) => s,
-            Err(e) => {
-                // The same defence the proxy's accept loop in this very process already carries,
-                // and for the same reason: a transient `accept(2)` error (host fd exhaustion, a
-                // connection aborted between the SYN and the accept) is not this server's death.
-                //
-                // `?` here ended the `for` loop, and this function is the body of a detached thread
-                // — so returning dropped the `UnixListener` and closed the listening fd for the rest
-                // of the launch. Every `sbx net` verb then failed for a session that was otherwise
-                // running fine, while the socket file stayed on disk (only `Egress::drop` unlinks
-                // it) and `session_pids` kept reporting the pid, so nothing said the control plane
-                // was gone. The doc of [`serve`] already stated the rule this broke: "A
-                // per-connection error is that connection's problem, never the server's."
-                crate::diag::error(&format!("sbx: {who}: accept error: {e}"));
-                std::thread::sleep(Duration::from_millis(20));
-                continue;
-            }
+        let Some(stream) = faults.past(stream) else {
+            continue;
         };
         if let Some(gate) = gate.as_mut()
             && !gate.admits(&stream)

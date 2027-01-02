@@ -268,6 +268,7 @@ pub(crate) fn serve(
     ctx: Arc<ProxyCtx>,
     stop: Arc<std::sync::atomic::AtomicBool>,
 ) -> io::Result<()> {
+    let mut faults = super::conncap::Faults::of("egress proxy");
     for stream in listener.incoming() {
         // Checked here rather than only on the happy path, so a woken accept ends the loop whether
         // it woke with a connection or with an error. The owner sets the flag and then connects
@@ -276,16 +277,8 @@ pub(crate) fn serve(
         if stop.load(std::sync::atomic::Ordering::SeqCst) {
             return Ok(());
         }
-        let mut stream = match stream {
-            Ok(s) => s,
-            Err(e) => {
-                // A transient accept error (host fd exhaustion, an aborted connection) must not
-                // take the whole session's egress down — skip this connection and keep serving. A
-                // short sleep avoids a hot spin if the condition persists.
-                crate::diag::error(&format!("sbx: egress proxy: accept error: {e}"));
-                std::thread::sleep(Duration::from_millis(20));
-                continue;
-            }
+        let Some(mut stream) = faults.past(stream) else {
+            continue;
         };
         // Cap live connection threads: a new connection beyond the cap is refused rather than
         // spawned, so an in-cage caller cannot exhaust host threads/fds by opening connections

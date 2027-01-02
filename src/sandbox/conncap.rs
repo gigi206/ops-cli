@@ -35,36 +35,63 @@ const BACKOFF: Duration = Duration::from_millis(20);
 
 /// What an accept loop does with a failed `accept(2)`: say so, pause briefly, and carry on serving.
 ///
-/// A per-connection error is that connection's problem, never the server's — and this tree has got
-/// that wrong twice, in the two opposite ways, which is why the answer is written once here instead
-/// of a fifth time at each loop.
+/// A per-connection error is that connection's problem, never the server's, and the answer is
+/// written once here because both ways of getting it wrong are short to write.
 ///
 /// `?` on the accept ends the `for`, and every one of these loops is the body of a detached thread,
-/// so returning drops the `UnixListener` and closes the listening fd for the rest of the launch.
-/// Nothing announces it: the socket file stays on disk (only the owner's `Drop` unlinks it) and the
-/// pid keeps being reported, so the plane is simply gone and every verb that needs it fails for a
-/// session that is otherwise running fine.
+/// so returning drops the listener and closes its descriptor for the rest of the launch. Nothing
+/// announces it: a socket file stays on disk (only the owner's `Drop` unlinks it) and the pid keeps
+/// being reported, so the plane is simply gone and every verb that needs it fails for a session
+/// that is otherwise running fine.
 ///
 /// Swallowing it with a bare `continue` keeps the listener alive but spins the thread flat out for
 /// as long as the condition lasts — and the usual cause is host fd exhaustion (`EMFILE`), which is
 /// exactly when a machine can least afford a core. The pause is far too short to matter to a real
 /// connection and long enough to make a persistent error cost nothing.
 ///
-/// The egress proxy's loop and the egress control plane's carry this same defence inline, written
-/// out with the history of how each came to need it; `who` names the plane so the line reads the
-/// same as theirs.
-pub(crate) fn accept_backoff(who: &str, e: &std::io::Error) {
-    crate::diag::error(&format!("sbx: {who}: accept error: {e}"));
-    std::thread::sleep(BACKOFF);
+/// It is said once for as long as it lasts: at a pause this short, a line each time would be fifty
+/// a second, on a terminal and in a session's log that would then hold nothing else. Another error
+/// is said, and so is the same one once a connection has been taken in between.
+pub(crate) struct Faults {
+    /// The plane the loop serves, which the line names.
+    who: &'static str,
+    /// The error said last, until a connection is taken.
+    said: Option<String>,
+}
+
+impl Faults {
+    /// Of the loop that serves `who`, which has met none.
+    pub(crate) fn of(who: &'static str) -> Self {
+        Faults { who, said: None }
+    }
+
+    /// The connection of `accepted`, or `None` once its error is said and paused for, which leaves
+    /// the loop to accept the next.
+    pub(crate) fn past<T>(&mut self, accepted: std::io::Result<T>) -> Option<T> {
+        let why = match accepted {
+            Ok(connection) => {
+                self.said = None;
+                return Some(connection);
+            }
+            Err(e) => e.to_string(),
+        };
+        if self.said.as_ref() != Some(&why) {
+            let who = self.who;
+            crate::diag::error(&format!("sbx: {who}: accept error: {why}"));
+            self.said = Some(why);
+        }
+        std::thread::sleep(BACKOFF);
+        None
+    }
 }
 
 /// Hand one accepted connection to its own thread, or say that the host would not give one.
 ///
-/// The other half of [`accept_backoff`], and needed for the same reason: `std::thread::spawn`
+/// The other half of [`Faults`], and needed for the same reason: `std::thread::spawn`
 /// *panics* when the kernel refuses a thread (`EAGAIN` under `RLIMIT_NPROC` or a slice's
 /// `TasksMax`), and the spawn is the statement right after the accept in a loop that is itself the
 /// body of a detached thread. The unwind drops the listener and closes the plane for the rest of
-/// the launch — exactly the outcome [`accept_backoff`] exists to prevent, reached under the same
+/// the launch — exactly the outcome [`Faults`] exists to prevent, reached under the same
 /// host condition, since fd exhaustion and thread exhaustion arrive together on a loaded machine.
 /// `Builder::spawn` reports the refusal instead of panicking, so the connection is let go and the
 /// loop keeps serving.
@@ -509,6 +536,47 @@ mod tests {
         assert!(cap.take().is_some(), "and the plane is still serving");
     }
 
+    /// An error that lasts is said once and paused for each time, another one is said too, and so
+    /// is the same one after a connection was taken. In a process of its own, for what it writes.
+    #[test]
+    fn an_accept_error_that_lasts_is_said_once() {
+        let ran = crate::testutil::run_alone(concat!(
+            module_path!(),
+            "::a_loop_that_meets_the_same_error_again"
+        ));
+        assert!(ran.ended_well(), "{}{}", ran.stdout, ran.stderr);
+        let said: Vec<&str> = (ran.stderr.lines())
+            .filter_map(|line| line.strip_prefix("sbx: test plane: accept error: "))
+            .map(|why| why.split(" (os error").next().unwrap())
+            .collect();
+        let named = |errno| std::io::Error::from_raw_os_error(errno).to_string();
+        let named = |errno| named(errno).split(" (os error").next().unwrap().to_string();
+        let (full, aborted) = (named(libc::EMFILE), named(libc::ECONNABORTED));
+        assert_eq!(said, [&full, &aborted, &full, &full], "{}", ran.stderr);
+    }
+
+    #[test]
+    #[ignore = "run alone by an_accept_error_that_lasts_is_said_once"]
+    fn a_loop_that_meets_the_same_error_again() {
+        crate::testutil::when_run_alone(|_| {
+            let mut faults = Faults::of("test plane");
+            let mut met = |errno| {
+                let begun = Instant::now();
+                let accepted = match errno {
+                    0 => Ok(()),
+                    errno => Err(std::io::Error::from_raw_os_error(errno)),
+                };
+                assert_eq!(faults.past(accepted).is_some(), errno == 0);
+                assert!(errno == 0 || begun.elapsed() >= BACKOFF, "paused each time");
+            };
+            let full = libc::EMFILE;
+            for errno in [full, full, full, libc::ECONNABORTED, full, 0, full] {
+                met(errno);
+            }
+            Ok(())
+        });
+    }
+
     /// Every host-side accept loop hands its connection over through [`spawn_conn`].
     ///
     /// The panic it prevents needs a host already out of threads, so nothing else in the suite
@@ -521,37 +589,37 @@ mod tests {
             (
                 "broker",
                 include_str!("broker.rs"),
-                r#"accept_backoff("broker""#,
+                r#"Faults::of("broker""#,
             ),
             (
                 "ssh-agent broker",
                 include_str!("sshagent.rs"),
-                r#"accept_backoff("ssh-agent broker""#,
+                r#"Faults::of("ssh-agent broker""#,
             ),
             (
                 "lens control",
                 include_str!("lens.rs"),
-                r#"accept_backoff("lens control""#,
+                r#"Faults::of("lens control""#,
             ),
             (
                 "forward",
                 include_str!("forward.rs"),
-                r#"accept_backoff("forward""#,
+                r#"Faults::of("forward""#,
             ),
             (
                 "task control (cage)",
                 include_str!("task_control.rs"),
-                r#"accept_backoff("task control (cage)""#,
+                r#"Faults::of("task control (cage)""#,
             ),
             (
                 "task control (logs)",
                 include_str!("task_control.rs"),
-                r#"accept_backoff("task control (logs)""#,
+                r#"Faults::of("task control (logs)""#,
             ),
             (
                 "egress control and reports",
                 include_str!("control/mod.rs"),
-                "sbx: {who}: accept error",
+                "Faults::of(who)",
             ),
             (
                 "egress proxy",

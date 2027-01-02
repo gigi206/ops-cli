@@ -834,15 +834,10 @@ pub(crate) fn serve(
     // What a refusal at the ceiling is recorded as, and when ([`super::conncap::Refusals`]).
     const CEILING: &str = "broker's concurrency ceiling";
     let mut refusals = super::conncap::Refusals::new();
+    let mut faults = super::conncap::Faults::of("ssh-agent broker");
     for conn in listener.incoming() {
-        let conn = match conn {
-            Ok(c) => c,
-            // As in the broker beside it: skipping the error silently kept the socket serving but
-            // burned a core for as long as the condition held, with nothing said anywhere.
-            Err(e) => {
-                super::conncap::accept_backoff("ssh-agent broker", &e);
-                continue;
-            }
+        let Some(conn) = faults.past(conn) else {
+            continue;
         };
         let Some(slot) = cap.take() else {
             // A connection refused for want of a thread is a fact about the session, not about the

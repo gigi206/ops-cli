@@ -909,16 +909,10 @@ pub(crate) fn start(
         let quota = Arc::clone(&quota);
         let cap = super::conncap::ConnCap::new(MAX_CONCURRENT_CONNS);
         super::conncap::spawn_server("the task plane", move || {
+            let mut faults = super::conncap::Faults::of("task control (cage)");
             for stream in cage_listener.incoming() {
-                let stream = match stream {
-                    Ok(s) => s,
-                    // Dropping the error with `.flatten()` and going straight round again would
-                    // keep the plane serving but spin this thread flat out while the condition
-                    // holds.
-                    Err(e) => {
-                        super::conncap::accept_backoff("task control (cage)", &e);
-                        continue;
-                    }
+                let Some(stream) = faults.past(stream) else {
+                    continue;
                 };
                 // Dropping the stream closes it: a caller past the ceiling is refused rather than
                 // queued, so nothing waits on a thread that will not come.
@@ -943,15 +937,11 @@ pub(crate) fn start(
         let cap = super::conncap::ConnCap::new(MAX_CONCURRENT_CONNS);
         super::conncap::spawn_server("the task log", move || {
             let mut gate = super::peer::PeerGate::new("task control (logs)");
+            // The listener `sbx task status` and `sbx task stop` are answered on.
+            let mut faults = super::conncap::Faults::of("task control (logs)");
             for stream in log_listener.incoming() {
-                let stream = match stream {
-                    Ok(s) => s,
-                    // The same as the crossing socket above, and worth saying twice: this is the
-                    // listener `sbx task status` and `sbx task stop` are answered on.
-                    Err(e) => {
-                        super::conncap::accept_backoff("task control (logs)", &e);
-                        continue;
-                    }
+                let Some(stream) = faults.past(stream) else {
+                    continue;
                 };
                 // The crossing socket has two rightful kinds of caller and passes no gate; this one
                 // has only the host's, so a peer outside this process's PID namespace, as every cage

@@ -845,11 +845,10 @@ fn the_catalogue_run_excuses_only_what_a_launch_that_goes_on_says() {
     assert!(read > 50, "{read} errors read");
     let going_on = [
         "sbx: building inline flakes in-cage",
-        "sbx: egress proxy: accept error:",
         "sbx: egress reports: {e}",
         "sbx: equipping non-nix tools in-cage",
         "sbx: netns holder unavailable ({e});",
-        "sbx: {who}: accept error: {e}",
+        "sbx: {who}: accept error: {why}",
         "sbx: {who}: could not start",
     ];
     assert_eq!(excused, going_on.map(String::from).into());
