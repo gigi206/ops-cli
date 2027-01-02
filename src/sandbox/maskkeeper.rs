@@ -1114,25 +1114,21 @@ impl Kept {
         }
     }
 
-    /// Read the names that appeared, and say whether one leads to a mask. A cage writes the
+    /// Read some of the names that appeared, and say whether one leads to a mask. A cage writes the
     /// directories watched, so most of them do not.
+    ///
+    /// One read, and [`Kept::wait`] asks for the rest: read until none is left, they would hold it
+    /// for as long as a cage makes names faster than they are read, with a mount that changed and
+    /// the interval waiting behind them.
     fn appeared(&self, inotify: &OwnedFd) -> bool {
         let mut buf = [0u8; 16 * 1024];
-        let mut found = false;
-        loop {
-            // SAFETY: `read` fills at most the buffer's length from a live descriptor.
-            let n = unsafe { libc::read(inotify.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
-            let Some(events) = usize::try_from(n).ok().and_then(|n| buf.get(..n)) else {
-                return found;
-            };
-            if events.is_empty() {
-                return found;
-            }
-            found |= event_names(events)
-                .iter()
-                // One without a name is the kernel's: a queue that overflowed, a watch that ended.
-                .any(|name| name.is_empty() || self.names.contains(*name));
-        }
+        // SAFETY: `read` fills at most the buffer's length from a live descriptor.
+        let n = unsafe { libc::read(inotify.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+        let events = usize::try_from(n).ok().and_then(|n| buf.get(..n));
+        event_names(events.unwrap_or_default())
+            .iter()
+            // One without a name is the kernel's: a queue that overflowed, a watch that ended.
+            .any(|name| name.is_empty() || self.names.contains(*name))
     }
 }
 

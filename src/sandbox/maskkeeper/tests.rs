@@ -580,6 +580,31 @@ fn a_directory_that_cannot_be_watched_is_looked_at_all_the_same() {
     );
 }
 
+/// The names a cage makes are read a buffer at a time: one that leads to a mask is told without the
+/// ones queued behind it being read first, and those are still there for the next read.
+#[test]
+fn a_name_that_leads_to_a_mask_does_not_wait_for_the_ones_behind_it() {
+    let dir = TmpDir::new();
+    let root = dir.path().canonicalize().unwrap();
+    let masked = root.join("masked");
+    let mounts = File::open("/proc/self/ns/mnt").unwrap();
+    let masks = vec![mask(&masked, Keeps::ReadOnly)];
+    let mut kept = Kept::new(masks, mounts, root.clone()).unwrap();
+    kept.above.retain(|above| *above == root);
+    assert_eq!(kept.watch(), None, "calibration: the directory is watched");
+    std::fs::write(&masked, "").unwrap();
+    // More than one read takes, each event being at least its sixteen bytes and a name.
+    for other in 0..1024 {
+        std::fs::write(root.join(format!("other-{other}")), "").unwrap();
+    }
+    std::fs::remove_file(&masked).unwrap();
+    std::fs::write(&masked, "").unwrap();
+    let inotify = kept.inotify.as_ref().unwrap();
+    assert!(kept.appeared(inotify), "the first name leads to the mask");
+    let told = (0..1024).filter(|_| kept.appeared(inotify)).count();
+    assert_eq!(told, 1, "the last one is left to a later read");
+}
+
 /// The masks a launch lays are told to the keeper for what they do, which the two ends of a bind
 /// say: the tree's own path for one that restates it, the decoy's for one that covers it.
 #[test]
