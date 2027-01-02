@@ -948,6 +948,54 @@ const HERO_VIDEO = '/assets/hero-keep.mp4';
 const HERO_POSTER = '/assets/hero-keep.webp';
 
 /**
+ * The hero's footage, and the button that holds it: a picture that moves by itself for as long as
+ * the page is open has to be one a reader can stop. The button is there only once the footage
+ * plays, so a page that carries the poster alone offers nothing to pause.
+ */
+function HeroVideo(): ReactNode {
+  const video = useHeroVideo(useBaseUrl(HERO_VIDEO));
+  const [playing, setPlaying] = useState<boolean>();
+
+  const toggle = (): void => {
+    const el = video.current;
+    if (!el) return;
+    if (el.paused) el.play().catch(() => undefined);
+    else el.pause();
+  };
+
+  return (
+    <>
+      <div className="home__hero-media" id="home-hero-media">
+        <video
+          className="home__hero-video"
+          ref={video}
+          poster={useBaseUrl(HERO_POSTER)}
+          autoPlay
+          muted
+          loop
+          playsInline
+          aria-hidden="true"
+          tabIndex={-1}
+          onPlay={() => setPlaying(true)}
+          onPause={() => setPlaying(false)}
+        />
+      </div>
+      <div className="home__hero-veil" />
+      {playing !== undefined && (
+        <button
+          type="button"
+          className="home__hero-hold"
+          aria-label={playing ? 'Pause the background video' : 'Play the background video'}
+          onClick={toggle}
+        >
+          {playing ? 'pause' : 'play'}
+        </button>
+      )}
+    </>
+  );
+}
+
+/**
  * Attaches the hero video source, unless the browser reports that a 4.7 MB
  * decorative background is unwelcome: reduced motion, Save-Data, or one of the
  * two slowest connection tiers. The poster carries the hero in those cases.
@@ -1193,17 +1241,18 @@ const BEAT_MS = 2600;
  * The session block: one cage drawn as a circuit, playing its own beats.
  *
  * It advances on its own, because a reader should not have to operate a diagram to
- * be told what the product does. It holds while the pointer is over it (a beat can
- * be read) and while it is off screen (nothing plays to an empty room), and it does
- * not start at all under `prefers-reduced-motion` — the arrows and the rail are then
- * the only way through, which is the same picture at a reader's own pace.
+ * be told what the product does. It holds while the pointer is over it or the keyboard
+ * is on one of its beats (a beat can be read) and while it is off screen (nothing plays
+ * to an empty room), and it does not start at all under `prefers-reduced-motion` — the
+ * arrows and the rail are then the only way through, which is the same picture at a
+ * reader's own pace.
  */
 function Session(): ReactNode {
   const [posture, setPosture] = useState<Posture>('deny');
   const [at, setAt] = useState(0);
   const [playing, setPlaying] = useState(false);
   const [progress, setProgress] = useState(0);
-  const held = useRef(false);
+  const held = useRef({ pointer: false, keyboard: false });
   const onScreen = useRef(true);
 
   const stage = useRef<HTMLDivElement>(null);
@@ -1226,7 +1275,7 @@ function Session(): ReactNode {
   useEffect(() => {
     if (!playing) return undefined;
     const id = window.setInterval(() => {
-      if (held.current || !onScreen.current) return;
+      if (held.current.pointer || held.current.keyboard || !onScreen.current) return;
       setProgress((p) => {
         if (p + 100 < BEAT_MS) return p + 100;
         setAt((i) => (i + 1) % beats.length);
@@ -1341,7 +1390,17 @@ function Session(): ReactNode {
 
       <p className="live__posture-note">{POSTURE_NOTE[posture]}</p>
 
-      <ol className="live__rail" aria-label="The beats of one session">
+      {/* A beat clicked with the mouse keeps the focus too, and does not hold the session. */}
+      <ol
+        className="live__rail"
+        aria-label="The beats of one session"
+        onFocus={(event) => {
+          held.current.keyboard = event.target.matches(':focus-visible');
+        }}
+        onBlur={() => {
+          held.current.keyboard = false;
+        }}
+      >
         {beats.map((b, i) => (
           <li key={b.label} className={i === at ? 'live__beat live__beat--now' : 'live__beat'}>
             <button type="button" onClick={() => go(i)} aria-current={i === at ? 'step' : undefined}>
@@ -1363,10 +1422,10 @@ function Session(): ReactNode {
         className="live__stage"
         ref={stage}
         onMouseEnter={() => {
-          held.current = true;
+          held.current.pointer = true;
         }}
         onMouseLeave={() => {
-          held.current = false;
+          held.current.pointer = false;
         }}
       >
         <div className="live__grid" ref={grid}>
@@ -1549,7 +1608,6 @@ function Session(): ReactNode {
 
 export default function Home(): ReactNode {
   const { siteConfig } = useDocusaurusContext();
-  const heroVideo = useHeroVideo(useBaseUrl(HERO_VIDEO));
   useCinematic();
 
   return (
@@ -1578,20 +1636,7 @@ export default function Home(): ReactNode {
               under the copy as the page scrolls, and the script attaches no footage
               under prefers-reduced-motion. The hatch beneath it is what the hero shows
               before the footage decodes. */}
-          <div className="home__hero-media" id="home-hero-media">
-            <video
-              className="home__hero-video"
-              ref={heroVideo}
-              poster={useBaseUrl(HERO_POSTER)}
-              autoPlay
-              muted
-              loop
-              playsInline
-              aria-hidden="true"
-              tabIndex={-1}
-            />
-          </div>
-          <div className="home__hero-veil" />
+          <HeroVideo />
 
           <div className="home__inner home__hero-copy" id="home-hero-copy">
             <p className="home__eyebrow">single static Rust binary · Linux</p>

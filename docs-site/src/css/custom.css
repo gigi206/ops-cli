@@ -985,6 +985,29 @@ html[data-theme='dark']:root .home {
   filter: var(--home-video-filter);
 }
 
+/* The footage's one control, in the corner the scroll cue leaves free and above the veil.
+   Quiet, since what it holds is a backdrop, and on a ground of its own so it reads over any
+   frame. */
+.home__hero-hold {
+  position: absolute;
+  left: clamp(1.25rem, 4vw, 3.5rem);
+  bottom: 2.25rem;
+  z-index: 3;
+  padding: 0.25rem 0.6rem;
+  border: 1px solid var(--keep-border-strong);
+  border-radius: 999px;
+  background: rgba(var(--home-veil), 0.78);
+  font-family: var(--ifm-font-family-monospace);
+  font-size: 0.6875rem;
+  color: var(--keep-muted);
+  cursor: pointer;
+  transition: color var(--ifm-transition-fast);
+}
+
+.home__hero-hold:hover {
+  color: var(--keep-accent);
+}
+
 /* Darkest at the top, where the navbar floats, and again at the bottom, where
    the copy sits; it closes on the page background so the hero has no seam with
    the band under it. */
