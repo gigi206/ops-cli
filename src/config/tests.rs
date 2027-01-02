@@ -7254,19 +7254,42 @@ fn a_package_name_too_long_for_the_store_is_refused() {
     assert!(!is_valid_package_name(&over));
 }
 
-/// A `RawConfig` declaring one `tarball:resolve` package: the `[packages]` sentinel plus its
-/// paired `[tarball.<name>]` table carrying the resolver command argv.
-fn raw_tarball_resolve(name: &str, command: &[&str]) -> RawConfig {
-    let mut raw = raw_packages(&[(name, TARBALL_RESOLVE_SENTINEL)]);
-    raw.tarball.insert(
-        name.to_string(),
-        RawResolve {
-            resolve: command.iter().map(|s| s.to_string()).collect(),
-            libs: Vec::new(),
-            main: String::new(),
-            ..Default::default()
-        },
-    );
+/// What makes a backend of the command that finds the address.
+type FoundBy = fn(Vec<String>) -> Backend;
+
+/// The prebuilt backends a command may find the address for: the label a package's table is written
+/// under, and the backend the command makes.
+const RESOLVED_FORMS: [(&str, FoundBy); 4] = [
+    ("tarball", |command| Backend::TarballResolve { command }),
+    ("deb", |command| Backend::DebResolve { command }),
+    ("appimage", |command| Backend::AppImageResolve { command }),
+    ("binary", |command| Backend::BinaryResolve { command }),
+];
+
+/// The tables `raw` declares under the label of `form`, one of [`RESOLVED_FORMS`].
+fn tables_of<'a>(raw: &'a mut RawConfig, form: &str) -> &'a mut BTreeMap<String, RawResolve> {
+    match form {
+        "tarball" => &mut raw.tarball,
+        "deb" => &mut raw.deb,
+        "appimage" => &mut raw.appimage,
+        "binary" => &mut raw.binary,
+        _ => panic!("no table is written under `{form}`"),
+    }
+}
+
+/// A `[<form>.<name>]` table carrying the resolver `command`.
+fn resolved_by(command: &[&str]) -> RawResolve {
+    RawResolve {
+        resolve: command.iter().map(|s| s.to_string()).collect(),
+        ..Default::default()
+    }
+}
+
+/// A `RawConfig` declaring one `<form>:resolve` package: the `[packages]` sentinel plus its paired
+/// `[<form>.<name>]` table carrying the resolver command argv.
+fn raw_resolve(form: &str, name: &str, command: &[&str]) -> RawConfig {
+    let mut raw = raw_packages(&[(name, &format!("{form}:resolve"))]);
+    tables_of(&mut raw, form).insert(name.to_string(), resolved_by(command));
     raw
 }
 
@@ -7276,76 +7299,70 @@ const CMD: &[&str] = &[
     "curl -s https://api.example.com/releases | sed -n 1p",
 ];
 
+/// `app = "<form>:resolve"` under `[packages]` and its `[<form>.app]` table fold into one package
+/// of that form carrying the resolver command; the global layer is trusted by location.
 #[test]
-fn a_tarball_resolve_sentinel_binds_to_its_table() {
-    // `[packages] app = "tarball:resolve"` + `[tarball.app]` folds into one TarballResolve
-    // tool carrying the resolver command; the global layer is trusted by location.
-    let r = resolve_no_plugins(raw_tarball_resolve("app", CMD), None);
-    assert_eq!(
-        pkg(&r.packages, "app").unwrap().backend,
-        Backend::TarballResolve {
-            command: CMD.iter().map(|s| s.to_string()).collect(),
-        }
-    );
-    assert_eq!(pkg(&r.packages, "app").unwrap().state, TrustState::Trusted);
+fn a_resolve_sentinel_binds_to_its_table() {
+    for (form, backend) in RESOLVED_FORMS {
+        let r = resolve_no_plugins(raw_resolve(form, "app", CMD), None);
+        let app = pkg(&r.packages, "app").expect(form);
+        let command = CMD.iter().map(|s| s.to_string()).collect();
+        assert_eq!(app.backend, backend(command), "{form}");
+        assert_eq!(app.state, TrustState::Trusted, "{form}");
+    }
 }
 
+/// A `[<form>.<name>]` table with no matching `<name> = "<form>:resolve"` sentinel is no package:
+/// the sentinel is the opt-in that keeps `[packages]` the canonical list.
 #[test]
-fn an_orphan_tarball_table_is_ignored_with_a_warning() {
-    // A `[tarball.<name>]` table with no matching `<name> = "tarball:resolve"` sentinel is not a
-    // tool — the sentinel is the opt-in that keeps `[packages]` the canonical list.
-    let mut raw = RawConfig::default();
-    raw.tarball.insert(
-        "orphan".to_string(),
-        RawResolve {
-            resolve: CMD.iter().map(|s| s.to_string()).collect(),
-            libs: Vec::new(),
-            main: String::new(),
-            ..Default::default()
-        },
-    );
-    let r = resolve_no_plugins(raw, None);
-    assert!(pkg(&r.packages, "orphan").is_none());
-    assert!(
-        r.warnings
-            .iter()
-            .any(|w| w.contains("orphan") && w.contains("[packages]"))
-    );
+fn an_orphan_resolve_table_is_ignored_with_a_warning() {
+    for (form, _) in RESOLVED_FORMS {
+        let mut raw = RawConfig::default();
+        tables_of(&mut raw, form).insert("orphan".to_string(), resolved_by(CMD));
+        let r = resolve_no_plugins(raw, None);
+        assert!(pkg(&r.packages, "orphan").is_none(), "{form}");
+        let table = format!("[{form}.orphan]");
+        let told = |w: &String| w.contains(&table) && w.contains("[packages]");
+        assert!(r.warnings.iter().any(told), "{form}: {:?}", r.warnings);
+    }
 }
 
+/// A `<name> = "<form>:resolve"` with no `[<form>.<name>]` table can never resolve.
 #[test]
-fn an_orphan_tarball_sentinel_is_ignored_with_a_warning() {
-    // A `<name> = "tarball:resolve"` with no `[tarball.<name>]` table can never resolve.
-    let r = resolve_no_plugins(raw_packages(&[("lonely", TARBALL_RESOLVE_SENTINEL)]), None);
-    assert!(pkg(&r.packages, "lonely").is_none());
-    assert!(
-        r.warnings
-            .iter()
-            .any(|w| w.contains("lonely") && w.contains("[tarball.lonely]"))
-    );
+fn an_orphan_resolve_sentinel_is_ignored_with_a_warning() {
+    for (form, _) in RESOLVED_FORMS {
+        let sentinel = format!("{form}:resolve");
+        let r = resolve_no_plugins(raw_packages(&[("lonely", &sentinel)]), None);
+        assert!(pkg(&r.packages, "lonely").is_none(), "{form}");
+        let table = format!("[{form}.lonely]");
+        let told = |w: &String| w.contains("lonely") && w.contains(&table);
+        assert!(r.warnings.iter().any(told), "{form}: {:?}", r.warnings);
+    }
 }
 
+/// A `resolve` command that is empty (or only blanks) could never run: the package is dropped, and
+/// the warning names its table.
 #[test]
-fn an_empty_tarball_resolve_command_is_dropped_with_a_warning() {
-    // A `resolve` command that is empty (or only blanks) could never run — fail-closed.
-    let r = resolve_no_plugins(raw_tarball_resolve("a", &["", "  "]), None);
-    assert!(pkg(&r.packages, "a").is_none());
-    assert!(r.warnings.iter().any(|w| w.contains("resolve")));
+fn an_empty_resolve_command_is_dropped_with_a_warning() {
+    for (form, _) in RESOLVED_FORMS {
+        let r = resolve_no_plugins(raw_resolve(form, "a", &["", "  "]), None);
+        assert!(pkg(&r.packages, "a").is_none(), "{form}");
+        let told = |w: &String| w.contains(&format!("[{form}.a]")) && w.contains("resolve");
+        assert!(r.warnings.iter().any(told), "{form}: {:?}", r.warnings);
+    }
 }
 
+/// Trust is recorded, not enforced, at resolve: the launcher's admitted-resolver list is
+/// trusted-only, so it withholds an untrusted project's and NEVER runs its command, like the direct
+/// form of the same backend.
 #[test]
-fn an_untrusted_projects_tarball_resolve_is_stamped_untrusted() {
-    // Trust is recorded, not enforced, at resolve: the launcher's admitted-resolver list is
-    // trusted-only, so it withholds this one and NEVER runs its command, like the direct
-    // `tarball:` form.
-    let r = resolve_no_plugins(
-        RawConfig::default(),
-        Some((raw_tarball_resolve("app", CMD), TrustState::Untrusted)),
-    );
-    assert_eq!(
-        pkg(&r.packages, "app").unwrap().state,
-        TrustState::Untrusted
-    );
+fn an_untrusted_projects_resolve_is_stamped_untrusted() {
+    for (form, _) in RESOLVED_FORMS {
+        let project = (raw_resolve(form, "app", CMD), TrustState::Untrusted);
+        let r = resolve_no_plugins(RawConfig::default(), Some(project));
+        let app = pkg(&r.packages, "app").expect(form);
+        assert_eq!(app.state, TrustState::Untrusted, "{form}");
+    }
 }
 
 #[test]
@@ -7394,61 +7411,6 @@ fn apply_tarball_resolvers_refuses_an_untrusted_override_of_a_trusted_tool() {
         Backend::TarballResolve { .. }
     ));
     assert!(warnings.iter().any(|w| w.contains("guarded")));
-}
-
-/// A `RawConfig` declaring one `deb:resolve` package: the `[packages]` sentinel plus its paired
-/// `[deb.<name>]` table carrying the resolver command argv — the `deb:` twin of
-/// [`raw_tarball_resolve`].
-fn raw_deb_resolve(name: &str, command: &[&str]) -> RawConfig {
-    let mut raw = raw_packages(&[(name, DEB_RESOLVE_SENTINEL)]);
-    raw.deb.insert(
-        name.to_string(),
-        RawResolve {
-            resolve: command.iter().map(|s| s.to_string()).collect(),
-            libs: Vec::new(),
-            main: String::new(),
-            ..Default::default()
-        },
-    );
-    raw
-}
-
-#[test]
-fn a_deb_resolve_sentinel_binds_to_its_table() {
-    // `[packages] app = "deb:resolve"` + `[deb.app]` folds into one DebResolve tool carrying the
-    // resolver command; the global layer is trusted by location. The `deb:` analogue of
-    // `a_tarball_resolve_sentinel_binds_to_its_table`.
-    let r = resolve_no_plugins(raw_deb_resolve("app", CMD), None);
-    assert_eq!(
-        pkg(&r.packages, "app").unwrap().backend,
-        Backend::DebResolve {
-            command: CMD.iter().map(|s| s.to_string()).collect(),
-        }
-    );
-    assert_eq!(pkg(&r.packages, "app").unwrap().state, TrustState::Trusted);
-}
-
-#[test]
-fn an_orphan_deb_table_is_ignored_with_a_warning() {
-    // A `[deb.<name>]` table with no matching `<name> = "deb:resolve"` sentinel is not a tool —
-    // the sentinel is the opt-in that keeps `[packages]` the canonical list.
-    let mut raw = RawConfig::default();
-    raw.deb.insert(
-        "orphan".to_string(),
-        RawResolve {
-            resolve: CMD.iter().map(|s| s.to_string()).collect(),
-            libs: Vec::new(),
-            main: String::new(),
-            ..Default::default()
-        },
-    );
-    let r = resolve_no_plugins(raw, None);
-    assert!(pkg(&r.packages, "orphan").is_none());
-    assert!(
-        r.warnings
-            .iter()
-            .any(|w| w.contains("orphan") && w.contains("[packages]"))
-    );
 }
 
 /// A `[<backend>.<name>]` table that sets none of its fields is told that: the sentinel a `resolve`
@@ -7897,7 +7859,7 @@ fn an_apps_decoration_survives_the_merge_onto_the_baseline() {
 #[test]
 fn a_resolve_sentinel_can_carry_libs_alongside_its_command() {
     // The two fields coexist: the command still declares the package, the libs still decorate it.
-    let mut raw = raw_deb_resolve("app", CMD);
+    let mut raw = raw_resolve("deb", "app", CMD);
     raw.deb.get_mut("app").unwrap().libs = vec!["webkitgtk_4_1".to_string()];
     let r = resolve_no_plugins(raw, None);
     let p = pkg(&r.packages, "app").unwrap();
@@ -8045,121 +8007,6 @@ fn libs_naming_no_package_at_all_are_ignored_with_a_warning() {
 }
 
 #[test]
-fn an_orphan_deb_sentinel_is_ignored_with_a_warning() {
-    // A `<name> = "deb:resolve"` with no `[deb.<name>]` table can never resolve.
-    let r = resolve_no_plugins(raw_packages(&[("lonely", DEB_RESOLVE_SENTINEL)]), None);
-    assert!(pkg(&r.packages, "lonely").is_none());
-    assert!(
-        r.warnings
-            .iter()
-            .any(|w| w.contains("lonely") && w.contains("[deb.lonely]"))
-    );
-}
-
-#[test]
-fn an_empty_deb_resolve_command_is_dropped_with_a_warning() {
-    // A `resolve` command that is empty (or only blanks) could never run — fail-closed.
-    let r = resolve_no_plugins(raw_deb_resolve("a", &["", "  "]), None);
-    assert!(pkg(&r.packages, "a").is_none());
-    assert!(r.warnings.iter().any(|w| w.contains("resolve")));
-}
-
-#[test]
-fn an_untrusted_projects_deb_resolve_is_stamped_untrusted() {
-    // Trust is recorded, not enforced, at resolve: the launcher's admitted-resolver list is
-    // trusted-only, so it withholds this one and NEVER runs its command, like the direct
-    // `deb:` form.
-    let r = resolve_no_plugins(
-        RawConfig::default(),
-        Some((raw_deb_resolve("app", CMD), TrustState::Untrusted)),
-    );
-    assert_eq!(
-        pkg(&r.packages, "app").unwrap().state,
-        TrustState::Untrusted
-    );
-}
-
-/// A `RawConfig` declaring one `appimage:resolve` package: the `[packages]` sentinel plus its
-/// paired `[appimage.<name>]` table — the `appimage:` twin of [`raw_deb_resolve`].
-fn raw_appimage_resolve(name: &str, command: &[&str]) -> RawConfig {
-    let mut raw = raw_packages(&[(name, APPIMAGE_RESOLVE_SENTINEL)]);
-    raw.appimage.insert(
-        name.to_string(),
-        RawResolve {
-            resolve: command.iter().map(|s| s.to_string()).collect(),
-            libs: Vec::new(),
-            main: String::new(),
-            ..Default::default()
-        },
-    );
-    raw
-}
-
-#[test]
-fn an_appimage_resolve_sentinel_binds_to_its_table() {
-    // `[packages] app = "appimage:resolve"` + `[appimage.app]` folds into one AppImageResolve tool
-    // carrying the resolver command; the global layer is trusted by location.
-    let r = resolve_no_plugins(raw_appimage_resolve("app", CMD), None);
-    assert_eq!(
-        pkg(&r.packages, "app").unwrap().backend,
-        Backend::AppImageResolve {
-            command: CMD.iter().map(|s| s.to_string()).collect(),
-        }
-    );
-    assert_eq!(pkg(&r.packages, "app").unwrap().state, TrustState::Trusted);
-}
-
-#[test]
-fn an_orphan_appimage_table_is_ignored_with_a_warning() {
-    // An `[appimage.<name>]` table with no matching `<name> = "appimage:resolve"` sentinel is not
-    // a tool — the sentinel is the opt-in that keeps `[packages]` the canonical list.
-    let mut raw = RawConfig::default();
-    raw.appimage.insert(
-        "orphan".to_string(),
-        RawResolve {
-            resolve: CMD.iter().map(|s| s.to_string()).collect(),
-            libs: Vec::new(),
-            main: String::new(),
-            ..Default::default()
-        },
-    );
-    let r = resolve_no_plugins(raw, None);
-    assert!(pkg(&r.packages, "orphan").is_none());
-    assert!(
-        r.warnings
-            .iter()
-            .any(|w| w.contains("orphan") && w.contains("[packages]"))
-    );
-}
-
-#[test]
-fn an_orphan_appimage_sentinel_is_ignored_with_a_warning() {
-    // A `<name> = "appimage:resolve"` with no `[appimage.<name>]` table can never resolve.
-    let r = resolve_no_plugins(raw_packages(&[("lonely", APPIMAGE_RESOLVE_SENTINEL)]), None);
-    assert!(pkg(&r.packages, "lonely").is_none());
-    assert!(
-        r.warnings
-            .iter()
-            .any(|w| w.contains("lonely") && w.contains("[appimage.lonely]"))
-    );
-}
-
-#[test]
-fn an_untrusted_projects_appimage_resolve_is_stamped_untrusted() {
-    // Trust is recorded, not enforced, at resolve: the launcher's admitted-resolver list is
-    // trusted-only, so it withholds this one and NEVER runs its command, like the direct
-    // `appimage:` form.
-    let r = resolve_no_plugins(
-        RawConfig::default(),
-        Some((raw_appimage_resolve("app", CMD), TrustState::Untrusted)),
-    );
-    assert_eq!(
-        pkg(&r.packages, "app").unwrap().state,
-        TrustState::Untrusted
-    );
-}
-
-#[test]
 fn the_four_resolve_forms_coexist_as_distinct_backends() {
     // The four sentinels bind to distinct tables (`[tarball.<name>]` / `[deb.<name>]` /
     // `[appimage.<name>]` / `[binary.<name>]`) and build distinct backends, so four resolver
@@ -8171,16 +8018,10 @@ fn the_four_resolve_forms_coexist_as_distinct_backends() {
         ("img", APPIMAGE_RESOLVE_SENTINEL),
         ("bin", "binary:resolve"),
     ]);
-    let cmd = || RawResolve {
-        resolve: CMD.iter().map(|s| s.to_string()).collect(),
-        libs: Vec::new(),
-        main: String::new(),
-        ..Default::default()
-    };
-    raw.tarball.insert("web".to_string(), cmd());
-    raw.deb.insert("app".to_string(), cmd());
-    raw.appimage.insert("img".to_string(), cmd());
-    raw.binary.insert("bin".to_string(), cmd());
+    raw.tarball.insert("web".to_string(), resolved_by(CMD));
+    raw.deb.insert("app".to_string(), resolved_by(CMD));
+    raw.appimage.insert("img".to_string(), resolved_by(CMD));
+    raw.binary.insert("bin".to_string(), resolved_by(CMD));
     let r = resolve_no_plugins(raw, None);
     assert!(matches!(
         pkg(&r.packages, "web").unwrap().backend,
