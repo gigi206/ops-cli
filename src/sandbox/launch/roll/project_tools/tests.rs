@@ -187,11 +187,9 @@ fn recording_mise(path: &Path) {
 /// mise from scheduling a deletion in a global app's pool, whose state other projects share.
 #[test]
 fn the_project_tools_roll_trusts_the_file_and_schedules_no_deletion_in_a_global_app() {
-    let bash = PathBuf::from("/bin/bash");
-    if !bash.is_file() {
-        skip_incapable!("skipping project tools roll run: no /bin/bash on this host");
+    let Some(bash) = crate::testutil::host_bash("project tools roll run") else {
         return;
-    }
+    };
     let dir = crate::testutil::TmpDir::new();
     recording_mise(&dir.path().join("mise"));
     let tokens = vec!["--help".to_string(), "core:demo-runtime@2".to_string()];
@@ -249,11 +247,9 @@ fn the_project_tools_roll_trusts_the_file_and_schedules_no_deletion_in_a_global_
 /// failed, nor in a dry run, nor in a home that reads no other pool.
 #[test]
 fn a_global_apps_roll_installs_the_version_mise_only_said_it_moved_to() {
-    let bash = PathBuf::from("/bin/bash");
-    if !bash.is_file() {
-        skip_incapable!("skipping project tools roll run: no /bin/bash on this host");
+    let Some(bash) = crate::testutil::host_bash("project tools roll run") else {
         return;
-    }
+    };
     let dir = crate::testutil::TmpDir::new();
     let outdated = |latest: &str| {
         format!(
@@ -367,11 +363,9 @@ fn a_global_apps_roll_installs_the_version_mise_only_said_it_moved_to() {
 /// path runs the version it moved to, and exits as mise did. A dry run writes nothing.
 #[test]
 fn the_project_tools_roll_leaves_its_links_readable_from_another_path() {
-    let bash = PathBuf::from("/bin/bash");
-    if !bash.is_file() {
-        skip_incapable!("skipping project tools roll run: no /bin/bash on this host");
+    let Some(bash) = crate::testutil::host_bash("project tools roll run") else {
         return;
-    }
+    };
     let dir = crate::testutil::TmpDir::new();
     crate::testutil::write_executable(&dir.path().join("mise"), "#!/bin/sh\nexit 7\n");
     let install = dir.path().join("installs/aqua-demo/1.0.0");

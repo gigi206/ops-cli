@@ -1988,6 +1988,17 @@ pub(crate) fn function_body<'a>(source: &'a str, signature: &str) -> Option<&'a 
     Some(&source[open..=close])
 }
 
+/// The host's `/bin/bash`, for a test that runs a script sbx writes for the bash of a cage. `None`
+/// on a host without one, once `run`, what the test would have run, is announced as skipped.
+pub(crate) fn host_bash(run: &str) -> Option<PathBuf> {
+    let bash = PathBuf::from("/bin/bash");
+    if !bash.is_file() {
+        skip_incapable!("skipping {run}: no /bin/bash on this host");
+        return None;
+    }
+    Some(bash)
+}
+
 /// Every `.rs` source under `src/cli`, sorted, subdirectories included.
 ///
 /// What [`crate::cli::dispatchers`] looks for the dispatchers in.

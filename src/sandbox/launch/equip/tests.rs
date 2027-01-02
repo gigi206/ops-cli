@@ -291,11 +291,9 @@ fn wrap_autoequip_passes_tokens_and_command_positionally() {
 /// its first word starts with a dash.
 #[test]
 fn the_project_lane_installs_only_the_tokens_mise_where_does_not_resolve() {
-    let bash = PathBuf::from("/bin/bash");
-    if !bash.is_file() {
-        skip_incapable!("skipping equip-script run: no /bin/bash on this host");
+    let Some(bash) = crate::testutil::host_bash("equip-script run") else {
         return;
-    }
+    };
     let dir = crate::testutil::TmpDir::new();
     let mise = dir.path().join("mise");
     // `where -- <token>`: resolved when the token is listed, an error past the one exit code mise
@@ -405,11 +403,9 @@ fn the_project_lane_installs_only_the_tokens_mise_where_does_not_resolve() {
 /// one in its own pool, and one whose version is a name mise would read as something else.
 #[test]
 fn the_project_lane_installs_its_own_copy_of_a_shared_tool_that_does_not_run_here() {
-    let bash = PathBuf::from("/bin/bash");
-    if !bash.is_file() {
-        skip_incapable!("skipping equip-script run: no /bin/bash on this host");
+    let Some(bash) = crate::testutil::host_bash("equip-script run") else {
         return;
-    }
+    };
     let dir = crate::testutil::TmpDir::new();
     // `where -- <token>` and `bin-paths -- <token>` answer from the table: the install and its
     // directory of commands.
@@ -510,11 +506,9 @@ fn the_project_lane_installs_its_own_copy_of_a_shared_tool_that_does_not_run_her
 /// empty answer is the root of the cage, whose entries say nothing of the tool.
 #[test]
 fn the_project_lane_looks_nowhere_for_a_shared_tool_without_commands() {
-    let bash = PathBuf::from("/bin/bash");
-    if !bash.is_file() {
-        skip_incapable!("skipping equip-script run: no /bin/bash on this host");
+    let Some(bash) = crate::testutil::host_bash("equip-script run") else {
         return;
-    }
+    };
     let dir = crate::testutil::TmpDir::new();
     crate::testutil::write_executable(
         &dir.path().join("mise"),
@@ -560,11 +554,9 @@ fn the_project_lane_looks_nowhere_for_a_shared_tool_without_commands() {
 /// same files; what leads out of the pool, and what is not a command's link, stays as it is.
 #[test]
 fn the_project_lane_leaves_the_links_of_its_pool_readable_from_another_path() {
-    let bash = PathBuf::from("/bin/bash");
-    if !bash.is_file() {
-        skip_incapable!("skipping equip-script run: no /bin/bash on this host");
+    let Some(bash) = crate::testutil::host_bash("equip-script run") else {
         return;
-    }
+    };
     let dir = crate::testutil::TmpDir::new();
     crate::testutil::write_executable(&dir.path().join("mise"), "#!/bin/sh\n");
     let pool = dir.path().join("a pool");
@@ -653,11 +645,9 @@ fn the_project_lane_leaves_the_links_of_its_pool_readable_from_another_path() {
 /// on a failure, and only for the launch that asked for it.
 #[test]
 fn a_failed_project_install_names_the_project_pool_grant_when_asked() {
-    let bash = PathBuf::from("/bin/bash");
-    if !bash.is_file() {
-        skip_incapable!("skipping equip-script run: no /bin/bash on this host");
+    let Some(bash) = crate::testutil::host_bash("equip-script run") else {
         return;
-    }
+    };
     let dir = crate::testutil::TmpDir::new();
     let mise = dir.path().join("mise");
     // `where` resolves nothing, so every token is missing; `install` exits with the code asked for.
@@ -794,11 +784,9 @@ esac
 /// install is gone is resolved afresh.
 #[test]
 fn running_the_equip_script_keeps_the_version_an_alias_is_pinned_to() {
-    let bash = PathBuf::from("/bin/bash");
-    if !bash.is_file() {
-        skip_incapable!("skipping equip-script run: no /bin/bash on this host");
+    let Some(bash) = crate::testutil::host_bash("equip-script run") else {
         return;
-    }
+    };
     let dir = crate::testutil::TmpDir::new();
     let at = |name: &str| dir.path().join(name);
     crate::testutil::write_executable(&at("mise"), ALIAS_AWARE_MISE);
@@ -895,11 +883,9 @@ fn running_the_equip_script_keeps_the_version_an_alias_is_pinned_to() {
 /// is written by the cage, and goes into a JSON string.
 #[test]
 fn running_the_state_script_gives_the_installed_release_each_token_names() {
-    let bash = PathBuf::from("/bin/bash");
-    if !bash.is_file() {
-        skip_incapable!("skipping state-script run: no /bin/bash on this host");
+    let Some(bash) = crate::testutil::host_bash("state-script run") else {
         return;
-    }
+    };
     let dir = crate::testutil::TmpDir::new();
     crate::testutil::write_executable(
         &dir.path().join("mise"),
@@ -1048,11 +1034,9 @@ fn running_the_equip_script_gives_mise_the_pinned_dir_and_the_command_the_ambien
     // at the equip step, which is the whole reason it is written as a prefix rather than an export.
     // So run the script, with a stand-in mise and a stand-in command that each report the
     // `MISE_DATA_DIR` they were given.
-    let bash = std::path::PathBuf::from("/bin/bash");
-    if !bash.is_file() {
-        skip_incapable!("skipping equip-script run: no /bin/bash on this host");
+    let Some(bash) = crate::testutil::host_bash("equip-script run") else {
         return;
-    }
+    };
     let dir = crate::testutil::TmpDir::new();
     let mise = dir.path().join("mise");
     let cmd = dir.path().join("app");
@@ -1123,11 +1107,9 @@ fn running_the_equip_script_reinstalls_a_pipx_tool_whose_python_is_gone() {
     // A pipx virtualenv links `bin/python` to the store path of the interpreter it was built on,
     // and mise keeps counting it as installed after that path leaves the cage. Run the script
     // against a real tree, so the test sees which installs the checks pick and not only the text.
-    let bash = std::path::PathBuf::from("/bin/bash");
-    if !bash.is_file() {
-        skip_incapable!("skipping equip-script run: no /bin/bash on this host");
+    let Some(bash) = crate::testutil::host_bash("equip-script run") else {
         return;
-    }
+    };
     let dir = crate::testutil::TmpDir::new();
     let mise = dir.path().join("mise");
     argv_recording_stub(&mise);
@@ -1214,11 +1196,9 @@ fn running_the_equip_script_reinstalls_a_pipx_tool_whose_python_is_gone() {
 /// install is found and repaired all the same.
 #[test]
 fn running_the_equip_script_repairs_a_pipx_tool_whose_directory_mise_named_from_capitals() {
-    let bash = std::path::PathBuf::from("/bin/bash");
-    if !bash.is_file() {
-        skip_incapable!("skipping equip-script run: no /bin/bash on this host");
+    let Some(bash) = crate::testutil::host_bash("equip-script run") else {
         return;
-    }
+    };
     let dir = crate::testutil::TmpDir::new();
     argv_recording_stub(&dir.path().join("mise"));
     let pool = dir.path().join("pool");
@@ -1266,11 +1246,9 @@ fn running_the_equip_script_repairs_a_pipx_tool_whose_directory_mise_named_from_
 /// version is read by, and the notice names the tool without them.
 #[test]
 fn running_the_equip_script_repairs_a_pipx_tool_declared_with_options() {
-    let bash = std::path::PathBuf::from("/bin/bash");
-    if !bash.is_file() {
-        skip_incapable!("skipping equip-script run: no /bin/bash on this host");
+    let Some(bash) = crate::testutil::host_bash("equip-script run") else {
         return;
-    }
+    };
     let dir = crate::testutil::TmpDir::new();
     argv_recording_stub(&dir.path().join("mise"));
     let pool = dir.path().join("pool");
@@ -1339,11 +1317,9 @@ fn running_the_equip_script_repairs_a_pipx_tool_declared_with_options() {
 /// Run, rather than read off the script text, with a stand-in mise that records its argv.
 #[test]
 fn every_mise_script_ends_the_options_before_its_tokens() {
-    let bash = PathBuf::from("/bin/bash");
-    if !bash.is_file() {
-        skip_incapable!("skipping mise-script run: no /bin/bash on this host");
+    let Some(bash) = crate::testutil::host_bash("mise-script run") else {
         return;
-    }
+    };
     let dir = crate::testutil::TmpDir::new();
     argv_recording_stub(&dir.path().join("mise"));
     let tokens = vec!["--help".to_string()];

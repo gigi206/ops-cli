@@ -2687,11 +2687,9 @@ fn only_an_ungranted_global_app_is_told_about_the_project_pool() {
 /// each call and resolves nothing.
 #[test]
 fn the_project_lane_installs_what_is_missing_and_the_app_lane_pins() {
-    let bash = PathBuf::from("/bin/bash");
-    if !bash.is_file() {
-        skip_incapable!("skipping mise lanes run: no /bin/bash on this host");
+    let Some(bash) = crate::testutil::host_bash("mise lanes run") else {
         return;
-    }
+    };
     let dir = TmpDir::new();
     let mise = dir.path().join("mise");
     crate::testutil::write_executable(
