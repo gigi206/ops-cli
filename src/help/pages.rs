@@ -2150,11 +2150,12 @@ pub(super) const PAGES: &[Page] = &[
             is the answer this view is opened for, and a count sends the reader to a second\n\
             command. With --details each entry is expanded to what it *is*: an env value (the\n\
             in-cage placeholder — an injected credential's value is never shown, sbx\n\
-            reads it host-side at launch), a package's full backend line, a credential's shape and\n\
-            sources. --details also carries the allowlist machinery the compact view counts\n\
-            instead: the muted hosts, the HTTP/2 designations and the always-allowed built-in set,\n\
-            none of which change what the app can reach. The [proc] rules are counted in the\n\
-            compact view and listed one per line with --details.\n\
+            reads it host-side at launch), a package's full backend line with what its own table\n\
+            says (main, libs, resolve), a credential's shape and sources. --details also carries\n\
+            the allowlist machinery the compact view counts instead: the muted hosts, the HTTP/2\n\
+            designations and the always-allowed built-in set, none of which change what the app\n\
+            can reach. The [proc] rules are counted in the compact view and listed one per line\n\
+            with --details.\n\
             \n\
             The nixpkgs line beside the packages is the channel the app's nix: packages and its\n\
             base userland are built from. It is the one field of this view the *directory*\n\

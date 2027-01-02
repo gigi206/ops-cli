@@ -474,6 +474,24 @@ pub(crate) struct PackageView {
     /// layer is not told apart.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) layer: Option<ProvenanceView>,
+    /// What the table beside it says, for a prebuilt one that has one.
+    #[serde(flatten)]
+    pub(crate) table: PackageTableView,
+}
+
+/// What a prebuilt package's own table (`[deb.<name>]` and its like) says of it. A key the table
+/// does not set is absent.
+#[derive(Serialize, Default)]
+pub(crate) struct PackageTableView {
+    /// The program inside the artefact.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) main: Option<String>,
+    /// The nixpkgs attributes the build patches against besides the built-in set.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) libs: Vec<String>,
+    /// The command that prints the address of the newest release, as a display string.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) resolve: Option<String>,
 }
 
 /// The project's mise files, each by its path in the project, and whether the project's trust
@@ -1670,6 +1688,11 @@ fn package_view(p: &super::Package, flake_pins: &BTreeMap<String, String>) -> Pa
         withheld_reason: (!trusted).then(|| super::untrusted_reason(p.state).to_string()),
         pinned_rev: flake_pinned_rev(&p.backend, flake_pins),
         layer: None,
+        table: PackageTableView {
+            main: (!p.main.is_empty()).then(|| p.main.clone()),
+            libs: p.libs.clone(),
+            resolve: p.backend.resolve_command().map(display_argv),
+        },
     }
 }
 
@@ -2729,6 +2752,7 @@ mod tests {
                 withheld_reason: None,
                 pinned_rev: None,
                 layer: None,
+                table: Default::default(),
             }],
             mise: Some(MiseView {
                 name: ".mise.toml".into(),
@@ -2830,6 +2854,7 @@ mod tests {
                     withheld_reason: None,
                     pinned_rev: None,
                     layer: None,
+                    table: Default::default(),
                 }],
                 network: Some(NetworkView::test_allowlist(
                     NetDefaultView::Deny,

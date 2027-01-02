@@ -10,7 +10,8 @@ use crate::{net_mode_word, short_rev};
 use super::format::{
     bind_mode_tag, capture_line, channel_text, fresh_releases_line, opt_provenance_tag,
     package_line, provenance_parts, provenance_tag, service_line, visible_list,
-    websocket_secret_line, write_net_posture_head, write_net_transport, write_notify, write_tasks,
+    websocket_secret_line, write_net_posture_head, write_net_transport, write_notify,
+    write_package_table, write_tasks,
 };
 
 /// The layered environment, after the trust gate. Shown even when empty: a reader looking for a
@@ -111,7 +112,11 @@ fn service_section(service: &[config::view::ServiceView], pal: &style::Palette) 
 
 /// Declared tools, each with its backend and trust verdict — the launcher's decision, shown without
 /// realising anything (no nix, no network).
-fn packages_section(packages: &[config::view::PackageView], pal: &style::Palette) -> String {
+fn packages_section(
+    packages: &[config::view::PackageView],
+    pal: &style::Palette,
+    details: bool,
+) -> String {
     use std::fmt::Write as _;
     let (h, dim, r) = (pal.head, pal.dim, pal.reset);
     let mut o = String::new();
@@ -122,6 +127,9 @@ fn packages_section(packages: &[config::view::PackageView], pal: &style::Palette
         for p in packages {
             let tag = opt_provenance_tag(p.layer, pal);
             let _ = writeln!(o, "{}{tag}", package_line(p, pal, "    "));
+            if details {
+                write_package_table(&mut o, p, pal, "    ");
+            }
         }
     }
     o
@@ -1101,6 +1109,7 @@ fn app_row_packages(
             let _ = writeln!(o, "      {dim}packages:{r}");
             for p in &app.packages {
                 let _ = writeln!(o, "{}", package_line(p, pal, "        "));
+                write_package_table(o, p, pal, "        ");
             }
         } else {
             let pkgs = app
@@ -1595,7 +1604,7 @@ pub(super) fn render_config(
     if let Some(s) = service_section(&view.service, pal) {
         o.push_str(&s);
     }
-    o.push_str(&packages_section(&view.packages, pal));
+    o.push_str(&packages_section(&view.packages, pal, details));
     if let Some(fresh) = fresh_releases_line(&view.accepts_fresh_releases, pal) {
         let _ = writeln!(o, "  {h}accepts_fresh_releases:{r} {fresh}");
     }
@@ -1790,6 +1799,7 @@ mod tests {
                 withheld_reason: Some("the project is untrusted".into()),
                 pinned_rev: None,
                 layer: None,
+                table: Default::default(),
             }],
             mise: Some(MiseView {
                 name: ".mise.toml".into(),
@@ -1918,6 +1928,7 @@ mod tests {
                     withheld_reason: None,
                     pinned_rev: None,
                     layer: None,
+                    table: Default::default(),
                 },
                 PackageView {
                     name: "demo-tool".into(),
@@ -1928,6 +1939,7 @@ mod tests {
                     withheld_reason: None,
                     pinned_rev: Some("abcdef0123456789".into()),
                     layer: None,
+                    table: Default::default(),
                 },
                 PackageView {
                     name: "demo-agent".into(),
@@ -1938,6 +1950,7 @@ mod tests {
                     withheld_reason: Some("the project is untrusted".into()),
                     pinned_rev: None,
                     layer: None,
+                    table: Default::default(),
                 },
             ],
             network: Some({
@@ -2939,6 +2952,7 @@ mod tests {
                     withheld_reason: None,
                     pinned_rev: Some(rev.into()),
                     layer: None,
+                    table: Default::default(),
                 },
                 PackageView {
                     name: "floating-tool".into(),
@@ -2949,6 +2963,7 @@ mod tests {
                     withheld_reason: None,
                     pinned_rev: None,
                     layer: None,
+                    table: Default::default(),
                 },
             ],
             apps: vec![AppView {
@@ -2961,6 +2976,7 @@ mod tests {
                     withheld_reason: None,
                     pinned_rev: Some(rev.into()),
                     layer: None,
+                    table: Default::default(),
                 }],
                 ..blank_app_view("demo-app")
             }],
@@ -3457,6 +3473,7 @@ mod tests {
                         withheld_reason: None,
                         pinned_rev: None,
                         layer: None,
+                        table: Default::default(),
                     },
                     PackageView {
                         name: "withheld-tool".into(),
@@ -3467,6 +3484,7 @@ mod tests {
                         withheld_reason: Some("the project is untrusted".into()),
                         pinned_rev: None,
                         layer: None,
+                        table: Default::default(),
                     },
                     PackageView {
                         name: "pinned-tool".into(),
@@ -3477,6 +3495,7 @@ mod tests {
                         withheld_reason: None,
                         pinned_rev: Some(rev.into()),
                         layer: None,
+                        table: Default::default(),
                     },
                 ],
                 ..blank_app_view("demo-app")

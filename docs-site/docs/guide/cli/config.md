@@ -136,7 +136,10 @@ The tail counts what comes from the baseline, because those entries are one hop 
 `sbx config show`; it disappears when there are none. An entry an `SBX_*` variable set or replaced
 is listed after the app's own, marked `(override)`. `--details` expands each entry to
 what it *is*: an env value, a package's full backend line, a credential's shape,
-sources and the programs it is kept to.
+sources and the programs it is kept to. Under a prebuilt package it writes what the package's own
+[table](../configuration/packages) says: `main`, `libs`, and the `resolve` command that finds its
+newest release. They are keys of the package in the `--json` document, each absent where the table
+does not set it.
 
 The `nixpkgs` line sits beside the packages because it is what they resolve against: the
 channel your `nix:` packages and the cage's base userland are built from. It is the one

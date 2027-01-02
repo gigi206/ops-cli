@@ -155,6 +155,24 @@ impl Backend {
         }
     }
 
+    /// The command that prints the address of the newest release, for the forms that have one.
+    pub(crate) fn resolve_command(&self) -> Option<&[String]> {
+        match self {
+            Backend::TarballResolve { command }
+            | Backend::DebResolve { command }
+            | Backend::AppImageResolve { command }
+            | Backend::BinaryResolve { command } => Some(command),
+            Backend::Nix(_)
+            | Backend::Mise(_)
+            | Backend::Flake(_)
+            | Backend::FlakeInline { .. }
+            | Backend::Deb(_)
+            | Backend::AppImage(_)
+            | Backend::Tarball(_)
+            | Backend::Binary(_) => None,
+        }
+    }
+
     /// A short label naming the provider, for `sbx config` and warnings.
     pub(crate) fn label(&self) -> &'static str {
         match self {

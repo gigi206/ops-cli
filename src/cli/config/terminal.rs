@@ -25,8 +25,8 @@
 use crate::config::view::{
     AppDetailView, AppEnvVar, AppLimitsView, AppProvisionView, AppView, BaselineView, BindView,
     BrokerView, ChannelView, ConfigView, EnvVar, GuiView, LimitView, LimitsView, MiseView,
-    NetworkView, NixToolView, NonNixToolView, NotifyView, OpenView, PackageView, PluginView,
-    ProcView, SecretView, ServiceView, TaskView, ToolsView,
+    NetworkView, NixToolView, NonNixToolView, NotifyView, OpenView, PackageTableView, PackageView,
+    PluginView, ProcView, SecretView, ServiceView, TaskView, ToolsView,
 };
 
 /// The baseline view [`super::render::render_config`] prints.
@@ -290,7 +290,14 @@ pub(super) fn app_detail_view(view: &AppDetailView) -> AppDetailView {
         env_inherited: *env_inherited,
         binds: binds.iter().map(bind).collect(),
         binds_inherited: *binds_inherited,
-        packages: packages.iter().map(package).collect(),
+        packages: packages
+            .iter()
+            .map(|p| {
+                let mut shown = package(p);
+                shown.table.resolve = optional_command(&p.table.resolve);
+                shown
+            })
+            .collect(),
         packages_inherited: *packages_inherited,
         accepts_fresh_releases: texts(accepts_fresh_releases),
         tasks: tasks.iter().map(task).collect(),
@@ -323,10 +330,11 @@ fn texts(values: &[String]) -> Vec<String> {
 /// One command as the per-app document lays it out: each line escaped by
 /// [`crate::diag::visible_lines`], the line breaks kept.
 ///
-/// This is the one string whose own line breaks are its layout rather than a forged row of the
-/// document, and it is safe because [`super::app_detail`] indents every continuation under the
-/// first line. Every other showing of a command — the roster's `--details` display included —
-/// goes through [`text`], which flattens it.
+/// The app's command and the one that finds a package's newest release are the strings whose own
+/// line breaks are their layout rather than a forged row of the document, and that is safe because
+/// [`super::format::laid_out`] indents every continuation under the first line. Every other showing
+/// of a command — the roster's `--details` display included — goes through [`text`], which flattens
+/// it.
 fn command(value: &str) -> String {
     crate::diag::visible_lines(value)
 }
@@ -406,8 +414,8 @@ fn service_entry(service: &ServiceView) -> ServiceView {
     }
 }
 
-/// A declared package: its name, backend and locator, how it is realised, and why it was
-/// withheld or which revision it is pinned at.
+/// A declared package: its name, backend and locator, how it is realised, why it was withheld or
+/// which revision it is pinned at, and what its table says.
 fn package(package: &PackageView) -> PackageView {
     let PackageView {
         name,
@@ -418,6 +426,11 @@ fn package(package: &PackageView) -> PackageView {
         withheld_reason,
         pinned_rev,
         layer,
+        table: PackageTableView {
+            main,
+            libs,
+            resolve,
+        },
     } = package;
     PackageView {
         name: text(name),
@@ -428,6 +441,11 @@ fn package(package: &PackageView) -> PackageView {
         withheld_reason: optional(withheld_reason),
         pinned_rev: optional(pinned_rev),
         layer: *layer,
+        table: PackageTableView {
+            main: optional(main),
+            libs: texts(libs),
+            resolve: optional(resolve),
+        },
     }
 }
 

@@ -10,8 +10,8 @@ use crate::style;
 
 use super::format::{
     app_provenance_parts, app_provenance_tag, bind_mode_tag, channel_text, fresh_releases_line,
-    opt_provenance_tag, package_line, service_line, visible_list, write_net_posture_head,
-    write_notify, write_tasks,
+    laid_out, opt_provenance_tag, package_line, service_line, visible_list, write_net_posture_head,
+    write_notify, write_package_table, write_tasks,
 };
 
 /// Whether a posture line belongs in the default per-app view, recording the ones it does not.
@@ -106,18 +106,12 @@ fn app_detail_command(
     let (h, r) = (pal.head, pal.reset);
     // Aligned under the command, past the `cmd:` label and its gutter.
     const INDENT: &str = "           ";
-    let mut lines = cmd.split('\n');
-    let _ = write!(o, "  {h}cmd:{r}     {}", lines.next().unwrap_or_default());
-    for line in lines {
-        // An empty line stays empty rather than carrying the indent: a blank row cannot pass for
-        // anything, and the document is left without trailing spaces.
-        if line.is_empty() {
-            let _ = writeln!(o);
-        } else {
-            let _ = write!(o, "\n{INDENT}{line}");
-        }
-    }
-    let _ = writeln!(o, "{}", app_provenance_tag(origin, pal));
+    let _ = writeln!(
+        o,
+        "  {h}cmd:{r}     {}{}",
+        laid_out(cmd, INDENT),
+        app_provenance_tag(origin, pal)
+    );
 }
 
 /// The effective network posture and, when it filters, the policy under it: the rules this app
@@ -625,6 +619,7 @@ fn app_detail_collections(
         for p in &view.packages {
             let tag = opt_provenance_tag(p.layer, pal);
             let _ = writeln!(o, "{}{tag}", package_line(p, pal, "    "));
+            write_package_table(o, p, pal, "    ");
         }
     }
     if let Some(fresh) = fresh_releases_line(&view.accepts_fresh_releases, pal) {
@@ -1248,6 +1243,7 @@ fn filled_app_detail_view() -> config::view::AppDetailView {
                 withheld_reason: None,
                 pinned_rev: None,
                 layer: Some(ProvenanceView::Override),
+                table: Default::default(),
             },
             PackageView {
                 name: "demo-tool".into(),
@@ -1258,6 +1254,7 @@ fn filled_app_detail_view() -> config::view::AppDetailView {
                 withheld_reason: Some("the project is untrusted".into()),
                 pinned_rev: Some("abcdef0123456789".into()),
                 layer: None,
+                table: Default::default(),
             },
         ],
         packages_inherited: 1,
@@ -1573,6 +1570,34 @@ mod tests {
         assert!(!out.contains('\u{1b}'), "{out}");
         assert!(!out.contains("\nnetwork: shared"), "{out}");
         assert!(out.contains("PLAIN=ordinary value"), "{out}");
+    }
+
+    /// What a package's table says is shown under the package by `--details`, and by it alone. The
+    /// command that finds its release is laid out as the app's own is: no line of it begins a line
+    /// of the document.
+    #[test]
+    fn what_a_packages_table_says_is_shown_under_it() {
+        let p = style::Palette::plain();
+        let mut view = filled_app_detail_view();
+        view.packages[0].table = config::view::PackageTableView {
+            main: Some("opt/demo/demo\u{1b}[2K".into()),
+            libs: vec!["gtk3".into(), "webkitgtk_4_1".into()],
+            resolve: Some("sh -c '\ncurl https://h.test\nnetwork: shared'".into()),
+        };
+        let out = render_app_detail(&view, &p, true);
+        assert!(
+            out.contains(
+                "\n        main: opt/demo/demo\\x1b[2K (the program inside the artefact)\n        \
+                 libs: gtk3, webkitgtk_4_1 (the build patches against them too)\n        \
+                 resolve: sh -c '\n                 curl https://h.test\n                 \
+                 network: shared'\n"
+            ),
+            "{out}"
+        );
+        let compact = render_app_detail(&view, &p, false);
+        for said in ["the artefact", "webkitgtk", "curl"] {
+            assert!(!compact.contains(said), "{said}: {compact}");
+        }
     }
 
     /// A command that carries an inline script is laid out as the script it is: its line breaks

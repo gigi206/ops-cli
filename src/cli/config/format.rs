@@ -443,6 +443,53 @@ pub(super) fn package_line(
     }
 }
 
+/// What a package's own table says, a line for each key it sets, under the package's line indented
+/// by `indent`. Shown by `--details` alone, in the baseline section and in an app's, for a withheld
+/// package like any other: it is what its approval would have run.
+pub(super) fn write_package_table(
+    o: &mut String,
+    p: &config::view::PackageView,
+    pal: &style::Palette,
+    indent: &str,
+) {
+    use std::fmt::Write as _;
+    let (dim, r) = (pal.dim, pal.reset);
+    let under = format!("{indent}    ");
+    if let Some(main) = &p.table.main {
+        let _ = writeln!(
+            o,
+            "{under}{dim}main:{r} {main} {dim}(the program inside the artefact){r}"
+        );
+    }
+    if !p.table.libs.is_empty() {
+        let libs = p.table.libs.join(", ");
+        let _ = writeln!(
+            o,
+            "{under}{dim}libs:{r} {libs} {dim}(the build patches against them too){r}"
+        );
+    }
+    if let Some(resolve) = &p.table.resolve {
+        let command = laid_out(resolve, &format!("{under}         "));
+        let _ = writeln!(o, "{under}{dim}resolve:{r} {command}");
+    }
+}
+
+/// `text`, a command that may carry an inline script, with each line after the first indented by
+/// `indent`, so that none begins a line of the document it is shown in. An empty line stays empty:
+/// it cannot pass for anything, and the document is left without trailing spaces.
+pub(super) fn laid_out(text: &str, indent: &str) -> String {
+    let mut lines = text.split('\n');
+    let mut out = lines.next().unwrap_or_default().to_string();
+    for line in lines {
+        out.push('\n');
+        if !line.is_empty() {
+            out.push_str(indent);
+            out.push_str(line);
+        }
+    }
+    out
+}
+
 /// One channel line's text (without the colored label): `<source> @ <short-rev>  (<origin>)`, or
 /// `<source>  (<origin>)` when no revision has been locked. The source rides the name span (it is
 /// the channel identifier), the shortened revision is dimmed (secondary detail), and the origin —

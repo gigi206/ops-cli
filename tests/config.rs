@@ -411,6 +411,61 @@ fn config_show_names_a_script_command_by_shape() {
     );
 }
 
+/// What a prebuilt package's own table says is in the document under the package, and in the text
+/// under `--details`, in the baseline and in an app, in an unapproved project too: which program of
+/// the archive runs and what command picks the archive are what an approval is given on.
+#[test]
+fn config_show_says_what_a_packages_own_table_sets() {
+    let fx = Project::new("cfg");
+    let declares = |name: &str| {
+        format!(
+            "[packages]\n{name} = \"deb:resolve\"\n[deb.{name}]\nmain = \"opt/{name}/run\"\n\
+             libs = [\"gtk3\", \"libsoup_3\"]\nresolve = [\"sh\", \"-c\", \"echo {name}\"]\n"
+        )
+    };
+    fx.write_profile("demo", &format!("cmd = [\"x\"]\n{}", declares("own")));
+    fx.write_project(&declares("base"));
+    let named = |packages: &serde_json::Value, name: &str| {
+        let packages = packages.as_array().expect("a list of packages");
+        packages
+            .iter()
+            .find(|p| p["name"] == name)
+            .cloned()
+            .expect(name)
+    };
+    let holds = |package: serde_json::Value, name: &str| {
+        assert_eq!(package["main"], format!("opt/{name}/run"));
+        assert_eq!(package["libs"], serde_json::json!(["gtk3", "libsoup_3"]));
+        assert_eq!(package["resolve"], format!("sh -c 'echo {name}'"));
+    };
+    let roster = common::json_of(&fx.run_ok(&["config", "show", "--json"]));
+    holds(named(&roster["packages"], "base"), "base");
+    holds(named(&roster["apps"][0]["packages"], "own"), "own");
+    let app = common::json_of(&fx.run_ok(&["config", "show", "--app", "demo", "--json"]));
+    holds(named(&app["packages"], "own"), "own");
+
+    let text = |args: &[&str]| String::from_utf8(fx.run_ok(args).stdout).unwrap();
+    let under = |name: &str, margin: &str| {
+        format!(
+            "\n{margin}    main: opt/{name}/run (the program inside the artefact)\n\
+             {margin}    libs: gtk3, libsoup_3 (the build patches against them too)\n\
+             {margin}    resolve: sh -c 'echo {name}'\n"
+        )
+    };
+    let details = text(&["config", "show", "--details"]);
+    assert!(details.contains(&under("base", "    ")), "{details}");
+    assert!(details.contains(&under("own", "        ")), "{details}");
+    let of_app = text(&["config", "show", "--app", "demo", "--details"]);
+    assert!(of_app.contains(&under("own", "    ")), "{of_app}");
+    for compact in [
+        text(&["config", "show"]),
+        text(&["config", "show", "--app", "demo"]),
+    ] {
+        assert!(!compact.contains("the program inside"), "{compact}");
+        assert!(!compact.contains("echo "), "{compact}");
+    }
+}
+
 /// The per-app view inherits every field the app does not set from the baseline, so an ambient
 /// override decides what it is reporting. Read off the raw baseline, it would name a network the
 /// launch does not use.
