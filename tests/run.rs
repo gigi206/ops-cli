@@ -5949,11 +5949,22 @@ fn a_bubblewrap_without_bind_fd_is_told_and_does_not_stop_a_launch() {
     ] {
         assert_eq!(said.matches(told).count(), 1, "{told}: {said}");
     }
-    let help = Command::new(&real).arg("--help").output();
-    if help.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("--ro-bind-fd")) {
+    if shares_from_a_held_descriptor(&real) {
         let said = probe(&real);
         assert!(!said.contains("has no `--bind-fd`"), "{said}");
     }
+}
+
+/// The bubblewrap a launch of these tests runs.
+fn engine_bwrap() -> PathBuf {
+    std::env::var_os("SBX_BWRAP_BIN").map_or_else(|| "bwrap".into(), PathBuf::from)
+}
+
+/// Whether this bubblewrap mounts from a descriptor it is handed, which its help names an option
+/// for.
+fn shares_from_a_held_descriptor(bwrap: &Path) -> bool {
+    let help = Command::new(bwrap).arg("--help").output();
+    help.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("--ro-bind-fd"))
 }
 
 /// A bubblewrap stand-in, written in `dir`, that makes the real bubblewrap refuse the setup of the
@@ -9578,9 +9589,7 @@ fn an_apps_own_copy_of_a_project_tool_is_rolled_with_the_projects() {
     );
     // The project's pool is shared only from a held descriptor: without one the app reads its own
     // pool alone, and nothing here is under test.
-    let bwrap = std::env::var_os("SBX_BWRAP_BIN").unwrap_or_else(|| "bwrap".into());
-    let help = std::process::Command::new(&bwrap).arg("--help").output();
-    if !help.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("--ro-bind-fd")) {
+    if !shares_from_a_held_descriptor(&engine_bwrap()) {
         skip_incapable!("skipping app's own copy e2e: the bubblewrap here has no `--ro-bind-fd`");
         return;
     }
@@ -9693,9 +9702,7 @@ fn an_app_finds_the_project_tools_sbx_run_installed_without_fetching_them() {
     );
     // The pool is shared only from a held descriptor, so a bubblewrap without `--ro-bind-fd` shares
     // nothing, by design, and this host lacks the capability rather than the launch getting it wrong.
-    let bwrap = std::env::var_os("SBX_BWRAP_BIN").unwrap_or_else(|| "bwrap".into());
-    let help = std::process::Command::new(&bwrap).arg("--help").output();
-    if !help.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("--ro-bind-fd")) {
+    if !shares_from_a_held_descriptor(&engine_bwrap()) {
         skip_incapable!("skipping project pool e2e: the bubblewrap here has no `--ro-bind-fd`");
         return;
     }
@@ -14571,6 +14578,31 @@ fn a_definite_http_answer_is_not_a_transient_fetch_failure() {
     ));
 }
 
+/// A launch that printed nothing and ended with `code`, saying `stderr`.
+fn output(code: i32, stderr: &str) -> Output {
+    use std::os::unix::process::ExitStatusExt;
+    Output {
+        status: std::process::ExitStatus::from_raw(code << 8),
+        stdout: Vec::new(),
+        stderr: stderr.as_bytes().to_vec(),
+    }
+}
+
+/// What `asks` concludes over a scripted series of launches, the last one repeating, and how many
+/// it asked for.
+fn over(
+    launches: &[Output],
+    asks: impl FnOnce(&mut dyn FnMut() -> Output) -> common::Probe,
+) -> (common::Probe, usize) {
+    let mut calls = 0;
+    let verdict = asks(&mut || {
+        let out = launches[calls.min(launches.len() - 1)].clone();
+        calls += 1;
+        out
+    });
+    (verdict, calls)
+}
+
 /// A capability probe that fails on a download is the network's skip, not the host's. It is tried
 /// once more, because a fresh launch begins the fetch again, and a second failure on a download is
 /// counted as unreachable rather than enforced as incapable. So is one whose cache nix gave up on
@@ -14581,26 +14613,7 @@ fn a_definite_http_answer_is_not_a_transient_fetch_failure() {
 #[test]
 fn a_probe_that_fails_on_a_download_is_retried_and_never_blamed_on_the_host() {
     use common::{Probe, probe};
-    use std::os::unix::process::ExitStatusExt;
-
-    fn output(code: i32, stderr: &str) -> Output {
-        Output {
-            status: std::process::ExitStatus::from_raw(code << 8),
-            stdout: Vec::new(),
-            stderr: stderr.as_bytes().to_vec(),
-        }
-    }
-    // Run `probe` over a scripted series of launches, the last one repeating, and count how many
-    // it asked for.
-    fn drive(launches: &[Output]) -> (Probe, usize) {
-        let mut calls = 0;
-        let verdict = probe(|| {
-            let out = launches[calls.min(launches.len() - 1)].clone();
-            calls += 1;
-            out
-        });
-        (verdict, calls)
-    }
+    let drive = |launches: &[Output]| over(launches, |next| probe(next));
 
     // A cache that drops a connection halfway: a retry warned about, then a resumed download the
     // cache refuses, and the closure nix could not realise without it.
@@ -14771,27 +14784,7 @@ error: builder for '/nix/store/aaaa-sbx-gui-data.drv' failed with exit code 1
 #[test]
 fn an_upgrade_that_failed_on_a_download_is_read_from_nixs_error_and_not_its_warnings() {
     use common::{Probe, metadata_fetch_fault, probe_with};
-    use std::os::unix::process::ExitStatusExt;
-
-    fn output(code: i32, stderr: &str) -> Output {
-        Output {
-            status: std::process::ExitStatus::from_raw(code << 8),
-            stdout: Vec::new(),
-            stderr: stderr.as_bytes().to_vec(),
-        }
-    }
-    fn drive(launches: &[Output]) -> (Probe, usize) {
-        let mut calls = 0;
-        let verdict = probe_with(
-            || {
-                let out = launches[calls.min(launches.len() - 1)].clone();
-                calls += 1;
-                out
-            },
-            metadata_fetch_fault,
-        );
-        (verdict, calls)
-    }
+    let drive = |launches: &[Output]| over(launches, |next| probe_with(next, metadata_fetch_fault));
 
     // Measured with nix 2.34.5 behind a proxy that refuses every connection, two of its four
     // retries kept.
