@@ -67,7 +67,8 @@ The one requirement is **`udisks2`**, and it is unavoidable: it is a system daem
 privilege lives with it rather than with any binary sbx could ship.
 
 `btrfs-progs` is **not** required. It is not installed on every distribution, so if the host has
-no `mkfs.btrfs`, sbx provisions `btrfs-progs` and runs it sandboxed, `init` says which it used.
+no `mkfs.btrfs`, on `PATH` nor in `/usr/sbin` or `/sbin`, sbx provisions `btrfs-progs` and runs it
+sandboxed, `init` says which it used.
 The provisioned copy goes into a store set apart from sbx's own (`storage-tools` in the data
 directory), which is removed once the volume is formatted: the data directory's store is never
 touched, so the volume can be adopted straight after, and the nixpkgs source it is built from, a

@@ -2010,7 +2010,7 @@ pub(crate) fn resolve_mkfs() -> Result<Mkfs, String> {
     // The host copy is a shortcut, so a match that fails the owner/mode check is not an error
     // here: it is skipped like any other, and nothing usable falls through to provisioning sbx's
     // own `btrfs-progs` below — the path a host without `btrfs-progs` already takes.
-    if let Some(host) = crate::store::find_trusted_on_path("mkfs.btrfs") {
+    if let Some(host) = crate::store::find_trusted_admin_tool("mkfs.btrfs") {
         return Ok(Mkfs::Host(host));
     }
     let data = crate::store::Layout::from_env()
@@ -2019,11 +2019,12 @@ pub(crate) fn resolve_mkfs() -> Result<Mkfs, String> {
     let tools = ToolStore::claim(data.data_dir())
         .map_err(|e| format!("cannot prepare a store for btrfs-progs: {e}"))?;
     let layout = crate::store::Layout::tool_store(&tools.dir);
-    let nix = crate::store::resolve_nix(Some(&layout))
-        .ok_or_else(|| "no mkfs.btrfs on PATH, and no nix to provision one with".to_string())?;
+    let nix = crate::store::resolve_nix(Some(&layout)).ok_or_else(|| {
+        "no mkfs.btrfs on this host, and no nix to provision one with".to_string()
+    })?;
     let bwrap = crate::store::resolve_bwrap(Some(&layout))
         .map(|c| c.path)
-        .ok_or("no mkfs.btrfs on PATH, and no bubblewrap to run a provisioned one")?;
+        .ok_or("no mkfs.btrfs on this host, and no bubblewrap to run a provisioned one")?;
     let nixpkgs = mkfs_lock_target(&layout, &data)
         .resolve(&nix, &layout)
         .map_err(|e| format!("cannot resolve the nixpkgs channel: {e}"))?;
@@ -5939,6 +5940,37 @@ this line has no separator at all
             b"the first one's volume",
             "the first one's image was touched"
         );
+    }
+
+    /// The host's own `mkfs.btrfs` is used where an account's `PATH` leaves out the directory its
+    /// package puts it in. In a process of its own, for a `PATH` that names nothing.
+    #[test]
+    fn the_hosts_mkfs_is_found_where_path_does_not_name_it() {
+        let there = ["/usr/sbin/mkfs.btrfs", "/sbin/mkfs.btrfs"];
+        if !there.iter().any(|tool| Path::new(tool).is_file()) {
+            skip_incapable!("skipping: no `mkfs.btrfs` in `/usr/sbin` nor in `/sbin`");
+            return;
+        }
+        const ENTRY: &str = concat!(module_path!(), "::a_mkfs_looked_for_under_an_empty_path");
+        let dir = crate::testutil::TmpDir::new();
+        let ran = crate::testutil::run_within(
+            crate::testutil::alone(ENTRY, dir.path())
+                .env("PATH", dir.path())
+                .env("SBX_DATA_DIR", dir.path())
+                .stdin(std::process::Stdio::null()),
+            ENTRY,
+        );
+        assert!(ran.ended_well(), "{}{}", ran.stdout, ran.stderr);
+    }
+
+    #[test]
+    #[ignore = "run alone by the_hosts_mkfs_is_found_where_path_does_not_name_it"]
+    fn a_mkfs_looked_for_under_an_empty_path() {
+        crate::testutil::when_run_alone(|_| match resolve_mkfs() {
+            Ok(Mkfs::Host(_)) => Ok(()),
+            Ok(Mkfs::Owned { .. }) => Err(io::Error::other("one was provisioned")),
+            Err(why) => Err(io::Error::other(why)),
+        });
     }
 
     /// Under a provisioned mkfs this process already holds the tool store's lock, so an image at

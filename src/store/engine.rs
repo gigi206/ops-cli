@@ -460,6 +460,29 @@ pub(crate) fn find_trusted_on_path(name: &str) -> Option<std::path::PathBuf> {
     trusted_among(name, crate::pathfind::find_all_on_path(name))
 }
 
+/// Where a system keeps the tools of its administrator, which the `PATH` of an ordinary account
+/// leaves out on some distributions.
+const ADMIN_DIRS: [&str; 2] = ["/usr/sbin", "/sbin"];
+
+/// [`find_trusted_on_path`] for a tool a distribution installs in [`ADMIN_DIRS`] and an ordinary
+/// account may run: what `PATH` names comes first, then those directories, weighed the same.
+pub(crate) fn find_trusted_admin_tool(name: &str) -> Option<PathBuf> {
+    trusted_beyond_path(name, &ADMIN_DIRS.map(Path::new))
+}
+
+/// [`find_trusted_admin_tool`], with the directories searched after `PATH` handed in.
+fn trusted_beyond_path(name: &str, beyond: &[&Path]) -> Option<PathBuf> {
+    let mut found = crate::pathfind::find_all_on_path(name);
+    let beyond = beyond.iter().map(|dir| dir.to_path_buf());
+    let written = crate::pathfind::CageWritten::now();
+    for program in crate::pathfind::find_all_in_dirs(name, beyond, &written) {
+        if !found.contains(&program) {
+            found.push(program);
+        }
+    }
+    trusted_among(name, found)
+}
+
 /// The scan of [`find_trusted_on_path`] over `candidates`, the programs found under `name`.
 fn trusted_among(name: &str, candidates: Vec<PathBuf>) -> Option<PathBuf> {
     // SAFETY: `geteuid` reads process-owned state through no pointer; it is the identity every
@@ -935,6 +958,30 @@ pub(crate) fn resolve_git() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A tool `PATH` does not name is found in the directories searched after it, held to the same
+    /// owner and mode, and one `PATH` names is taken before them.
+    #[test]
+    fn a_tool_outside_path_is_looked_for_beyond_it() {
+        use std::os::unix::fs::PermissionsExt as _;
+        const TOOL: &str = "sbx-test-no-such-admin-tool";
+        let tmp = crate::testutil::TmpDir::new();
+        let dirs = ["open", "sound"].map(|dir| tmp.path().join(dir));
+        for dir in &dirs {
+            std::fs::create_dir(dir).unwrap();
+            crate::testutil::write_script(&dir.join(TOOL), "exit 0");
+            crate::testutil::write_script(&dir.join("sh"), "exit 0");
+        }
+        let anyones = std::fs::Permissions::from_mode(0o777);
+        std::fs::set_permissions(dirs[0].join(TOOL), anyones).unwrap();
+        let beyond = dirs.each_ref().map(|dir| dir.as_path());
+        assert_eq!(trusted_beyond_path(TOOL, &[]), None);
+        assert_eq!(trusted_beyond_path(TOOL, &beyond[..1]), None);
+        assert_eq!(trusted_beyond_path(TOOL, &beyond), Some(dirs[1].join(TOOL)));
+        let on_path = find_trusted_on_path("sh");
+        assert!(on_path.is_some());
+        assert_eq!(trusted_beyond_path("sh", &beyond), on_path);
+    }
 
     /// Every path an engine message names is written out, so a line feed in it cannot start a line
     /// that reads as sbx's: an override's path and the sibling refused beside it, which the
