@@ -152,6 +152,7 @@ fn secret_list(args: &[OsString]) -> ExitCode {
                 "scope": scope,
                 "to": sec.to.to_string(),
                 "headers": sec.headers(),
+                "optional": sec.optional,
                 "sources": chain(&sec.sources),
                 "description": sec.description,
             })
@@ -169,6 +170,7 @@ fn secret_list(args: &[OsString]) -> ExitCode {
                     "scope": format!("task {}", task.name),
                     "task": task.name,
                     "encode": sec.encode.as_str(),
+                    "optional": false,
                     "sources": chain(&sec.sources),
                     "description": sec.description,
                 }));
@@ -182,6 +184,7 @@ fn secret_list(args: &[OsString]) -> ExitCode {
                 "name": credential.name,
                 "kind": credential.kind,
                 "scope": credential.scope,
+                "optional": false,
                 "sources": chain(credential.sources),
                 "description": null,
             })
@@ -240,7 +243,8 @@ fn read_from(sources: &[config::SecretSource]) -> String {
 }
 
 /// One inventory line for a credential injected on the wire: its name, where `scope` says it is
-/// declared, the destination it is pinned to, and every header it sets. Under `--sources` the
+/// declared, the destination it is pinned to, every header it sets, and whether a launch goes on
+/// without it, which is the one failure of a credential that stops nothing. Under `--sources` the
 /// resolver chain follows, then the description.
 ///
 /// Shared by the two places a [`config::HeaderSecret`] is listed. A task's injection is the same
@@ -258,6 +262,9 @@ fn wire_line(
         secret.to,
         secret.headers().join(", ")
     );
+    if secret.optional {
+        rest.push_str(&format!("  {}", config::view::OPTIONAL));
+    }
     if sources {
         rest.push_str(&read_from(&secret.sources));
     }

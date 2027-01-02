@@ -409,6 +409,70 @@ fn secret_list_names_a_credential_only_sbx_reads() {
     }
 }
 
+/// `list` says which credential a launch goes on without, in the words of `config show`, for the
+/// launch's own and for one of an operation. Each entry of the document answers, one the host alone
+/// uses included, as `check` has it.
+#[test]
+fn secret_list_says_which_credential_a_launch_goes_on_without() {
+    let fx = Project::new("secret");
+    fx.write_global(&format!(
+        "network = \"deny\"\n\
+         distro = {{ image = \"oci:registry.example.test/base:1\", auth = \"env://SCK_SET\" }}\n\
+         {}{}\
+         [task.dump]\ncmd = [\"true\"]\nnetwork = [\"db.example.test\"]\n\
+         [task.dump.secret.PGPASSWORD]\nfrom = \"env://SCK_SET\"\n\
+         [task.dump.inject.\"db.example.test\"]\n\
+         from = \"env://SCK_SET\"\nheader = \"Authorization\"\ntype = \"bearer\"\noptional = true\n",
+        wire("api.example.test", "\"env://SCK_SET\"", "optional = true\n"),
+        wire("needed.example.test", "\"env://SCK_SET\"", ""),
+    ));
+    let said = |args: &[&str]| {
+        let out = fx.run_ok(args);
+        common::stdout_of(&out)
+    };
+    let listed = said(&["secret", "list"]);
+    let marked: Vec<&str> = listed
+        .lines()
+        .filter(|line| line.ends_with("(Authorization)  optional (destination denied)"))
+        .filter_map(|line| line.split("  ").next())
+        .collect();
+    assert_eq!(marked, ["api.example.test", "db.example.test"], "{listed}");
+    assert_eq!(listed.matches("optional").count(), 2, "{listed}");
+    let sources = said(&["secret", "list", "--sources"]);
+    let line = "(Authorization)  optional (destination denied)  from env SCK_SET\n";
+    assert_eq!(sources.matches(line).count(), 2, "{sources}");
+
+    let answers = |args: &[&str]| -> Vec<(String, serde_json::Value)> {
+        let all = common::json_of(
+            &fx.cmd(args)
+                .env("SCK_SET", "x")
+                .output()
+                .expect("spawn sbx"),
+        );
+        let all = all["credentials"].as_array().expect("credentials").clone();
+        all.into_iter()
+            .map(|c| {
+                (
+                    c["name"].as_str().unwrap().to_string(),
+                    c["optional"].clone(),
+                )
+            })
+            .collect()
+    };
+    let listed = answers(&["secret", "list", "--json"]);
+    let optional = |name: &str| {
+        listed
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, o)| o.clone())
+    };
+    assert_eq!(optional("api.example.test"), Some(true.into()));
+    assert_eq!(optional("needed.example.test"), Some(false.into()));
+    assert_eq!(optional("PGPASSWORD"), Some(false.into()));
+    assert_eq!(optional("auth"), Some(false.into()));
+    assert_eq!(listed, answers(&["secret", "check", "--json"]));
+}
+
 /// `list` names what a launch from the same shell hands out. A variable that adds a credential adds
 /// it to the listing, one that ends the filtering takes them out with a word on it, and a
 /// configuration a launch refuses has no listing.

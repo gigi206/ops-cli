@@ -1140,7 +1140,8 @@ pub(super) const PAGES: &[Page] = &[
         ],
         details: "One line per credential: its name, where it goes (a destination host for a wire\n\
             injection, the operation for a task credential, or that a broker places it or the\n\
-            `[distro]` registry asks for it), and its description.\n\
+            `[distro]` registry asks for it), `optional` for one a launch goes on without, and its\n\
+            description.\n\
             \n\
             Set `name` and `description` on a `[secret.\"host\"]` entry to make this listing legible —\n\
             a credential with no name is listed under its destination host. A name is also what a\n\

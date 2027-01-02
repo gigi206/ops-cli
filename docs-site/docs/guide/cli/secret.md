@@ -39,7 +39,8 @@ sbx secret list [-a|--app <name>] [--sources] [--json]
 | `--sources` | also show where each value would come from, by locator (a variable name, a file path) |
 | `--json` | emit the inventory as a document |
 
-`--json` always carries the resolver chain, where the human listing shows it only under
+In `--json`, `optional` is true for the entry a launch goes on without. The document always carries
+the resolver chain, where the human listing shows it only under
 `--sources`: that flag exists to keep a terminal line short, and a consumer has no such
 constraint. It is still the chain's **description** (a variable name, a file path, a plugin
 locator), never a resolved value. Nothing in a listing reads a secret.
@@ -62,7 +63,10 @@ PGPASSWORD  env of task `db-query` (raw)  from env DEMO_DB_PASSWORD  — staging
 What a line says after the name is what the credential is for:
 
 - **wire**, a [`[secret."host"]`](../configuration/secret) credential, injected into a matching
-  request by the egress proxy. The value never enters the cage at all.
+  request by the egress proxy. The value never enters the cage at all. One whose entry says
+  [`optional = true`](../configuration/secret#optional-what-an-unresolvable-credential-costs) is
+  followed by `optional (destination denied)`: a launch goes on when it does not resolve, and
+  refuses that destination.
 - **env of task `<name>`**, a [`[task.<name>.secret]`](../tasks/credentials)
   credential, handed to that operation's command in its own cage. The parenthesis is the `encode`.
   A task's wire-injected credential shows as **wire of task `<name>`**, carrying the same columns

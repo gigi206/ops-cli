@@ -942,6 +942,11 @@ pub(crate) struct TaskView {
     pub(crate) origin: String,
 }
 
+/// What a listing says of a credential a launch goes on without. Named with its consequence: the
+/// first word alone reads as "the request goes out without it", which is the one thing that never
+/// happens.
+pub(crate) const OPTIONAL: &str = "optional (destination denied)";
+
 /// An injected credential, by destination and source — never the plaintext, which sbx reads only
 /// host-side at launch.
 #[derive(Serialize)]
@@ -975,9 +980,7 @@ impl SecretView {
     pub(crate) fn detail(&self) -> String {
         let mut detail = format!("{}, from {}", self.shape, self.sources);
         if self.optional {
-            // Named with its consequence: `optional` alone reads as "the request goes out without
-            // it", which is the one thing that never happens.
-            detail.push_str(", optional (destination denied)");
+            detail.push_str(&format!(", {OPTIONAL}"));
         }
         if !self.by.is_empty() {
             let others = match self.by_other {
