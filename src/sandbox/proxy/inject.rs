@@ -2661,10 +2661,7 @@ mod tests {
             Vec::new(),
             Vec::new(),
             MIN_LEN_DEFAULT,
-            vec![vec![
-                "*.example.test".to_string(),
-                "example.test".to_string(),
-            ]],
+            vec![vec!["*.example.test".to_string()]],
         );
         assert!(creds.observe(
             "authorization",
@@ -3983,6 +3980,21 @@ mod tests {
             missing.is_empty(),
             "not on the feed: {missing:?} in {recorded:#?}"
         );
+    }
+
+    /// A signature is made for each request, so a destination that refuses one is not answered by a
+    /// resolution of the key, and what is shown of the injection names its signer and not its key.
+    #[test]
+    fn a_signed_injection_is_not_refreshed_and_shows_no_key() {
+        let rule = crate::allowlist::classify("api.example.com").unwrap();
+        assert!(HeaderInjection::fixed(rule, "x-api-key", "a-value").refreshable());
+        let signed = signed_injection(Ok(Vec::new()), None);
+        assert!(!signed.refreshable());
+        let shown = format!("{signed:?}");
+        assert!(!shown.contains("the-key"), "{shown}");
+        for kept in ["<redacted>", "demo-signer", "X-Demo-Date"] {
+            assert!(shown.contains(kept), "{kept}: {shown}");
+        }
     }
 
     /// Whether a re-resolution brought a new credential, on the arm where the header value cannot
