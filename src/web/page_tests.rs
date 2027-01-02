@@ -5234,6 +5234,65 @@ esac"#;
     assert_eq!(page.wrong(), Vec::<String>::new());
 }
 
+/// A plugin a store lists is installed once the person has seen all it may reach, and not when they
+/// turn it down. One of which that cannot be told can be installed all the same.
+#[test]
+fn a_plugin_is_installed_once_what_it_may_reach_was_shown() {
+    const SCRIPT: &str = r#"lists() { echo "{\"name\": \"$1\", \"kind\": \"resolver\", \"scheme\": \"$1\", \"version\": \"1.0\", \"description\": null, \"state\": \"free\", \"why\": null, \"gains\": null, \"refused\": null, \"other_key\": false}"; }
+case "$*" in
+  "list --json") echo '{"resolvers": [], "brokers": [], "signers": [], "conflicts": [], "name_conflicts": [], "warnings": [], "all_read": true}' ;;
+  "store list --json") echo "{\"stores\": [{\"name\": \"mine\", \"url\": \"https://example.org/x\", \"key\": \"00\", \"locked_rev\": 3, \"key_unconfirmed\": false, \"catalogue_readable\": true, \"plugins\": [$(lists kp), $(lists odd)]}]}" ;;
+  "store info mine kp --json") echo 'one path has no place here' >&2
+    echo '{"name": "kp", "version": "1.0", "description": "Reads a vault.", "grant": {"network": true, "programs": ["gpg"], "allow_paths": ["/vault"], "mask_paths": [], "allow_env": [], "allow_env_paths": [], "brokers": [], "state": false}}' ;;
+  "store info "*) echo 'its files are not the ones it lists' >&2; exit 1 ;;
+  *) echo "asked: $*" ;;
+esac"#;
+    let Some(mut stage) =
+        Stage::open(|desk| std::fs::write(desk.project().join("plugins"), SCRIPT).unwrap())
+    else {
+        return;
+    };
+    let page = &mut stage.browser;
+    let install = |page: &mut Browser, nth: usize| {
+        page.goes("#/");
+        page.goes("#/plugins");
+        page.clicks(&format!(
+            "[...document.querySelectorAll('.offers button')].filter((el) => el.textContent === 'Install…')[{nth}]"
+        ));
+        page.until("sbx.named('Install it')");
+    };
+    let says = |page: &mut Browser, text: &str| {
+        page.until(&format!("sbx.text('dialog').includes({text:?})"));
+    };
+    install(page, 0);
+    for text in [
+        "Install kp?",
+        "Reads a vault.",
+        "one path has no place here",
+        "The store mine, https://example.org/x",
+        "What it may reach",
+        "gpg",
+        "/vault",
+    ] {
+        says(page, text);
+    }
+    let wrong = "cannot run";
+    page.until(&format!("!sbx.text('dialog').includes({wrong:?})"));
+    assert_eq!(page.wrong(), Vec::<String>::new());
+    page.agrees("Cancel");
+    page.settles();
+    assert_eq!(page.tells("sbx.text('h1')"), "Plugins");
+
+    install(page, 1);
+    says(page, "its files are not the ones it lists");
+    page.agrees("Install it");
+    page.reads("asked: store install mine odd");
+    page.presses("Done");
+    install(page, 0);
+    page.agrees("Install it");
+    page.reads("asked: store install mine kp");
+}
+
 /// A plugin whose files changed is offered the build its store lists, and the person is told that
 /// what was changed in them is lost before anything runs: on its card, in the list of the store,
 /// and where several are taken at once.

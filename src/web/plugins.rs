@@ -208,23 +208,31 @@ pub(super) fn known(data_dir: &Path, exe: &Path, args: &OnProject) -> Answer {
 #[derive(Deserialize)]
 pub(super) struct Detail {
     project: String,
-    /// The scheme it resolves, as `<scheme>://`, or its name.
+    /// The store that lists it, for one that is not installed.
+    store: Option<String>,
+    /// The scheme it resolves, as `<scheme>://`, or its name: the one its store lists it by.
     key: String,
 }
 
-/// All that an installed plugin declares, and what it may reach.
+/// All that a plugin declares, and what it may reach: of one that is installed, or of one a store
+/// lists.
 pub(super) fn detail(exe: &Path, args: &Detail) -> Answer {
     let project = project_dir(&args.project)?;
-    if args.key.is_empty() || args.key.starts_with('-') {
-        let why = format!("`{}` names no plugin", diag::visible(&args.key));
-        return Err(Response::refusal(422, &why));
+    let named = [
+        ("store", args.store.as_deref()),
+        ("plugin", Some(args.key.as_str())),
+    ];
+    for (what, name) in named {
+        if let Some(name) = name.filter(|name| name.is_empty() || name.starts_with('-')) {
+            let why = format!("`{}` names no {what}", diag::visible(name));
+            return Err(Response::refusal(422, &why));
+        }
     }
-    Ok(told_in(
-        &project,
-        exe,
-        &["plugins", "info", &args.key, "--json"],
-        Form::Document,
-    ))
+    let line = match &args.store {
+        Some(store) => vec!["plugins", "store", "info", store, &args.key, "--json"],
+        None => vec!["plugins", "info", &args.key, "--json"],
+    };
+    Ok(told_in(&project, exe, &line, Form::Document))
 }
 
 /// What the `sbx` at `exe` tells, in this `form`, when it is run with `line` in `project`.
@@ -454,8 +462,9 @@ mod tests {
         let bench = Bench::new(
             "case \"$1\" in list) echo 'a plugin was left out' >&2; echo '{\"resolvers\": []}'; \
              exit 1;; \
-             store) echo 'cannot read the stores' >&2; exit 1;; \
-             info) echo \"{\\\"asked\\\": \\\"$2 $3\\\"}\";; esac",
+             store) test \"$2\" = info && echo \"{\\\"asked\\\": \\\"$*\\\"}\" && exit; \
+             echo 'cannot read the stores' >&2; exit 1;; \
+             info) echo \"{\\\"asked\\\": \\\"$*\\\"}\";; esac",
         );
         let on_project = json!({ "project": bench.project() });
         let (status, known) = bench.call("plugins", on_project);
@@ -466,11 +475,25 @@ mod tests {
         assert_eq!(known["stores"]["told"], Json::Null);
         assert_eq!(known["stores"]["unread"], "cannot read the stores");
 
-        let about =
-            |key: &str| bench.call("plugin", json!({ "project": bench.project(), "key": key }));
-        assert_eq!(about("kp").1["told"], json!({ "asked": "kp --json" }));
-        for key in ["", "--json"] {
-            assert_eq!(about(key).0, 422, "{key}");
+        let about = |store: Option<&str>, key: &str| {
+            let asked = json!({ "project": bench.project(), "store": store, "key": key });
+            bench.call("plugin", asked)
+        };
+        for (store, asked) in [
+            (None, "info kp --json"),
+            (Some("mine"), "store info mine kp --json"),
+        ] {
+            assert_eq!(about(store, "kp").1["told"], json!({ "asked": asked }));
+        }
+        for (store, key) in [
+            (None, ""),
+            (None, "--json"),
+            (Some("mine"), ""),
+            (Some("mine"), "--json"),
+            (Some(""), "kp"),
+            (Some("--json"), "kp"),
+        ] {
+            assert_eq!(about(store, key).0, 422, "{store:?} {key:?}");
         }
     }
 }

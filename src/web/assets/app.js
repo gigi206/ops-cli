@@ -5903,6 +5903,36 @@ const drawGains = ({ gains, refused }) => (refused
  * kind may have that word for its name. */
 const pluginKey = ({ scheme, name }) => (scheme ? `${scheme}://` : name);
 
+/** The button that installs the plugin `entry` of `store`, once the person has seen all it may
+ * reach. What cannot be told leaves the choice to them: the install holds the plugin to what its
+ * store signed. */
+const installs = (store, entry) => h("button", { class: "button", type: "button", onclick: async () => {
+  const id = freshId();
+  const { button, fill, open } = laterDialog(id, [h("h2", { id }, `Install ${entry.name}?`)]);
+  const failed = h("div", { role: "status" });
+  const cancel = () => button("Cancel", () => {});
+  const go = () => button("Install it", async () => {
+    try {
+      await act(project, { what: "take", store: store.name, plugin: entry.name });
+    } catch (error) {
+      failed.replaceChildren(unread(error.message));
+      return false;
+    }
+  }, true);
+  fill(h("p", { class: "help" }, "Reading what it may reach."), h("div", { class: "row" }, cancel()));
+  open();
+  let reach;
+  try {
+    const { told, unread: why, said } = await call("plugin", { project, store: store.name, key: entry.name });
+    // Nothing is kept of it on this machine yet: what its store signed is what it would be.
+    const here = { healthy: true, origin: { kind: "store", store: store.name, url: store.url } };
+    reach = why ? unread(why) : drawDetail({ ...entry, dir: entry.name }, { ...told, ...here }, said);
+  } catch (error) {
+    reach = unread(error.message);
+  }
+  fill(reach, failed, h("div", { class: "row" }, cancel(), go()));
+} }, "Install…");
+
 /** All that a plugin declares, in the words of the person who lets it in. `offered` is what its
  * store lists in place of its files, when something is. */
 function drawDetail(plugin, about, said, offered) {
@@ -5945,7 +5975,7 @@ function drawStores(stores, installed) {
     h("div", {}, h("b", {}, entry.name), " ", h("small", {}, [PLUGIN_KINDS[entry.kind](entry), entry.version && `v${entry.version}`].filter(Boolean).join(", ")), entry.description && h("p", { class: "help" }, entry.description),
       entry.why && h("p", { class: `hint${["disabled", "contested"].includes(entry.state) ? " bad" : ""}` }, entry.state === "disabled" ? `Installed and not used: ${entry.why}` : entry.why),
       drawGains(entry)),
-    entry.state === "free" ? acts("Install", { what: "take", store: store.name, plugin: entry.name })
+    entry.state === "free" ? installs(store, entry)
       : entry.state === "other-build" ? takes(entry, { what: "upgrade", plugin: entry.name }, altered(entry))
         : entry.state === "installed" && h("span", { class: "hint" }, "Installed"));
   const card = (store) => h("details", { class: "entry", open: stores.length === 1 },
