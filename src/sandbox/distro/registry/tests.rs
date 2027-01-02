@@ -216,7 +216,13 @@ pub(in crate::sandbox::distro) const ALPINE_3_22: &str =
 fn a_tag_resolves_to_the_digest_the_registry_itself_reports() {
     let image = reference::parse("oci:docker.io/library/alpine:3.22").unwrap();
     let url = v2_url(&image, "manifests", "3.22");
-    let served = match get_authenticated(&url, Some(MANIFEST_ACCEPT), None, far()) {
+    let mut access = Access::to(&image, None);
+    let asked = access.ask(far(), |authorization| {
+        let mut headers = vec![("Accept", MANIFEST_ACCEPT)];
+        headers.extend(authorization);
+        http::get(&url, &headers, far())
+    });
+    let served = match asked {
         Ok(served) => served,
         Err(e) if transient(&e) => {
             skip_unreachable!("skipping the registry resolve: no verdict came back: {e}");
@@ -255,7 +261,7 @@ fn a_tag_resolves_to_the_digest_the_registry_itself_reports() {
         "`alpine:3.22` names an index"
     );
 
-    let resolved = match resolve(&image, None, &mut whole()) {
+    let resolved = match resolve(&mut access, &mut whole()) {
         Ok(resolved) => resolved,
         Err(e) if transient(&e) => {
             skip_unreachable!("skipping the registry resolve: no verdict came back: {e}");
@@ -279,7 +285,7 @@ fn a_digest_locator_is_checked_against_the_bytes_the_registry_serves() {
     // Resolving by digest proves the pin rather than trusting it: the manifest that comes back is
     // hashed and compared, so a registry serving something else fails here.
     let image = reference::parse(&format!("oci:docker.io/library/alpine@{ALPINE_3_22}")).unwrap();
-    let resolved = match resolve(&image, None, &mut whole()) {
+    let resolved = match resolve(&mut Access::to(&image, None), &mut whole()) {
         Ok(resolved) => resolved,
         Err(e) if transient(&e) => {
             skip_unreachable!("skipping the resolve by digest: no verdict came back: {e}");
@@ -304,7 +310,8 @@ fn a_digest_locator_is_checked_against_the_bytes_the_registry_serves() {
 #[test]
 fn a_layer_is_verified_against_its_digest_as_it_lands() {
     let image = reference::parse("oci:docker.io/library/alpine:3.22").unwrap();
-    let resolved = match resolve(&image, None, &mut whole()) {
+    let mut access = Access::to(&image, None);
+    let resolved = match resolve(&mut access, &mut whole()) {
         Ok(resolved) => resolved,
         Err(e) if transient(&e) => {
             skip_unreachable!("skipping the layer fetch: no verdict came back: {e}");
@@ -314,7 +321,7 @@ fn a_layer_is_verified_against_its_digest_as_it_lands() {
     };
     let dir = crate::testutil::TmpDir::new();
     let layer = &resolved.layers[0];
-    let path = match fetch_layer(&image, layer, dir.path(), None, &mut whole()) {
+    let path = match fetch_layer(&mut access, layer, dir.path(), &mut whole()) {
         Ok(path) => path,
         Err(e) if transient(&e) => {
             skip_unreachable!("skipping the layer fetch: no verdict came back: {e}");
@@ -331,7 +338,7 @@ fn a_layer_is_verified_against_its_digest_as_it_lands() {
         digest: format!("sha256:{}", "b".repeat(64)),
         ..layer.clone()
     };
-    let err = fetch_layer(&image, &wrong, dir.path(), None, &mut whole())
+    let err = fetch_layer(&mut access, &wrong, dir.path(), &mut whole())
         .expect_err("a mismatched digest is refused");
     // Only a registry that answered can refuse, and a registry never heard from carries no verdict
     // to read: the error is the network's, and asserting the refusal's wording against it reports
@@ -389,19 +396,87 @@ fn only_a_basic_challenge_is_answered_with_the_credential_itself() {
     assert_eq!(basic_answer("Basic realm=\"private\"", None), None);
 }
 
+/// The challenge of an answer [`said`] gives.
+const CHALLENGE: &str = "Bearer realm=\"https://elsewhere.example/token\",service=\"x\"";
+
+/// An answer with `status` and a challenge, from the registry or from where it `redirected` to.
+fn said(status: u16, redirected: bool) -> http::Response {
+    http::Response {
+        status,
+        headers: vec![("WWW-Authenticate".to_string(), CHALLENGE.to_string())],
+        body: Vec::new(),
+        from: String::new(),
+        redirected,
+    }
+}
+
+/// What answered a registry's challenge goes with the requests that follow, until the registry
+/// refuses it: whichever status says so, a new one is then asked for, and kept in its place. The
+/// challenge is followed once a request, so a registry that refuses what it has just granted ends
+/// it. One that never challenges is sent nothing, and a refusal by a host it redirects to says
+/// nothing of the header, which that host was not sent.
+#[test]
+fn what_a_registry_grants_serves_the_requests_that_follow() {
+    let image = reference::parse("oci:registry.example.test/base:1").unwrap();
+    let mut access = Access::to(&image, None);
+    // One request, to a registry that answers as `answer` has it and grants `granted`.
+    let mut asked = |answer: &dyn Fn(Option<&str>) -> http::Response, granted: &str| {
+        let mut sent = Vec::new();
+        let answered = access.ask_granted_by(
+            |header| {
+                let header = header.map(|(name, value)| {
+                    assert_eq!(name, "Authorization");
+                    value
+                });
+                sent.push(header.map(str::to_string));
+                Ok(answer(header))
+            },
+            |challenge| {
+                assert_eq!(challenge, CHALLENGE);
+                Ok(Some(granted.to_string()))
+            },
+        );
+        (answered.expect("the registry answers").status, sent)
+    };
+    // A registry that takes `good` alone, and answers any other header with `refusal`.
+    let taking = |good: &'static str, refusal: u16| {
+        move |header: Option<&str>| match header {
+            Some(header) if header == good => said(200, false),
+            Some(_) => said(refusal, false),
+            None => said(401, false),
+        }
+    };
+    let some = |header: &str| Some(header.to_string());
+
+    let open = |_: Option<&str>| said(200, false);
+    for _ in 0..2 {
+        assert_eq!(asked(&open, "unasked"), (200, vec![None]));
+    }
+    let one = taking("one", 401);
+    assert_eq!(asked(&one, "one"), (200, vec![None, some("one")]));
+    assert_eq!(asked(&one, "other"), (200, vec![some("one")]));
+    for (before, good, refusal) in [("one", "two", 401), ("two", "three", 403)] {
+        let registry = taking(good, refusal);
+        let renewed = vec![some(before), None, some(good)];
+        assert_eq!(asked(&registry, good), (200, renewed), "{refusal}");
+        assert_eq!(asked(&registry, "other"), (200, vec![some(good)]));
+    }
+    for (status, redirected) in [(404, false), (401, true), (403, true)] {
+        let elsewhere = |_: Option<&str>| said(status, redirected);
+        assert_eq!(asked(&elsewhere, "other"), (status, vec![some("three")]));
+    }
+    let never = taking("none", 401);
+    let refused = vec![some("three"), None, some("four")];
+    assert_eq!(asked(&never, "four"), (401, refused));
+}
+
 #[test]
 fn a_challenge_from_a_redirect_hop_is_not_answered() {
-    let challenge = "Bearer realm=\"https://elsewhere.example/token\",service=\"x\"";
-    let answered = |redirected| super::super::http::Response {
-        status: 401,
-        headers: vec![("WWW-Authenticate".to_string(), challenge.to_string())],
-        body: Vec::new(),
-        redirected,
-    };
+    let answered = |redirected| said(401, redirected);
     // The registry itself challenged: this is the exchange the credential exists for.
     assert_eq!(
         answerable_challenge(&answered(false)).unwrap().as_deref(),
-        Some(challenge)
+        Some(CHALLENGE)
     );
     // A host the registry redirected to challenged: it names a realm of its own choosing, and
     // presenting the credential there would hand it to whoever the redirect pointed at.
@@ -483,29 +558,22 @@ impl io::Write for Refusing {
     }
 }
 
-/// A registry that does not challenge can still serve a layer larger than the document cap.
+/// A registry that does not challenge serves a layer on the first request, and one larger than the
+/// document cap too: the answer that would hold a challenge is the blob itself, which [`http::get`]
+/// refuses past [`http::MAX_DOCUMENT`]. Docker Hub challenges and its alpine layers are under that
+/// cap, so only a registry that does not and a layer past the cap tell the two apart.
 ///
-/// A fetch first asks the blob's URL whether the registry wants a credential, and asks it with a
-/// `HEAD`. Asked with a `GET`, the answer from a registry that challenges is a small `401`
-/// document, but from one that does not — quay.io, registry.k8s.io, a local `registry:2` — it is
-/// the blob itself, which [`http::get`] refuses past [`http::MAX_DOCUMENT`]. Docker Hub challenges
-/// and its alpine layers are under that cap, so only a registry that does not challenge and a layer
-/// past the cap tell the two apart.
-///
-/// The fetch runs the way [`fetch_layer`] runs it, against the largest layer of an image on
-/// quay.io, into a sink that refuses its first write: a body that reached the sink got past the
-/// probe, and the download stops there rather than moving the blob.
+/// The largest layer of an image on quay.io is fetched into a sink that refuses its first write: a
+/// body that reached the sink was streamed, and the download stops there rather than moving the
+/// blob.
 #[test]
-fn the_challenge_probe_does_not_read_the_blob_it_asks_about() {
-    let image =
-        crate::sandbox::distro::reference::parse("oci:quay.io/prometheus/prometheus:latest")
-            .expect("a valid reference");
-    let resolved = match super::resolve(&image, None, &mut whole()) {
+fn a_layer_past_the_document_cap_is_streamed_by_the_first_request() {
+    let image = reference::parse("oci:quay.io/prometheus/prometheus:latest").unwrap();
+    let mut access = Access::to(&image, None);
+    let resolved = match resolve(&mut access, &mut whole()) {
         Ok(resolved) => resolved,
         Err(e) if transient(&e) => {
-            skip_unreachable!(
-                "skipping the unchallenged-registry probe: no verdict came back: {e}"
-            );
+            skip_unreachable!("skipping the unchallenged registry: no verdict came back: {e}");
             return;
         }
         Err(e) => panic!("resolving a quay.io image failed, and not on the network: {e}"),
@@ -520,36 +588,23 @@ fn the_challenge_probe_does_not_read_the_blob_it_asks_about() {
         "the test needs a layer past the document cap, got {} bytes",
         biggest.size
     );
-    let url = v2_url(&image, "blobs", &biggest.digest);
-    // Only a registry that does not challenge for the blob tells the two probes apart: one that
-    // does answers a `GET` with its small `401` document as well, and either probe then reaches
-    // the body.
-    let asked = match http::head(&url, &[], far()) {
-        Ok(asked) => asked,
-        Err(e) if transient(&e) => {
-            skip_unreachable!(
-                "skipping the unchallenged-registry probe: no verdict came back: {e}"
-            );
-            return;
-        }
-        Err(e) => panic!("asking quay.io about the blob failed, and not on the network: {e}"),
-    };
-    assert_ne!(
-        asked.status, 401,
-        "quay.io challenges for this blob, so this test no longer tells a probe that reads the \
-         blob from one that does not"
-    );
     let mut sink = Refusing { reached: false };
-    match get_authenticated_to_writer(&url, None, &mut sink, blob_cap(biggest.size), far()) {
+    match access.blob(&biggest.digest, &mut sink, blob_cap(biggest.size), far()) {
         Err(_) if sink.reached => {}
         Err(e) if transient(&e) => {
-            skip_unreachable!(
-                "skipping the unchallenged-registry probe: no verdict came back: {e}"
-            );
+            skip_unreachable!("skipping the unchallenged registry: no verdict came back: {e}");
+            return;
         }
         Err(e) => panic!("the fetch stopped before the blob's body, and not on the network: {e}"),
         Ok(written) => panic!("a sink that takes nothing was reported {written} bytes"),
     }
+    // One that challenges answers the first request with a small document, whatever the blob's
+    // size.
+    assert!(
+        access.granted.is_none(),
+        "quay.io challenged for this image, so this test no longer tells a first request that \
+         streams the blob from one that buffers it"
+    );
 }
 
 /// A layer digest the canned manifests below name. No test fetches its bytes.
@@ -1227,7 +1282,7 @@ fn a_basic_challenge_is_answered_only_when_no_bearer_one_is_offered() {
 /// read: a `Bearer` challenge in the second field is found though the first names only `Basic`.
 #[test]
 fn every_challenge_field_of_a_response_is_read() {
-    let response = super::super::http::Response {
+    let response = http::Response {
         status: 401,
         headers: vec![
             (
@@ -1242,6 +1297,7 @@ fn every_challenge_field_of_a_response_is_read() {
             ),
         ],
         body: Vec::new(),
+        from: String::new(),
         redirected: false,
     };
     let challenge = answerable_challenge(&response)

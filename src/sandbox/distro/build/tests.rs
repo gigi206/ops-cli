@@ -155,8 +155,9 @@ fn the_commands_run_in_order_on_the_tree_and_a_failure_names_the_one_that_failed
         .expect("a well-formed image reference");
     let tmp = crate::testutil::TmpDir::new();
     let rootfs = tmp.join("rootfs");
+    let mut access = crate::sandbox::distro::registry::Access::to(&image, None);
     let mut fetch_left = crate::sandbox::distro::registry::FETCH_TIME_PER_IMAGE;
-    let resolved = match crate::sandbox::distro::registry::resolve(&image, None, &mut fetch_left) {
+    let resolved = match crate::sandbox::distro::registry::resolve(&mut access, &mut fetch_left) {
         Ok(resolved) => resolved,
         Err(e) if transient(&e) => {
             skip_unreachable!("skipping the distribution build: no verdict came back: {e}");
@@ -166,10 +167,9 @@ fn the_commands_run_in_order_on_the_tree_and_a_failure_names_the_one_that_failed
     };
     for layer in &resolved.layers {
         let fetched = crate::sandbox::distro::registry::fetch_layer(
-            &image,
+            &mut access,
             layer,
             tmp.path(),
-            None,
             &mut fetch_left,
         );
         let blob = match fetched {

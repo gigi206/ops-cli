@@ -122,11 +122,8 @@ fn already_unpacked(layout: &Layout, rootfs: &Path) -> io::Result<bool> {
 
 /// How a registry is asked for the manifest of an image: [`registry::resolve`], or a test's
 /// stand-in.
-type Resolve<'a> = &'a dyn Fn(
-    &ImageRef,
-    Option<&registry::Credential>,
-    &mut std::time::Duration,
-) -> io::Result<registry::Image>;
+type Resolve<'a> =
+    &'a dyn Fn(&mut registry::Access<'_>, &mut std::time::Duration) -> io::Result<registry::Image>;
 
 /// Provision the root filesystem `locator` names, and return the directory to bind at `/`.
 ///
@@ -208,7 +205,12 @@ fn provision_with(
     // One time to fetch the image in, its manifests and its layers together, spent only by the
     // fetches: the unpack of a layer between two of them has a time of its own.
     let mut fetch_left = registry::FETCH_TIME_PER_IMAGE;
-    let mut manifest = None;
+    let mut ask = |image: &ImageRef| -> io::Result<_> {
+        let mut access = registry::Access::to(image, credential()?);
+        let found = resolve(&mut access, &mut fetch_left)?;
+        Ok((access, found))
+    };
+    let mut asked = None;
     let digest = match &image.reference {
         // A digest names the image itself, so there is nothing to resolve and nothing a registry
         // could answer differently.
@@ -216,8 +218,8 @@ fn provision_with(
         Reference::Tag(_) => match locked_base(layout, lock_path, locator)? {
             Some(digest) => digest,
             None => {
-                let resolved = resolve(&image, credential()?, &mut fetch_left)?;
-                manifest.insert(resolved).digest.clone()
+                let (_, found) = asked.insert(ask(&image)?);
+                found.digest.clone()
             }
         },
     };
@@ -232,16 +234,14 @@ fn provision_with(
     let dir = image_dir(layout, &key);
     let rootfs = dir.join("rootfs");
     if !already_unpacked(layout, &rootfs)? {
-        let credential = credential()?;
-        let pinned = image.pinned(&digest);
-        let manifest = match manifest {
-            Some(manifest) => manifest,
-            None => resolve(&pinned, credential, &mut fetch_left)?,
+        let (mut access, found) = match asked {
+            Some(asked) => asked,
+            None => ask(&image.pinned(&digest))?,
         };
         let fetch = |layer: &registry::Layer, blobs: &Path| {
-            registry::fetch_layer(&pinned, layer, blobs, credential, &mut fetch_left)
+            registry::fetch_layer(&mut access, layer, blobs, &mut fetch_left)
         };
-        unpack_into(bwrap, &manifest.layers, fetch, &digest, &dir, build)?;
+        unpack_into(bwrap, &found.layers, fetch, &digest, &dir, build)?;
     }
     // Checked on every launch rather than once at unpack: the list of paths a distribution has to
     // supply is sbx's, so a tree unpacked by an earlier version is held to the current one.
@@ -427,8 +427,9 @@ pub(crate) fn refresh(
     let base = match &image.reference {
         Reference::Digest(digest) => digest.clone(),
         Reference::Tag(_) => {
+            let mut access = registry::Access::to(&image, credential.as_ref());
             let mut fetch_left = registry::FETCH_TIME_PER_IMAGE;
-            registry::resolve(&image, credential.as_ref(), &mut fetch_left)?.digest
+            registry::resolve(&mut access, &mut fetch_left)?.digest
         }
     };
     let key = if run.is_empty() {

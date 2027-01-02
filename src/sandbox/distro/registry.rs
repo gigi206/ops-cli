@@ -12,7 +12,8 @@
 //! where to get a token and for what scope. Following that header, rather than special-casing Docker
 //! Hub's endpoint, is what makes ghcr, quay and a private registry work without a line each: every
 //! conformant registry publishes its own realm the same way. A registry that needs no token simply
-//! never sends the challenge, and the first request is the only one.
+//! never sends the challenge, and the first request is the only one. What answered the challenge is
+//! kept for the rest of the image ([`Access`]), so a token is asked for once and not once a layer.
 
 use super::http;
 use super::layers;
@@ -67,6 +68,123 @@ pub(super) struct Image {
     /// The layers of the manifest for the host's platform ([`ARCH`]), in the order they are
     /// applied.
     pub(super) layers: Vec<Layer>,
+}
+
+/// What one image is asked for with: the credential the configuration names, and what the registry
+/// took last.
+///
+/// A token is good for one repository of one registry, and the credential behind it for that
+/// registry, so the header kept here is sent nowhere else: every URL it goes to is built from the
+/// image it is kept for. A redirect drops it ([`http`]).
+pub(super) struct Access<'a> {
+    pub(super) image: ImageRef,
+    credential: Option<&'a Credential>,
+    /// The `Authorization` header that answered the registry's challenge, for the requests that
+    /// follow: an image is a manifest or two and a list of layers, all in one repository.
+    granted: Option<String>,
+}
+
+impl<'a> Access<'a> {
+    pub(super) fn to(image: &ImageRef, credential: Option<&'a Credential>) -> Self {
+        Self {
+            image: image.clone(),
+            credential,
+            granted: None,
+        }
+    }
+
+    /// The manifest `image` names in this repository, as the registry served it, before anything
+    /// has checked it.
+    fn manifest(&mut self, image: &ImageRef, by: Instant) -> io::Result<Vec<u8>> {
+        let selector = match &image.reference {
+            Reference::Tag(tag) => tag,
+            Reference::Digest(digest) => digest,
+        };
+        let url = v2_url(&self.image, "manifests", selector);
+        let response = self.ask(by, |authorization| {
+            let mut headers = vec![("Accept", MANIFEST_ACCEPT)];
+            headers.extend(authorization);
+            http::get(&url, &headers, by)
+        })?;
+        if response.status != 200 {
+            return Err(io::Error::other(format!(
+                "{} answered {} for {}",
+                image.api_host(),
+                response.status,
+                image.locator()
+            )));
+        }
+        Ok(response.body)
+    }
+
+    /// Stream the blob `digest` of this repository into `sink`, `cap` bytes of it at most, and
+    /// return how many were written. A request the registry answers with a challenge writes none of
+    /// them, so the one that follows starts on a sink nothing went to.
+    fn blob<W: io::Write>(
+        &mut self,
+        digest: &str,
+        sink: &mut W,
+        cap: u64,
+        by: Instant,
+    ) -> io::Result<u64> {
+        let url = v2_url(&self.image, "blobs", digest);
+        let mut written = 0;
+        let answer = self.ask(by, |authorization| {
+            let headers: Vec<_> = authorization.into_iter().collect();
+            let (answer, streamed) = http::get_to_writer(&url, &headers, sink, cap, by)?;
+            written = streamed;
+            Ok(answer)
+        })?;
+        if answer.status != 200 {
+            return Err(io::Error::other(format!(
+                "{} answered {}",
+                answer.from, answer.status
+            )));
+        }
+        Ok(written)
+    }
+
+    /// The answer to `request`, which is handed the `Authorization` header to send, if any.
+    fn ask(
+        &mut self,
+        by: Instant,
+        request: impl FnMut(Option<(&str, &str)>) -> io::Result<http::Response>,
+    ) -> io::Result<http::Response> {
+        let credential = self.credential;
+        self.ask_granted_by(request, |challenge| {
+            authorization(challenge, credential, by)
+        })
+    }
+
+    /// [`Self::ask`], with each challenge answered by `grant`.
+    ///
+    /// The header the registry took last is sent first. A registry may say that it ran out with
+    /// either status, and the request is then made once more, as the first of an image is: without
+    /// a header, and with the one that answers the challenge. That challenge is followed once: a
+    /// second refusal means that what was granted does not authorise this repository, and retrying
+    /// would loop.
+    fn ask_granted_by(
+        &mut self,
+        mut request: impl FnMut(Option<(&str, &str)>) -> io::Result<http::Response>,
+        grant: impl FnOnce(&str) -> io::Result<Option<String>>,
+    ) -> io::Result<http::Response> {
+        if let Some(header) = self.granted.take() {
+            let answer = request(Some(("Authorization", &header)))?;
+            if answer.redirected || !matches!(answer.status, 401 | 403) {
+                self.granted = Some(header);
+                return Ok(answer);
+            }
+        }
+        let first = request(None)?;
+        let Some(challenge) = answerable_challenge(&first)? else {
+            return Ok(first);
+        };
+        let Some(header) = grant(&challenge)? else {
+            return Ok(first);
+        };
+        let header = self.granted.insert(header);
+        request(Some(("Authorization", header)))
+    }
 }
 
 /// The `/v2/` URL for a manifest or a blob under `image`'s registry.
@@ -325,29 +443,6 @@ fn percent_encode(value: &str) -> String {
     out
 }
 
-/// Fetch `url`, obtaining a token first if the registry asks for one.
-///
-/// The challenge is followed exactly once: a second `401` after presenting a token means the token
-/// does not authorise this repository, and retrying would loop.
-fn get_authenticated(
-    url: &str,
-    accept: Option<&str>,
-    credential: Option<&Credential>,
-    by: Instant,
-) -> io::Result<http::Response> {
-    let base: Vec<(&str, &str)> = accept.map(|a| vec![("Accept", a)]).unwrap_or_default();
-    let first = http::get(url, &base, by)?;
-    let Some(challenge) = answerable_challenge(&first)? else {
-        return Ok(first);
-    };
-    let Some(authorization) = authorization(&challenge, credential, by)? else {
-        return Ok(first);
-    };
-    let mut headers = base;
-    headers.push(("Authorization", &authorization));
-    http::get(url, &headers, by)
-}
-
 /// The challenges on `response` worth answering, or `None` when it carries none.
 ///
 /// Every `WWW-Authenticate` field is read, joined as one list: a registry may offer each scheme in a
@@ -355,12 +450,12 @@ fn get_authenticated(
 /// names one it does.
 ///
 /// A `401` is only a registry's challenge when the registry is what answered. [`http::get`] and
-/// [`http::head`] follow redirects, so the response may have been written by whatever host the
-/// registry pointed at — and answering *that* challenge means presenting the `distro` credential
-/// to a third party, either as the `Basic` header itself or at a token realm that host chose. The
-/// credential is scoped to the registry the configuration names, so a challenge from a redirect hop
-/// is refused rather than followed; a blob served from object storage that needs no challenge is
-/// unaffected, since it answers `200`.
+/// [`http::get_to_writer`] follow redirects, so the response may have been written by whatever host
+/// the registry pointed at — and answering *that* challenge means presenting the `distro`
+/// credential to a third party, either as the `Basic` header itself or at a token realm that host
+/// chose. The credential is scoped to the registry the configuration names, so a challenge from a
+/// redirect hop is refused rather than followed; a blob served from object storage that needs no
+/// challenge is unaffected, since it answers `200`.
 fn answerable_challenge(response: &http::Response) -> io::Result<Option<String>> {
     if response.status != 401 {
         return Ok(None);
@@ -412,28 +507,6 @@ fn basic_answer<'a>(challenge: &str, credential: Option<&'a Credential>) -> Opti
         .flatten()
 }
 
-/// The same, for a blob streamed to `sink`. The token is obtained against the blob URL itself, so
-/// the scope the registry names is the one this request needs.
-fn get_authenticated_to_writer<W: io::Write>(
-    url: &str,
-    credential: Option<&Credential>,
-    sink: &mut W,
-    cap: u64,
-    by: Instant,
-) -> io::Result<u64> {
-    // A `HEAD`: the question is whether this registry challenges, and the blob's own bytes are not
-    // part of the answer. Asked with a `GET`, a registry that does not challenge answers `200` with
-    // the layer, which the document cap would then refuse for being too large, so no layer past
-    // that cap could be fetched from quay.io or registry.k8s.io at all.
-    let probe = http::head(url, &[], by)?;
-    if let Some(challenge) = answerable_challenge(&probe)?
-        && let Some(authorization) = authorization(&challenge, credential, by)?
-    {
-        return http::get_to_writer(url, &[("Authorization", &authorization)], sink, cap, by);
-    }
-    http::get_to_writer(url, &[], sink, cap, by)
-}
-
 /// How many indexes a resolve reads through before the manifest that names the layers.
 ///
 /// The image-index spec asks a client to follow an index that names another, so a nest is read
@@ -444,7 +517,8 @@ fn get_authenticated_to_writer<W: io::Write>(
 /// the registry's hands, and the loop that reads the levels keeps their number off the stack.
 const MAX_INDEX_DEPTH: usize = 4;
 
-/// Resolve `image` to the digest and layer list of its image for the host's platform ([`ARCH`]).
+/// Resolve the image `access` is for to the digest and layer list of its image for the host's
+/// platform ([`ARCH`]).
 ///
 /// A tag becomes the digest the registry serves for it *now*, which is what a lock records. A
 /// locator that already carries a digest is not re-resolved into something else: the manifest is
@@ -453,37 +527,11 @@ const MAX_INDEX_DEPTH: usize = 4;
 ///
 /// Every request it makes, a token's and each index's included, is taken out of `time_left`, the
 /// image's share of [`FETCH_TIME_PER_IMAGE`] still unspent ([`spend`]).
-pub(super) fn resolve(
-    image: &ImageRef,
-    credential: Option<&Credential>,
-    time_left: &mut Duration,
-) -> io::Result<Image> {
+pub(super) fn resolve(access: &mut Access<'_>, time_left: &mut Duration) -> io::Result<Image> {
+    let image = access.image.clone();
     spend(time_left, |by| {
-        resolve_with(image, |image| manifest_body(image, credential, by))
+        resolve_with(&image, |image| access.manifest(image, by))
     })
-}
-
-/// The manifest `image` names, as the registry served it, before anything has checked it.
-fn manifest_body(
-    image: &ImageRef,
-    credential: Option<&Credential>,
-    by: Instant,
-) -> io::Result<Vec<u8>> {
-    let selector = match &image.reference {
-        Reference::Tag(tag) => tag,
-        Reference::Digest(digest) => digest,
-    };
-    let url = v2_url(image, "manifests", selector);
-    let response = get_authenticated(&url, Some(MANIFEST_ACCEPT), credential, by)?;
-    if response.status != 200 {
-        return Err(io::Error::other(format!(
-            "{} answered {} for {}",
-            image.api_host(),
-            response.status,
-            image.locator()
-        )));
-    }
-    Ok(response.body)
 }
 
 /// [`resolve`], with every manifest read through `fetch`: the transport is the caller's, and what
@@ -646,7 +694,8 @@ fn cap_within(layer: &Layer, free: Option<u64>) -> io::Result<u64> {
     Ok(cap.min(room))
 }
 
-/// Fetch one layer into `dir`, named by its digest, and return the path.
+/// Fetch one layer of the image `access` is for into `dir`, named by its digest, and return the
+/// path.
 ///
 /// The digest is verified over the bytes as they are written, so a blob that is not what was asked
 /// for never becomes a file the applier reads: the partial download is removed and the fetch fails
@@ -658,18 +707,16 @@ fn cap_within(layer: &Layer, free: Option<u64>) -> io::Result<u64> {
 /// What the fetch runs for, every hop included, is taken out of `time_left`, the image's share of
 /// [`FETCH_TIME_PER_IMAGE`] still unspent ([`spend`]).
 pub(super) fn fetch_layer(
-    image: &ImageRef,
+    access: &mut Access<'_>,
     layer: &Layer,
     dir: &Path,
-    credential: Option<&Credential>,
     time_left: &mut Duration,
 ) -> io::Result<PathBuf> {
-    let url = v2_url(image, "blobs", &layer.digest);
     // Read for each layer: what the ones before it unpacked to is on the same filesystem.
     let free = crate::storage::free_bytes(dir);
     spend(time_left, |by| {
         fetch_layer_with(layer, dir, free, |mut sink, cap| {
-            get_authenticated_to_writer(&url, credential, &mut sink, cap, by)
+            access.blob(&layer.digest, &mut sink, cap, by)
         })
     })
 }

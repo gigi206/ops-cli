@@ -66,7 +66,7 @@ fn a_control_byte_in_a_request_part_is_refused_before_a_byte_is_written() {
         ] {
             let w = wire();
             let seen = std::rc::Rc::clone(&w.written);
-            let err = send(w, &u, &hs, "GET").expect_err("a control byte must be refused");
+            let err = send(w, &u, &hs).expect_err("a control byte must be refused");
             assert!(
                 err.to_string().contains("control character"),
                 "{c:?}: {err}"
@@ -85,7 +85,6 @@ fn a_control_byte_in_a_request_part_is_refused_before_a_byte_is_written() {
         w,
         &url("r.test", "/v2/library/debian/manifests/10"),
         &[("Authorization", "Bearer abc")],
-        "GET",
     )
     .expect("an ordinary request composes");
     let text = String::from_utf8(seen.borrow().clone()).expect("the request is ASCII");
@@ -109,7 +108,7 @@ fn the_host_header_carries_the_port_when_it_is_not_the_default() {
     let sent = |u: &Url| {
         let w = wire();
         let seen = std::rc::Rc::clone(&w.written);
-        send(w, u, &[], "GET").expect("an ordinary request composes");
+        send(w, u, &[]).expect("an ordinary request composes");
         let text = String::from_utf8(seen.borrow().clone()).expect("the request is ASCII");
         // The blank line that ends it: a server waits for it before it answers.
         assert!(text.ends_with("\r\n\r\n"), "{text}");
@@ -286,7 +285,7 @@ fn a_followed_redirect_carries_no_credential() {
     let ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
     let refused = "HTTP/1.1 401 Unauthorized\r\n\
                    WWW-Authenticate: Bearer realm=\"https://a.test\"\r\n\
-                   Content-Length: 0\r\n\r\n";
+                   Content-Length: 2\r\n\r\nno";
     for (answers, hosts, from, status) in [
         (
             vec![ok],
@@ -313,37 +312,38 @@ fn a_followed_redirect_carries_no_credential() {
             200,
         ),
     ] {
-        // A document, what describes it, and a blob streamed to a file.
-        for (method, streamed) in [("GET", false), ("HEAD", false), ("GET", true)] {
+        // A document, and a blob streamed to a file.
+        for streamed in [false, true] {
             let url = "https://registry.test/v2/x";
             let asked = std::cell::RefCell::default();
             let connect = answering(&answers, &asked);
-            if streamed {
-                let mut sink = Vec::new();
-                let read = get_into(url, &sent, &mut sink, 64, connect);
-                let read = read.map_err(|e| e.to_string());
-                let want = match status {
-                    200 => Ok(2),
-                    _ => Err(format!("{from} answered {status}")),
-                };
-                assert_eq!(read, want, "{hosts:?}");
-                let held: &[u8] = if status == 200 { b"ok" } else { b"" };
-                assert_eq!(sink, held, "{hosts:?}");
+            let mut sink = Vec::new();
+            let answer = if streamed {
+                get_into(url, &sent, &mut sink, 64, connect).map(|(answer, written)| {
+                    assert_eq!(written, sink.len() as u64, "{hosts:?}");
+                    assert!(answer.body.is_empty(), "{hosts:?}");
+                    answer
+                })
             } else {
-                let answer = request(url, &sent, method, connect)
-                    .unwrap_or_else(|e| panic!("{hosts:?}: {e}"));
-                assert_eq!(answer.status, status, "{hosts:?}");
-                assert_eq!(answer.redirected, hosts.len() > 1, "{hosts:?}");
-                let whole = method == "GET" && status == 200;
-                let held: &[u8] = if whole { b"ok" } else { b"" };
-                assert_eq!(answer.body, held, "{method}, {hosts:?}");
-            }
+                get_over(url, &sent, connect).inspect(|answer| sink.clone_from(&answer.body))
+            };
+            let answer = answer.unwrap_or_else(|e| panic!("{hosts:?}: {e}"));
+            assert_eq!(answer.status, status, "{hosts:?}");
+            assert_eq!(answer.from, from, "{hosts:?}");
+            assert_eq!(answer.redirected, hosts.len() > 1, "{hosts:?}");
+            let held: &[u8] = match (status, streamed) {
+                (200, _) => b"ok",
+                // A file takes none of what a refusal says.
+                (_, true) => b"",
+                (_, false) => b"no",
+            };
+            assert_eq!(sink, held, "{hosts:?}");
             let asked = asked.into_inner();
             let dialed: Vec<_> = asked.iter().map(|(host, _)| host.as_str()).collect();
             assert_eq!(dialed, hosts);
             for (hop, (host, written)) in asked.iter().enumerate() {
                 let request = String::from_utf8(written.borrow().clone()).unwrap();
-                assert!(request.starts_with(&format!("{method} /")), "{request}");
+                assert!(request.starts_with("GET /"), "{request}");
                 assert!(request.contains("\r\nAccept: text/x\r\n"), "{request}");
                 let given = request.contains("the-secret");
                 assert_eq!(given, hop == 0, "request {hop}, to {host}: {request}");
@@ -362,7 +362,7 @@ fn redirects_stay_on_https_and_come_to_an_end() {
     let walk = |answers: &[&str]| {
         let asked = std::cell::RefCell::default();
         let connect = answering(answers, &asked);
-        let ended = follow("https://registry.test/v2/x", &[], "GET", connect);
+        let ended = follow("https://registry.test/v2/x", &[], connect);
         let ended = ended.map(|a| a.status).map_err(|e| e.to_string());
         (ended, asked.into_inner().len())
     };
@@ -431,6 +431,7 @@ fn a_header_is_read_case_insensitively() {
             ("www-authenticate", "Bearer realm=\"https://auth\""),
         ]),
         body: Vec::new(),
+        from: String::new(),
         redirected: false,
     };
     let values = |name| r.header_values(name).collect::<Vec<_>>();
@@ -694,7 +695,7 @@ fn a_space_or_a_non_ascii_character_in_the_request_line_is_refused() {
             response: std::io::Cursor::new(Vec::new()),
         };
         let seen = std::rc::Rc::clone(&w.written);
-        let err = send(w, &u, &[], "GET").expect_err("refused");
+        let err = send(w, &u, &[]).expect_err("refused");
         assert!(err.to_string().contains("space or a non-ASCII"), "{err}");
         assert!(seen.borrow().is_empty());
     }
@@ -720,7 +721,7 @@ fn a_header_line_without_a_colon_is_a_malformed_head() {
         ),
     };
     let u = parse_url("https://r.test/v2/").unwrap();
-    let Err(err) = send(w, &u, &[], "GET") else {
+    let Err(err) = send(w, &u, &[]) else {
         panic!("a malformed head is refused");
     };
     assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");

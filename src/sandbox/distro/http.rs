@@ -68,6 +68,8 @@ pub(super) struct Response {
     pub(super) status: u16,
     pub(super) headers: Vec<(String, String)>,
     pub(super) body: Vec<u8>,
+    /// The URL that answered: the one asked for, or where the last redirect led.
+    pub(super) from: String,
     /// Whether a redirect was followed to reach the host that answered. The status and headers of
     /// such an answer were written by a host the registry named, not by the one the configuration
     /// did, so a caller that would act on them with a credential in hand has to know the
@@ -347,15 +349,10 @@ type Head<S> = (u16, Vec<(String, String)>, Vec<u8>, BufReader<S>);
 /// Write a `GET` request, then read the response head and hand back the reader positioned at the
 /// body. Split from [`get`] so the streaming caller ([`get_to_writer`]) reads the body itself
 /// rather than through a buffer sized for a document.
-fn send<S: Read + Write>(
-    stream: S,
-    url: &Url,
-    headers: &[(&str, &str)],
-    method: &str,
-) -> io::Result<Head<S>> {
+fn send<S: Read + Write>(stream: S, url: &Url, headers: &[(&str, &str)]) -> io::Result<Head<S>> {
     check_request(url, headers)?;
     let mut request = format!(
-        "{method} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: sbx\r\nAccept-Encoding: identity\r\n\
+        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: sbx\r\nAccept-Encoding: identity\r\n\
          Connection: close\r\n",
         url.target, url.authority
     );
@@ -409,19 +406,7 @@ fn send<S: Read + Write>(
 /// `headers` are sent on the first request, and [`past_a_redirect`] says which follow a redirect.
 /// `by` is when the request has to have ended, every redirect included ([`Bounded`]).
 pub(super) fn get(url: &str, headers: &[(&str, &str)], by: Instant) -> io::Result<Response> {
-    request(url, headers, "GET", |at| connect(at, by))
-}
-
-/// The same request without its body: the status and headers only.
-///
-/// For asking a question about a resource whose body is not wanted — whether the registry
-/// challenges for a blob, which is a question about the 401 and its `www-authenticate`. Asking it
-/// with `get` meant buffering whatever the server answered under the document cap, so a registry
-/// that does *not* challenge answered `200` with the blob itself and every layer past four
-/// megabytes was refused for being too large to hold: the probe read the thing it was only meant
-/// to ask about. A body a `HEAD` carries no framing for is not read at all.
-pub(super) fn head(url: &str, headers: &[(&str, &str)], by: Instant) -> io::Result<Response> {
-    request(url, headers, "HEAD", |at| connect(at, by))
+    get_over(url, headers, |at| connect(at, by))
 }
 
 /// The headers a request still carries once a redirect has sent it to a host the registry chose.
@@ -451,13 +436,25 @@ struct Answer<S> {
     redirected: bool,
 }
 
-/// Send `method` to `url` and follow its redirects to the answer that is none, each request over
+impl<S> Answer<S> {
+    /// The answer as a [`Response`] holding `body`.
+    fn with(self, body: Vec<u8>) -> Response {
+        Response {
+            status: self.status,
+            headers: self.headers,
+            body,
+            from: self.from,
+            redirected: self.redirected,
+        }
+    }
+}
+
+/// Ask for `url` and follow its redirects to the answer that is none, each request over
 /// the connection `connect` opens for it. Past the first the request goes to somewhere the registry
 /// chose, so the caller's credential stays behind for good, wherever a later one leads.
 fn follow<S: Read + Write>(
     url: &str,
     headers: &[(&str, &str)],
-    method: &str,
     mut connect: impl FnMut(&Url) -> io::Result<S>,
 ) -> io::Result<Answer<S>> {
     let mut from = url.to_string();
@@ -468,7 +465,7 @@ fn follow<S: Read + Write>(
         let parsed = parse_url(&from)?;
         check_request(&parsed, carry)?;
         let stream = connect(&parsed)?;
-        let (status, headers, head, reader) = send(stream, &parsed, carry, method)?;
+        let (status, headers, head, reader) = send(stream, &parsed, carry)?;
         let Some(location) = redirect_target(status, &headers, &from)? else {
             return Ok(Answer {
                 from,
@@ -488,31 +485,23 @@ fn follow<S: Read + Write>(
     )))
 }
 
-/// The shared body of [`get`] and [`head`], parameterised by the method, so the header handling is
-/// written once and the two cannot answer differently about a URL. `connect` is [`follow`]'s.
-fn request<S: Read + Write>(
+/// [`get`], over the connections `connect` opens, as [`follow`] takes them.
+fn get_over<S: Read + Write>(
     url: &str,
     headers: &[(&str, &str)],
-    method: &str,
     connect: impl FnMut(&Url) -> io::Result<S>,
 ) -> io::Result<Response> {
-    let mut answer = follow(url, headers, method, connect)?;
-    // A `HEAD` response describes a body it does not carry, so its `Content-Length` is the
-    // entity's and reading anything would block on bytes the server never sends.
-    let body = if method == "HEAD" {
-        Vec::new()
-    } else {
-        read_body(&mut answer.reader, &answer.head, MAX_DOCUMENT)?
-    };
-    Ok(Response {
-        status: answer.status,
-        headers: answer.headers,
-        body,
-        redirected: answer.redirected,
-    })
+    let mut answer = follow(url, headers, connect)?;
+    let body = read_body(&mut answer.reader, &answer.head, MAX_DOCUMENT)?;
+    Ok(answer.with(body))
 }
 
-/// Fetch `url` and stream the body into `sink`, returning how many bytes were written.
+/// Fetch `url` and stream the body into `sink`, returning the answer, with no body in it, and how
+/// many bytes were written.
+///
+/// Only a `200` holds what was asked for. Under any other status nothing is written and the body is
+/// not read, and the answer says what the registry wants instead: one request is enough to learn
+/// that it asks for a token, or to have the blob from one that does not, whatever its size.
 ///
 /// For blobs, which are megabytes and must not be buffered. The caller verifies the digest as the
 /// bytes pass, so nothing here decides whether the content was the right *content* — but the digest
@@ -525,7 +514,7 @@ pub(super) fn get_to_writer<W: Write>(
     sink: &mut W,
     cap: u64,
     by: Instant,
-) -> io::Result<u64> {
+) -> io::Result<(Response, u64)> {
     get_into(url, headers, sink, cap, |at| connect(at, by))
 }
 
@@ -536,13 +525,14 @@ fn get_into<S: Read + Write, W: Write>(
     sink: &mut W,
     cap: u64,
     connect: impl FnMut(&Url) -> io::Result<S>,
-) -> io::Result<u64> {
-    let mut answer = follow(url, headers, "GET", connect)?;
-    if answer.status != 200 {
-        let Answer { from, status, .. } = answer;
-        return Err(io::Error::other(format!("{from} answered {status}")));
-    }
-    stream_body(&mut answer.reader, &answer.head, sink, cap)
+) -> io::Result<(Response, u64)> {
+    let mut answer = follow(url, headers, connect)?;
+    let written = if answer.status == 200 {
+        stream_body(&mut answer.reader, &answer.head, sink, cap)?
+    } else {
+        0
+    };
+    Ok((answer.with(Vec::new()), written))
 }
 
 /// Where a redirect points, absolute and checked, or `None` when the status is not one.

@@ -233,8 +233,8 @@ fn a_provision_reads_the_manifest_of_an_image_once() {
     let layout = layout_under(&tmp.join("data"));
     let asked = std::cell::RefCell::new(Vec::new());
     let digest = format!("sha256:{}", "a".repeat(64));
-    let resolve = |image: &ImageRef, _: Option<&registry::Credential>, _: &mut _| {
-        asked.borrow_mut().push(image.locator());
+    let resolve = |access: &mut registry::Access<'_>, _: &mut _| {
+        asked.borrow_mut().push(access.image.locator());
         Ok(registry::Image {
             digest: digest.clone(),
             layers: Vec::new(),
@@ -276,7 +276,7 @@ fn a_provision_that_fails_leaves_no_staging_behind() {
     let digest = format!("sha256:{}", "a".repeat(64));
     let locator = format!("oci:127.0.0.1:1/x/y@{digest}");
     let lock = tmp.join("distro.lock");
-    let resolve = |_: &ImageRef, _: Option<&registry::Credential>, _: &mut _| {
+    let resolve = |_: &mut registry::Access<'_>, _: &mut _| {
         Ok(registry::Image {
             digest: digest.clone(),
             layers: vec![registry::Layer {
@@ -326,7 +326,8 @@ fn a_provisioned_image_lands_with_its_lock_and_its_mountpoints() {
     // What a removal cut short left at the name the image's tree takes: markers and no root.
     let image = reference::parse(locator).expect("a usable locator");
     let mut fetch_left = registry::FETCH_TIME_PER_IMAGE;
-    let digest = match registry::resolve(&image, None, &mut fetch_left) {
+    let mut access = registry::Access::to(&image, None);
+    let digest = match registry::resolve(&mut access, &mut fetch_left) {
         Ok(manifest) => manifest.digest,
         Err(e) if super::super::registry::tests::transient(&e) => {
             skip_unreachable!("skipping the provision: no verdict came back: {e}");

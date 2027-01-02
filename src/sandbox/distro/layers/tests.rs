@@ -880,8 +880,9 @@ fn a_real_image_unpacks_into_a_usable_root_filesystem() {
     // resolved still has its layers, so a layer the registry refuses is the client's fault too.
     let skip = |e: &io::Error| transient(e) || answered(e) == Some(404);
     let image = reference::parse(&format!("oci:docker.io/library/alpine@{ALPINE_3_22}")).unwrap();
+    let mut access = crate::sandbox::distro::registry::Access::to(&image, None);
     let mut fetch_left = crate::sandbox::distro::registry::FETCH_TIME_PER_IMAGE;
-    let resolved = match crate::sandbox::distro::registry::resolve(&image, None, &mut fetch_left) {
+    let resolved = match crate::sandbox::distro::registry::resolve(&mut access, &mut fetch_left) {
         Ok(resolved) => resolved,
         Err(e) if skip(&e) => {
             skip_unreachable!("skipping the image unpack: no verdict on the pinned index: {e}");
@@ -894,10 +895,9 @@ fn a_real_image_unpacks_into_a_usable_root_filesystem() {
     let mut budget = Budget::new();
     for layer in &resolved.layers {
         let fetched = crate::sandbox::distro::registry::fetch_layer(
-            &image,
+            &mut access,
             layer,
             tmp.path(),
-            None,
             &mut fetch_left,
         );
         let blob = match fetched {
