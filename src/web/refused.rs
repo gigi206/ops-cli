@@ -21,10 +21,10 @@ use serde_json::{Value as Json, json};
 use super::always::{self, Asked, Launches};
 use super::api::{Answer, project_dir};
 use super::http::Response;
-use super::live::rule_for;
 use crate::allowlist::is_request_host;
 use crate::cli::logs::{About, Row, Tone};
 use crate::sandbox::control::{Plane, Proto};
+use crate::sandbox::proclearn::rule_for_listed;
 use crate::sandbox::{ProcGranularity, reason_in_words};
 
 /// The reasons that come from the rules of a session, or from the person they ask. A rule changes
@@ -86,7 +86,7 @@ fn deniable(of: &About) -> bool {
                 && of.plane == Plane::Agent
                 && is_request_host(&of.host)
         }
-        About::Program(of) => rule_for(&of.command, ProcGranularity::Name).is_ok(),
+        About::Program(of) => rule_for_listed(&of.command, ProcGranularity::Name).is_ok(),
     }
 }
 
@@ -211,7 +211,8 @@ impl What {
                 ..
             } => (host, *port, proto, method, path, plane),
             What::Program { path } => {
-                let rule = rule_for(path, ProcGranularity::Path).map_err(|no| always::none(&no))?;
+                let rule =
+                    rule_for_listed(path, ProcGranularity::Path).map_err(|no| always::none(&no))?;
                 return Ok(Asked::Program {
                     path: path.clone(),
                     rule: rule.to_string(),
@@ -428,7 +429,7 @@ pub(super) fn block(args: &Decided) -> Answer {
 /// What a rule for every program that has the name of `path` is made of. The rules in force are
 /// asked about the name alone: one for a single file does not speak for the others.
 fn any_named(path: &str) -> Result<Asked, Json> {
-    let name = rule_for(path, ProcGranularity::Name).map_err(|no| always::none(&no))?;
+    let name = rule_for_listed(path, ProcGranularity::Name).map_err(|no| always::none(&no))?;
     Ok(Asked::Program {
         path: name.to_string(),
         rule: name.to_string(),

@@ -416,6 +416,9 @@ pub mod project;
 /// The pseudo-terminal the interactive suites drive a launch through, in one definition.
 pub mod pty;
 
+/// The stand-in session the suites of the verbs that reach one answer with, in one definition.
+pub mod standin;
+
 /// The host processes an end-to-end launch leaves running, found and ended by fingerprint, in one
 /// definition.
 pub mod procs;

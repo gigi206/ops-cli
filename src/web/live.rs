@@ -26,7 +26,7 @@ use crate::proc_policy;
 use crate::sandbox::given::{Held, LetGo};
 use crate::sandbox::proc_control::{self, proc_control_socket};
 use crate::sandbox::proc_enforce::ASK_TIMEOUT;
-use crate::sandbox::proclearn::rule_naming;
+use crate::sandbox::proclearn::rule_for_listed;
 use crate::sandbox::{self, ProcGranularity, control, task_control};
 use crate::session::{Registry, Session, StopOutcome};
 use crate::{diag, observe};
@@ -173,8 +173,8 @@ pub(super) fn now(data_dir: Option<&Path>) -> Answer {
                     "path": diag::visible(&row.path),
                     "left": ASK_TIMEOUT.as_secs().saturating_sub(row.waiting_secs),
                     "rules": {
-                        "path": rule_for(&row.path, ProcGranularity::Path).ok(),
-                        "name": rule_for(&row.path, ProcGranularity::Name).ok(),
+                        "path": rule_for_listed(&row.path, ProcGranularity::Path).ok(),
+                        "name": rule_for_listed(&row.path, ProcGranularity::Name).ok(),
                     },
                 })
             })),
@@ -211,18 +211,6 @@ fn session_json(data_dir: &Path, s: &Session) -> Json {
         "age": age_seconds(s),
         "project": shown(&s.project),
     })
-}
-
-/// The rule that has a session decide by itself the program it listed as `listed`, or why none
-/// does. A script or a loader whose own program is what waits is listed with that program behind
-/// it, and a name cut or cleaned on its way here is not the file's: the first holds a space, and so
-/// does whatever a character was taken out of.
-pub(super) fn rule_for(listed: &str, width: ProcGranularity) -> Result<&str, String> {
-    let whole = listed.chars().count() < sandbox::SANITIZED_CHARS;
-    if !listed.starts_with('/') || listed.contains(char::is_whitespace) || !whole {
-        return Err("it is not listed as one program".into());
-    }
-    rule_naming(listed, width)
 }
 
 /// What a session is running, and the rules it was given since it started.
@@ -827,7 +815,7 @@ fn asked(data_dir: &Path, parked: &[Parked]) -> Result<(Session, Asked), String>
             let path = listed_program(&proc_control_socket(data_dir, found.pid), id)
                 .map_err(|e| silence(&e))?
                 .ok_or(GONE)?;
-            let rule = rule_for(&path, ProcGranularity::parse(width)?)?.to_string();
+            let rule = rule_for_listed(&path, ProcGranularity::parse(width)?)?.to_string();
             Ok((found, Asked::Program { path, rule }))
         }
         [Parked::Request { id, .. }, ..] => {
@@ -951,7 +939,7 @@ fn remember_program(
     let listed = listed_program(socket, id)
         .map_err(not_asked)?
         .ok_or_else(|| Outcome::not(GONE))?;
-    let rule = rule_for(&listed, width).map_err(|why| {
+    let rule = rule_for_listed(&listed, width).map_err(|why| {
         Outcome::not(format!(
             "no rule names it alone ({why}), so nothing was answered"
         ))

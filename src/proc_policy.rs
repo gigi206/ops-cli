@@ -380,6 +380,20 @@ impl ProcPolicy {
         self.decide_chain(caller, exec_path, &[], &[])
     }
 
+    /// Whether a launch under this policy answers `exec_path` by itself, and as a person who
+    /// allowed it, or denied it, did. Under a mode that enforces nothing everything runs, what a
+    /// `deny` rule names included.
+    pub(crate) fn settles(&self, allow: bool, exec_path: &str) -> bool {
+        if !self.enforcing() {
+            return allow;
+        }
+        match self.decide(&[], exec_path) {
+            Verdict::Allow => allow,
+            Verdict::Deny => !allow,
+            Verdict::Ask => false,
+        }
+    }
+
     /// The rules that could decide `program` and that [`decide`](ProcPolicy::decide) did not
     /// compare it with, because it is a name alone and each of them holds a path. None where it is
     /// a path, or where a rule compared has the last word.
@@ -1444,6 +1458,26 @@ mod tests {
             Verdict::Ask,
             "unmatched under ask parks"
         );
+    }
+
+    /// A policy settles a program as it was answered where its own verdict is that answer: what it
+    /// parks it settles neither way, and under a mode that enforces nothing everything runs.
+    #[test]
+    fn a_policy_settles_a_program_where_its_verdict_is_the_answer() {
+        let own = |rules: &[&str]| rules.iter().map(|r| (*r).to_string()).collect::<Vec<_>>();
+        let under = |mode| ProcPolicy::new(mode, &own(&["git"]), &own(&["curl"]));
+        for (mode, path, allowed, denied) in [
+            (ProcMode::Ask, "/usr/bin/git", true, false),
+            (ProcMode::Ask, "/usr/bin/curl", false, true),
+            (ProcMode::Ask, "/usr/bin/jq", false, false),
+            (ProcMode::Enforce, "/usr/bin/jq", true, false),
+            (ProcMode::Enforce, "/usr/bin/curl", false, true),
+            (ProcMode::Off, "/usr/bin/curl", true, false),
+        ] {
+            let policy = under(mode);
+            let settled = [true, false].map(|allow| policy.settles(allow, path));
+            assert_eq!(settled, [allowed, denied], "{mode:?}: {path}");
+        }
     }
 
     #[test]

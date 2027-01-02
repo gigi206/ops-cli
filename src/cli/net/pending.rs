@@ -89,30 +89,40 @@ fn every_method(destination: &str) -> String {
 }
 
 /// The launches a saved answer is for: those of the session it was given to.
-struct Launches {
+pub(crate) struct Launches {
     /// The project they run in, or `None` for a session the registry does not know.
     project: Option<PathBuf>,
     /// The app they run, or `None` for those of the project itself.
     app: Option<String>,
-    /// The app whose `[network]` the rule is written to, or `None` for the one of the scope's own
+    /// The app whose own table the rule is written to, or `None` for the one of the scope's own
     /// file ([`rule_table`]).
-    table: Option<String>,
+    pub(crate) table: Option<String>,
+}
+
+/// Whether an app has the table of its own that a saved rule is for, which its launches read in
+/// place of any other.
+type HasItsOwn = fn(&config::ResolvedApp) -> bool;
+
+/// [`HasItsOwn`] for a network rule: a `[network]` that filters.
+fn filters_its_own(app: &config::ResolvedApp) -> bool {
+    matches!(app.network, Some(config::NetworkPolicy::Allowlist(_)))
 }
 
 impl Launches {
     /// The launches of `session`, for a rule written to `scope` and to the app `named` with `-a`
     /// when one is. `None` is a session the registry does not know, whose rule goes where it was
-    /// told to and no further.
-    fn of(
+    /// told to and no further. `own` is asked of the app they run, as [`rule_table`] asks it.
+    pub(crate) fn of(
         session: Option<&session::Session>,
         scope: &config::manage::Scope,
         named: Option<&str>,
+        own: HasItsOwn,
     ) -> Launches {
         let project = session.map(|s| s.project.clone());
         let app = session.and_then(|s| s.app()).map(str::to_string);
         let table = match (named, &project, &app) {
             (Some(named), _, _) => Some(named.to_string()),
-            (None, Some(project), Some(app)) => rule_table(app, scope, project),
+            (None, Some(project), Some(app)) => rule_table(app, scope, project, own),
             _ => None,
         };
         Launches {
@@ -122,10 +132,38 @@ impl Launches {
         }
     }
 
-    /// What they run under, as the configuration stands, or `None` when their project is not known.
+    /// The layers they run under, as the configuration stands, or `None` when their project is not
+    /// known.
     fn layers(&self) -> Option<config::Resolved> {
         let project = self.project.as_deref()?;
         Some(config::load_scoped(project, config::Source::All))
+    }
+
+    /// What they run under, of the layers `read` names, or `None` when their project is not known.
+    pub(crate) fn policy(&self, read: config::Source) -> Option<config::Resolved> {
+        let layers = config::load_scoped(self.project.as_deref()?, read);
+        Some(config::launched(layers, self.app.as_deref()))
+    }
+
+    /// What a person is told when the rule just saved does not have them decide `what` as it was
+    /// answered: that it is still not `done`, which is `allowed` or `denied`, and the `sbx test`
+    /// command, of the words `test`, that says what does.
+    pub(crate) fn still_not(&self, what: &str, done: &str, test: &str) -> String {
+        let app = match &self.app {
+            Some(app) => format!(" --app {}", config::view::shell_word(&diag::visible(app))),
+            None => String::new(),
+        };
+        let there = match self.project.as_deref() {
+            Some(project) if !crate::is_current_dir(project) => {
+                format!("cd {} && ", config::manage::path_word(project))
+            }
+            _ => String::new(),
+        };
+        format!(
+            "`{}` is still not {done} in the launches to come: the rule saved does not decide it \
+             there, and `{there}sbx test {test}{app}` says what does",
+            diag::visible(what),
+        )
     }
 
     /// Why a rule just saved for `requests` leaves one of them undecided, `None` when they are all
@@ -139,8 +177,7 @@ impl Launches {
         verdict: sandbox::control::Verdict,
         requests: &[(&DrainedRequest, &str)],
     ) -> Option<String> {
-        let project = self.project.as_deref()?;
-        let network = config::launched(self.layers()?, self.app.as_deref()).network;
+        let network = self.policy(config::Source::All)?.network;
         let allow = matches!(verdict, sandbox::control::Verdict::Allow);
         let (request, method, path) = requests.iter().find_map(|&(request, path)| {
             let method = request.method.as_deref()?;
@@ -151,34 +188,25 @@ impl Launches {
         })?;
         let word = |text: &str| config::view::shell_word(&diag::visible(text)).to_string();
         let url = word(&format!("https://{}{path}", destination(request)));
-        let app = match &self.app {
-            Some(app) => format!(" --app {}", word(app)),
-            None => String::new(),
-        };
-        let there = match crate::is_current_dir(project) {
-            true => String::new(),
-            false => format!("cd {} && ", config::manage::path_word(project)),
-        };
-        Some(format!(
-            "`{}` is still not {} in the launches to come: the rule saved does not decide it there, \
-             and `{there}sbx test net --method {} {url}{app}` says what does",
-            diag::visible(&format!("{method} {}{path}", destination(request))),
+        Some(self.still_not(
+            &format!("{method} {}{path}", destination(request)),
             past_tense(verdict),
-            word(method),
+            &format!("net --method {} {url}", word(method)),
         ))
     }
 }
 
-/// The app whose `[network]` a rule saved in `scope` for a launch of `app` in `project` goes to:
-/// `app` itself where the layers the rule lands among give it a filtering `[network]` of its own,
-/// which its launches read in place of any other, and `None` where they read the one of the scope's
-/// own file.
-fn rule_table(app: &str, scope: &config::manage::Scope, project: &Path) -> Option<String> {
+/// The app whose own table a rule saved in `scope` for a launch of `app` in `project` goes to:
+/// `app` itself where the layers the rule lands among give it one (`own`), which its launches read
+/// in place of any other, and `None` where they read the one of the scope's own file.
+fn rule_table(
+    app: &str,
+    scope: &config::manage::Scope,
+    project: &Path,
+    own: HasItsOwn,
+) -> Option<String> {
     let layers = config::load_scoped(project, crate::layers_of(scope));
-    match layers.apps.get(app)?.network {
-        Some(config::NetworkPolicy::Allowlist(_)) => Some(app.to_string()),
-        _ => None,
-    }
+    own(layers.apps.get(app)?).then(|| app.to_string())
 }
 
 /// One parked request, or `None` when it is no longer parked (already answered, or timed out) or
@@ -633,7 +661,7 @@ fn drain_sessions(
 /// made refuses (exit 1) before anything is answered.
 ///
 /// `name` is typed, so the refusals write it out.
-fn app_assertion(
+pub(crate) fn app_assertion(
     recorded: Result<Option<String>, String>,
     id: &str,
     name: &str,
@@ -669,7 +697,7 @@ fn app_assertion(
 /// into whatever project the user stands in, so the save is refused with the reason. So is a global
 /// one, which needs no project: the app the session runs, which says whose rules take this one
 /// ([`rule_table`]), is not known either.
-fn save_base(
+pub(crate) fn save_base(
     sessions: &Result<Vec<session::Session>, String>,
     pid: u32,
     scope: &config::manage::Scope,
@@ -957,7 +985,7 @@ pub(super) fn net_pending_answer(
             .as_ref()
             .ok()
             .and_then(|live| live.iter().find(|s| s.pid == pid));
-        let launches = Launches::of(asking, scope, named);
+        let launches = Launches::of(asking, scope, named, filters_its_own);
         // The app that asked reads the rule wherever it is saved, and the one `-a` names stands for
         // it where the registry does not know the session.
         let reader = launches.app.as_deref().or(named).and_then(|name| {
@@ -987,13 +1015,11 @@ pub(super) fn net_pending_answer(
                 // that answers and saves can tell "this rule was refused" from "the write broke".
                 // Still a warning rather than an error line: the live answer stuck, and saying
                 // otherwise would read as if it had been undone.
-                let message = if failed.written {
-                    format!("answered, and {}", failed.message)
-                } else {
-                    let left = rules_left(&failed.message, list, &[rule], scope, app, Some(&base));
-                    format!("answered, but could not save the rule: {left}")
-                };
-                diag::warn(&message);
+                diag::warn(
+                    &failed.after_answer(|why| {
+                        rules_left(why, list, &[rule], scope, app, Some(&base))
+                    }),
+                );
                 return ExitCode::from(failed.code);
             }
         }
@@ -1077,10 +1103,7 @@ fn render_answer(
     held: Option<Held>,
 ) -> String {
     let past = past_tense(verdict);
-    let remembered = held.map(|held| match held {
-        Held::Session => " for this session".to_string(),
-        Held::For(_) => crate::held_for(held),
-    });
+    let remembered = held.map(crate::remembered);
     // `<id>` names one parked request, but identical retries of the same URL collapse to one decision
     // — so the answer may have woken several. `×N` mirrors the grouped listing.
     let times = if count > 1 {
@@ -1372,7 +1395,7 @@ fn net_pending_drain_and_save(
         Ok(live) => live
             .iter()
             .filter(|s| in_scope(s.pid, &project_pids, &app_pids))
-            .map(|s| (s.pid, Launches::of(Some(s), scope, app)))
+            .map(|s| (s.pid, Launches::of(Some(s), scope, app, filters_its_own)))
             .collect(),
         Err(why) => {
             diag::error(&format!(
@@ -1423,7 +1446,7 @@ fn net_pending_drain_and_save(
     // refuses its rules keeps none from another. The base of a `--local` write is the cwd, since
     // every drained session is in this project. The live answers already stuck, so a save failure is
     // a warning, not a rollback.
-    let unknown = Launches::of(None, scope, app);
+    let unknown = Launches::of(None, scope, app, filters_its_own);
     let launches_of = |pid: u32| {
         let known = launches.iter().find(|(p, _)| *p == pid);
         known.map_or(&unknown, |(_, launches)| launches)

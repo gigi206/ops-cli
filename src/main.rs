@@ -1576,6 +1576,14 @@ fn held_for(held: Held) -> String {
         .unwrap_or_default()
 }
 
+/// How an answer says its session goes on deciding as it did, to follow what it names.
+fn remembered(held: Held) -> String {
+    match held {
+        Held::Session => " for this session".to_string(),
+        Held::For(_) => held_for(held),
+    }
+}
+
 /// What a report says of the sessions that hold a rule until they end, when it was given for a time.
 fn already_held(verb: &str, sessions: &[u32]) -> String {
     let sessions: Vec<_> = sessions.iter().map(u32::to_string).collect();
@@ -1589,7 +1597,7 @@ fn already_held(verb: &str, sessions: &[u32]) -> String {
 /// spans land only on a terminal), or the refusal on stderr with the exit code the writer chose.
 /// Every `sbx net`/`sbx proc` add and remove path ends here, which is what keeps one persist result
 /// from reaching the process differently than another.
-fn report_rule_write(result: Result<String, (u8, String)>) -> ExitCode {
+fn report_rule_write(result: Result<String, impl Into<RuleWriteFailure>>) -> ExitCode {
     match result {
         Ok(message) => {
             outln!(
@@ -1601,9 +1609,10 @@ fn report_rule_write(result: Result<String, (u8, String)>) -> ExitCode {
             );
             ExitCode::SUCCESS
         }
-        Err((code, message)) => {
-            diag::error(&format!("sbx: {message}"));
-            ExitCode::from(code)
+        Err(failed) => {
+            let failed = failed.into();
+            diag::error(&format!("sbx: {}", failed.message));
+            ExitCode::from(failed.code)
         }
     }
 }
@@ -1693,7 +1702,8 @@ fn admit_egress_rule(rule: &str, slot: allowlist::Slot) -> Result<(), String> {
     config::manage::admit_egress_rule(rule, slot)
 }
 
-/// Why [`persist_egress_rule`] did not do all it was asked, with the exit code that says so.
+/// Why [`persist_egress_rule`] or [`persist_proc_rule`] did not do all it was asked, with the exit
+/// code that says so.
 #[derive(Debug)]
 struct RuleWriteFailure {
     code: u8,
@@ -1721,6 +1731,18 @@ impl RuleWriteFailure {
             code,
             message,
             written: true,
+        }
+    }
+
+    /// What an answer already given says of the rule it was to save: the answer stands, whatever
+    /// became of the write. `left` adds to a refusal the command that writes the rule.
+    fn after_answer(&self, left: impl FnOnce(&str) -> String) -> String {
+        match self.written {
+            true => format!("answered, and {}", self.message),
+            false => format!(
+                "answered, but could not save the rule: {}",
+                left(&self.message)
+            ),
         }
     }
 }
@@ -2031,8 +2053,8 @@ fn proc_below(
 
 /// Persist a process/exec `rule` to the scoped config file's `[proc]` list, trust-gating a project
 /// write and re-trusting it after — the proc sibling of [`persist_egress_rule`]. Returns the success
-/// line to print, or `(exit-code, message)`: a refusal (a `-c` file scope, an untrusted project
-/// config, a non-enforcing/inert posture) is code `2`; an operational failure (no trust store, an
+/// line to print, or why there is none: a refusal (a `-c` file scope, an untrusted project config,
+/// a non-enforcing/inert posture) is code `2`; an operational failure (no trust store, an
 /// unwritable path, a re-trust failure) is code `1`. The admission is shared with the egress path
 /// ([`open_rule_write`]); only the list it appends to and the mode it may set differ.
 fn persist_proc_rule(
@@ -2041,12 +2063,9 @@ fn persist_proc_rule(
     scope: &config::manage::Scope,
     app: Option<&str>,
     base: &Path,
-) -> Result<String, (u8, String)> {
-    use config::manage::{self, AddOutcome, ProcList};
-    let verb = match list {
-        ProcList::Allow => "allow",
-        ProcList::Deny => "deny",
-    };
+) -> Result<String, RuleWriteFailure> {
+    use config::manage::{self, AddOutcome};
+    let verb = list.key();
     let RuleWrite {
         path,
         app_key,
@@ -2065,16 +2084,16 @@ fn persist_proc_rule(
     if let Some((store, mise, _)) = &store
         && written.outcome.wrote_anything()
     {
-        ensure_admitted(&path)?;
+        ensure_admitted(&path).map_err(RuleWriteFailure::after_write)?;
         crate::cli::trust::attest(store, &path, written.text.as_bytes(), mise).map_err(|e| {
-            (
+            RuleWriteFailure::after_write((
                 1,
                 format!(
                     "wrote the rule but could not re-trust {e} — run `sbx trust {}` so it \
                      takes effect",
                     config::manage::path_word(&path)
                 ),
-            )
+            ))
         })?;
     }
 

@@ -466,13 +466,7 @@ impl Asked {
             } => each.iter().all(|(method, path)| {
                 settles(&policy.network, allow, *proto, (host, *port), path, method)
             }),
-            // Under a mode that enforces nothing, a `deny` rule stops nothing either.
-            Asked::Program { .. } if !policy.proc.enforcing() => allow,
-            Asked::Program { path, .. } => match policy.proc.decide(&[], path) {
-                Verdict::Allow => allow,
-                Verdict::Deny => !allow,
-                Verdict::Ask => false,
-            },
+            Asked::Program { path, .. } => policy.proc.settles(allow, path),
         }
     }
 

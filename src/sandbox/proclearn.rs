@@ -189,7 +189,7 @@ fn refusal_undone(record: &Record, rule: &str) -> Option<String> {
 
 /// The rule that names the program `target` at the width `gran`, or why none does: one the write
 /// path refuses, or one that would admit more than the program ([`literal_rule`]).
-pub(crate) fn rule_naming(target: &str, gran: Granularity) -> Result<&str, String> {
+fn rule_naming(target: &str, gran: Granularity) -> Result<&str, String> {
     let rule = match gran {
         Granularity::Name => proc_policy::basename(target),
         Granularity::Path => target,
@@ -197,6 +197,18 @@ pub(crate) fn rule_naming(target: &str, gran: Granularity) -> Result<&str, Strin
     proc_policy::validate_rule(rule)?;
     literal_rule(rule, gran)?;
     Ok(rule)
+}
+
+/// The rule that decides by itself, from then on, the program a session listed as `listed`, or why
+/// none does. A script or a loader whose own program is what waits is listed with that program
+/// behind it, and a name cut or cleaned on its way here is not the file's: the first holds a space,
+/// and so does whatever a character was taken out of.
+pub(crate) fn rule_for_listed(listed: &str, gran: Granularity) -> Result<&str, String> {
+    let whole = listed.chars().count() < super::SANITIZED_CHARS;
+    if !listed.starts_with('/') || listed.contains(char::is_whitespace) || !whole {
+        return Err("it is not listed as one program".into());
+    }
+    rule_naming(listed, gran)
 }
 
 /// Refuse a candidate rule that, written to a config file, would not name exactly the target it
@@ -339,6 +351,32 @@ mod tests {
     fn policy(allow: &[&str], deny: &[&str]) -> ProcPolicy {
         let own = |v: &[&str]| v.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
         ProcPolicy::new(ProcMode::Enforce, &own(allow), &own(deny))
+    }
+
+    /// A rule is made of what a session lists only where that is the file's own path, whole: not of
+    /// a script listed with the program behind it, of a name cleaned or cut on its way here, or of
+    /// one that is not absolute. What the grammar reads as a pattern names more than the file.
+    #[test]
+    fn a_listed_program_gives_a_rule_where_it_is_listed_whole() {
+        let most = crate::sandbox::SANITIZED_CHARS;
+        let fits = format!("/{}", "a".repeat(100));
+        for (listed, path, name) in [
+            ("/usr/bin/jq", Some("/usr/bin/jq"), Some("jq")),
+            (&fits, Some(fits.as_str()), Some(&fits[1..])),
+            ("/w/run.sh (/bin/sh)", None, None),
+            ("bin/jq", None, None),
+            ("/w/a*b", None, None),
+            (&format!("/w/{}", "a".repeat(most)), None, None),
+        ] {
+            let given = [Granularity::Path, Granularity::Name]
+                .map(|gran| rule_for_listed(listed, gran).ok());
+            assert_eq!(given, [path, name], "{listed}");
+        }
+        // As long as the longest listed, and so perhaps cut: refused for that, before the grammar
+        // is asked about its length.
+        let cut = format!("/{}", "a".repeat(most - 1));
+        let why = rule_for_listed(&cut, Granularity::Path).unwrap_err();
+        assert_eq!(why, "it is not listed as one program");
     }
 
     /// A program path a note quotes is written out: the path is the cage's to choose, a line break
