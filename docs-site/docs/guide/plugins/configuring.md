@@ -74,7 +74,8 @@ into its own store and binds that.
   from there, since that tree may be the only copy.
 - It uses the **global** nixpkgs pin, never a project's, so one plugin's tool cannot differ
   between the projects that share it.
-- Removing the plugin removes what was built for it.
+- Removing the plugin lets go of what was built for it, and so does an upgrade to a manifest that no
+  longer declares the program. `sbx gc --all --prune` then returns the space.
 
 `sbx plugins info <scheme|name>` distinguishes all four states: found on `PATH`, provisioned,
 configured but not yet built, and neither. It takes a resolver by its scheme, and a broker or a

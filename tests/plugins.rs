@@ -1991,6 +1991,31 @@ fn an_upgrade_builds_the_programs_configured_for_the_plugin() {
     configured("[plugin.kp]\nprograms = { sbxnosuchprog = \"nix:hello\" }\n");
     let (code, out, err) = upgrade(&nix, &["kp"]);
     assert!(code == 0, "{code}: {out}{err}");
+
+    // The next build declares another program in its place: what was built for the first is let go,
+    // with the configuration naming no program any more, and not by a dry run. What was built for
+    // the one it declares stays, its other outputs included.
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    let text = text.replace("sbxnosuchprog", "sbxother");
+    std::fs::write(&manifest, text.replace("2.0.0", "3.0.0")).unwrap();
+    signed_store(home.path(), repo.path(), &key, Some("3"));
+    run(&["plugins", "store", "update", "mine"], home.path());
+    configured("");
+    let declared = ["sbxother", "sbxother-man"].map(|name| link.with_file_name(name));
+    for at in &declared {
+        std::os::unix::fs::symlink("/nix/store/x-other", at).unwrap();
+    }
+    let (code, out, err) = upgrade(&nix, &["--dry-run"]);
+    assert!(
+        code == 0 && built() && out.contains("v2.0.0 → v3.0.0"),
+        "{code}: {out}{err}"
+    );
+    let (code, out, err) = upgrade(&nix, &[]);
+    assert!(code == 0 && !built(), "{code}: {out}{err}");
+    assert!(
+        declared.iter().all(|at| at.is_symlink()),
+        "a program the plugin declares was let go: {out}{err}"
+    );
 }
 
 /// `sbx plugins info` counts the store paths a program sbx built needs, which a launch binds as it

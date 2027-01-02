@@ -118,6 +118,15 @@ pub(crate) enum Provisioned {
     Built { program: String, path: PathBuf },
 }
 
+/// Remove the out-links of the programs `plugin` no longer declares, `declared` being what its
+/// manifest names now. An upgrade may drop a program, and its out-link would hold its closure for
+/// as long as the plugin is installed ([`forget`]). One that is still declared stays, though `PATH`
+/// answers for it: it is what the plugin falls back on.
+pub(crate) fn forget_undeclared(layout: &Layout, plugin: &str, declared: &[String]) {
+    let declared = declared.iter().cloned().collect();
+    crate::sandbox::gc::prune_launch_roots(&gcroot_dir(layout, plugin), &declared, true);
+}
+
 /// Remove a plugin's provisioned out-links, so the store paths they held stop being live.
 ///
 /// Called when a plugin is removed. An out-link that outlives what justified it keeps a closure

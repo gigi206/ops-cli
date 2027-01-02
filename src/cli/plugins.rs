@@ -1162,6 +1162,9 @@ fn provisioned_line(plugin_name: &str, one: &plugins::programs::Provisioned) -> 
 /// again. Reporting success over a program the plugin cannot start would only move the failure to
 /// the first secret.
 ///
+/// What was built for a program the manifest no longer declares is let go first, whether or not the
+/// configuration names one to build.
+///
 /// A plugin whose scheme or name another one claims too, or whose manifest can no longer be read,
 /// is not in use, and declares no program a build could answer for. Where one is configured for it,
 /// that is a failure too, said rather than passed over.
@@ -1187,6 +1190,9 @@ fn provision_configured_programs(layout: &store::Layout, dir_name: &str) -> Exit
                 .find(|p| p.dir_name() == dir_name)
                 .map(|p| (p.name.as_str(), &p.sandbox.programs))
         });
+    if let Some((_, programs)) = served {
+        plugins::programs::forget_undeclared(layout, dir_name, programs);
+    }
     // One that is not served is configured under the name it contests, or else under its
     // directory's, which an install gives it.
     let contested = || {

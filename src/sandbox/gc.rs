@@ -217,9 +217,13 @@ pub(crate) fn prune_project_package_roots(
     removed
 }
 
-/// [`prune_project_package_roots`] for one launch's directory `dir`, against the out-link names
-/// `current` that launch declares.
-fn prune_launch_roots(dir: &Path, current: &BTreeSet<String>, prune: bool) -> Vec<PathBuf> {
+/// [`prune_project_package_roots`] for one directory `dir` of out-links, against the names
+/// `current` that what they were built for declares: a launch, or a plugin for its programs.
+pub(crate) fn prune_launch_roots(
+    dir: &Path,
+    current: &BTreeSet<String>,
+    prune: bool,
+) -> Vec<PathBuf> {
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
         Err(_) => return Vec::new(),
