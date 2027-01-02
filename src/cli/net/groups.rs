@@ -196,7 +196,7 @@ pub(super) fn net_groups_export(args: &[OsString]) -> ExitCode {
             "sbx: net groups export: no egress groups to export (none are defined under \
              net-groups/<name>.toml)",
         );
-        return ExitCode::from(2);
+        return ExitCode::FAILURE;
     }
     // A single stream carries one group, so more than one needs a directory to land in.
     if selected.len() > 1 && out_dir.is_none() {

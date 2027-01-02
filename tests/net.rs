@@ -1255,6 +1255,27 @@ fn net_rules_collapses_a_group_and_expands_on_demand() {
     );
 }
 
+/// Having nothing to export is a failure and not a misuse, for a group as for a bundle: the command
+/// was well formed. Naming one there is none of is a misuse.
+#[test]
+fn an_export_of_nothing_is_a_failure_and_not_a_misuse() {
+    let fx = Project::new("net");
+    for (verb, what) in [
+        (
+            &["net", "groups", "export"][..],
+            "no egress groups to export",
+        ),
+        (&["bundle", "export"], "no bundles to export"),
+    ] {
+        for (named, code, said) in [(&[][..], 1, what), (&["nope"], 2, "nope")] {
+            let out = fx.run(&[verb, named].concat());
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(err.contains(said), "{verb:?} {named:?}: {err}");
+            assert_eq!(out.status.code(), Some(code), "{verb:?} {named:?}: {err}");
+        }
+    }
+}
+
 #[test]
 fn net_groups_export_import_round_trips_between_configs() {
     let src = Project::new("net");

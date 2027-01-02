@@ -792,7 +792,7 @@ fn bundle_export(args: &[OsString]) -> ExitCode {
         diag::error(
             "sbx: bundle export: no bundles to export (none are declared under bundles/<name>.toml)",
         );
-        return ExitCode::from(1);
+        return ExitCode::FAILURE;
     }
     // A single stream carries one bundle, so more than one needs a directory to land in. Said
     // before anything is written, naming the flag that resolves it.
