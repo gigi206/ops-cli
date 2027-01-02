@@ -3741,9 +3741,7 @@ pub(super) fn build(
                 Some(crate::sandbox::fsmask::Cover::Denied(_))
             )
     });
-    if let Some(warning) = sockets.warning() {
-        crate::diag::warn(&warning);
-    }
+    sockets.tell();
     let in_view = |fence: &&PathBuf| {
         let mut trees = project_root
             .as_deref()

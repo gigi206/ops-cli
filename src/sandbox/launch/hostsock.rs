@@ -127,6 +127,14 @@ fn connects(path: &Path) -> bool {
 }
 
 impl Reached {
+    /// Say what the launch says of them, once a command: an upgrade prepares a cage for each app
+    /// and each batch in one project, and the same sockets make the same sentence every time.
+    pub(super) fn tell(&self) {
+        if let Some(warning) = self.warning() {
+            crate::sandbox::resolver::warn_once(&warning);
+        }
+    }
+
     /// What the launch says of them, `None` when there are none.
     pub(super) fn warning(&self) -> Option<String> {
         let all: Vec<&PathBuf> = self.project.iter().chain(&self.binds).collect();
@@ -278,6 +286,30 @@ mod tests {
             binds: vec![at("b").join("engine.sock")],
         };
         assert_eq!(reached(Some(&at("p")), &[&at("b")], |_| false), expected);
+    }
+
+    /// The cages one command prepares tell the same sockets once, and one that reaches another
+    /// socket tells its own. In a process of its own, for what it writes.
+    #[test]
+    fn the_cages_of_one_command_tell_the_same_sockets_once() {
+        let ran = crate::testutil::run_alone(concat!(module_path!(), "::three_cages_tell"));
+        assert!(ran.ended_well(), "{}{}", ran.stdout, ran.stderr);
+        for socket in ["`/p/dev.sock`", "`/b/engine.sock`"] {
+            assert_eq!(ran.stderr.matches(socket).count(), 1, "{}", ran.stderr);
+        }
+    }
+
+    #[test]
+    #[ignore = "run alone by the_cages_of_one_command_tell_the_same_sockets_once"]
+    fn three_cages_tell() {
+        crate::testutil::when_run_alone(|_| {
+            let project = || vec![PathBuf::from("/p/dev.sock")];
+            for binds in [vec![], vec![], vec![PathBuf::from("/b/engine.sock")]] {
+                let project = if binds.is_empty() { project() } else { vec![] };
+                Reached { project, binds }.tell();
+            }
+            Ok(())
+        });
     }
 
     /// The warning names the first of them, counts the rest, and offers what closes each kind.
