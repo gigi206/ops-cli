@@ -1714,8 +1714,8 @@ pub(super) fn tomb_pid(name: &str) -> Option<u32> {
 /// is fully testable. A filesystem that cannot exchange atomically is a hard, named failure —
 /// never a silent non-atomic dance that could tear a trusted cache.
 fn swap_into_place(stage: &Path, dest: &Path) -> Result<(), String> {
-    crate::plugins::exchange(stage, dest).map_err(|e| {
-        if crate::plugins::cannot_exchange(&e) {
+    crate::sandbox::atomicfile::exchange(stage, dest).map_err(|e| {
+        if crate::sandbox::atomicfile::cannot_exchange(&e) {
             format!(
                 "the data directory's filesystem does not support atomic store replacement \
                  (renameat2 RENAME_EXCHANGE): {e}"

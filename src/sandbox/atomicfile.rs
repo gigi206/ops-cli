@@ -209,6 +209,43 @@ pub(crate) fn create_temp_sibling(
     }
 }
 
+/// Exchange what `a` and `b` name in one `renameat2(RENAME_EXCHANGE)`: each name holds one of the
+/// two at every instant, and neither is ever absent or half-built.
+///
+/// Issued through the raw syscall rather than a libc wrapper, because the wrapper is not exposed on
+/// every target this binary is built for (the syscall number is).
+pub(crate) fn exchange(a: &Path, b: &Path) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let c_a = std::ffi::CString::new(a.as_os_str().as_bytes())?;
+    let c_b = std::ffi::CString::new(b.as_os_str().as_bytes())?;
+    // SAFETY: the raw `renameat2` is given its documented argument list — two `AT_FDCWD`-relative
+    // paths and the `RENAME_EXCHANGE` flag. `c_a` and `c_b` are live NUL-terminated `CString`s that
+    // outlive the call, and the kernel only reads them.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            c_a.as_ptr(),
+            libc::AT_FDCWD,
+            c_b.as_ptr(),
+            libc::RENAME_EXCHANGE,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Whether [`exchange`] failed because the filesystem, or the kernel, has no such operation.
+pub(crate) fn cannot_exchange(e: &io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(libc::ENOSYS | libc::EINVAL | libc::ENOTSUP)
+    )
+}
+
 /// Flush a directory's own entries to the device, after a `rename` published one of them.
 ///
 /// The directory entry is a second piece of metadata beside the file's contents: the rename is

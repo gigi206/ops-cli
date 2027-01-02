@@ -44,7 +44,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
-use crate::sandbox::atomicfile::temp_name;
+use crate::sandbox::atomicfile::{cannot_exchange, exchange, temp_name};
 
 /// The resolver schemes sbx implements itself; a plugin can never claim one of these (the
 /// built-in always wins). Kept in sync with [`crate::config`]'s `parse_secret_ref`.
@@ -2490,43 +2490,6 @@ fn replace_tree(
         crate::diag::warn(&why);
     }
     Ok(())
-}
-
-/// Exchange the directories `a` and `b` in one `renameat2(RENAME_EXCHANGE)`: each name holds one of
-/// the two trees at every instant, and neither is ever absent or half-built.
-///
-/// Issued through the raw syscall rather than a libc wrapper, because the wrapper is not exposed on
-/// every target this binary is built for (the syscall number is).
-pub(super) fn exchange(a: &Path, b: &Path) -> std::io::Result<()> {
-    use std::os::unix::ffi::OsStrExt;
-    let c_a = std::ffi::CString::new(a.as_os_str().as_bytes())?;
-    let c_b = std::ffi::CString::new(b.as_os_str().as_bytes())?;
-    // SAFETY: the raw `renameat2` is given its documented argument list — two `AT_FDCWD`-relative
-    // paths and the `RENAME_EXCHANGE` flag. `c_a` and `c_b` are live NUL-terminated `CString`s that
-    // outlive the call, and the kernel only reads them.
-    let rc = unsafe {
-        libc::syscall(
-            libc::SYS_renameat2,
-            libc::AT_FDCWD,
-            c_a.as_ptr(),
-            libc::AT_FDCWD,
-            c_b.as_ptr(),
-            libc::RENAME_EXCHANGE,
-        )
-    };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
-}
-
-/// Whether [`exchange`] failed because the filesystem, or the kernel, has no such operation.
-pub(super) fn cannot_exchange(e: &std::io::Error) -> bool {
-    matches!(
-        e.raw_os_error(),
-        Some(libc::ENOSYS | libc::EINVAL | libc::ENOTSUP)
-    )
 }
 
 /// Where an upgrade says the plugin it moved aside is, when it could not put it back. The path is
