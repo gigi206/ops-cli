@@ -49,6 +49,9 @@ pub(crate) fn app_cmd(args: &[OsString]) -> ExitCode {
             diag::error(
                 "sbx: app needs a subcommand — to launch an app, use `sbx app run <name>`.",
             );
+            if let Some(word) = args.first() {
+                help::suggest("sbx", &["app"], word);
+            }
             err!("{}", help::page_usage(&["app"]).unwrap_or_default());
             ExitCode::from(2)
         }

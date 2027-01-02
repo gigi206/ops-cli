@@ -124,6 +124,92 @@ pub fn canonical<'a>(parent: &[&str], tok: &'a str) -> &'a str {
         .map_or(tok, |(_, _, name)| *name)
 }
 
+/// How many letters of a word [`closest`] reads: well past any command's name, so what is left
+/// unread changes no answer, and a long argument costs no more than a short one.
+const WORD_MAX: usize = 32;
+
+/// The command under `parent` that `word`, which names none of them, is one slip away from: a
+/// letter left out, added, replaced or swapped with the next one, or two such slips in a word of
+/// six letters or more. An alternate spelling stands for the command it names. `None` where two
+/// commands are as close, since nothing tells which one was meant, and for a word of one or two
+/// letters, which a single slip turns into too many others.
+pub fn closest(parent: &[&str], word: &str) -> Option<&'static str> {
+    let word: Vec<char> = word
+        .chars()
+        .take(WORD_MAX)
+        .flat_map(char::to_lowercase)
+        .collect();
+    let most = match word.len() {
+        0..=2 => return None,
+        3..=5 => 1,
+        _ => 2,
+    };
+    let names = subcommands_of(parent)
+        .into_iter()
+        .map(|(name, _)| (name, name));
+    let aliases = ALIASES
+        .iter()
+        .filter(|(under, ..)| *under == parent)
+        .map(|(_, alias, name)| (*alias, *name));
+    let mut nearest: Option<(usize, &'static str)> = None;
+    let mut tied = false;
+    for (spelling, name) in names.chain(aliases) {
+        let slips = slips_between(&word, spelling);
+        match nearest {
+            _ if slips > most => {}
+            Some((least, _)) if slips > least => {}
+            Some((least, other)) if slips == least => tied |= other != name,
+            _ => {
+                nearest = Some((slips, name));
+                tied = false;
+            }
+        }
+    }
+    nearest.filter(|_| !tied).map(|(_, name)| name)
+}
+
+/// The fewest letters to leave out, add, replace or swap with the next one that turn `word` into
+/// `name`.
+fn slips_between(word: &[char], name: &str) -> usize {
+    let name: Vec<char> = name.chars().collect();
+    // `table[i][j]` is the answer for the first `i` letters of `word` and the first `j` of `name`.
+    let mut table = vec![vec![0; name.len() + 1]; word.len() + 1];
+    for i in 0..=word.len() {
+        for j in 0..=name.len() {
+            table[i][j] = if i == 0 || j == 0 {
+                i + j
+            } else {
+                let replaced = usize::from(word[i - 1] != name[j - 1]);
+                let swapped =
+                    i > 1 && j > 1 && word[i - 1] == name[j - 2] && word[i - 2] == name[j - 1];
+                let least = (table[i - 1][j] + 1)
+                    .min(table[i][j - 1] + 1)
+                    .min(table[i - 1][j - 1] + replaced);
+                match swapped {
+                    true => least.min(table[i - 2][j - 2] + 1),
+                    false => least,
+                }
+            };
+        }
+    }
+    table[word.len()][name.len()]
+}
+
+/// Name, under the refusal of `word`, the command of `path` it is a slip away from ([`closest`]),
+/// written after `lead` as it is typed. It is proposed and never run: what a mistyped word was
+/// meant to be is the person's to say.
+pub fn suggest(lead: &str, path: &[&str], word: &std::ffi::OsStr) {
+    let Some(meant) = word.to_str().and_then(|word| closest(path, word)) else {
+        return;
+    };
+    let typed: Vec<&str> = [lead]
+        .into_iter()
+        .chain(path.iter().copied())
+        .chain([meant])
+        .collect();
+    crate::diag::hint(&format!("       did you mean `{}`?", typed.join(" ")));
+}
+
 /// Find the page for an exact command path.
 fn find(path: &[&str]) -> Option<&'static Page> {
     PAGES.iter().find(|p| p.path == path)
@@ -202,6 +288,11 @@ pub fn show(path: &[&str]) -> ExitCode {
                 "sbx: no help for `sbx {}` — run `sbx --help` for the list of commands.",
                 crate::diag::visible(&path.join(" "))
             ));
+            // The first word that leaves the command tree is the one that was mistyped.
+            let known = (0..path.len()).take_while(|&n| is_command_path(&path[..n]));
+            if let Some(at) = known.last() {
+                suggest("sbx help", &path[..at], path[at].as_ref());
+            }
             ExitCode::from(2)
         }
     }

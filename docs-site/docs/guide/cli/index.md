@@ -77,6 +77,8 @@ See also: [Configuration overview](../configuration/) · [Exit codes](../referen
 
 - `sbx help` / `sbx --help` / `sbx -h`: the top-level command list.
 - `sbx help <command> [subcommand...]`: the page for a command path.
+- A mistyped command is refused, exit 2. When it is close to a single command, the refusal names
+  that one, as in ``did you mean `sbx net allow`?``. It is never run in its place.
 - `sbx <command> --help` / `sbx <command> -h`: the same page.
 - On a terminal, a description is folded at the last column. In a pipe, each stays on one line,
   so `sbx help run | grep net` shows whole ones.

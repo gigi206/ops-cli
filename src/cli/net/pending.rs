@@ -221,6 +221,7 @@ pub(super) fn net_pending_list(args: &[OsString]) -> ExitCode {
             // misspelt verb (`alow`) or a token that is not UTF-8 is said for what it is.
             _ => {
                 diag::error(&format!("sbx: net pending: unexpected argument {a:?}"));
+                help::suggest("sbx", &["net", "pending"], a);
                 diag::error(&format!(
                     "sbx: usage: {}",
                     help::synopsis_of(&["net", "pending"])

@@ -440,10 +440,11 @@ fn no_command_is_a_usage_error_that_lists_commands() {
     );
 }
 
+/// A subcommand typed without its command (`import` lives under `sbx app`, and elsewhere) is no
+/// slip away from a command: it is named and pointed at `sbx --help`, and no parent is guessed for
+/// it.
 #[test]
-fn an_unknown_command_gets_only_the_generic_pointer_no_hint() {
-    // An unknown command — including a bare subcommand verb like `import` (which lives under
-    // `sbx app`) — names itself and points at `sbx --help`, with no "did you mean" suggestion.
+fn a_subcommand_typed_alone_is_pointed_at_the_list_and_at_no_parent() {
     let out = sbx(&["import", "--help"]);
     assert_eq!(
         out.status.code(),
@@ -457,7 +458,7 @@ fn an_unknown_command_gets_only_the_generic_pointer_no_hint() {
     );
     assert!(
         !stderr.contains("did you mean"),
-        "no migration hint: an unknown command gets no single-parent suggestion"
+        "no single parent is suggested: {stderr}"
     );
     assert!(
         stderr.contains("sbx --help"),
@@ -564,6 +565,81 @@ fn version_answers_a_help_flag_with_its_page_and_refuses_an_extra() {
         stderr.contains("usage: sbx version"),
         "the refusal should quote the verb's own synopsis, got {stderr}"
     );
+}
+
+/// A word one slip away from a command is refused as any other, with that command written under the
+/// refusal as it is typed. Each place that refuses a word says it, and none runs what it proposes.
+#[test]
+fn a_mistyped_command_is_refused_with_the_one_it_is_close_to() {
+    let fx = common::project::Project::new("help");
+    let mut wrong = Vec::new();
+    for (args, refusal, meant) in [
+        (&["pth"][..], "sbx: unknown command 'pth'", "sbx path"),
+        (
+            &["proc", "rulse"],
+            "sbx: proc: unknown subcommand `rulse`",
+            "sbx proc rules",
+        ),
+        (
+            &["net", "alow", "example.test"],
+            "sbx: net: unknown subcommand \"alow\"",
+            "sbx net allow",
+        ),
+        (
+            &["config", "pathh"],
+            "sbx: config: unknown subcommand \"pathh\"",
+            "sbx config path",
+        ),
+        (
+            &["plugins", "lits"],
+            "sbx: plugins: unknown subcommand \"lits\"",
+            "sbx plugins list",
+        ),
+        (
+            &["plugins", "store", "lits"],
+            "sbx: plugins store: unknown subcommand \"lits\"",
+            "sbx plugins store list",
+        ),
+        (
+            &["test", "nett"],
+            "sbx: test: unknown kind \"nett\"",
+            "sbx test net",
+        ),
+        (
+            &["app", "shwo"],
+            "sbx: app needs a subcommand — to launch an app, use `sbx app run <name>`.",
+            "sbx app show",
+        ),
+        (
+            &["net", "pending", "alow", "1.2"],
+            "sbx: net pending: unexpected argument \"alow\"",
+            "sbx net pending allow",
+        ),
+        (
+            &["proc", "pending", "dney", "1.2"],
+            "sbx: proc pending takes no argument 'dney'",
+            "sbx proc pending deny",
+        ),
+        (
+            &["help", "net", "pending", "wacth"],
+            "sbx: no help for `sbx net pending wacth` — run `sbx --help` for the list of commands.",
+            "sbx help net pending watch",
+        ),
+        // The word that left the tree, not the one typed after it.
+        (
+            &["help", "nte", "allow"],
+            "sbx: no help for `sbx nte allow` — run `sbx --help` for the list of commands.",
+            "sbx help net",
+        ),
+    ] {
+        let out = fx.run(args);
+        let err = String::from_utf8_lossy(&out.stderr);
+        let said = format!("{refusal}\n       did you mean `{meant}`?\n");
+        if out.status.code() != Some(2) || !out.stdout.is_empty() || !err.starts_with(&said) {
+            wrong.push(format!("{args:?} answered {:?}:\n{err}", out.status.code()));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// A word a dispatcher does not take is named in its refusal even when it is not UTF-8: the command

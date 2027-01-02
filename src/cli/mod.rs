@@ -223,9 +223,9 @@ impl<K: Eq + std::hash::Hash> Unanswering<K> {
 
 /// Answer the first token of `sbx <path>` when it names none of the command's subcommands: the
 /// command's page when there is no token, which is the bare command, and otherwise a refusal that
-/// names the token, with a pointer to that page. A token that is not UTF-8 is named by its debug
-/// form, which escapes what it holds: read through `to_str`, it would be answered as the bare
-/// command, with no word of what was wrong.
+/// names the token and the subcommand it is close to ([`crate::help::suggest`]), with a pointer to
+/// that page. A token that is not UTF-8 is named by its debug form, which escapes what it holds:
+/// read through `to_str`, it would be answered as the bare command, with no word of what was wrong.
 pub(crate) fn unknown_subcommand(path: &[&str], args: &[OsString]) -> ExitCode {
     let verb = path.join(" ");
     match args.first() {
@@ -236,17 +236,30 @@ pub(crate) fn unknown_subcommand(path: &[&str], args: &[OsString]) -> ExitCode {
                 |word| format!("`{}`", diag::visible(word)),
             );
             diag::error(&format!("sbx: {verb}: unknown subcommand {named}"));
+            crate::help::suggest("sbx", path, tok);
             diag::hint(&format!("       run `sbx help {verb}` for usage."));
         }
     }
     ExitCode::from(2)
 }
 
+/// [`unknown_subcommand`] for a command that answers with its whole page either way, whose list of
+/// subcommands is the guide. `what` is what that page calls one of them.
+pub(crate) fn unknown_with_page(path: &[&str], what: &str, args: &[OsString]) -> ExitCode {
+    if let Some(tok) = args.first() {
+        diag::error(&format!("sbx: {}: unknown {what} {tok:?}", path.join(" ")));
+        crate::help::suggest("sbx", path, tok);
+    }
+    err!("{}", crate::help::page_usage(path).unwrap_or_default());
+    ExitCode::from(2)
+}
+
 /// Refuse an argument a verb does not take, rather than ignoring it. Silently dropping one is worse
 /// than not supporting it: `sbx plugins store ls --installed` would print the whole listing, which
 /// reads as a filtered result and quietly answers a different question than the one asked — and a
-/// mistyped flag would look like it worked. Names the offending token and prints the verb's own
-/// usage. Shared by every family, so the behavior is one rule rather than a per-verb habit.
+/// mistyped flag would look like it worked. Names the offending token, the subcommand it is close
+/// to where the verb has some, and prints the verb's own usage. Shared by every family, so the
+/// behavior is one rule rather than a per-verb habit.
 pub(crate) fn reject_extra(path: &[&str], extra: &[OsString]) -> Result<(), ExitCode> {
     let Some(tok) = extra.first() else {
         return Ok(());
@@ -260,6 +273,7 @@ pub(crate) fn reject_extra(path: &[&str], extra: &[OsString]) -> Result<(), Exit
             None => "such argument".to_string(),
         }
     ));
+    crate::help::suggest("sbx", path, tok);
     errln!("sbx: usage: {}", crate::help::synopsis_of(path));
     Err(ExitCode::from(2))
 }
@@ -1216,9 +1230,11 @@ pub(crate) fn dispatch(name: &str, rest: Vec<OsString>) -> ExitCode {
     }
 }
 
-/// Refuse the command `name`, which sbx does not have, with a pointer to the ones it has.
+/// Refuse the command `name`, which sbx does not have, with the one it is close to and a pointer to
+/// the ones it has.
 pub(crate) fn refuse_command(name: &OsStr) -> ExitCode {
     diag::error(&unknown_command(name));
+    crate::help::suggest("sbx", &[], name);
     diag::hint("Run `sbx --help` for the list of commands.");
     ExitCode::from(2)
 }

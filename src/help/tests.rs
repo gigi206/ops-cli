@@ -52,6 +52,88 @@ fn colored_render_balances_every_span() {
     assert_balanced(&top_level(&painted(None)));
 }
 
+/// A word that names no command gives the one it is a slip away from, whichever the slip, and the
+/// command an alternate spelling stands for.
+#[test]
+fn a_word_a_slip_away_from_a_command_gives_that_command() {
+    for (parent, word, meant) in [
+        // A letter left out, added, replaced, swapped with the next one.
+        (&["net"][..], "alow", "allow"),
+        (&["net"], "allows", "allow"),
+        (&["net"], "sllow", "allow"),
+        (&["net"], "allwo", "allow"),
+        (&[], "confg", "config"),
+        (&[], "fsx", "fs"),
+        (&[], "Net", "net"),
+        (&[], "CONFIG", "config"),
+        (&[], "--path", "path"),
+        // Two of them, in a word of six letters or more.
+        (&[], "upgardee", "upgrade"),
+        (&["plugins", "store"], "publihs", "publish"),
+        // An alternate spelling, by the name it stands for.
+        (&["projects"], "remvoe", "rm"),
+        (&[], "secretss", "secret"),
+        // As close to a command as to its alternate spelling, which are one.
+        (&[], "logg", "logs"),
+        // Nearer to one than to two that are as far as each other.
+        (&[], "projct", "projects"),
+    ] {
+        assert_eq!(closest(parent, word), Some(meant), "{parent:?} {word}");
+    }
+}
+
+/// Nothing is proposed for a word too far from any command, too short for one slip to tell, or as
+/// close to two of them.
+#[test]
+fn a_word_no_command_is_alone_to_be_close_to_proposes_none() {
+    for (parent, word) in [
+        // Commands of other tools, and a subcommand typed without its command.
+        (&[][..], "install"),
+        (&[], "remove"),
+        (&[], "update"),
+        (&[], "start"),
+        (&[], "status"),
+        (&[], "import"),
+        (&[], "allow"),
+        (&[], "exec"),
+        // One slip in two letters, two slips in five.
+        (&[], "pn"),
+        (&[], "lg"),
+        (&["net"], "alowe"),
+        // As far from `allow` as from `unallow`, and from `mute` as from `unmute`.
+        (&["net"], "nallow"),
+        (&["net"], "nmute"),
+        // Under a command that has none.
+        (&["version"], "versoin"),
+        (&[], ""),
+    ] {
+        assert_eq!(closest(parent, word), None, "{parent:?} {word}");
+    }
+    assert_eq!(closest(&[], &"projects".repeat(5)), None);
+}
+
+/// A command with one of its letters left out is proposed or nothing is: never another command.
+#[test]
+fn a_command_short_of_a_letter_proposes_no_other() {
+    let mut tried = 0;
+    for path in all_paths() {
+        let (name, parent) = path.split_last().expect("a page has a path");
+        for at in 0..name.len() {
+            let word = format!("{}{}", &name[..at], &name[at + 1..]);
+            if canonical(parent, &word) != word || is_command_path(&[parent, &[&word]].concat()) {
+                continue;
+            }
+            let meant = closest(parent, &word);
+            assert!(
+                meant.is_none_or(|meant| meant == *name),
+                "{parent:?} {word}: {meant:?}"
+            );
+            tried += usize::from(meant.is_some());
+        }
+    }
+    assert!(tried > 300, "{tried} words had a command proposed");
+}
+
 /// On a terminal a description is folded at the last column and goes on under its own start, or is
 /// set under its key where there is too little room beside it. Anywhere else it is one line.
 #[test]

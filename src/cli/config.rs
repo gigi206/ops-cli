@@ -61,33 +61,26 @@ pub(crate) fn config_cmd(args: &[OsString]) -> ExitCode {
         Some("unset") => config_unset(&args[1..]),
         Some("path") => config_path_cmd(&args[1..]),
         Some("edit") => config_edit(&args[1..]),
-        // No subcommand — or an unknown one. Print the config page (which lists the subcommands)
-        // to stderr and exit non-zero, so `sbx config` reveals `show`/`get`/… instead of silently
-        // doing one of them. Mirrors the no-command usage of bare `sbx`.
-        other => {
-            match other {
-                // The old `sbx config --json` muscle memory: the resolved view (and its --json) is
-                // now `show`, so point straight at it. Other flags belong to a specific subcommand
-                // (get/set/… take -c/--local, and the verbs that write take --trust), so name no
-                // verb and let the page below guide.
-                Some("--json") => {
-                    diag::error("sbx: config: --json is now `sbx config show --json`")
-                }
-                Some(tok) if tok.starts_with('-') => diag::error(&format!(
-                    "sbx: config: {tok:?} is an option of a subcommand — pick one from the list below"
-                )),
-                Some(tok) => diag::error(&format!("sbx: config: unknown subcommand {tok:?}")),
-                // The token itself, not its UTF-8 reading: one that has none was typed too, and is
-                // named rather than answered as a bare `sbx config`.
-                None => {
-                    if let Some(tok) = args.first() {
-                        diag::error(&format!("sbx: config: unknown subcommand {tok:?}"));
-                    }
-                }
+        // The old `sbx config --json` muscle memory: the resolved view (and its --json) is now
+        // `show`, so point straight at it. Other flags belong to a specific subcommand (get/set/…
+        // take -c/--local, and the verbs that write take --trust), so name no verb and let the page
+        // below guide.
+        Some(flag) if flag.starts_with('-') => {
+            if flag == "--json" {
+                diag::error("sbx: config: --json is now `sbx config show --json`");
+            } else {
+                diag::error(&format!(
+                    "sbx: config: {flag:?} is an option of a subcommand — pick one from the list \
+                     below"
+                ));
             }
             err!("{}", help::page_usage(&["config"]).unwrap_or_default());
             ExitCode::from(2)
         }
+        // No subcommand — or an unknown one. Print the config page (which lists the subcommands)
+        // to stderr and exit non-zero, so `sbx config` reveals `show`/`get`/… instead of silently
+        // doing one of them. Mirrors the no-command usage of bare `sbx`.
+        _ => crate::cli::unknown_with_page(&["config"], "subcommand", args),
     }
 }
 
