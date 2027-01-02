@@ -1326,6 +1326,41 @@ fn set_aside_stamped(dir: &Path, skip: &[&str], stamp: u64) -> std::io::Result<O
     }
 }
 
+/// The directories earlier migrations of the data directory `dir` set aside beside it, in the order
+/// of their names, which [`set_aside_stamped`] makes of its own: a stamp is the seconds since the
+/// epoch, ten digits. None of them is a link, a file, or a directory someone named by a year or a
+/// date.
+pub(crate) fn kept_beside(dir: &Path) -> Vec<PathBuf> {
+    let Ok(dir) = std::fs::canonicalize(dir) else {
+        return Vec::new();
+    };
+    let (Some(name), Some(parent)) = (dir.file_name(), dir.parent()) else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return Vec::new();
+    };
+    let prefix = format!("{}.old-", name.to_string_lossy());
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    let stamped = |name: &str| {
+        name.strip_prefix(&prefix).is_some_and(|stamp| {
+            let (at, attempt) = match stamp.split_once('-') {
+                Some((at, attempt)) => (at, Some(attempt)),
+                None => (stamp, None),
+            };
+            at.len() == 10 && digits(at) && attempt.is_none_or(digits)
+        })
+    };
+    let mut kept: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|entry| entry.file_name().to_str().is_some_and(stamped))
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| entry.path())
+        .collect();
+    kept.sort();
+    kept
+}
+
 /// Rename every entry of `dir` but those in `skip` into `to`; whether any was moved.
 fn move_entries(dir: &Path, to: &Path, skip: &[&str]) -> std::io::Result<bool> {
     let mut moved = false;
@@ -1599,6 +1634,8 @@ pub(crate) struct StatusView {
     /// The directory `$SBX_DATA_DIR` names, which sbx then reads whatever the pointer says.
     #[serde(skip_serializing_if = "Option::is_none")]
     overridden_by: Option<PathBuf>,
+    /// What earlier migrations set aside beside the data directory ([`kept_beside`]).
+    set_aside: Vec<PathBuf>,
 }
 
 impl StatusView {
@@ -1628,6 +1665,20 @@ impl StatusView {
     fn little_room_line(&self) -> Option<String> {
         let free = self.host_free_bytes.filter(|_| !self.read_only)?;
         storage::little_room_line(&self.image, free)
+    }
+
+    /// What to say of each directory a migration set aside. The command that deletes one is given
+    /// only while sbx reads its data from the volume it is set to use: until then, that directory
+    /// may hold the one copy.
+    fn set_aside_lines(&self) -> Vec<String> {
+        let told = |old: &PathBuf| match self.adopted && self.in_use {
+            true => kept_at_lines(old),
+            false => format!(
+                "the data an earlier `sbx storage migrate` set aside is at {}",
+                shown_path(old)
+            ),
+        };
+        self.set_aside.iter().map(told).collect()
     }
 
     /// The command that returns to the host what the image holds beyond its live data, when that is
@@ -1697,6 +1748,7 @@ pub(crate) fn status_view(image: Option<PathBuf>) -> Result<StatusView, String> 
         adopted: is_adopted,
         in_use: false,
         overridden_by: overridden,
+        set_aside: default_dir().map_or_else(|_| Vec::new(), |dir| kept_beside(&dir)),
         image: image.clone(),
     };
     match &st {
@@ -1862,6 +1914,14 @@ fn overridden_line(dir: &Path, adopted: bool) -> String {
 
 fn render(v: &StatusView) {
     let pal = style::Palette::for_stream(std::io::stdout().is_terminal());
+    render_volume(v, &pal);
+    for line in v.set_aside_lines() {
+        outln!("\n{}", style::prose(&line, &pal));
+    }
+}
+
+/// [`render`]'s part about the volume itself.
+fn render_volume(v: &StatusView, pal: &style::Palette) {
     let (h, r, dim) = (pal.head, pal.reset, pal.dim);
     outln!("{h}sbx storage{r} — {}", shown_path(&v.image));
     outln!("  type        {}", v.kind);
@@ -1875,7 +1935,7 @@ fn render(v: &StatusView) {
                 } else {
                     format!("create one with `{}`.", command_on("init", &v.image))
                 },
-                &pal
+                pal
             )
         );
         return;
@@ -1930,7 +1990,7 @@ fn render(v: &StatusView) {
     }
 
     if let Some(line) = v.read_only_line().or_else(|| v.little_room_line()) {
-        outln!("\n  {}", style::prose(&line, &pal));
+        outln!("\n  {}", style::prose(&line, pal));
     }
 
     // The next step always names `use` — the verb that makes sbx *use* the volume (mount and
@@ -1946,7 +2006,7 @@ fn render(v: &StatusView) {
             let line = overridden.map(|dir| overridden_line(dir, v.adopted));
             outln!(
                 "\n  {}",
-                style::dim_prose(line.as_deref().unwrap_or_default(), &pal)
+                style::dim_prose(line.as_deref().unwrap_or_default(), pal)
             );
         }
         StatusHint::InUse => {
@@ -1960,7 +2020,7 @@ fn render(v: &StatusView) {
                         "mounted but not in use — start using it with `{}`",
                         command_on("use", &v.image)
                     ),
-                    &pal
+                    pal
                 )
             );
             if let Some(mp) = &v.mount_point {
@@ -1976,7 +2036,7 @@ fn render(v: &StatusView) {
                 style::prose(
                     "adopted — sbx mounts it automatically next command; \
                      `sbx storage up` mounts it now.",
-                    &pal
+                    pal
                 )
             );
         }
@@ -1985,7 +2045,7 @@ fn render(v: &StatusView) {
                 "\n{}",
                 style::prose(
                     &format!("start using it with `{}`.", command_on("use", &v.image)),
-                    &pal
+                    pal
                 )
             );
         }
@@ -1999,7 +2059,7 @@ fn render(v: &StatusView) {
                     "return it now with `{trim}`; left alone, only the part already on the way \
                      back goes home."
                 ),
-                &pal
+                pal
             )
         );
     }
@@ -3012,6 +3072,70 @@ mod tests {
             adopted: false,
             in_use: false,
             overridden_by: None,
+            set_aside: Vec::new(),
+        }
+    }
+
+    /// What a migration set aside is found by the name it gave it, the one a second migration of
+    /// the same second gives included, and nothing else of a like name is taken for one.
+    #[test]
+    fn what_a_migration_set_aside_is_found_beside_the_data_directory() {
+        let base = crate::testutil::TmpDir::new();
+        let root = std::fs::canonicalize(base.path()).unwrap();
+        let dir = root.join("sbx");
+        let mut kept = Vec::new();
+        for _ in 0..2 {
+            std::fs::create_dir_all(dir.join("store")).unwrap();
+            kept.push(
+                set_aside_stamped(&dir, &[], 1_767_225_600)
+                    .unwrap()
+                    .expect("a directory"),
+            );
+        }
+        let named = ["sbx.old-1767225600", "sbx.old-1767225600-1"];
+        assert_eq!(kept, named.map(|name| root.join(name)));
+        for other in [
+            "sbx.old-",
+            "sbx.old-2026",
+            "sbx.old-20260105",
+            "sbx.old-202601051230",
+            "sbx.old-176722560x",
+            "sbx.old-1767225600-",
+            "sbx.old--1",
+            "sbx.old-1767225600-x",
+            "sbx.old-1767225600-1-2",
+            "sbx.old",
+            "sbx-1767225600",
+            "another.old-1767225600",
+        ] {
+            std::fs::create_dir(root.join(other)).unwrap();
+        }
+        std::fs::write(root.join("sbx.old-1767225601"), "").unwrap();
+        std::os::unix::fs::symlink(&kept[0], root.join("sbx.old-1767225602")).unwrap();
+        assert_eq!(kept_beside(&dir), kept);
+
+        // The data directory may be a link to another disk, where a migration sets it aside.
+        let link = base.path().join("link");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        assert_eq!(kept_beside(&link), kept);
+        assert_eq!(kept_beside(&root.join("absent")), Vec::<PathBuf>::new());
+    }
+
+    /// The command that deletes what was set aside comes once sbx reads the volume it is set to
+    /// use, and the place alone until then.
+    #[test]
+    fn what_was_set_aside_is_to_delete_only_once_the_volume_is_read() {
+        let mut view = mounted_view();
+        assert!(view.set_aside_lines().is_empty());
+        view.set_aside = vec![PathBuf::from("/d/sbx.old-7"), PathBuf::from("/d/sbx.old-8")];
+        for (adopted, in_use) in [(false, false), (true, false), (false, true), (true, true)] {
+            (view.adopted, view.in_use) = (adopted, in_use);
+            let lines = view.set_aside_lines();
+            assert_eq!(lines.len(), 2, "{lines:?}");
+            for (line, at) in lines.iter().zip(["/d/sbx.old-7", "/d/sbx.old-8"]) {
+                assert!(line.contains(at), "{line}");
+                assert_eq!(line.contains("rm -rf"), adopted && in_use, "{line}");
+            }
         }
     }
 

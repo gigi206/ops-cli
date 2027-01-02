@@ -534,6 +534,10 @@ the directories first, since a store's are read-only and `rm -rf` alone removes 
 chmod -R u+rwX ~/.local/share/sbx.old-1767225600 && rm -rf ~/.local/share/sbx.old-1767225600
 ```
 
+`sbx storage status` names what was set aside for as long as it is there (`set_aside` in its
+`--json`), with that command while sbx reads its data from the volume, and [`sbx doctor`](doctor)
+names it under its `storage` line. sbx never deletes it itself.
+
 Should the old data not be set aside, it says so: sbx reads the volume all the same, and all that is
 left in the data directory can go but `storage.toml`, which says where the volume is.
 

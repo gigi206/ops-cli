@@ -2590,7 +2590,10 @@ pub(super) const PAGES: &[Page] = &[
             \n\
             `host disk` is the room left on the disk that holds the image, which the image takes as\n\
             it fills: once that disk is full the volume turns read-only, so `status` says when less\n\
-            than a gigabyte is left.",
+            than a gigabyte is left.\n\
+            \n\
+            The data an earlier `sbx storage migrate` set aside is named for as long as it is there,\n\
+            with the command that deletes it once sbx reads its data from the volume.",
     },
     Page {
         path: &["storage", "up"],

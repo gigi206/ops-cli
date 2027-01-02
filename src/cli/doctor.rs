@@ -702,6 +702,17 @@ fn mounted_volume_lines(
 
 /// [`report_storage`] for the default data directory `default_dir`.
 fn report_storage_in(rep: &mut Report<'_>, default_dir: &Path) {
+    report_backing(rep, default_dir);
+    for old in crate::cli::storage::kept_beside(default_dir) {
+        rep.note(&format!(
+            "the data an earlier `sbx storage migrate` set aside is at {} (`sbx storage status`)",
+            old.display()
+        ));
+    }
+}
+
+/// What holds the data directory `default_dir`.
+fn report_backing(rep: &mut Report<'_>, default_dir: &Path) {
     // Set to follow a volume? Read the pointer directly, so the answer stands even when the
     // volume happens to be unmounted right now. The type leads — `volume (<fs>)` here, `local
     // (<fs>)` below — the one distinction that says whether sbx manages the backing or borrows
@@ -1184,6 +1195,38 @@ mod tests {
                 );
             }
             assert!(told.iter().all(|phrase| notes.contains(phrase)), "{notes}");
+        }
+    }
+
+    /// What a migration set aside is named under the storage line, whether a volume is followed or
+    /// not.
+    #[test]
+    fn what_a_migration_set_aside_is_named_under_the_storage_line() {
+        for pointer in [None, Some("image = \"/images/gone.btrfs\"\n")] {
+            let base = crate::testutil::TmpDir::new();
+            let root = std::fs::canonicalize(base.path()).unwrap();
+            let dir = root.join("sbx");
+            std::fs::create_dir(&dir).unwrap();
+            if let Some(pointer) = pointer {
+                std::fs::write(dir.join(storage::POINTER), pointer).unwrap();
+            }
+            let named = |dir: &Path| {
+                let pal = style::Palette::plain();
+                let mut rep = Report::new(true, &pal);
+                report_storage_in(&mut rep, dir);
+                let check = rep.checks.pop().expect("the storage line");
+                assert_eq!(check.name, "storage");
+                let told = |note: &String| note.contains("set aside");
+                check.notes.into_iter().filter(told).collect::<Vec<_>>()
+            };
+            assert!(named(&dir).is_empty(), "{pointer:?}");
+            let old = root.join("sbx.old-1767225600");
+            std::fs::create_dir(&old).unwrap();
+            let notes = named(&dir);
+            assert!(
+                notes.len() == 1 && notes[0].contains(&old.display().to_string()),
+                "{pointer:?}: {notes:?}"
+            );
         }
     }
 

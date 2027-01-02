@@ -619,6 +619,50 @@ fn status_gives_the_room_left_on_the_disk_of_the_image() {
     assert!(page.contains("\n  host disk   "), "{page}");
 }
 
+/// `sbx storage status` names what an earlier migration set aside beside the data directory,
+/// whether the volume it reports on is there or not, and deletes nothing.
+#[test]
+fn status_names_what_a_migration_set_aside() {
+    let root = TmpDir::prefixed("st", "aside");
+    let data_home = std::fs::canonicalize(root.path()).unwrap().join("data");
+    std::fs::create_dir_all(data_home.join("sbx")).unwrap();
+    let image = root.join("vol.btrfs");
+    let status = |args: &[&str]| {
+        let out = common::isolated_sbx("st-")
+            .args(["storage", "status", "--image"])
+            .arg(&image)
+            .args(args)
+            .env("XDG_DATA_HOME", &data_home)
+            .env_remove("SBX_DATA_DIR")
+            .output()
+            .expect("spawn sbx storage status");
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).expect("UTF-8")
+    };
+    let listed = || {
+        let json: serde_json::Value = serde_json::from_str(&status(&["--json"])).expect("JSON");
+        json["set_aside"].clone()
+    };
+    assert_eq!(listed(), serde_json::json!([]));
+    assert!(!status(&[]).contains("set aside"));
+
+    let old = data_home.join("sbx.old-1767225600");
+    std::fs::create_dir(&old).unwrap();
+    for there in [false, true] {
+        if there {
+            std::fs::write(&image, b"").unwrap();
+        }
+        let page = status(&[]);
+        assert!(
+            page.contains(&format!("set aside is at {}", old.display()))
+                && !page.contains("rm -rf"),
+            "{page}"
+        );
+        assert_eq!(listed(), serde_json::json!([old]));
+    }
+    assert!(old.is_dir());
+}
+
 /// `sbx storage status` says that `$SBX_DATA_DIR` decides what sbx reads, on the page and in the
 /// JSON.
 #[test]
