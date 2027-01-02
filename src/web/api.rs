@@ -170,7 +170,10 @@ pub(super) fn find(target: &Target, project: &Path) -> Result<Found, Response> {
             } else if judged.read.exists() {
                 Some("the file holds contents you have not approved".into())
             } else {
-                Some("the mise files beside it have not been approved".into())
+                let names = trust::mise_files_listed(&place.file, judged.read.bytes());
+                Some(format!(
+                    "its trust would cover {names}, which you have not approved"
+                ))
             };
             (judged.read, Some((judged.state, judged.inputs)), why)
         }
@@ -1879,6 +1882,26 @@ pub(super) mod tests {
             std::fs::read_to_string(desk.config()).unwrap(),
             "gpu = true\n"
         );
+    }
+
+    /// A first config is not trusted along with the mise files already there, and the page names
+    /// them, as a person has to read them before they approve it.
+    #[test]
+    fn a_first_config_beside_mise_files_says_which_its_trust_would_cover() {
+        let desk = Desk::new();
+        for name in ["mise.toml", ".tool-versions"] {
+            std::fs::write(desk.project().join(name), "").unwrap();
+        }
+        let doc = desk.get("document", json!({ "target": project_file() }));
+        let edit =
+            json!({ "target": project_file(), "base": doc["base"], "value": { "gpu": true } });
+        let seen = desk.get("preview", edit);
+        assert_eq!(seen["may_trust"], false, "{seen}");
+        let why = seen["why_untrusted"].as_str().unwrap();
+        for name in ["mise.toml", ".tool-versions"] {
+            assert!(why.contains(name), "{name}: {why}");
+        }
+        assert!(!why.contains(desk.project().to_str().unwrap()), "{why}");
     }
 
     #[test]
