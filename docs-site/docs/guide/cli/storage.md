@@ -364,6 +364,7 @@ sbx storage — /home/you/.local/share/sbx-storage.btrfs
   type        volume (btrfs)
   state       mounted
   on host     3.1 GiB of 200.0 GiB logical
+  host disk   87.5 GiB left for the image to grow into
   device      /dev/loop7
   mounted at  /run/media/you/sbx-storage
   compression zstd
@@ -394,6 +395,11 @@ variable is set, whatever it names, before it copies anything: sbx would not rea
 be read, rather than reporting the volume as not adopted: every launch refuses on such a pointer,
 so whether sbx follows the volume is then unknown. Without `--image`, `up` and `down` refuse, since
 the volume to act on is unknown too, and `status` reports on the image beside the data directory.
+
+**host disk** is the room left on the disk that holds the image. The image is sparse, so the ceiling
+it was created with promises nothing of that disk, and btrfs turns the volume
+[read-only](#choosing-the-size) once a write finds no room there. `status` says so when less than a
+gigabyte is left, and `--json` carries the figure as `host_free_bytes`.
 
 **on host** is what the volume costs, against the logical ceiling it was created with. **inside**
 is the filesystem's own view: what its data occupies, and how much of the ceiling it has carved

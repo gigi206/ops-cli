@@ -25,12 +25,13 @@ location and channel revision (a data directory sbx refused, such as one too lon
 bound under it, is a failure that points at the refusal printed above it), and the **storage posture**: whether the data directory lives in an encapsulated
 [volume](storage), or, when it does not, whether one is worth adopting on this host
 (the filesystem it sits on, and whether btrfs, loop devices and udisks2 are present).
-That line is always informational, never a failure: a volume is never a prerequisite. It does flag one
-thing no volume would fix: a data directory on a **tmpfs**, where nothing survives a
-reboot. And it flags a volume pointer (`storage.toml`) that cannot be read, which every launch
-refuses on, rather than reporting the data directory as local, and an image the pointer names that
-is gone or whose state cannot be read, rather than calling it unmounted. A volume that has turned
-read-only is flagged with [what brings it back](storage#choosing-the-size).
+That line is always informational, never a failure: a volume is never a prerequisite. It does flag
+one thing no volume would fix: a data directory on a **tmpfs**, where nothing survives a reboot. And
+it flags a volume pointer (`storage.toml`) that cannot be read, which every launch refuses on,
+rather than reporting the data directory as local, and an image the pointer names that is gone or
+whose state cannot be read, rather than calling it unmounted. A volume that has turned read-only is
+flagged with [what brings it back](storage#choosing-the-size), and so is one whose image sits on a
+disk with less than a gigabyte left, before the volume turns read-only for want of room.
 
 | Option | Meaning |
 |---|---|

@@ -587,6 +587,38 @@ fn init_refuses_before_it_looks_for_its_tools() {
     assert_eq!(std::fs::read(there).unwrap(), b"someone's");
 }
 
+/// `sbx storage status` gives the room left on the disk that holds the image, on the page and in
+/// the JSON, and none for an image that is not there.
+#[test]
+fn status_gives_the_room_left_on_the_disk_of_the_image() {
+    let root = TmpDir::prefixed("st", "room");
+    let image = root.join("vol.btrfs");
+    let status = |args: &[&str]| {
+        let out = common::isolated_sbx("st-")
+            .args(["storage", "status", "--image"])
+            .arg(&image)
+            .args(args)
+            .env("XDG_DATA_HOME", root.join("data"))
+            .env_remove("SBX_DATA_DIR")
+            .output()
+            .expect("spawn sbx storage status");
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).expect("UTF-8")
+    };
+    let room = || {
+        let json: serde_json::Value = serde_json::from_str(&status(&["--json"])).expect("JSON");
+        (json["host_free_bytes"].as_u64(), status(&[]))
+    };
+    let (absent, page) = room();
+    assert_eq!(absent, None, "{page}");
+    assert!(!page.contains("host disk"), "{page}");
+
+    std::fs::write(&image, b"").unwrap();
+    let (free, page) = room();
+    assert!(free.is_some(), "{page}");
+    assert!(page.contains("\n  host disk   "), "{page}");
+}
+
 /// `sbx storage status` says that `$SBX_DATA_DIR` decides what sbx reads, on the page and in the
 /// JSON.
 #[test]

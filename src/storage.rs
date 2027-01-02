@@ -553,6 +553,24 @@ pub(crate) fn is_read_only(options: &str) -> bool {
     options.split(',').any(|o| o == "ro")
 }
 
+/// The room under which the disk that holds an image is said to run out: what one more tool or one
+/// more store takes of it.
+const LITTLE_ROOM: u64 = 1 << 30;
+
+/// What to say while the disk that holds `image` has only `free` bytes left, `None` while it has
+/// more. The image is sparse, so the room the volume shows says nothing of that disk, and btrfs
+/// turns the volume read-only once a write finds none there ([`read_only_line`]).
+pub(crate) fn little_room_line(image: &Path, free: u64) -> Option<String> {
+    (free < LITTLE_ROOM).then(|| {
+        format!(
+            "the disk that holds {} has {} left, and the volume turns read-only once a write finds \
+             none — free some room on that disk",
+            crate::diag::visible_path(image),
+            crate::sandbox::human_bytes(free)
+        )
+    })
+}
+
 /// What to say of the volume of `image` once it takes no write ([`is_read_only`]), and what brings
 /// it back.
 pub(crate) fn read_only_line(image: &Path) -> String {

@@ -666,21 +666,37 @@ fn report_storage(rep: &mut Report<'_>) {
     report_storage_in(rep, &default_dir);
 }
 
-/// The lines about the volume of `image`, mounted at `mount_point` with `options`.
-fn mounted_volume_lines(rep: &mut Report<'_>, image: &Path, mount_point: &Path, options: &str) {
+/// The lines about the volume of `image`, mounted at `mount_point` with `options`, on a disk that
+/// has `free` bytes left where that is known.
+fn mounted_volume_lines(
+    rep: &mut Report<'_>,
+    image: &Path,
+    mount_point: &Path,
+    options: &str,
+    free: Option<u64>,
+) {
     let fs = storage::fs_kind(mount_point)
         .map(|k| k.name())
         .unwrap_or_else(|| "btrfs".to_string());
     let comp = storage::compression(mount_point).unwrap_or_else(|| "off".to_string());
     let detail = format!("type: volume ({fs}) at {}", mount_point.display());
-    if storage::is_read_only(options) {
-        rep.check("warn", "storage", &detail);
-        rep.note(&storage::read_only_line(image));
+    let wrong = if storage::is_read_only(options) {
+        Some(storage::read_only_line(image))
     } else {
-        rep.check("ok", "storage", &detail);
+        free.and_then(|free| storage::little_room_line(image, free))
+    };
+    match wrong {
+        Some(line) => {
+            rep.check("warn", "storage", &detail);
+            rep.note(&line);
+        }
+        None => rep.check("ok", "storage", &detail),
     }
+    let room = free.map_or_else(String::new, |free| {
+        format!(", on a disk with {} left", sandbox::human_bytes(free))
+    });
     rep.note(&format!(
-        "compression {comp}; the data directory costs the host a single inode"
+        "compression {comp}; the data directory costs the host a single inode{room}"
     ));
 }
 
@@ -715,7 +731,8 @@ fn report_storage_in(rep: &mut Report<'_>, default_dir: &Path) {
                 options,
                 ..
             }) => {
-                mounted_volume_lines(rep, &image, &mount_point, &options);
+                let free = storage::free_bytes(&image);
+                mounted_volume_lines(rep, &image, &mount_point, &options, free);
             }
             Ok(storage::State::Absent) => rep.check(
                 "warn",
@@ -1132,23 +1149,41 @@ mod tests {
         }
     }
 
-    /// A volume that takes no write is a warning, with the way back, and any other a good line.
+    /// A volume that takes no write is a warning, with the way back, one whose disk has little room
+    /// left is another, and any other is a good line that gives that room.
     #[test]
-    fn a_mounted_volume_that_takes_no_write_is_a_warning() {
+    fn a_mounted_volume_that_takes_no_write_or_soon_will_not_is_a_warning() {
         let base = crate::testutil::TmpDir::new();
-        for (options, status) in [("rw,rw", "ok"), ("rw,ro", "warn")] {
+        let little = Some((1 << 30) - 1);
+        let back = "`sbx storage up --image /images/vol.btrfs`";
+        let soon = "the disk that holds /images/vol.btrfs has";
+        let room = "a single inode, on a disk with 2.0 GiB left";
+        for (options, free, status, told) in [
+            ("rw,rw", Some(2 << 30), "ok", &[room][..]),
+            ("rw,rw", None, "ok", &["a single inode"]),
+            ("rw,rw", little, "warn", &[soon]),
+            ("rw,ro", little, "warn", &[back]),
+            ("rw,ro", None, "warn", &[back]),
+        ] {
             let pal = style::Palette::plain();
             let mut rep = Report::new(true, &pal);
             let image = Path::new("/images/vol.btrfs");
-            mounted_volume_lines(&mut rep, image, base.path(), options);
+            mounted_volume_lines(&mut rep, image, base.path(), options, free);
             let check = rep.checks.last().expect("the storage line");
-            assert_eq!((check.name.as_str(), check.status), ("storage", status));
-            let told = check.notes.join("\n");
             assert_eq!(
-                told.contains("`sbx storage up --image /images/vol.btrfs`"),
-                status == "warn",
-                "{told}"
+                (check.name.as_str(), check.status),
+                ("storage", status),
+                "{options}, {free:?}"
             );
+            let notes = check.notes.join("\n");
+            for phrase in [back, soon, room] {
+                assert_eq!(
+                    notes.contains(phrase),
+                    told.contains(&phrase),
+                    "{options}, {free:?}: {phrase}\n{notes}"
+                );
+            }
+            assert!(told.iter().all(|phrase| notes.contains(phrase)), "{notes}");
         }
     }
 

@@ -1569,6 +1569,9 @@ pub(crate) struct StatusView {
     /// The size the image declares to the filesystem inside it.
     #[serde(skip_serializing_if = "Option::is_none")]
     capacity_bytes: Option<u64>,
+    /// Bytes left on the disk that holds the image, which the image takes as it fills.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    host_free_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     allocated_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1618,6 +1621,13 @@ impl StatusView {
     /// What to say of a volume that takes no write, and what brings it back.
     pub(crate) fn read_only_line(&self) -> Option<String> {
         self.read_only.then(|| storage::read_only_line(&self.image))
+    }
+
+    /// What to say while the disk that holds the image has little room left. A volume that takes no
+    /// write any more says that room with what brings it back ([`Self::read_only_line`]).
+    fn little_room_line(&self) -> Option<String> {
+        let free = self.host_free_bytes.filter(|_| !self.read_only)?;
+        storage::little_room_line(&self.image, free)
     }
 
     /// The command that returns to the host what the image holds beyond its live data, when that is
@@ -1678,6 +1688,7 @@ pub(crate) fn status_view(image: Option<PathBuf>) -> Result<StatusView, String> 
         compression: None,
         host_bytes: storage::image_bytes(&image),
         capacity_bytes: storage::image_capacity(&image),
+        host_free_bytes: storage::free_bytes(&image),
         allocated_bytes: None,
         used_bytes: None,
         reclaimable_bytes: None,
@@ -1876,6 +1887,10 @@ fn render(v: &StatusView) {
             sandbox::human_bytes(cap)
         );
     }
+    if let Some(free) = v.host_free_bytes {
+        let free = sandbox::human_bytes(free);
+        outln!("  host disk   {free} {dim}left for the image to grow into{r}");
+    }
     if let Some(l) = &v.loop_device {
         outln!("  device      {l}");
     }
@@ -1914,7 +1929,7 @@ fn render(v: &StatusView) {
         }
     }
 
-    if let Some(line) = v.read_only_line() {
+    if let Some(line) = v.read_only_line().or_else(|| v.little_room_line()) {
         outln!("\n  {}", style::prose(&line, &pal));
     }
 
@@ -2988,6 +3003,7 @@ mod tests {
             compression: None,
             host_bytes: None,
             capacity_bytes: None,
+            host_free_bytes: None,
             allocated_bytes: None,
             used_bytes: None,
             reclaimable_bytes: Some(2 << 30),
@@ -3020,6 +3036,26 @@ mod tests {
         let taking = |read_only| taking_writes(&view.image, up(read_only));
         assert_eq!(taking(false), Ok(PathBuf::from("/mnt/vol")));
         assert_eq!(taking(true), Err(told));
+    }
+
+    /// The disk under the image is told once it has little room left, and a volume that takes no
+    /// write any more, which says that room with what brings it back, does not say it twice.
+    #[test]
+    fn a_disk_with_little_room_under_the_image_is_told_by_status() {
+        let mut view = mounted_view();
+        assert_eq!(view.little_room_line(), None, "a disk that cannot be read");
+        for (free, told) in [((1 << 30) - 1, true), (1 << 30, false), (0, true)] {
+            view.host_free_bytes = Some(free);
+            let line = view.little_room_line();
+            assert_eq!(line.is_some(), told, "{free}: {line:?}");
+        }
+        let line = view.little_room_line().expect("a full disk");
+        assert!(
+            line.contains("the disk that holds /vol/a.btrfs has 0 B left"),
+            "{line}"
+        );
+        view.read_only = true;
+        assert_eq!(view.little_room_line(), None);
     }
 
     /// The command that trims a volume names its mount point as one word: a label another tool

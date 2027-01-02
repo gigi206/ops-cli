@@ -2586,7 +2586,11 @@ pub(super) const PAGES: &[Page] = &[
             file is deleted, so the host figure `status` reports can lag a deletion by a moment.\n\
             `status` reports as `reclaimable` what the image still carries beyond live data. The\n\
             part the kernel has queued returns on its own; the rest waits for a `sudo fstrim` on the\n\
-            mount point, which `status` names once the figure reaches a gigabyte.",
+            mount point, which `status` names once the figure reaches a gigabyte.\n\
+            \n\
+            `host disk` is the room left on the disk that holds the image, which the image takes as\n\
+            it fills: once that disk is full the volume turns read-only, so `status` says when less\n\
+            than a gigabyte is left.",
     },
     Page {
         path: &["storage", "up"],
