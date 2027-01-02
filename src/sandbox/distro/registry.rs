@@ -40,6 +40,13 @@ const ARCH: &str = if cfg!(target_arch = "aarch64") {
     "amd64"
 };
 
+/// The variant of [`ARCH`] that every processor of it is, in the names a registry gives them.
+const BASELINE: &str = if cfg!(target_arch = "aarch64") {
+    "v8"
+} else {
+    "v1"
+};
+
 /// A blob the manifest points at: what to fetch and how big it claims to be.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Layer {
@@ -538,21 +545,26 @@ fn checked_manifest(
 /// serves it on its own. That one entry is taken too. An entry that states another platform is
 /// never a fallback, and neither is one that states none beside entries that do: nothing says it
 /// is the host's.
+///
+/// Several may be for the host's platform and differ by their `variant`, which names the processors
+/// of the architecture it takes, `v3` of `amd64` among them. One that takes them all is picked
+/// first, naming none or the [`BASELINE`], and another where there is none such.
 fn platform_entry<'a>(manifests: &'a [serde_json::Value], image: &ImageRef) -> io::Result<&'a str> {
     // A `null` is read as the field left out, as a decoder into an optional field reads it.
     fn stated(entry: &serde_json::Value) -> Option<&serde_json::Value> {
         entry.get("platform").filter(|platform| !platform.is_null())
     }
-    let picked = manifests
-        .iter()
-        .find(|entry| {
-            let platform = stated(entry);
-            let os = platform.and_then(|p| p.get("os")).and_then(|v| v.as_str());
-            let arch = platform
-                .and_then(|p| p.get("architecture"))
-                .and_then(|v| v.as_str());
-            os == Some(OS) && arch == Some(ARCH)
+    fn field<'e>(entry: &'e serde_json::Value, name: &str) -> Option<&'e str> {
+        stated(entry)?.get(name)?.as_str()
+    }
+    let ours = || {
+        manifests.iter().filter(|entry| {
+            field(entry, "os") == Some(OS) && field(entry, "architecture") == Some(ARCH)
         })
+    };
+    let picked = ours()
+        .find(|entry| field(entry, "variant").is_none_or(|variant| variant == BASELINE))
+        .or_else(|| ours().next())
         .or(match manifests {
             [only] if stated(only).is_none() => Some(only),
             _ => None,

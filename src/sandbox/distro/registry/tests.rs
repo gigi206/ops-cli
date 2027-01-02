@@ -735,6 +735,37 @@ fn an_index_of_one_entry_without_a_platform_is_taken_as_its_manifest() {
     );
 }
 
+/// Among the images an index holds for the host's platform, the one every processor of it runs is
+/// taken, wherever it stands: one that names no variant, or the lowest. An index that holds none
+/// such gives the first it names for the platform.
+#[test]
+fn the_image_every_processor_runs_is_taken_before_one_for_some() {
+    let image = reference::parse("oci:registry.example/team/app:1").expect("a valid reference");
+    let first = manifest_naming(&format!("sha256:{}", "3".repeat(64)));
+    let second = manifest_naming(LAYER);
+    for (variants, takes_second) in [
+        ([Some("v9"), None], true),
+        ([Some("v9"), Some(BASELINE)], true),
+        ([None, Some("v9")], false),
+        ([Some(BASELINE), None], false),
+        ([Some("v9"), Some("v7")], false),
+    ] {
+        let here = Some((OS, ARCH));
+        let index = index_of(&[(&first, here), (&second, here)]);
+        let mut index: serde_json::Value = serde_json::from_slice(&index).unwrap();
+        for (entry, variant) in variants.iter().enumerate() {
+            if let Some(variant) = variant {
+                index["manifests"][entry]["platform"]["variant"] = (*variant).into();
+            }
+        }
+        let index = serde_json::to_vec(&index).expect("an index serializes");
+        let resolved = resolve_with(&image, serving(&[index, first.clone(), second.clone()]))
+            .unwrap_or_else(|e| panic!("{variants:?}: {e}"));
+        let took_second = resolved.layers[0].digest == LAYER;
+        assert_eq!(took_second, takes_second, "{variants:?}");
+    }
+}
+
 /// A file already under a layer's name is not handed back as the layer. Nothing checked it, and
 /// the fetch replaces it with the bytes that hash to the digest.
 #[test]
