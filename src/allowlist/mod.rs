@@ -2614,21 +2614,27 @@ impl EgressPolicy {
         }
     }
 
-    /// Whether a request is denied *purely* because of its method: an allow rule matches the
-    /// host/port/path (its [`RuleKind`]) but its method set excludes `method` — so a different
+    /// The rule that makes a denial one of the method *alone*: an allow rule that matches the
+    /// host/port/path (its [`RuleKind`]) and whose method set excludes `method` — so a different
     /// verb to the same destination would be allowed. Lets the proxy report a `denied-method`
-    /// reason distinct from "this host is not allowed at all". Meaningful only on the
-    /// deny-by-default path (deny rules are already decided by [`Self::explain`]); reuses the same
-    /// kind matcher, so it cannot drift from the verdict. `method` is uppercased here to match
-    /// [`Self::explain`], so the caller need not.
-    pub(crate) fn method_denied(&self, host: &str, port: u16, path: &str, method: &str) -> bool {
+    /// reason distinct from "this host is not allowed at all", and `sbx test net` name the rule.
+    /// Meaningful only on the deny-by-default path, deny rules being decided by [`Self::explain`]
+    /// already, and read with the same kind matcher, so it cannot drift from the verdict. Any case
+    /// of `method` is taken: it is uppercased here, to match [`Self::explain`].
+    pub(crate) fn method_denied(
+        &self,
+        host: &str,
+        port: u16,
+        path: &str,
+        method: &str,
+    ) -> Option<&Rule> {
         let req = Request::new(host, port, path);
         let method = method.to_ascii_uppercase();
         self.allow
             .rules
             .iter()
             .filter(|r| r.layer == Layer::L7)
-            .any(|r| r.kind.matches(&req) && !r.methods.admits(&method))
+            .find(|r| r.kind.matches(&req) && !r.methods.admits(&method))
     }
 
     /// Explain the verdict for a **cleartext** (`http://`) request — the plaintext sibling of
@@ -2679,25 +2685,25 @@ impl EgressPolicy {
         }
     }
 
-    /// The cleartext sibling of [`Self::method_denied`]: whether an `http://` request is denied
-    /// *purely* by its method (an `http://` allow rule matches host/port/path but not the verb), so
-    /// the proxy can report `denied-method` rather than "cleartext is not allowed here". Filters to
-    /// [`Layer::L7Clear`] allow rules — the only ones that could open this request — so it cannot
-    /// drift from [`Self::explain_clear`]'s allow arm.
+    /// The cleartext sibling of [`Self::method_denied`]: the rule that makes the denial of an
+    /// `http://` request one of its method alone (an `http://` allow rule that matches
+    /// host/port/path but not the verb), so the proxy can report `denied-method` rather than
+    /// "cleartext is not allowed here". Filters to [`Layer::L7Clear`] allow rules — the only ones
+    /// that could open this request — so it cannot drift from [`Self::explain_clear`]'s allow arm.
     pub(crate) fn method_denied_clear(
         &self,
         host: &str,
         port: u16,
         path: &str,
         method: &str,
-    ) -> bool {
+    ) -> Option<&Rule> {
         let req = Request::new(host, port, path);
         let method = method.to_ascii_uppercase();
         self.allow
             .rules
             .iter()
             .filter(|r| r.layer == Layer::L7Clear)
-            .any(|r| r.kind.matches(&req) && !r.methods.admits(&method))
+            .find(|r| r.kind.matches(&req) && !r.methods.admits(&method))
     }
 
     /// Decide, from the CONNECT authority alone (host:port, pre-decrypt), whether a connection is a

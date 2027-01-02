@@ -605,11 +605,12 @@ enum Decided<'a> {
         builtin: bool,
         refusal: sandbox::AddrRefusal,
     },
-    /// The policy. `by_method` is whether the request is refused for its method alone.
+    /// The policy. `by_method` is, for a request refused for its method alone, the rule that names
+    /// its destination under other methods.
     Policy {
         decision: allowlist::Decision<'a>,
         builtin: bool,
-        by_method: bool,
+        by_method: Option<&'a allowlist::Rule>,
     },
 }
 
@@ -760,11 +761,15 @@ fn judge_sent_url<'a>(
         false => Vec::new(),
     };
     // Which of the two a refusal no rule took is, as the proxy tells them apart.
-    let by_method = matches!(decision, allowlist::Decision::DeniedDefault)
-        && match clear {
-            true => effective.method_denied_clear(&host, port, &path, method),
-            false => effective.method_denied(&host, port, &path, method),
-        };
+    let by_method = match (&decision, clear) {
+        (allowlist::Decision::DeniedDefault, true) => {
+            effective.method_denied_clear(&host, port, &path, method)
+        }
+        (allowlist::Decision::DeniedDefault, false) => {
+            effective.method_denied(&host, port, &path, method)
+        }
+        _ => None,
+    };
     let policy = Decided::Policy {
         decision,
         builtin,
@@ -801,10 +806,16 @@ impl UrlVerdict<'_> {
                 render_addr_refusal(&shown, &by, refusal, pal)
             }
             Decided::Policy {
-                decision, builtin, ..
+                decision,
+                builtin,
+                by_method,
             } => {
                 let unmatched = unmatched(self.url.starts_with("http://"), self.method);
-                render_net_decision(&shown, decision, unmatched, *builtin, pal)
+                let mut o = render_net_decision(&shown, decision, unmatched, *builtin, pal);
+                if let Some(rule) = by_method {
+                    o.push_str(&render_other_methods(rule, pal));
+                }
+                o
             }
         };
         o.push_str(&render_reservations(&self.reserved, pal));
@@ -862,8 +873,10 @@ impl UrlVerdict<'_> {
                 allowlist::Decision::DeniedBy(rule) => {
                     refused("denied-by-rule").by(rule, rule.builtin)
                 }
-                allowlist::Decision::DeniedDefault if *by_method => refused("denied-method"),
-                allowlist::Decision::DeniedDefault => refused("denied-default"),
+                allowlist::Decision::DeniedDefault => match by_method {
+                    Some(rule) => refused("denied-method").by(rule, rule.builtin),
+                    None => refused("denied-default"),
+                },
                 allowlist::Decision::Ask => NetAnswer {
                     verdict: "ask",
                     ..blank
@@ -1004,6 +1017,17 @@ fn render_net_decision(
         }
     }
     o
+}
+
+/// The line of a request refused for its method alone: the allow rule that names its destination
+/// under other methods, which is what there is to change.
+fn render_other_methods(rule: &allowlist::Rule, pal: &style::Palette) -> String {
+    let (n, dim, r) = (pal.name, pal.dim, pal.reset);
+    let of = if rule.builtin { " (built-in)" } else { "" };
+    format!(
+        "  {dim}an allow rule{of} names this destination under other methods:{r} {n}{}{r}\n",
+        shown_rule(rule)
+    )
 }
 
 /// Who may have a destination that `[network.reserve]` holds for named programs: a line for each
@@ -2416,7 +2440,7 @@ mod tests {
             (&'a str, &'a str),
             serde_json::Value,
         );
-        let cases: [Case; 20] = [
+        let cases: [Case; 21] = [
             (
                 Deny,
                 &["h.test"],
@@ -2476,10 +2500,23 @@ mod tests {
             ),
             (
                 Deny,
-                &["{GET} h.test"],
+                &["{GET} h.test", "{HEAD} h.test"],
                 &[],
                 ("POST", "https://h.test/"),
-                json!({"method": "POST", "reason": "denied-method"}),
+                json!({
+                    "method": "POST", "reason": "denied-method", "rule": "{GET} https://h.test",
+                    "source": "config",
+                }),
+            ),
+            (
+                Allow,
+                &["h.test"],
+                &[],
+                ("WS", "https://h.test/"),
+                json!({
+                    "method": "WS", "reason": "denied-method", "rule": "https://h.test",
+                    "source": "config",
+                }),
             ),
             (
                 Deny,
@@ -2493,7 +2530,10 @@ mod tests {
                 &["{GET} http://h.test"],
                 &[],
                 ("POST", "http://h.test/"),
-                json!({"plane": "http", "method": "POST", "reason": "denied-method"}),
+                json!({
+                    "plane": "http", "method": "POST", "reason": "denied-method",
+                    "rule": "{GET} http://h.test", "source": "config",
+                }),
             ),
             (
                 Deny,
@@ -2888,6 +2928,40 @@ mod tests {
             announced(&[held, wide], "https://api.test/v1/x"),
             ["HELD, for curl, git only", "WIDE"]
         );
+    }
+
+    /// A request refused for its method alone is printed with the rule that names its destination
+    /// under other methods, and whose rule it is when sbx brings it. One nothing names has no such
+    /// line.
+    #[test]
+    fn a_refusal_for_the_method_alone_prints_the_rule_that_names_the_destination() {
+        let user = allowlist::EgressPolicy::new(
+            vec![allowlist::classify("{GET} h.test").unwrap()],
+            vec![],
+        );
+        let effective = sandbox::union_with_builtin(user.clone());
+        let p = style::Palette::plain();
+        for (url, line) in [
+            (
+                "https://h.test/",
+                Some(
+                    "an allow rule names this destination under other methods: \
+                     {GET} https://h.test",
+                ),
+            ),
+            (
+                "https://cache.nixos.org/",
+                Some(
+                    "an allow rule (built-in) names this destination under other methods: \
+                     {GET,HEAD} https://cache.nixos.org",
+                ),
+            ),
+            ("https://other.test/", None),
+        ] {
+            let said = render_url_verdict(url, &effective, &user, "POST", &[], &p).unwrap();
+            let found = said.lines().find(|l| l.contains("under other methods"));
+            assert_eq!(found.map(str::trim), line, "{said}");
+        }
     }
 
     #[test]

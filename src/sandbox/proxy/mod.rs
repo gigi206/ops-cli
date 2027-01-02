@@ -1018,7 +1018,7 @@ fn decide_https(
         Decision::DeniedDefault => {
             // Which of the two the refusal is gets decided *before* the outcome is recorded, so the
             // log carries the precise category rather than a coarse one.
-            if policy.method_denied(host, port, path, method) {
+            if policy.method_denied(host, port, path, method).is_some() {
                 refuse(PolicyRefusal::DeniedMethod)
             } else {
                 refuse(PolicyRefusal::DeniedDefault)

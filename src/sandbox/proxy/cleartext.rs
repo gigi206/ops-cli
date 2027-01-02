@@ -113,7 +113,7 @@ pub(super) fn handle_cleartext(
         // `DeniedDefault` (nothing opened it) — and, defensively, any verdict `explain_clear` does not
         // return (it never yields an allow-default or ask): all fail closed as a deny-default refusal.
         _ => {
-            let method_denied = policy.method_denied_clear(&host, port, &path, method);
+            let method_denied = (policy.method_denied_clear(&host, port, &path, method)).is_some();
             let reason = if method_denied {
                 "denied-method"
             } else {

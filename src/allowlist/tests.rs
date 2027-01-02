@@ -876,8 +876,12 @@ fn explain_clear_honors_method_scope() {
         p.explain_clear("api.example.com", 80, "/", "POST"),
         Decision::DeniedDefault
     ));
-    assert!(p.method_denied_clear("api.example.com", 80, "/", "POST"));
-    assert!(!p.method_denied_clear("unlisted.example.com", 80, "/", "POST"));
+    let named = |host| (p.method_denied_clear(host, 80, "/", "POST")).map(Rule::to_string);
+    assert_eq!(
+        named("api.example.com").as_deref(),
+        Some("{GET} http://api.example.com")
+    );
+    assert_eq!(named("unlisted.example.com"), None);
 }
 
 #[test]
@@ -892,7 +896,8 @@ fn apply_default_methods_rewrites_cleartext_allows() {
         p.explain_clear("api.example.com", 80, "/", "GET"),
         Decision::AllowedBy(_)
     ));
-    assert!(p.method_denied_clear("api.example.com", 80, "/", "POST"));
+    let named = p.method_denied_clear("api.example.com", 80, "/", "POST");
+    assert!(named.is_some());
 }
 
 #[test]
@@ -2466,19 +2471,20 @@ fn a_method_can_be_denied_out_of_an_open_host() {
 #[test]
 fn method_denied_distinguishes_a_verb_block_from_an_unknown_host() {
     let p = allow(&["{GET} api.test:443"]);
-    // the host is allowed, but POST is not its verb → "denied because of method"
-    assert!(p.method_denied("api.test", 443, "/x", "POST"));
-    assert!(
-        p.method_denied("api.test", 443, "/x", "post"),
-        "case-insensitive"
-    );
+    let named = |host, method| (p.method_denied(host, 443, "/x", method)).map(Rule::to_string);
+    // the host is allowed, but POST is not its verb → "denied because of method", by the rule that
+    // names it, whatever case the verb is written in
+    for method in ["POST", "post"] {
+        let rule = named("api.test", method);
+        assert_eq!(rule.as_deref(), Some("{GET} https://api.test"), "{method}");
+    }
     // GET is permitted, so it is not a method-block
-    assert!(!p.method_denied("api.test", 443, "/x", "GET"));
+    assert_eq!(named("api.test", "GET"), None);
     // a host no allow rule names at all is not a method-block (it is just unknown)
-    assert!(!p.method_denied("other.test", 443, "/x", "POST"));
+    assert_eq!(named("other.test", "POST"), None);
     // a method-less allow never reports a method-block
     let q = allow(&["api.test:443"]);
-    assert!(!q.method_denied("api.test", 443, "/x", "POST"));
+    assert!(q.method_denied("api.test", 443, "/x", "POST").is_none());
 }
 
 #[test]

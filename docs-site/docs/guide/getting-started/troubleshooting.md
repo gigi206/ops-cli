@@ -100,11 +100,13 @@ To allow it, add a rule to `[network] allow` (see [Networking rules](../networki
 and re-run `sbx trust`. The built-in `cache.nixos.org` hosts are always allowed so
 self-equipment works.
 
-A `POST` to a host you only allow with `{GET}` is also denied: the method must match:
+A `POST` to a host you only allow with `{GET}` is also denied: the method must match. The rule that
+names the host is the one to change:
 
 ```text
 DENIED   https://example.com
   no allow rule matches (deny-by-default)
+  an allow rule names this destination under other methods: {GET} https://example.com
 ```
 
 ## A secret is not injected

@@ -40,7 +40,8 @@ See also: [`sbx net`](net) · [`sbx fs`](fs) · [`sbx proc`](proc) · [the `[fs]
 ## `sbx test net`
 
 Reports **ALLOWED / DENIED / WOULD ASK** and the rule that decides it, against the
-effective [egress policy](../networking/modes) a launch would serve. The built-in
+effective [egress policy](../networking/modes) a launch would serve. A request refused for its
+method alone is told the rule that names its destination under other methods. The built-in
 self-equip allow-set is included, and a declared [credential injection](../secrets/injection)
 is noted (by header and source, never the value, and not resolved). Of two that write one header,
 the one the proxy sends is noted; one held for some programs (`by`) is noted as theirs. A
@@ -247,7 +248,7 @@ $ sbx test net --json https://api.github.com/user | jq '{verdict, reason, rule}'
 | `method` | the method tested, `null` for `tcp://` |
 | `verdict` | `allowed`, `denied` or `ask`; for `tcp://`, `spliced`, `not-spliced` or `denied` |
 | `reason` | why it is denied, in the words of [`sbx net logs`](net#sbx-net-logs): `denied-default`, `denied-by-rule`, `denied-method`, `ip-literal`, `bad-request` or `ssrf-blocked` |
-| `rule`, `source` | the rule that decides, and `config` or `builtin` for where it is from. For `ssrf-blocked` it is the rule that allows an address the proxy refuses all the same |
+| `rule`, `source` | the rule that decides, and `config` or `builtin` for where it is from. For `ssrf-blocked` it is the rule that allows an address the proxy refuses all the same, and for `denied-method` the one that names the destination under other methods |
 | `any_host` | that rule allows every host, so the answer says nothing of this one |
 | `fragment` | the part of the URL after `#`, which was left out of the test |
 | `reserved` | the [reservations](../configuration/network#destinations-reserved-for-named-programs-reserve) that hold the destination, each with its `rule` and the programs it is held for (`by`): each of them has to name a program |
