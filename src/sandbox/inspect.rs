@@ -558,31 +558,17 @@ pub(crate) fn prebuilt_pin_key(backend: &crate::config::Backend, name: &str) -> 
     }
 }
 
-/// The out-link directory a home built before the `ops`→`sbx` rename still carries. A launch now
-/// writes the out-link to [`binds::FLAKE_ROOTS_REL`](super::binds::FLAKE_ROOTS_REL) (`.local/state/sbx/flake`), but a home last built
-/// under the old name keeps it here until its next relaunch rebuilds into the current dir — so the
-/// read side checks both, current first, to report such a home accurately through the transition.
-const FLAKE_ROOTS_REL_LEGACY: &str = ".local/state/ops/flake";
-
 /// Whether an inline `[flakes.<name>]` package named `name` (its free label) has a warm build
 /// out-link in `home` — `<home>/<FLAKE_ROOTS_REL>/<name>` (the stable PATH entry) or
 /// `<name>-<hash>` (one build, keyed by the flake source's content hash), where the
 /// out-link's target store path lives in the per-project store the launch bound at `/nix`. The
 /// out-link *symlink* is the realized signal a launch leaves in the home (a *floating* flake has an
-/// out-link but no lock entry at all, which a lock scan would miss). The current relative path is
-/// [`binds::FLAKE_ROOTS_REL`](super::binds::FLAKE_ROOTS_REL) — the same constant the launch writes to, so the read side cannot drift
-/// from the write side — with the pre-rename [`FLAKE_ROOTS_REL_LEGACY`] as a fallback for a home built
-/// before the rename. Returns the out-link target's store-path label (e.g. `demo-agent-0.18.2`, the
-/// basename minus the store hash) for display, or `None` when no out-link exists. Read-only.
-pub(crate) fn flake_built(home: &Path, name: &str) -> Option<String> {
-    [super::binds::FLAKE_ROOTS_REL, FLAKE_ROOTS_REL_LEGACY]
-        .into_iter()
-        .find_map(|rel| flake_built_in(&home.join(rel), name))
-}
-
-/// The realized label of a `flake:` package's out-link within one out-link directory `dir`, or `None`
-/// when `dir` has no matching out-link. Factored out so [`flake_built`] can try the current and legacy
-/// directories in turn.
+/// out-link but no lock entry at all, which a lock scan would miss). Returns the out-link target's
+/// store-path label (e.g. `demo-agent-0.18.2`, the basename minus the store hash) for display, or
+/// `None` when no out-link exists. Read-only.
+///
+/// [`FLAKE_ROOTS_REL`](super::binds::FLAKE_ROOTS_REL) is the constant the launch writes to, so the
+/// read side cannot drift from the write side.
 ///
 /// The stable out-link `<name>` is read first, since it is the one `PATH` resolves through; a build
 /// out-link `<name>-<hash>` answers only without it, the first by name where there are several. The
@@ -595,7 +581,8 @@ pub(crate) fn flake_built(home: &Path, name: &str) -> Option<String> {
 /// the payload chooses. A symlink target may hold anything but `/` and NUL, so it can carry the
 /// escape sequences that let one line of `sbx app show` erase the lines above it and assert a
 /// package is built, trusted, or at a version it is not.
-fn flake_built_in(dir: &Path, name: &str) -> Option<String> {
+pub(crate) fn flake_built(home: &Path, name: &str) -> Option<String> {
+    let dir = home.join(super::binds::FLAKE_ROOTS_REL);
     let mut stable = None;
     let mut builds = Vec::new();
     for entry in std::fs::read_dir(dir).ok()?.flatten() {
@@ -1951,8 +1938,7 @@ mod tests {
         let scratch = crate::testutil::TmpDir::new();
         let home = scratch.path();
         // The read path is the same constant the launch writes to — pinning it here means a rename of
-        // the out-link directory cannot silently make `flake_built` miss a warm build (the `ops`→`sbx`
-        // drift this constant closed).
+        // the out-link directory cannot silently make `flake_built` miss a warm build.
         let flake = home.join(crate::sandbox::binds::FLAKE_ROOTS_REL);
         std::fs::create_dir_all(&flake).unwrap();
         // A floating out-link keyed by name, pointing at a store path.
@@ -2053,26 +2039,6 @@ mod tests {
         assert_eq!(
             flake_built(home.path(), "demo").as_deref(),
             Some("demo-2.0")
-        );
-    }
-
-    #[test]
-    fn flake_built_falls_back_to_the_pre_rename_out_link_dir() {
-        let scratch = crate::testutil::TmpDir::new();
-        let home = scratch.path();
-        // A home built before the ops→sbx rename carries the out-link only at the legacy path; it must
-        // still be reported so the fix does not regress an existing home to `not installed`.
-        let legacy = home.join(FLAKE_ROOTS_REL_LEGACY);
-        std::fs::create_dir_all(&legacy).unwrap();
-        std::os::unix::fs::symlink(
-            "/nix/store/9d2v9068xl6f926gl4hbkyfixh8ar0yw-demo-desktop-0.17.0",
-            legacy.join("demo-desktop"),
-        )
-        .unwrap();
-        assert_eq!(
-            flake_built(home, "demo-desktop"),
-            Some("demo-desktop-0.17.0".to_string()),
-            "a pre-rename home's out-link must still be found via the legacy fallback"
         );
     }
 
