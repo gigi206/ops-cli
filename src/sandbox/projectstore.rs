@@ -4634,13 +4634,32 @@ mod smoke {
     /// `(nix, nix-store, bwrap)` when all three are present and bwrap can make the user namespace
     /// the registration's cage needs; otherwise `None` to skip.
     fn prerequisites() -> Option<(PathBuf, PathBuf, PathBuf)> {
-        let bwrap = crate::pathfind::find_on_path("bwrap")
-            .filter(|_| matches!(crate::probe_userns(), crate::Userns::Ok))?;
+        let bwrap = caging_bwrap()?;
         Some((
             store::resolve_nix(None)?,
             store::resolve_nix_store(None)?,
             bwrap,
         ))
+    }
+
+    /// The `bwrap` of this host, where it can make the user namespace a cage needs.
+    fn caging_bwrap() -> Option<PathBuf> {
+        let able = |_: &PathBuf| matches!(crate::probe_userns(), crate::Userns::Ok);
+        crate::pathfind::find_on_path("bwrap").filter(able)
+    }
+
+    /// `(nix-store, bwrap)`, for a test that runs the one in the cage of the other; `None` once the
+    /// skip of `what` is recorded, with the program this host lacks.
+    fn caged_nix_store(what: &str) -> Option<(PathBuf, PathBuf)> {
+        let Some(bwrap) = caging_bwrap() else {
+            skip_incapable!("skipping {what}: no bwrap or no capability-bearing userns");
+            return None;
+        };
+        let Some(nix_store) = store::resolve_nix_store(None) else {
+            skip_incapable!("skipping {what}: no nix-store");
+            return None;
+        };
+        Some((nix_store, bwrap))
     }
 
     fn ino(path: &Path) -> (u64, u64) {
@@ -4981,16 +5000,7 @@ mod smoke {
     #[test]
     fn the_registration_runs_in_its_cage_and_a_planted_link_reaches_nothing_of_the_host() {
         use std::process::{Command, Stdio};
-        let Some(bwrap) = crate::pathfind::find_on_path("bwrap")
-            .filter(|_| matches!(crate::probe_userns(), crate::Userns::Ok))
-        else {
-            skip_incapable!(
-                "skipping the registration's cage: no bwrap or no capability-bearing userns"
-            );
-            return;
-        };
-        let Some(nix_store) = crate::store::resolve_nix_store(None) else {
-            skip_incapable!("skipping the registration's cage: no nix-store");
+        let Some((nix_store, bwrap)) = caged_nix_store("the registration's cage") else {
             return;
         };
         let engine = Engine::for_tests(&nix_store, &bwrap);
@@ -5082,16 +5092,7 @@ mod smoke {
     #[test]
     fn the_collection_runs_in_its_cage_and_keeps_a_build_rooted_outside_the_store() {
         use std::process::Stdio;
-        let Some(bwrap) = crate::pathfind::find_on_path("bwrap")
-            .filter(|_| matches!(crate::probe_userns(), crate::Userns::Ok))
-        else {
-            skip_incapable!(
-                "skipping the collection's cage: no bwrap or no capability-bearing userns"
-            );
-            return;
-        };
-        let Some(nix_store) = crate::store::resolve_nix_store(None) else {
-            skip_incapable!("skipping the collection's cage: no nix-store");
+        let Some((nix_store, bwrap)) = caged_nix_store("the collection's cage") else {
             return;
         };
         let base = TmpDir::new();
@@ -5185,16 +5186,7 @@ mod smoke {
     #[test]
     fn the_collection_in_its_cage_decides_as_nix_on_the_host() {
         use std::process::Stdio;
-        let Some(bwrap) = crate::pathfind::find_on_path("bwrap")
-            .filter(|_| matches!(crate::probe_userns(), crate::Userns::Ok))
-        else {
-            skip_incapable!(
-                "skipping the collection's parity: no bwrap or no capability-bearing userns"
-            );
-            return;
-        };
-        let Some(nix_store) = crate::store::resolve_nix_store(None) else {
-            skip_incapable!("skipping the collection's parity: no nix-store");
+        let Some((nix_store, bwrap)) = caged_nix_store("the collection's parity") else {
             return;
         };
         let base = TmpDir::new();
