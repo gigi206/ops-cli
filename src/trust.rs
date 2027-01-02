@@ -2993,18 +2993,16 @@ mod tests {
 
     #[test]
     fn a_mise_file_in_a_subdirectory_re_arms_the_gate_like_a_top_level_one() {
-        // The five names the set did not carry. mise reads them from the project directory the
-        // same way it reads `mise.toml`, so a `[tools]`, an `[env]` or a `_.source` in one of them
-        // steers what the cage runs — and a marker that does not cover them says the project is
-        // unchanged while that file says something new. The four the set already carried are the
-        // witness: they are edited in the same loop, and they re-arm.
+        // mise reads each of these from the project directory the way it reads `mise.toml`, so a
+        // `[tools]`, an `[env]` or a `_.source` in one of them steers what the cage runs: a marker
+        // that did not cover it would say the project is unchanged while that file says something
+        // new.
         for name in [
             ".mise.local.toml",
             "mise/config.toml",
             ".mise/config.toml",
             ".config/mise.toml",
             ".config/mise/config.toml",
-            // the witnesses
             "mise.local.toml",
             ".mise.toml",
             "mise.toml",
@@ -3059,30 +3057,6 @@ mod tests {
             .map(|(n, _)| n)
             .collect();
         assert_eq!(tags, vec![".mise/config.toml", ".config/mise/config.toml"]);
-    }
-
-    #[test]
-    fn editing_the_idiomatic_or_local_files_re_arms_the_gate() {
-        // The idiomatic and the local files must re-arm trust on an edit just like the canonical
-        // config files do, so a tool pinned in `.tool-versions` or an env override in
-        // `mise.local.toml` cannot change unnoticed under a stale marker.
-        for name in ["mise.local.toml", ".tool-versions"] {
-            let store = TmpDir::new();
-            let proj = TmpDir::new();
-            let cfg = proj.join(".sbx.toml");
-            std::fs::write(&cfg, b"x = 1\n").unwrap();
-            std::fs::write(proj.join(name), b"node 20\n").unwrap();
-
-            trust(store.path(), &cfg).unwrap();
-            assert_eq!(state(store.path(), &cfg), TrustState::Trusted, "{name}");
-
-            std::fs::write(proj.join(name), b"node 22\n").unwrap();
-            assert_eq!(
-                state(store.path(), &cfg),
-                TrustState::Changed,
-                "editing {name} must re-arm the gate"
-            );
-        }
     }
 
     #[test]

@@ -1168,16 +1168,21 @@ mod tests {
         assert_eq!(mode, 0o700);
     }
 
+    /// A data directory and a store that are already there, and open to others, are closed to them.
     #[test]
     fn ensure_tightens_a_preexisting_loose_store_root() {
         let base = TmpDir::new();
         let data = base.join("sbx");
-        std::fs::create_dir_all(&data).unwrap();
-        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o777)).unwrap();
-
+        let dirs = [data.clone(), data.join("store")];
+        for dir in &dirs {
+            std::fs::create_dir(dir).unwrap();
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        }
         ensure(&Layout::under(&data)).unwrap();
-        let mode = std::fs::metadata(&data).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o700, "loose perms must be tightened");
+        for dir in &dirs {
+            let mode = std::fs::metadata(dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "{}", dir.display());
+        }
     }
 
     /// A store that is a link is refused by name, and what it leads to is left as it was. A
