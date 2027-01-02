@@ -17,7 +17,8 @@ use std::time::{Duration, Instant};
 #[macro_use]
 mod common;
 use common::fixture::TmpDir;
-use common::pty::{Pty, Reaped, controlled_through};
+use common::procs::Reaped;
+use common::pty::{Pty, controlled_through};
 use common::{sbx, sbx_command, sh, sh_word, stdout_of, walk};
 
 /// The directory holding the test binary, so a driven shell finds `sbx` on its `PATH` —

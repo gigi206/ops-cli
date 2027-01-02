@@ -12,7 +12,8 @@
 #[macro_use]
 mod common;
 use common::fixture::TmpDir;
-use common::pty::{Pty, Reaped, controlled_through};
+use common::procs::Reaped;
+use common::pty::{Pty, controlled_through};
 use common::sandbox_probe;
 
 use std::process::{Command, Stdio};

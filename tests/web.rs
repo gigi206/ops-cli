@@ -5,7 +5,8 @@
 #[macro_use]
 mod common;
 use common::fixture::TmpDir;
-use common::pty::{Pty, Reaped, controlled_through};
+use common::procs::Reaped;
+use common::pty::{Pty, controlled_through};
 
 #[path = "../src/web/page_tests/browser.rs"]
 #[allow(dead_code)]

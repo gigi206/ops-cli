@@ -15,11 +15,11 @@
 mod common;
 use common::fixture::TmpDir;
 use common::procs::{
-    FingerprintCleanup, any_sleeping_for, becomes_the_cage, comm_of, egress_socket_exists,
+    FingerprintCleanup, Reaped, any_sleeping_for, becomes_the_cage, comm_of, egress_socket_exists,
     kill_sleeping_for, lists_pid, parse_detach_pid, pids_sleeping_for, wait_for_session,
     wait_until,
 };
-use common::pty::{Pty, Reaped, controlled_through};
+use common::pty::{Pty, controlled_through};
 
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
@@ -31,17 +31,6 @@ fn sbx() -> Command {
     // their trust markers. A `session stop` writes neither, and a launch here names its own trust
     // store, so the shared directories are race-free.
     common::isolated_sbx("")
-}
-
-/// Kills and reaps a backgrounded child on drop, so a panicking assertion never leaks the running
-/// cage — a `TmpDir` cleans directories, not processes.
-struct KillOnDrop(std::process::Child);
-
-impl Drop for KillOnDrop {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
 }
 
 #[test]
@@ -544,7 +533,7 @@ fn a_cage_ends_with_the_sbx_that_is_killed() {
         "a killed supervisor e2e",
         sandbox_probe(project.path(), data.path(), state.path())
     );
-    let mut agent = KillOnDrop(
+    let mut agent = Reaped(
         sbx()
             .args(["run", "--", "sleep", FP])
             .current_dir(project.path())
@@ -622,7 +611,7 @@ fn stop_tears_down_a_supervised_app_session() {
     // below: the host has just run a cage, so a session that does not come up is the launch's own.
     let kept = data.path().join("app.stderr");
     let said = || std::fs::read_to_string(&kept).unwrap_or_default();
-    let mut agent = KillOnDrop(
+    let mut agent = Reaped(
         sbx()
             .args(["app", "run", "probe"])
             .current_dir(project.path())
@@ -848,13 +837,13 @@ fn stop_all_stops_every_session() {
 fn the_fingerprint_sweep_matches_a_whole_argv_and_not_a_substring_of_one() {
     // Both are killed and reaped however the test ends: a failed assertion that left them would
     // leave two `sleep`s behind for minutes, holding the harness's output pipe.
-    let neighbour = KillOnDrop(
+    let neighbour = Reaped(
         Command::new("sleep")
             .arg("1300.399")
             .spawn()
             .expect("spawn the neighbour"),
     );
-    let ours = KillOnDrop(
+    let ours = Reaped(
         Command::new("sleep")
             .arg("300.399")
             .spawn()
@@ -887,13 +876,13 @@ fn the_fingerprint_sweep_matches_a_whole_argv_and_not_a_substring_of_one() {
 fn the_fingerprint_kill_ends_the_fingerprinted_process_and_spares_its_neighbour() {
     use std::os::unix::process::ExitStatusExt;
 
-    let mut neighbour = KillOnDrop(
+    let mut neighbour = Reaped(
         Command::new("sleep")
             .arg("1300.398")
             .spawn()
             .expect("spawn the neighbour"),
     );
-    let mut ours = KillOnDrop(
+    let mut ours = Reaped(
         Command::new("sleep")
             .arg("300.398")
             .spawn()

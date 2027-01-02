@@ -7,6 +7,7 @@
 #[macro_use]
 mod common;
 use common::fixture::TmpDir;
+use common::procs::Reaped;
 use common::sandbox_probe;
 
 use std::path::Path;
@@ -728,7 +729,7 @@ fn asleep_until_told(secs: &str) -> String {
 /// thirty seconds, and the caller's assertion fails on what it wrote.
 fn observed_until_asleep(cmd: &mut Command) -> (String, std::process::ExitStatus) {
     use std::io::BufRead as _;
-    let mut child = common::pty::Reaped(
+    let mut child = Reaped(
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())

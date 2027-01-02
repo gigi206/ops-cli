@@ -6,7 +6,7 @@
 #[macro_use]
 mod common;
 use common::fixture::TmpDir;
-use common::procs::{becomes_the_cage, comm_of};
+use common::procs::{Reaped, becomes_the_cage, comm_of};
 use common::{toml_str, transient_fetch_failure};
 
 use std::path::{Path, PathBuf};
@@ -19,21 +19,6 @@ fn sbx() -> Command {
     // `sbx trust`, a rule-writing verb, `sbx config set|edit --trust` or a learning run, each of
     // which passes its own `XDG_STATE_HOME` ([`sbx_session_in`]). Either overrides the default.
     common::isolated_sbx("")
-}
-
-/// Kills and reaps a backgrounded child on drop, so a panicking assertion never leaks the running
-/// cage — a `TmpDir` cleans directories, not processes.
-///
-/// The tests that need this tear their session down explicitly before asserting, which covers the
-/// assertions; this covers the panics *inside* the polling loop that runs first (a `serde_json`
-/// shape assumption, an `assert_eq!` on a record field), where nothing else would.
-struct KillOnDrop(std::process::Child);
-
-impl Drop for KillOnDrop {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
 }
 
 /// `sbx run -- <args>` from `project`, with sbx's data dir redirected to `data`
@@ -1393,7 +1378,7 @@ fn a_launch_names_the_host_sockets_it_shows_the_cage() {
             }
         });
     }
-    let _server = KillOnDrop(server.spawn().expect("a server in the project"));
+    let _server = Reaped(server.spawn().expect("a server in the project"));
     let out = sh_with_roots(
         &project,
         [data.path(), state.path(), config.path()],
@@ -6318,7 +6303,7 @@ fn a_parked_request_waits_for_the_answer_given_to_its_own_method() {
     let answer = |name: &str| project.path().join(name);
     let said = std::fs::File::create(answer("stderr")).unwrap();
     // The agent's side: each code is written once its request was answered.
-    let mut session = KillOnDrop(
+    let mut session = Reaped(
         sbx_session_in(project.path(), data.path(), state.path())
             .args(["run", "--", "sh", "-c"])
             .arg(
@@ -6490,7 +6475,7 @@ fn a_parked_program_is_announced_and_runs_only_once_it_is_allowed() {
     }
 
     let file = |name: &str| project.path().join(name);
-    let mut session = KillOnDrop(
+    let mut session = Reaped(
         sbx_session_in(project.path(), data.path(), state.path())
             // `env` looks the name up by running each candidate in turn, which a shell does not.
             .args(["run", "--", "sh", "-c"])
@@ -6833,9 +6818,9 @@ fn a_forward_bridges_a_host_loopback_port_into_the_cage() {
     // the project, so a forwarder that could not bind the port, or a server that never came up,
     // says why. A server with no witness within the budget is a failure: the project was launched
     // warm, so nothing is left to provision.
-    let serve = |proj: &Path| -> (KillOnDrop, PathBuf) {
+    let serve = |proj: &Path| -> (Reaped, PathBuf) {
         let log = proj.join("server.log");
-        let child = KillOnDrop(
+        let child = Reaped(
             sbx_session_in(proj, data.path(), state.path())
                 .args(["run", "--", "sh", "-c", &server, "sh"])
                 .arg(proj)
@@ -7073,7 +7058,7 @@ fn sbx_net_logs_reads_a_running_sessions_live_egress() {
     // The session's stderr is kept rather than dropped: this launch does the provisioning and
     // starts the proxy, so when the log stays empty its refusal is the only thing that says why.
     let session_log = state.path().join("session-stderr.log");
-    let child = KillOnDrop(
+    let child = Reaped(
         sbx_session_in(project.path(), data.path(), state.path())
             .args([
                 "run",
@@ -7245,7 +7230,7 @@ fn sbx_net_logs_follow_streams_a_running_sessions_egress() {
         ))
         .spawn()
         .expect("spawn the background sbx run");
-    let session = KillOnDrop(session);
+    let session = Reaped(session);
 
     // The follower may start before the session is registered: it reads the registry again on
     // every poll, and a session it first meets there is read from the start of its ring.
@@ -7274,7 +7259,7 @@ fn sbx_net_logs_follow_streams_a_running_sessions_egress() {
         })
     };
     // Guarded only now: taking its piped stdout above needs the `Child` itself.
-    let follower = KillOnDrop(follower);
+    let follower = Reaped(follower);
 
     let line_has = |buf: &str, host: &str, verdict: &str| {
         buf.lines().any(|l| {
@@ -12444,7 +12429,7 @@ fn sbx_attach_joins_the_live_cage_with_the_confinement_reapplied() {
     // Drive `sbx session attach` through a pty (it needs a real terminal on stdin), exactly like the
     // interactive `sbx run` supervisor test.
     let mut pty = common::pty::Pty::open(None);
-    let attach = common::pty::Reaped(
+    let attach = Reaped(
         sbx()
             .args(["session", "attach", &session_pid.to_string()])
             .current_dir(project.path())
@@ -12695,7 +12680,7 @@ fn a_masked_path_stays_closed_when_the_host_replaces_it() {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn the background sbx run");
-    let mut session = KillOnDrop(session);
+    let mut session = Reaped(session);
     let deadline = Instant::now() + Duration::from_secs(90);
     while !at("ready").exists() {
         assert!(
@@ -12825,7 +12810,7 @@ fn a_masked_path_is_closed_again_as_what_it_has_become() {
             .stderr(Stdio::piped())
             .spawn()
             .expect("spawn the background sbx run");
-        let mut session = KillOnDrop(session);
+        let mut session = Reaped(session);
         let deadline = Instant::now() + Duration::from_secs(90);
         while !at("ready").exists() {
             assert!(
@@ -12874,7 +12859,7 @@ fn a_masked_path_is_closed_again_as_what_it_has_become() {
 /// standard error. One that fails fails the test, and so does one still running after two minutes,
 /// which is ended then: read without a bound, it would hold the whole suite and name no test.
 #[track_caller]
-fn said_by_its_end(session: &mut KillOnDrop) -> (String, String) {
+fn said_by_its_end(session: &mut Reaped) -> (String, String) {
     let limit = std::time::Duration::from_secs(120);
     let Some(ended) = common::procs::ended_within(&mut session.0, limit) else {
         panic!("the session did not end within {limit:?}");
@@ -12952,7 +12937,7 @@ fn a_directory_replaced_before_the_masks_are_looked_after_is_held_again() {
             .stderr(Stdio::piped())
             .spawn()
             .expect("spawn the background sbx run");
-        let mut session = KillOnDrop(session);
+        let mut session = Reaped(session);
         let deadline = Instant::now() + Duration::from_secs(90);
         let mut late = None;
         while !at("ready").exists() || late.is_none() {
@@ -13013,7 +12998,7 @@ fn ending_a_session_kills_a_shell_attached_to_it() {
             .env("XDG_DATA_HOME", data.path()),
         data.path(),
     );
-    let mut agent = KillOnDrop(agent);
+    let mut agent = Reaped(agent);
     let session_pid = agent.0.id();
 
     wait_for_payload(
@@ -13025,7 +13010,7 @@ fn ending_a_session_kills_a_shell_attached_to_it() {
     );
 
     // Attach a shell under a pty.
-    let attach_under_pty = || -> (KillOnDrop, common::pty::Pty) {
+    let attach_under_pty = || -> (Reaped, common::pty::Pty) {
         let mut pty = common::pty::Pty::open(None);
         let attach = sbx()
             .args(["session", "attach", &session_pid.to_string()])
@@ -13037,7 +13022,7 @@ fn ending_a_session_kills_a_shell_attached_to_it() {
             .spawn()
             .expect("spawn sbx session attach");
         pty.release_slave();
-        (KillOnDrop(attach), pty)
+        (Reaped(attach), pty)
     };
     let (mut attach, mut pty) = attach_under_pty();
 
@@ -14088,7 +14073,7 @@ fn a_brokers_socket_stays_over_the_hosts_when_the_host_makes_it_again() {
             .stderr(Stdio::piped())
             .spawn()
             .expect("spawn the background sbx run");
-        let mut session = KillOnDrop(session);
+        let mut session = Reaped(session);
         let deadline = Instant::now() + Duration::from_secs(90);
         while !at("ready").exists() {
             assert!(
@@ -14186,7 +14171,7 @@ fn a_task_does_not_reach_the_socket_a_broker_stands_on() {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn the background sbx run");
-    let mut session = KillOnDrop(session);
+    let mut session = Reaped(session);
     let deadline = Instant::now() + Duration::from_secs(90);
     while !at("ready").exists() {
         assert!(

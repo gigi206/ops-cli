@@ -76,6 +76,17 @@ impl Drop for FingerprintCleanup {
     }
 }
 
+/// A child killed and reaped however the test ends — an assertion that fails first included — so
+/// neither it nor the cage or the shell it holds outlives the test.
+pub struct Reaped(pub Child);
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// Every pid under `/proc` that [`is_ours_sleeping_for`] accepts.
 fn scan(secs: &str) -> std::io::Result<Vec<i32>> {
     let mut pids = Vec::new();

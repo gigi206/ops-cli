@@ -13,7 +13,8 @@
 #[macro_use]
 mod common;
 use common::fixture::TmpDir;
-use common::pty::{Pty, Reaped};
+use common::procs::Reaped;
+use common::pty::Pty;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};

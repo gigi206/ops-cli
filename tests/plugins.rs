@@ -10,6 +10,7 @@
 #[macro_use]
 mod common;
 use common::fixture::TmpDir;
+use common::procs::Reaped;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -1430,7 +1431,7 @@ fn an_answer_the_key_questions_cannot_read_is_said() {
         add.stdin(pty.stdio())
             .stderr(pty.stdio())
             .stdout(std::process::Stdio::null());
-        let _add = common::pty::Reaped(add.spawn().expect("spawn sbx"));
+        let _add = Reaped(add.spawn().expect("spawn sbx"));
         // The command holds copies of the terminal for its streams, and the session ends only
         // once every copy outside the child is closed.
         drop(add);

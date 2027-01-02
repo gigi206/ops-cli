@@ -4,8 +4,8 @@
 
 #[macro_use]
 mod common;
+use common::procs::Reaped;
 use common::project::Project;
-use common::pty::Reaped;
 use common::table_at;
 
 use std::process::Output;
@@ -2660,7 +2660,7 @@ fn net_pending_watch_ends_once_its_terminal_is_gone() {
     cmd.stdin(pty.stdio())
         .stdout(pty.stdio())
         .stderr(pty.stdio());
-    let mut watch = common::pty::Reaped(cmd.spawn().expect("spawn sbx"));
+    let mut watch = Reaped(cmd.spawn().expect("spawn sbx"));
     pty.release_slave();
     let mut frame = Vec::new();
     // Two frames, a second apart: a watch that ended after its first, whatever the reason, does not
@@ -2707,7 +2707,7 @@ fn a_view_that_redraws_erases_the_screen_below_its_header() {
         cmd.stdin(pty.stdio())
             .stdout(pty.stdio())
             .stderr(pty.stdio());
-        let _view = common::pty::Reaped(cmd.spawn().expect("spawn sbx"));
+        let _view = Reaped(cmd.spawn().expect("spawn sbx"));
         pty.release_slave();
         let mut drawn = Vec::new();
         let whole = pty.read_until(&mut drawn, Instant::now() + Duration::from_secs(20), |o| {
@@ -4836,7 +4836,7 @@ fn a_follow_whose_output_cannot_be_written_says_so() {
             let fx = Project::new("net");
             let session = StandIn::serve(&fx, 46_021, replies);
             let said = fx.data_home.path().join("stderr");
-            let mut follow = common::pty::Reaped(
+            let mut follow = Reaped(
                 fx.cmd(&["net", "logs", "--follow", "--json", "-i", "1"])
                     .stdin(std::process::Stdio::null())
                     .stdout(stdout)
@@ -4937,7 +4937,7 @@ fn captured_traffic_is_asked_for_on_every_read_and_shown_under_its_exchange() {
             }
             false => (SECOND.0, FOURTH.0),
         };
-        let follow = common::pty::Reaped(
+        let follow = Reaped(
             fx.cmd(&args)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::fs::File::create(&said).expect("the output file"))
@@ -5006,7 +5006,7 @@ fn traffic_the_capture_budget_let_go_of_is_said_missing() {
         if json {
             args.push("--json");
         }
-        let follow = common::pty::Reaped(
+        let follow = Reaped(
             fx.cmd(&args)
                 .stdin(std::process::Stdio::null())
                 .stdout(file.try_clone().expect("one file for both streams"))
@@ -5047,7 +5047,7 @@ fn a_follow_says_what_was_let_go_of_before_its_first_read() {
         if json {
             args.push("--json");
         }
-        let follow = common::pty::Reaped(
+        let follow = Reaped(
             fx.cmd(&args)
                 .stdin(std::process::Stdio::null())
                 .stdout(file.try_clone().expect("one file for both streams"))

@@ -7,7 +7,7 @@
 
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::time::Instant;
 
 /// A pseudo-terminal: the master this process drives, and the slave a launch is handed until
@@ -202,16 +202,5 @@ pub fn controlled_through(command: &mut Command, stream: libc::c_int) {
             }
             Ok(())
         });
-    }
-}
-
-/// A launch driven through a terminal, killed and reaped however the test ends — an assertion
-/// that fails first included — so neither it nor the shell it holds outlives the test.
-pub struct Reaped(pub Child);
-
-impl Drop for Reaped {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
     }
 }

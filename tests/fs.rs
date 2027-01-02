@@ -6,7 +6,8 @@
 #[macro_use]
 mod common;
 use common::fixture::TmpDir;
-use common::pty::{Pty, Reaped, controlled_through};
+use common::procs::Reaped;
+use common::pty::{Pty, controlled_through};
 use common::sandbox_probe;
 
 use std::path::Path;
@@ -1925,7 +1926,7 @@ fn what_appeared_in_the_projects_git_is_named_after_a_terminal_session() {
     let mut pty = common::pty::Pty::open(None);
     let script = "mkdir -p sub/.git/objects sub/.git/refs && echo ref: refs/heads/main > \
                   sub/.git/HEAD && echo '[core]' > sub/.git/config && echo WROTE";
-    let _child = common::pty::Reaped(
+    let _child = Reaped(
         sbx_isolated()
             .args(["run", "--", "sh", "-c", script])
             .current_dir(project.path())

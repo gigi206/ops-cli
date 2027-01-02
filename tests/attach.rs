@@ -8,8 +8,8 @@
 #[macro_use]
 mod common;
 use common::fixture::TmpDir;
-use common::procs::wait_for_session;
-use common::pty::{Pty, Reaped};
+use common::procs::{Reaped, wait_for_session};
+use common::pty::Pty;
 use common::sandbox_probe;
 
 use std::path::{Path, PathBuf};

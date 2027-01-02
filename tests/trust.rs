@@ -4,6 +4,7 @@
 #[macro_use]
 mod common;
 use common::fixture::TmpDir;
+use common::procs::Reaped;
 
 use std::path::Path;
 use std::process::Command;
@@ -94,7 +95,7 @@ fn trust_at_a_terminal(
         .stdin(pty.stdio())
         .stderr(pty.stdio())
         .stdout(std::process::Stdio::null());
-    let mut child = common::pty::Reaped(trust.spawn().expect("spawn sbx trust"));
+    let mut child = Reaped(trust.spawn().expect("spawn sbx trust"));
     // The command holds copies of the terminal for its streams, and the session ends only once
     // every copy outside the child is closed.
     drop(trust);
@@ -206,7 +207,7 @@ fn a_yes_that_comes_through_a_pipe_approves_nothing() {
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::null())
                 .stderr(pty.stdio());
-            let mut child = common::pty::Reaped(trust.spawn().expect("spawn sbx trust"));
+            let mut child = Reaped(trust.spawn().expect("spawn sbx trust"));
             let mut pipe = child.0.stdin.take().expect("piped");
             // The command may have ended without reading it.
             let _ = pipe.write_all(b"y\n");
