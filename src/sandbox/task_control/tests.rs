@@ -2384,8 +2384,9 @@ fn a_result_tells_running_from_foreground_from_unknown() {
         "a stop that did not land would leave this sleep running past the test"
     );
 
-    // A foreground invocation's result went to the caller that waited for it, and was never kept
-    // here — which is a different thing to be told than "there is no such invocation".
+    // A foreground invocation's result goes to the caller that waits for it, and is never kept
+    // here — which is a different thing to be told than "there is no such invocation", and than
+    // "wait" while it runs.
     let attached = std::thread::spawn(move || {
         client::run(
             &cage,
@@ -2403,6 +2404,15 @@ fn a_result_tells_running_from_foreground_from_unknown() {
             .map(|row| row.id)
     })
     .expect("the foreground invocation must be visible while it runs");
+    let answer = client::result(&host, id).expect("an answer");
+    assert_eq!(
+        answer.error.as_deref(),
+        Some(&*format!(
+            "invocation {id} is still running in the foreground, so its result goes to the caller \
+             that waits for it"
+        )),
+        "a result that will never be kept here is not one to wait for"
+    );
     assert_eq!(
         stop_invocation(&host, id).expect("stop"),
         StopReply::Stopped,

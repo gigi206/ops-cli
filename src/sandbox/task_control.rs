@@ -1448,7 +1448,7 @@ fn serve_result(
     results: &TaskResults,
     id: u64,
 ) -> io::Result<()> {
-    let running = engine.running().iter().any(|row| row.id == id);
+    let running = engine.running().into_iter().find(|row| row.id == id);
     match results.get(id) {
         Some(Ok(outcome)) => return write_outcome(writer, id, &outcome),
         Some(Err(reason)) => {
@@ -1459,8 +1459,15 @@ fn serve_result(
         }
         None => {}
     }
-    let reason = if running {
-        format!("invocation {id} is still running")
+    let reason = if let Some(row) = running {
+        // Nothing to wait for where no result will be kept.
+        match row.detached {
+            true => format!("invocation {id} is still running"),
+            false => format!(
+                "invocation {id} is still running in the foreground, so its result goes to the \
+                 caller that waits for it"
+            ),
+        }
     } else {
         match log.entry(id) {
             Some(entry) if entry.detached => format!(

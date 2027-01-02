@@ -1378,8 +1378,9 @@ pub(super) const PAGES: &[Page] = &[
             twice is fine and older ones are eventually dropped to make room. Four answers are\n\
             distinguished rather than merged, because they call for different things: the result\n\
             itself; *still running* (`sbx task status` watches it); *finished but no longer held*;\n\
-            and *no such invocation*. An invocation that ran in the foreground is named as such —\n\
-            its result went to the caller that waited for it and was never kept here.",
+            and *no such invocation*. An invocation of the foreground is named as such, while it\n\
+            runs as well as after: its result goes to the caller that waits for it and is never\n\
+            kept here.",
     },
     Page {
         path: &["task", "status"],

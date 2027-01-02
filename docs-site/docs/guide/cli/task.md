@@ -407,8 +407,8 @@ they call for different things:
 | `its result is no longer held` | it finished, but 32 newer ones have since replaced it |
 | `no invocation 7` | this session has never seen that id |
 
-An invocation that ran in the **foreground** is named as such: its result went to the caller that
-waited for it, and was never kept here.
+An invocation of the **foreground** is named as such, while it runs as well as after: its result
+goes to the caller that waits for it, and is never kept here.
 
 ## `status`
 
