@@ -919,9 +919,13 @@ it, and neither the lock nor the launch output says so: the lock records the URL
 What still holds in that case is the hash, and it holds differently depending on where the hash came
 from. A `.deb` tracked through an `apt:` index carries a digest the index published, and `sbx` hands
 that digest to nix before the fetch, so an artefact that is not the promised one never enters the
-store (see [Signed apt indexes](#signed-apt-indexes) below). Every other backend pins on first
-sight, and that first sight is the fetch this section is about: the pin then records what arrived,
-which is the same limit the paragraph below describes for a URL you wrote as plaintext yourself.
+store (see [Signed apt indexes](#signed-apt-indexes) below). So does a `deb:github:` or
+`appimage:github:` asset, held to the digest its release publishes: GitHub computes it from what the
+publisher uploaded and gives it from `api.github.com`, which is not the server the asset comes from.
+It catches an asset altered on the way, and says nothing of who uploaded it. An asset whose release
+publishes none, as older releases do, pins on first sight like every other backend, and that first
+sight is the fetch this section is about: the pin then records what arrived, which is the same limit
+the paragraph below describes for a URL you wrote as plaintext yourself.
 
 Such a redirect is not a reason to distrust your lock. It takes a publisher whose own redirect chain
 leaves TLS, a misconfiguration on their side rather than something an attacker can introduce, and it

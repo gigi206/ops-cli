@@ -567,8 +567,8 @@ pub(crate) fn prefetch_file(
     // no conversion stands between what the index published and what is enforced.
     //
     // `None` means "nothing attests this artifact independently", which is the honest answer for a
-    // plain URL, a GitHub release asset and every backend that pins on first sight: their hash
-    // records what arrived rather than what was promised.
+    // plain URL and every backend that pins on first sight: their hash records what arrived rather
+    // than what was promised.
     if let Some(hex) = expected_sha256 {
         cmd.args(["--expected-hash", &format!("sha256:{hex}")]);
     }
@@ -680,17 +680,21 @@ pub(crate) fn select_release_asset(
     json: &serde_json::Value,
     system: &str,
     ext: &str,
-) -> Option<String> {
+) -> Option<ReleaseAsset> {
     let (accept, reject) = arch_tokens(system);
-    let mut native: Vec<(String, String)> = json
+    let mut native: Vec<(String, ReleaseAsset)> = json
         .get("assets")?
         .as_array()?
         .iter()
         .filter_map(|a| {
             let name = a.get("name")?.as_str()?.to_ascii_lowercase();
-            let url = a.get("browser_download_url")?.as_str()?;
+            let text = |field| a.get(field).and_then(|v| v.as_str()).map(str::to_string);
+            let asset = ReleaseAsset {
+                url: text("browser_download_url")?,
+                digest: text("digest"),
+            };
             (name.ends_with(ext) && !reject.iter().any(|t| name.contains(t)))
-                .then(|| (name, url.to_string()))
+                .then_some((name, asset))
         })
         .collect();
     native.sort();
@@ -703,7 +707,48 @@ pub(crate) fn select_release_asset(
                 .find(|(name, _)| accept.iter().any(|t| name.contains(t)))
         })
         .or_else(|| native.first().filter(|_| native.len() == 1))
-        .map(|(_, url)| url.clone())
+        .map(|(_, asset)| asset.clone())
+}
+
+/// One asset of a release, as the document that lists it names it.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct ReleaseAsset {
+    pub(crate) url: String,
+    /// The digest GitHub publishes beside the asset, `<algorithm>:<value>`. A release may have
+    /// none.
+    digest: Option<String>,
+}
+
+/// The digest to hold the download of `asset` to, as [`prefetch_hash`] takes it, or `None` where
+/// nothing attests it: a release that publishes no digest, and one whose digest is of another
+/// algorithm, which is said. A `sha256:` that is not one is refused, since it promises what cannot
+/// be checked.
+///
+/// GitHub computes the digest from what the publisher uploaded, and the document comes from another
+/// server than the asset does, so what it catches is an asset altered between the two. It says
+/// nothing of who uploaded it.
+fn published_sha256(asset: &ReleaseAsset) -> io::Result<Option<String>> {
+    let Some(digest) = &asset.digest else {
+        return Ok(None);
+    };
+    let shown = || crate::diag::visible(digest);
+    match digest.strip_prefix("sha256:") {
+        Some(hex) if crate::release::is_hex(hex, 64) => Ok(Some(hex.to_string())),
+        Some(_) => Err(io::Error::other(format!(
+            "the release gives `{}` as the digest of {}, which is not a SHA-256",
+            shown(),
+            crate::diag::visible(&asset.url)
+        ))),
+        None => {
+            super::resolver::warn_once(&format!(
+                "the release gives `{}` as the digest of {}, which sbx does not check: the pin \
+                 records what arrives",
+                shown(),
+                crate::diag::visible(&asset.url)
+            ));
+            Ok(None)
+        }
+    }
 }
 
 /// Split a `github:<owner>/<repo>` locator into its two halves, or `None` for any other locator
@@ -717,7 +762,8 @@ pub(crate) fn github_locator(locator: &str) -> Option<(&str, &str)> {
 }
 
 /// The artefact URL a `github:<owner>/<repo>` release names, given the API document, checked against
-/// this backend's own charset barrier.
+/// this backend's own charset barrier, with the digest the release publishes for it
+/// ([`published_sha256`]).
 ///
 /// Pure, so the barrier can be tested without a network. [`github_release_asset`] is this plus the
 /// fetch.
@@ -727,26 +773,28 @@ pub(crate) fn validate_release_asset(
     owner: &str,
     repo: &str,
     system: &str,
-) -> io::Result<String> {
+) -> io::Result<(String, Option<String>)> {
     let ext = format!(".{}", kind.name());
     let artefact = kind.artefact();
-    let url = select_release_asset(json, system, &ext).ok_or_else(|| {
+    let asset = select_release_asset(json, system, &ext).ok_or_else(|| {
         io::Error::other(format!(
             "no linux {} {artefact} asset in the latest release of {owner}/{repo}",
             arch_label(system)
         ))
     })?;
-    if !kind.url_validator()(&url, false) {
+    if !kind.url_validator()(&asset.url, false) {
         return Err(io::Error::other(format!(
             "the latest release of {owner}/{repo} selected an asset URL that is not a \
              valid `https://` {artefact} URL: {}",
-            crate::diag::visible(&url)
+            crate::diag::visible(&asset.url)
         )));
     }
-    Ok(url)
+    let expected = published_sha256(&asset)?;
+    Ok((asset.url, expected))
 }
 
-/// The artefact URL a `github:<owner>/<repo>` locator's newest release names, validated.
+/// The artefact URL a `github:<owner>/<repo>` locator's newest release names, validated, with the
+/// digest the release publishes for it.
 ///
 /// **`allow_insecure_http` deliberately does not reach here, and `deb:`'s `apt:` sibling is the
 /// contrast that argues it.** An `apt:` locator names its own repository root, so a user who wrote
@@ -773,10 +821,38 @@ pub(crate) fn github_release_asset(
     repo: &str,
     system: &str,
     fresh: bool,
-) -> io::Result<String> {
+) -> io::Result<(String, Option<String>)> {
     let api = format!("https://api.github.com/repos/{owner}/{repo}/releases/latest");
     let json = super::nixhub::fetch_url_json(nix, layout, &api, fresh)?;
     validate_release_asset(kind, &json, owner, repo, system)
+}
+
+/// Fetch the artefact `locate` names, held to the digest it gives when it gives one, and return
+/// `(url, SRI content hash)`. `locate` is told whether to ask its source past nix's metadata cache.
+///
+/// A re-resolve (`fresh`) is an `sbx upgrade` step: nix's output is captured and the cause folded
+/// into the error. A first launch streams the download progress live, and may have read the digest
+/// in an answer nix kept, which an artefact published again under its name no longer has. So a
+/// download that fails there is asked of the source once more, and tried again when it now names
+/// another.
+pub(super) fn fetch_located(
+    nix: &Path,
+    layout: &Layout,
+    fresh: bool,
+    locate: impl Fn(bool) -> io::Result<(String, Option<String>)>,
+) -> io::Result<(String, String)> {
+    let fetch = |(url, expected): &(String, Option<String>)| {
+        prefetch_hash(nix, layout, url, fresh, expected.as_deref())
+    };
+    let located = locate(fresh)?;
+    match fetch(&located) {
+        Ok(hash) => Ok((located.0, hash)),
+        Err(failed) if fresh || located.1.is_none() => Err(failed),
+        Err(failed) => match locate(true)? {
+            again if again == located => Err(failed),
+            again => fetch(&again).map(|hash| (again.0, hash)),
+        },
+    }
 }
 
 /// Resolve a locator that is already the artefact's URL to `(url, SRI content hash)`.
@@ -2903,6 +2979,150 @@ error: unable to download 'https://example.com/app.deb': Could not resolve hostn
         // A first launch has already streamed that output to the terminal, so its error names the
         // step alone rather than repeating what the user just read.
         assert_eq!(refused(false), "nix store prefetch-file failed");
+    }
+
+    /// The digest a release publishes for an asset is what its download is held to: read where it
+    /// is a SHA-256, refused where it only says to be one, and left out where it is of another kind
+    /// or absent.
+    #[test]
+    fn a_releases_digest_is_read_refused_or_left_out() {
+        let hex = "a1".repeat(32);
+        let of = |digest: Option<&str>| {
+            published_sha256(&ReleaseAsset {
+                url: "https://e/demo-app_1.0_amd64.deb".to_string(),
+                digest: digest.map(str::to_string),
+            })
+            .map_err(|e| e.to_string())
+        };
+        assert_eq!(of(Some(&format!("sha256:{hex}"))), Ok(Some(hex.clone())));
+        assert_eq!(of(None), Ok(None));
+        assert_eq!(of(Some(&format!("sha512:{hex}{hex}"))), Ok(None));
+        for wrong in ["", "a1", &"g1".repeat(32), &format!("{hex}\nsbx: forged")] {
+            let why = of(Some(&format!("sha256:{wrong}"))).expect_err(wrong);
+            assert!(
+                why.contains("not a SHA-256") && !why.contains('\n'),
+                "{why}"
+            );
+        }
+    }
+
+    /// A stand-in engine over a release of `owner/repo`: it answers the query for the release with
+    /// `kept`, or with `current` when asked past its cache, each the digest of every asset, and
+    /// serves an asset whose digest is `served`. What it is asked to fetch is a line of `fetched`.
+    fn release_engine(tmp: &TmpDir, kept: &str, current: &str, served: &str) -> PathBuf {
+        let dir = tmp.path();
+        for (name, digest) in [("kept", kept), ("current", current)] {
+            let assets: Vec<_> = ["demo_amd64.deb", "demo-x86_64.AppImage"]
+                .map(|asset| {
+                    serde_json::json!({
+                        "name": asset,
+                        "browser_download_url": format!("https://e/{name}/{asset}"),
+                        "digest": Some(digest).filter(|digest| !digest.is_empty()),
+                    })
+                })
+                .into();
+            let release = serde_json::json!({ "assets": assets }).to_string();
+            std::fs::write(dir.join(name), release).unwrap();
+        }
+        let nix = dir.join("fake-nix");
+        let sri = format!("sha256-{}=", "A".repeat(43));
+        crate::testutil::write_script(
+            &nix,
+            &format!(
+                "cd {} || exit 1\n\
+                 case \"$*\" in\n\
+                 *prefetch-file*) ;;\n\
+                 *'tarball-ttl 0'*) echo >> asked; exec cat current;;\n\
+                 *) echo >> asked; exec cat kept;;\n\
+                 esac\n\
+                 echo \"$*\" >> fetched\n\
+                 if [ -e gone ]; then echo 'error: gone' >&2; exit 1; fi\n\
+                 case \"$*\" in\n\
+                 *'--expected-hash sha256:{served} '*) ;;\n\
+                 *--expected-hash*) echo 'error: hash mismatch' >&2; exit 1;;\n\
+                 esac\n\
+                 printf '%s' '{{\"hash\":\"{sri}\",\"storePath\":\"/x\"}}'",
+                crate::testutil::sh_word(dir)
+            ),
+        );
+        nix
+    }
+
+    /// What `kind` resolves a `github:` locator to over `nix`, and how many times it asked for the
+    /// release and downloaded an asset.
+    fn resolved_release(
+        kind: &dyn Kind,
+        nix: &Path,
+        tmp: &TmpDir,
+        fresh: bool,
+    ) -> (Result<String, String>, [usize; 2]) {
+        let layout = Layout::under(&tmp.join("data"));
+        let calls = ["asked", "fetched"].map(|calls| tmp.join(calls));
+        let (resolved, calls) = crate::testutil::result_past_etxtbsy("the stand-in engine", || {
+            for file in &calls {
+                let _ = std::fs::remove_file(file);
+            }
+            let found =
+                kind.resolve_source(nix, &layout, "github:o/r", "x86_64-linux", fresh, false);
+            match found {
+                Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => Err(e),
+                found => {
+                    let counted =
+                        |file| std::fs::read_to_string(file).map_or(0, |l| l.lines().count());
+                    Ok((found, calls.each_ref().map(counted)))
+                }
+            }
+        })
+        .expect("the stand-in engine runs");
+        let resolved = resolved.map(|(url, _)| url).map_err(|e| e.to_string());
+        (resolved, calls)
+    }
+
+    /// The download of a release asset is held to the digest the release publishes, whichever
+    /// backend names the release. A launch that read the digest in an answer nix kept asks again
+    /// before it refuses, and once; an upgrade has asked past the cache already.
+    #[test]
+    fn a_release_asset_is_held_to_the_digest_its_release_publishes() {
+        use crate::sandbox::{appimage::AppImage, deb::Deb};
+        let [good, old] = ["a1", "b2"].map(|byte| byte.repeat(32));
+        let [says_good, says_old] = [&good, &old].map(|hex| format!("sha256:{hex}"));
+        let kinds: [(&dyn Kind, &str); 2] = [
+            (&Deb, "demo_amd64.deb"),
+            (&AppImage, "demo-x86_64.AppImage"),
+        ];
+        for (kind, asset) in kinds {
+            let of = |kept: &str, current: &str, fresh: bool| {
+                let tmp = TmpDir::new();
+                let nix = release_engine(&tmp, kept, current, &good);
+                resolved_release(kind, &nix, &tmp, fresh)
+            };
+            let at = |which: &str| Ok(format!("https://e/{which}/{asset}"));
+            let (from_kept, from_current) = (at("kept"), at("current"));
+            assert_eq!(of(&says_good, &says_good, false), (from_kept, [1, 1]));
+            assert_eq!(
+                of(&says_good, &says_good, true),
+                (from_current.clone(), [1, 1])
+            );
+            assert_eq!(of(&says_old, &says_good, false), (from_current, [2, 2]));
+            let refused = Err("hash mismatch".to_string());
+            assert_eq!(of(&says_old, &says_old, true), (refused, [1, 1]));
+
+            // The release still says what it said: there is nothing new to download. Away from an
+            // upgrade nix says the cause itself, on the terminal, and the error names the step.
+            let step = Err("nix store prefetch-file failed".to_string());
+            let tmp = TmpDir::new();
+            let nix = release_engine(&tmp, &says_old, &says_old, &good);
+            std::fs::copy(tmp.join("kept"), tmp.join("current")).unwrap();
+            let again = resolved_release(kind, &nix, &tmp, false);
+            assert_eq!(again, (step.clone(), [2, 1]));
+
+            // No digest was read, so no stale one can be what failed.
+            let tmp = TmpDir::new();
+            let nix = release_engine(&tmp, "", "", &good);
+            std::fs::write(tmp.join("gone"), "").unwrap();
+            let again = resolved_release(kind, &nix, &tmp, false);
+            assert_eq!(again, (step, [1, 1]));
+        }
     }
 
     /// A failed prefetch whose stderr has no `error:` line is reported by that whole stderr, which

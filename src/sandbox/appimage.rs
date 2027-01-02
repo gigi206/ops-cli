@@ -124,24 +124,23 @@ pub(crate) fn resolve_source(
     system: &str,
     fresh: bool,
 ) -> io::Result<(String, String)> {
-    let url = resolve_url(nix, layout, locator, system, fresh)?;
-    // A re-resolve (`fresh`) is an `sbx upgrade` step — capture nix's output and fold the cause
-    // into the error; a first launch streams the download progress live.
-    let hash = prebuilt::prefetch_hash(nix, layout, &url, fresh, None)?;
-    Ok((url, hash))
+    prebuilt::fetch_located(nix, layout, fresh, |fresh| {
+        locate(nix, layout, locator, system, fresh)
+    })
 }
 
 /// The download URL an `appimage:` locator names now: the locator itself for a direct URL, the
-/// matching release asset for `github:`. No download happens here.
-fn resolve_url(
+/// matching release asset for `github:`, with the digest the release publishes for it. No download
+/// happens here.
+fn locate(
     nix: &Path,
     layout: &Layout,
     locator: &str,
     system: &str,
     fresh: bool,
-) -> io::Result<String> {
+) -> io::Result<(String, Option<String>)> {
     match parse_source(locator) {
-        AppImageSource::Url(url) => Ok(url),
+        AppImageSource::Url(url) => Ok((url, None)),
         AppImageSource::Github { owner, repo } => {
             prebuilt::github_release_asset(&AppImage, nix, layout, &owner, &repo, system, fresh)
         }
@@ -252,7 +251,7 @@ impl prebuilt::Kind for AppImage {
         fresh: bool,
         _allow_insecure_http: bool,
     ) -> io::Result<String> {
-        resolve_url(nix, layout, locator, system, fresh)
+        locate(nix, layout, locator, system, fresh).map(|(url, _)| url)
     }
 
     fn derivation_expr(
@@ -333,7 +332,9 @@ mod tests {
         // The selection itself is scheme-agnostic: it finds the asset, so the refusal below is the
         // validation and not a failure to find anything.
         assert_eq!(
-            prebuilt::select_release_asset(&http_asset, "x86_64-linux", ".appimage").as_deref(),
+            prebuilt::select_release_asset(&http_asset, "x86_64-linux", ".appimage")
+                .map(|a| a.url)
+                .as_deref(),
             Some("http://e/demo-app-1.0-x86_64.AppImage")
         );
         let err =
@@ -353,7 +354,7 @@ mod tests {
         assert_eq!(
             prebuilt::validate_release_asset(&AppImage, &https_asset, "o", "r", "x86_64-linux")
                 .expect("TLS asset passes"),
-            "https://e/demo-app-1.0-x86_64.AppImage"
+            ("https://e/demo-app-1.0-x86_64.AppImage".to_string(), None)
         );
     }
 
@@ -429,7 +430,9 @@ mod tests {
         let json: serde_json::Value = serde_json::from_str(RELEASE_ASSETS).unwrap();
         // x86_64 selects the x86_64 AppImage, never the update yml.
         assert_eq!(
-            prebuilt::select_release_asset(&json, "x86_64-linux", ".appimage").as_deref(),
+            prebuilt::select_release_asset(&json, "x86_64-linux", ".appimage")
+                .map(|a| a.url)
+                .as_deref(),
             Some(
                 "https://github.com/example/demo-app/releases/download/v0.0.28/demo-app-0.0.28-x86_64.AppImage"
             )
@@ -451,7 +454,9 @@ mod tests {
             ]
         });
         assert_eq!(
-            prebuilt::select_release_asset(&multi, "x86_64-linux", ".appimage").as_deref(),
+            prebuilt::select_release_asset(&multi, "x86_64-linux", ".appimage")
+                .map(|a| a.url)
+                .as_deref(),
             Some("https://e/x86_64.AppImage")
         );
         // a single AppImage with no arch token is taken (x86_64 host).
@@ -462,7 +467,9 @@ mod tests {
             ]
         });
         assert_eq!(
-            prebuilt::select_release_asset(&single, "x86_64-linux", ".appimage").as_deref(),
+            prebuilt::select_release_asset(&single, "x86_64-linux", ".appimage")
+                .map(|a| a.url)
+                .as_deref(),
             Some("https://e/App.AppImage")
         );
         // no `.AppImage` at all → None (the caller turns this into a fail-closed error, no pin).
@@ -490,7 +497,9 @@ mod tests {
             ]
         });
         assert_eq!(
-            prebuilt::select_release_asset(&json, "x86_64-linux", ".appimage").as_deref(),
+            prebuilt::select_release_asset(&json, "x86_64-linux", ".appimage")
+                .map(|a| a.url)
+                .as_deref(),
             Some("https://e/Demo-App-1.43.0-x86_64.AppImage")
         );
     }

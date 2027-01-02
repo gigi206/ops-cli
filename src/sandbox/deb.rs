@@ -163,27 +163,25 @@ pub(crate) fn resolve_source(
     fresh: bool,
     allow_insecure_http: bool,
 ) -> io::Result<(String, String)> {
-    let (url, expected) = locate(
-        nix,
-        layout,
-        locator,
-        system,
-        fresh,
-        allow_insecure_http,
-        RollMode::Apply,
-    )?;
-    // A re-resolve (`fresh`) is an `sbx upgrade` step — capture nix's output and fold the cause
-    // into the error; a first launch streams the download progress live.
-    let hash = prebuilt::prefetch_hash(nix, layout, &url, fresh, expected.as_deref())?;
-    Ok((url, hash))
+    prebuilt::fetch_located(nix, layout, fresh, |fresh| {
+        locate(
+            nix,
+            layout,
+            locator,
+            system,
+            fresh,
+            allow_insecure_http,
+            RollMode::Apply,
+        )
+    })
 }
 
-/// The download URL a `deb:` locator names now, with the digest an attested apt index publishes for
-/// it. No `.deb` is downloaded here.
+/// The download URL a `deb:` locator names now, with the digest its source publishes for it. No
+/// `.deb` is downloaded here.
 ///
-/// `expected` is `Some` only for an apt repository whose index a pinned key attests: that is the
-/// one source here that publishes a digest sbx did not compute itself. A plain URL and a GitHub
-/// asset pin what arrived, which is what the lock has always recorded for them.
+/// The digest is `Some` for an apt repository whose index a pinned key attests and for a GitHub
+/// release that publishes one: the sources that give a digest sbx did not compute itself. A plain
+/// URL pins what arrives.
 ///
 /// `mode` reaches the one thing this step can write, the signing key an apt repository is pinned to
 /// on its first resolve ([`attest_index`]).
@@ -198,10 +196,9 @@ fn locate(
 ) -> io::Result<(String, Option<String>)> {
     match parse_source(locator) {
         DebSource::Url(url) => Ok((url, None)),
-        DebSource::Github { owner, repo } => Ok((
-            prebuilt::github_release_asset(&Deb, nix, layout, &owner, &repo, system, fresh)?,
-            None,
-        )),
+        DebSource::Github { owner, repo } => {
+            prebuilt::github_release_asset(&Deb, nix, layout, &owner, &repo, system, fresh)
+        }
         DebSource::Apt { packages_url } => {
             resolve_apt_deb_url(nix, layout, &packages_url, fresh, allow_insecure_http, mode)
         }
@@ -1324,7 +1321,9 @@ mod tests {
         // The selection itself is scheme-agnostic: it finds the asset, and the refusal is the
         // validation, so this test is about the gate and not about a failure to find anything.
         assert_eq!(
-            prebuilt::select_release_asset(&http_asset, "x86_64-linux", ".deb").as_deref(),
+            prebuilt::select_release_asset(&http_asset, "x86_64-linux", ".deb")
+                .map(|a| a.url)
+                .as_deref(),
             Some("http://e/demo-app_1.0_amd64.deb")
         );
         let err = prebuilt::validate_release_asset(&Deb, &http_asset, "o", "r", "x86_64-linux")
@@ -1345,7 +1344,7 @@ mod tests {
         assert_eq!(
             prebuilt::validate_release_asset(&Deb, &https_asset, "o", "r", "x86_64-linux")
                 .expect("TLS asset passes"),
-            "https://e/demo-app_1.0_amd64.deb"
+            ("https://e/demo-app_1.0_amd64.deb".to_string(), None)
         );
     }
 
@@ -1354,14 +1353,18 @@ mod tests {
         let json: serde_json::Value = serde_json::from_str(RELEASE_ASSETS).unwrap();
         // x86_64 selects the amd64 deb, never the arm64 deb or the mac/win assets.
         assert_eq!(
-            prebuilt::select_release_asset(&json, "x86_64-linux", ".deb").as_deref(),
+            prebuilt::select_release_asset(&json, "x86_64-linux", ".deb")
+                .map(|a| a.url)
+                .as_deref(),
             Some(
                 "https://github.com/example/demo-app/releases/download/v2.1.35/demo-app-2.1.35-linux-amd64.deb"
             )
         );
         // aarch64 selects the arm64 deb from the same release.
         assert_eq!(
-            prebuilt::select_release_asset(&json, "aarch64-linux", ".deb").as_deref(),
+            prebuilt::select_release_asset(&json, "aarch64-linux", ".deb")
+                .map(|a| a.url)
+                .as_deref(),
             Some(
                 "https://github.com/example/demo-app/releases/download/v2.1.35/demo-app-2.1.35-linux-arm64.deb"
             )
@@ -1378,7 +1381,9 @@ mod tests {
             ]
         });
         assert_eq!(
-            prebuilt::select_release_asset(&single, "x86_64-linux", ".deb").as_deref(),
+            prebuilt::select_release_asset(&single, "x86_64-linux", ".deb")
+                .map(|a| a.url)
+                .as_deref(),
             Some("https://e/myapp_1.2.3.deb")
         );
         // no `.deb` at all → None (the caller turns this into a fail-closed error, no pin).
@@ -1416,7 +1421,9 @@ mod tests {
             ]
         });
         assert_eq!(
-            prebuilt::select_release_asset(&json, "x86_64-linux", ".deb").as_deref(),
+            prebuilt::select_release_asset(&json, "x86_64-linux", ".deb")
+                .map(|a| a.url)
+                .as_deref(),
             Some("https://e/demo-app_1.43.0_amd64.deb")
         );
     }
