@@ -544,12 +544,18 @@ fn config_show_app_lists_the_entries_an_ambient_override_replaces() {
         "demo",
         "cmd = [\"true\"]\nforward = [9119]\n\n\
          [packages]\ntool = \"nix:hello\"\n\n\
-         [env]\nMODE = \"app\"\nOWN = \"app\"\n",
+         [env]\nMODE = \"app\"\nOWN = \"app\"\n\n\
+         [open]\nkept = [\"echo\"]\nmail = [\"echo\"]\n\n\
+         [service.kept]\ncmd = [\"echo\"]\n\n[service.side]\ncmd = [\"echo\"]\n",
     );
     let show = |more: &[&str]| {
         let args = [&["config", "show", "--app", "demo"], more].concat();
         common::output_ok(
             fx.cmd(&args)
+                .env(
+                    "SBX_CONFIG",
+                    "[open]\nmail = [\"over\"]\n\n[service.side]\ncmd = [\"over\"]\n",
+                )
                 .env("SBX_FORWARD", "9200:9119")
                 .env("SBX_PACKAGE_tool", "nix:jq")
                 .env("SBX_ENV_MODE", "over"),
@@ -564,6 +570,10 @@ fn config_show_app_lists_the_entries_an_ambient_override_replaces() {
         "    MODE=over  (override)",
         "  packages: tool (nix) (override)",
         "    tool -> nix:jq  (host-side, durable)  (override)",
+        "    kept:// echo (exec)",
+        "    mail:// over (exec)  (override)",
+        "    kept echo",
+        "    side over  (override)",
     ] {
         assert!(stdout.lines().any(|l| l == line), "{line:?} in:\n{stdout}");
     }
@@ -576,6 +586,62 @@ fn config_show_app_lists_the_entries_an_ambient_override_replaces() {
             { "key": "MODE", "value": "over", "layer": "Override" },
         ])
     );
+}
+
+/// What an ambient override sets or replaces is tagged in the view of the baseline too, in the JSON
+/// as on the terminal, and what the files alone set is not: the credentials a network that injects
+/// none left aside are theirs still when the override opens one that does.
+#[test]
+fn config_show_tags_every_entry_an_ambient_override_sets() {
+    let fx = Project::new("cfg");
+    let secret = |host: &str| {
+        format!("[secret.\"{host}\"]\nfrom = \"env://K\"\nheader = \"X-Key\"\ntype = \"raw\"\n")
+    };
+    fx.write_global(&format!(
+        "network = \"shared\"\n\n[packages]\nkept = \"nix:jq\"\ntool = \"nix:hello\"\n\n\
+         [open]\nkept = [\"echo\"]\nmail = [\"echo\"]\n\n\
+         [service.kept]\ncmd = [\"echo\"]\n\n[service.side]\ncmd = [\"echo\"]\n\n{}",
+        secret("kept.test")
+    ));
+    let over = format!(
+        "network = \"deny\"\n\n[packages]\ntool = \"nix:jq\"\n\n[open]\nmail = [\"over\"]\n\n\
+         [service.side]\ncmd = [\"over\"]\n\n{}",
+        secret("over.test")
+    );
+    let show = |more: &[&str]| {
+        let args = [&["config", "show"], more].concat();
+        common::output_ok(fx.cmd(&args).env("SBX_CONFIG", &over))
+    };
+    let out = show(&[]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for line in [
+        "    kept -> nix:jq  (host-side, durable)",
+        "    tool -> nix:jq  (host-side, durable)  (override)",
+        "    kept:// echo (exec)",
+        "    mail:// over (exec)  (override)",
+        "    kept echo",
+        "    side over  (override)",
+        "    X-Key -> https://kept.test  (raw, from env K)",
+        "    X-Key -> https://over.test  (raw, from env K)  (override)",
+    ] {
+        assert!(stdout.lines().any(|l| l == line), "{line:?} in:\n{stdout}");
+    }
+
+    let json = common::json_of(&show(&["--json"]));
+    for (collection, name, kept, set) in [
+        ("packages", "name", "kept", "tool"),
+        ("open", "scheme", "kept", "mail"),
+        ("service", "name", "kept", "side"),
+        ("secrets", "to", "https://kept.test", "https://over.test"),
+    ] {
+        let layer = |of: &str| {
+            let entries = json[collection].as_array().unwrap();
+            let entry = entries.iter().find(|entry| entry[name] == of);
+            entry.unwrap_or_else(|| panic!("no {of} in {collection}: {json}"))["layer"].clone()
+        };
+        assert_eq!(layer(kept), serde_json::Value::Null, "{collection}");
+        assert_eq!(layer(set), "Override", "{collection}");
+    }
 }
 
 #[test]

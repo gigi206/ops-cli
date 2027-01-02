@@ -447,10 +447,10 @@ CLI flags, which are per-command), tagging affected values `(override)`. A set-b
 ambient override surfaces as an error note (the baseline stands for display), and one that does not
 parse at all (the case a launch refuses outright) says so rather than rendering the baseline as if
 the variable were not set. The per-app view (`--app <name>`) folds it in too, in the order a launch
-does: after the app's own layer. A field or an entry both set shows the override's value, and the
-variables, binds, packages and credentials an override sets are listed with the same `(override)`
-tag, apart from the app's own. So `config show` never lies about what a launch in this environment
-would do.
+does: after the app's own layer. A field or an entry both set shows the override's value. In both
+views, each variable, bind, package, credential, link handler or service an override sets or
+replaces carries the same `(override)` tag. So `config show` never lies about what a launch in this
+environment would do.
 
 ## Residuals
 

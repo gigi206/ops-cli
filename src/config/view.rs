@@ -320,8 +320,18 @@ pub(crate) fn shell_word(word: &str) -> String {
     }
 }
 
-/// Project a resolved handler table for display, in scheme order.
-fn open_views(open: &std::collections::BTreeMap<String, super::OpenHandler>) -> Vec<OpenView> {
+/// The tag of one entry of a collection, given whether the collection held it as it is (`held`)
+/// before the one-shot override.
+fn override_tag(held: bool) -> Option<ProvenanceView> {
+    (!held).then_some(ProvenanceView::Override)
+}
+
+/// Project a resolved handler table for display, in scheme order, each tagged ([`override_tag`])
+/// against `before`, the same table without the one-shot override.
+fn open_views(
+    open: &BTreeMap<String, super::OpenHandler>,
+    before: &BTreeMap<String, super::OpenHandler>,
+) -> Vec<OpenView> {
     open.iter()
         .map(|(scheme, h)| OpenView {
             scheme: scheme.clone(),
@@ -330,7 +340,7 @@ fn open_views(open: &std::collections::BTreeMap<String, super::OpenHandler>) -> 
                 super::OpenMode::Exec => "exec".to_string(),
                 super::OpenMode::Detach => "detach".to_string(),
             },
-            layer: None,
+            layer: override_tag(before.get(scheme) == Some(h)),
         })
         .collect()
 }
@@ -347,15 +357,16 @@ pub(crate) struct OpenView {
     pub(crate) cmd: String,
     /// `exec` or `detach`.
     pub(crate) mode: String,
-    /// `Override` for an entry a one-shot override set or replaced, in the view of one app; absent
-    /// everywhere else, where no single layer is told apart.
+    /// `Override` for an entry a one-shot override set or replaced; absent for any other, whose
+    /// layer is not told apart.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) layer: Option<ProvenanceView>,
 }
 
-/// Project a resolved service table for display, in name order.
+/// Project a resolved service table for display, in name order, tagged as [`open_views`] does.
 fn service_views(
-    service: &std::collections::BTreeMap<String, super::ServiceSpec>,
+    service: &BTreeMap<String, super::ServiceSpec>,
+    before: &BTreeMap<String, super::ServiceSpec>,
 ) -> Vec<ServiceView> {
     service
         .iter()
@@ -373,7 +384,7 @@ fn service_views(
                 tcp: r.tcp,
                 timeout_secs: r.timeout.as_secs(),
             }),
-            layer: None,
+            layer: override_tag(before.get(name) == Some(s)),
         })
         .collect()
 }
@@ -393,8 +404,8 @@ pub(crate) struct ServiceView {
     pub(crate) enable: Option<String>,
     /// The readiness gate, when it has one.
     pub(crate) ready: Option<ServiceReadyView>,
-    /// `Override` for an entry a one-shot override set or replaced, in the view of one app; absent
-    /// everywhere else, where no single layer is told apart.
+    /// `Override` for an entry a one-shot override set or replaced; absent for any other, whose
+    /// layer is not told apart.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) layer: Option<ProvenanceView>,
 }
@@ -459,8 +470,8 @@ pub(crate) struct PackageView {
     /// The locked revision when this is a `flake:` package `sbx upgrade` has pinned; `None`
     /// for a floating flake package (no lock entry) or any non-flake backend.
     pub(crate) pinned_rev: Option<String>,
-    /// `Override` for an entry a one-shot override set or replaced, in the view of one app; absent
-    /// everywhere else, where no single layer is told apart.
+    /// `Override` for an entry a one-shot override set or replaced; absent for any other, whose
+    /// layer is not told apart.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) layer: Option<ProvenanceView>,
 }
@@ -927,8 +938,8 @@ pub(crate) struct SecretView {
     pub(crate) by: Vec<String>,
     /// What a request from a program `by` does not name gets, `bare` or `deny` as a file spells it.
     pub(crate) by_other: &'static str,
-    /// `Override` for an entry a one-shot override set or replaced, in the view of one app; absent
-    /// everywhere else, where no single layer is told apart.
+    /// `Override` for an entry a one-shot override set or replaced; absent for any other, whose
+    /// layer is not told apart.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) layer: Option<ProvenanceView>,
 }
@@ -980,8 +991,8 @@ pub(crate) struct AppProvisionView {
 pub(crate) struct AppEnvVar {
     pub(crate) key: String,
     pub(crate) value: String,
-    /// `Override` for an entry a one-shot override set or replaced, in the view of one app; absent
-    /// everywhere else, where no single layer is told apart.
+    /// `Override` for an entry a one-shot override set or replaced; absent for any other, whose
+    /// layer is not told apart.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) layer: Option<ProvenanceView>,
 }
@@ -1376,7 +1387,10 @@ fn assemble(cwd: &Path, source: super::Source, cli: &super::CliOverrides) -> Con
     let packages = resolved
         .packages
         .iter()
-        .map(|p| package_view(p, &flake_pins))
+        .map(|p| PackageView {
+            layer: override_tag(unoverridden.packages.contains(p)),
+            ..package_view(p, &flake_pins)
+        })
         .collect();
 
     let mise = resolved.mise.as_ref().map(|m| MiseView {
@@ -1402,7 +1416,11 @@ fn assemble(cwd: &Path, source: super::Source, cli: &super::CliOverrides) -> Con
     };
     let limits = limits_view(&resolved.limits, &resolved.limits_origin);
 
-    let secrets = secret_views(&resolved.secrets);
+    // The credentials as declared: a network that is not an allowlist injects none of them, and an
+    // override that opens one brings them back, which does not make them its own.
+    let secrets = secret_views(&resolved.secrets, &unoverridden.declared_secrets);
+    let open = open_views(&resolved.open, &unoverridden.open);
+    let service = service_views(&resolved.service, &unoverridden.service);
 
     let apps = app_views(
         unoverridden,
@@ -1414,8 +1432,8 @@ fn assemble(cwd: &Path, source: super::Source, cli: &super::CliOverrides) -> Con
         cwd: cwd.display().to_string(),
         env,
         binds,
-        open: open_views(&resolved.open),
-        service: service_views(&resolved.service),
+        open,
+        service,
         packages,
         accepts_fresh_releases: resolved.accepts_fresh_releases.clone(),
         mise,
@@ -1900,8 +1918,8 @@ fn app_view(
     });
     AppView {
         name: name.to_string(),
-        open: open_views(&app.open),
-        service: service_views(&app.service),
+        open: open_views(&app.open, &app.open),
+        service: service_views(&app.service, &app.service),
         tasks: task_views(&app.tasks),
         cmd: (!app.cmd.is_empty()).then(|| display_argv(&app.cmd)),
         cmd_summary: command_summary(&app.cmd),
@@ -1962,7 +1980,7 @@ fn app_view(
         ssh_agent_confirm: app.ssh_agent_confirm,
         limits: app_limits_view(&app.limits),
         secrets: if injects {
-            secret_views(&app.secrets)
+            secret_views(&app.secrets, &app.secrets)
         } else {
             Vec::new()
         },
@@ -1987,9 +2005,14 @@ fn app_notes(app: &super::ResolvedApp, launched: &Resolved) -> (Vec<String>, Vec
 /// One projection for all three views (baseline, app roster, app detail), because the roster and
 /// the detail view are exactly the pair a reader compares: a field added to [`SecretView`] in one
 /// of them and not the others would show the same credential two different ways. *Which* list a
-/// view shows is the part that genuinely differs, so that stays with each caller.
-fn secret_views(secrets: &[super::HeaderSecret]) -> Vec<SecretView> {
-    secrets.iter().map(|s| secret_view(s, None)).collect()
+/// view shows is the part that genuinely differs, so that stays with each caller. Tagged as
+/// [`open_views`] does.
+fn secret_views(
+    secrets: &[super::HeaderSecret],
+    before: &[super::HeaderSecret],
+) -> Vec<SecretView> {
+    let view = |s| secret_view(s, override_tag(before.contains(s)));
+    secrets.iter().map(view).collect()
 }
 
 /// One credential of [`secret_views`], `layer` being that of a one-shot override that set it.
@@ -2175,20 +2198,9 @@ fn app_detail_view(
         .iter()
         .partition(|task| app.tasks.iter().any(|own| own.name == task.name));
     let tasks_inherited = inherited.len();
-    // The handlers and the services are listed whole, so each is only tagged: one the override set
-    // or replaced is not in `merged` as it is.
-    let mut open = open_views(&launched.open);
-    for view in &mut open {
-        let name = &view.scheme;
-        let kept = launched.open.get(name) == merged.open.get(name);
-        view.layer = (!kept).then_some(ProvenanceView::Override);
-    }
-    let mut service = service_views(&launched.service);
-    for view in &mut service {
-        let name = &view.name;
-        let kept = launched.service.get(name) == merged.service.get(name);
-        view.layer = (!kept).then_some(ProvenanceView::Override);
-    }
+    // The handlers and the services are listed whole, so each is only tagged.
+    let open = open_views(&launched.open, &merged.open);
+    let service = service_views(&launched.service, &merged.service);
     let (notes, warnings) = app_notes(app, launched);
     let fs = &launched.fs;
 
@@ -2347,10 +2359,7 @@ fn listed<'a, T: PartialEq>(
         .map(|entry| (*entry, None))
         .collect();
     let inherited = kept.len() - shown.len();
-    shown.extend(
-        over.into_iter()
-            .map(|entry| (entry, Some(ProvenanceView::Override))),
-    );
+    shown.extend(over.into_iter().map(|entry| (entry, override_tag(false))));
     (shown, inherited)
 }
 
@@ -3419,7 +3428,7 @@ mod tests {
                 "network = \"deny\"\n[secret.\"h.test\"]\nfrom = \"env://K\"\ntype = \"raw\"\n\
                  header = \"X-Key\"\n{lines}"
             ));
-            let view = secret_views(&resolved.secrets).remove(0);
+            let view = secret_views(&resolved.secrets, &resolved.secrets).remove(0);
             assert_eq!(
                 view.by_other,
                 if lines.contains("deny") {

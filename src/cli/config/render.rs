@@ -80,8 +80,11 @@ fn open_section(open: &[config::view::OpenView], pal: &style::Palette) -> String
         for e in open {
             let _ = writeln!(
                 o,
-                "    {n}{}://{r} {} {dim}({}){r}",
-                e.scheme, e.cmd, e.mode
+                "    {n}{}://{r} {} {dim}({}){r}{}",
+                e.scheme,
+                e.cmd,
+                e.mode,
+                opt_provenance_tag(e.layer, pal)
             );
         }
     }
@@ -100,7 +103,8 @@ fn service_section(service: &[config::view::ServiceView], pal: &style::Palette) 
     let mut o = String::new();
     let _ = writeln!(o, "  {h}service:{r}");
     for s in service {
-        let _ = writeln!(o, "{}", service_line(s, pal, "    "));
+        let tag = opt_provenance_tag(s.layer, pal);
+        let _ = writeln!(o, "{}{tag}", service_line(s, pal, "    "));
     }
     Some(o)
 }
@@ -116,7 +120,8 @@ fn packages_section(packages: &[config::view::PackageView], pal: &style::Palette
     } else {
         let _ = writeln!(o, "  {h}packages:{r}");
         for p in packages {
-            let _ = writeln!(o, "{}", package_line(p, pal, "    "));
+            let tag = opt_provenance_tag(p.layer, pal);
+            let _ = writeln!(o, "{}{tag}", package_line(p, pal, "    "));
         }
     }
     o
@@ -852,10 +857,11 @@ fn secrets_section(secrets: &[config::view::SecretView], pal: &style::Palette) -
     for s in secrets {
         let _ = writeln!(
             o,
-            "    {n}{}{r} -> {n}{}{r}  {dim}({}){r}",
+            "    {n}{}{r} -> {n}{}{r}  {dim}({}){r}{}",
             s.header,
             s.to,
-            s.detail()
+            s.detail(),
+            opt_provenance_tag(s.layer, pal)
         );
     }
     Some(o)
