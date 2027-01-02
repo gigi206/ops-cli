@@ -4278,24 +4278,11 @@ mod tests {
         assert_eq!(left, ["config.toml"], "no temp is left beside it");
     }
 
-    /// Raises its flag when dropped, so that a panic beside a thread that runs until the flag is up
-    /// ends that thread too: the scope holding both waits for it.
-    struct Raised<'a>(&'a std::sync::atomic::AtomicBool);
-
-    impl Drop for Raised<'_> {
-        fn drop(&mut self) {
-            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
-
     /// The cage writes `.config/mise/`. A thread plays it, exchanging that directory with a link to
     /// a directory of the host in a loop while the prune rewrites the config: the host's file is
     /// never written, whichever name the directory holds when the write happens.
     #[test]
     fn a_mise_config_directory_swapped_for_a_link_mid_prune_has_no_host_file_written() {
-        use std::os::unix::ffi::OsStrExt;
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
         const TRIALS: usize = 200;
         let body = "[tools]\nkeep-me = \"1\"\ndrop-me = \"1\"\n";
         let base = TmpDir::new();
@@ -4304,39 +4291,15 @@ mod tests {
         std::fs::write(outside.join("config.toml"), body).unwrap();
         let home = base.path().join("home");
         let config_dir = home.join(".config");
-        let mise = std::ffi::CString::new(config_dir.join("mise").as_os_str().as_bytes()).unwrap();
-        let alt = std::ffi::CString::new(config_dir.join("alt").as_os_str().as_bytes()).unwrap();
+        let (mise, alt) = (config_dir.join("mise"), config_dir.join("alt"));
 
-        let exchanged = AtomicUsize::new(0);
         for trial in 0..TRIALS {
             std::fs::create_dir_all(home.join(".local/share/mise/installs/drop-me/1.0")).unwrap();
-            std::fs::create_dir_all(config_dir.join("mise")).unwrap();
-            std::fs::write(config_dir.join("mise/config.toml"), body).unwrap();
-            std::os::unix::fs::symlink(&outside, config_dir.join("alt")).unwrap();
+            std::fs::create_dir_all(&mise).unwrap();
+            std::fs::write(mise.join("config.toml"), body).unwrap();
+            std::os::unix::fs::symlink(&outside, &alt).unwrap();
 
-            let stop = AtomicBool::new(false);
-            std::thread::scope(|s| {
-                let _stopped = Raised(&stop);
-                s.spawn(|| {
-                    while !stop.load(Ordering::Relaxed) {
-                        // SAFETY: the raw `renameat2` is given its documented argument list, two
-                        // `AT_FDCWD`-relative paths and the `RENAME_EXCHANGE` flag; both `CString`s
-                        // outlive the call and the kernel only reads them.
-                        let rc = unsafe {
-                            libc::syscall(
-                                libc::SYS_renameat2,
-                                libc::AT_FDCWD,
-                                mise.as_ptr(),
-                                libc::AT_FDCWD,
-                                alt.as_ptr(),
-                                libc::RENAME_EXCHANGE,
-                            )
-                        };
-                        if rc == 0 {
-                            exchanged.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                });
+            crate::testutil::while_exchanging(&mise, &alt, || {
                 prune_app_tools(&home, &["keep-me"], true, &mut Swept::default());
             });
 
@@ -4353,10 +4316,6 @@ mod tests {
             // The swapper has stopped, so the home has no other writer.
             std::fs::remove_dir_all(&home).unwrap();
         }
-        assert!(
-            exchanged.load(Ordering::Relaxed) > 0,
-            "no exchange succeeded: the fixture's filesystem may not support RENAME_EXCHANGE"
-        );
     }
 
     /// Build a pool holding `tool` at each of `versions`, with mise's alias links (`latest` and the
@@ -7812,22 +7771,15 @@ done"#,
     /// The runtime sweep removes the portal's and the forwarder's directories once their launcher
     /// is gone, and both are bound read-write into a cage that can outlive that launcher. The
     /// swapper below plays that cage: it exchanges `sub`, a real directory, with `alt`, a link to a
-    /// canary beside the tree, as fast as `renameat2(RENAME_EXCHANGE)` allows. The canary holds
-    /// the same names as `sub`, so a removal that resolves `sub` by name at any step after it
-    /// checked it lands in the canary.
+    /// canary beside the tree, as fast as it can. The canary holds the same names as `sub`, so a
+    /// removal that resolves `sub` by name at any step after it checked it lands in the canary.
     ///
     /// What is asserted is the canary, not the removal's result: a removal raced this way may fail,
-    /// and failing is not escaping.
-    ///
-    /// Each trial starts the removal only once the swapper has exchanged the two names in it:
-    /// started first, the removal can unlink one of them before that first exchange, which the
-    /// order a directory lists its entries in decides, and the trial then races nothing. A
-    /// filesystem that refuses `RENAME_EXCHANGE` is named rather than passed for want of a race.
+    /// and failing is not escaping. Started before the swapper, the removal can unlink one of the
+    /// two names first, which the order a directory lists its entries in decides, and the trial
+    /// then races nothing.
     #[test]
     fn a_directory_swapped_for_a_link_mid_removal_does_not_carry_it_out_of_the_tree() {
-        use std::os::unix::ffi::OsStrExt;
-        use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
-
         const FILES: usize = 256;
         const TRIALS: usize = 20;
         let base = TmpDir::new();
@@ -7837,61 +7789,16 @@ done"#,
             std::fs::write(canary.join(format!("f{i}")), b"keep").unwrap();
         }
         let root = base.path().join("tree");
-        let sub = std::ffi::CString::new(root.join("sub").as_os_str().as_bytes()).unwrap();
-        let alt = std::ffi::CString::new(root.join("alt").as_os_str().as_bytes()).unwrap();
+        let (sub, alt) = (root.join("sub"), root.join("alt"));
 
-        let exchanged = AtomicUsize::new(0);
-        let refused = AtomicI32::new(0);
         for trial in 0..TRIALS {
-            std::fs::create_dir_all(root.join("sub")).unwrap();
+            std::fs::create_dir_all(&sub).unwrap();
             for i in 0..FILES {
-                std::fs::write(root.join(format!("sub/f{i}")), b"x").unwrap();
+                std::fs::write(sub.join(format!("f{i}")), b"x").unwrap();
             }
-            std::os::unix::fs::symlink(&canary, root.join("alt")).unwrap();
+            std::os::unix::fs::symlink(&canary, &alt).unwrap();
 
-            let stop = AtomicBool::new(false);
-            let before = exchanged.load(Ordering::Relaxed);
-            std::thread::scope(|s| {
-                let _stopped = Raised(&stop);
-                s.spawn(|| {
-                    while !stop.load(Ordering::Relaxed) {
-                        // SAFETY: the raw `renameat2` is given its documented argument list, two
-                        // `AT_FDCWD`-relative paths and the `RENAME_EXCHANGE` flag; both `CString`s
-                        // outlive the call and the kernel only reads them. A failure (one of the
-                        // names already removed) is the race running its course.
-                        let rc = unsafe {
-                            libc::syscall(
-                                libc::SYS_renameat2,
-                                libc::AT_FDCWD,
-                                sub.as_ptr(),
-                                libc::AT_FDCWD,
-                                alt.as_ptr(),
-                                libc::RENAME_EXCHANGE,
-                            )
-                        };
-                        if rc == 0 {
-                            exchanged.fetch_add(1, Ordering::Relaxed);
-                        } else {
-                            let errno = std::io::Error::last_os_error().raw_os_error();
-                            refused.store(errno.unwrap_or(0), Ordering::Relaxed);
-                        }
-                    }
-                });
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-                while exchanged.load(Ordering::Relaxed) == before {
-                    if std::time::Instant::now() > deadline {
-                        let errno = refused.load(Ordering::Relaxed);
-                        assert_ne!(
-                            errno,
-                            libc::EINVAL,
-                            "the fixture's filesystem does not support RENAME_EXCHANGE"
-                        );
-                        panic!(
-                            "trial {trial}: the swapper never exchanged the names (errno {errno})"
-                        );
-                    }
-                    std::thread::yield_now();
-                }
+            crate::testutil::while_exchanging(&sub, &alt, || {
                 let _ = force_remove_dir_all(&root);
             });
 
