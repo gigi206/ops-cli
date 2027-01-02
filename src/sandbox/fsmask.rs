@@ -11648,18 +11648,12 @@ mod tests {
         crate::testutil::make_fifo(&fifo);
         std::fs::write(tmp.path().join("real"), "gitdir: /x\n").unwrap();
         std::os::unix::fs::symlink("real", &link).unwrap();
-        let (tx, rx) = std::sync::mpsc::channel();
-        let paths = [fifo, link];
-        std::thread::spawn(move || {
-            for path in paths {
-                let _ = tx.send(read_git_path(&path, GitPointer::DotGit).is_err());
-            }
-        });
-        for what in ["a FIFO", "a link"] {
-            let refused = rx
-                .recv_timeout(std::time::Duration::from_secs(5))
-                .unwrap_or_else(|_| panic!("{what}: the read waited"));
-            assert!(refused, "{what} is read as an error");
+        for (what, path) in [("a FIFO", fifo), ("a link", link)] {
+            let within = std::time::Duration::from_secs(5);
+            let read = crate::testutil::returns_within(within, what, move || {
+                read_git_path(&path, GitPointer::DotGit)
+            });
+            assert!(read.is_err(), "{what} is read as an error");
         }
     }
 
