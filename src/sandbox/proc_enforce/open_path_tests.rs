@@ -319,13 +319,12 @@ fn the_reads_made_with_no_descriptor_left() {
             Arc::default(),
         );
         // Standing in `/proc`, so a relative `self` stands at the cage's `/proc` too.
-        let mut caller = std::process::Command::new("sleep")
+        let caller = std::process::Command::new("sleep")
             .arg("30")
             .current_dir("/proc")
-            .spawn()?;
+            .spawn()
+            .map(crate::testutil::Spawned)?;
         let wrong = wrong_reads(caller.id(), &lens, &file);
-        let _ = caller.kill();
-        let _ = caller.wait();
         match wrong.is_empty() {
             true => Ok(()),
             false => panic!("{}", wrong.join("; ")),

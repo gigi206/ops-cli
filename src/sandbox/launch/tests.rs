@@ -549,6 +549,27 @@ fn the_guardless_launch_paths_ask_the_predicate_and_not_the_observe_flag() {
     }
 }
 
+/// Every source of the launch path but those of its tests, by its name in `launch/`.
+fn launch_sources() -> Vec<(String, String)> {
+    let launch = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/sandbox/launch");
+    let sources: Vec<(String, String)> = crate::testutil::files_under(&launch, &["rs"])
+        .into_iter()
+        .filter(|path| !path.ends_with("tests.rs"))
+        .filter_map(|path| {
+            let text = crate::testutil::read_listed(&path)?;
+            let name = path.strip_prefix(&launch).expect("a source of `launch/`");
+            Some((name.display().to_string(), text))
+        })
+        .collect();
+    for read in ["build.rs", "roll/project_tools.rs"] {
+        assert!(
+            sources.iter().any(|(name, _)| name == read),
+            "{read} is not read"
+        );
+    }
+    sources
+}
+
 /// A diagnostic sbx prints itself carries no interpolation: it goes through
 /// [`crate::diag::error`], which styles the identifiers in it.
 ///
@@ -573,23 +594,16 @@ fn the_guardless_launch_paths_ask_the_predicate_and_not_the_observe_flag() {
 /// string may be spelled below the macro name and an interpolation many lines below it. A call is
 /// found wherever it stands on its line — a match arm, the tail of a closure — but not in a comment.
 ///
-/// Two residuals, named rather than implied. This reads **six files by name**, so the same shape in
+/// Two residuals, named rather than implied. This reads `launch/` alone, so the same shape in
 /// another module is not covered; the producers that embed backticks (`resolver`, `egress`,
-/// `broker`) have callers outside `launch/`. And a line assembled by a helper and printed as
+/// `broker`) have callers outside it. And a line assembled by a helper and printed as
 /// `errln!("{}", render_…(…, &pal))` does not begin with `sbx`, so it is not examined: those
 /// helpers take a palette and style themselves, which is the arrangement this rule exists to
 /// produce rather than one it needs to police.
 #[test]
 fn no_raw_diagnostic_names_an_identifier_it_cannot_style() {
-    for (name, source) in [
-        ("launch/build.rs", include_str!("build.rs")),
-        ("launch/cage.rs", include_str!("cage.rs")),
-        ("launch/mod.rs", include_str!("mod.rs")),
-        ("launch/reclaim.rs", include_str!("reclaim.rs")),
-        ("launch/session.rs", include_str!("session.rs")),
-        ("launch/detach.rs", include_str!("detach.rs")),
-    ] {
-        let production = crate::testutil::production_half(source);
+    for (name, source) in launch_sources() {
+        let production = crate::testutil::production_half(&source);
         for (at, _) in production.match_indices("errln!(") {
             let line_start = production[..at].rfind('\n').map_or(0, |n| n + 1);
             let named = production[..at]
@@ -1077,20 +1091,8 @@ fn a_refused_namespace_gives_a_capturing_cage_no_holder() {
 /// out: this one spells both.
 #[test]
 fn nothing_on_the_launch_path_maps_the_cage_to_root() {
-    let launch = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/sandbox/launch");
-    let sources: Vec<PathBuf> = crate::testutil::files_under(&launch, &["rs"])
-        .into_iter()
-        .filter(|path| !path.ends_with("tests.rs"))
-        .collect();
-    for read in ["build.rs", "roll/project_tools.rs"] {
-        assert!(sources.contains(&launch.join(read)), "{read}: {sources:?}");
-    }
-    for path in sources {
-        let Some(source) = crate::testutil::read_listed(&path) else {
-            continue;
-        };
+    for (name, source) in launch_sources() {
         let production = crate::testutil::production_half(&source);
-        let name = path.display();
         assert!(
             !production.contains("rooted_in_its_namespace") && !production.contains(".as_root ="),
             "{name} now maps a cage to uid 0; `holder_plan` is called with a hard-coded `false` \
