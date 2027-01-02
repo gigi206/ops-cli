@@ -6947,7 +6947,9 @@ mod tests {
             .unwrap()
             .split_whitespace()
             .map(|g| g.parse().unwrap());
-        let Some(other) = groups.find(|group| *group != own) else {
+        // In a user namespace, a group it does not map is shown by this number, which names none.
+        const UNMAPPED: u32 = 65534;
+        let Some(other) = groups.find(|group| ![own, UNMAPPED].contains(group)) else {
             skip_incapable!("skipping: this user is in one group alone");
             return;
         };
@@ -17394,32 +17396,17 @@ mod tests {
         let p = doc_at(tmp.path(), "");
         let first = add(&p, "fs.deny", "a/").expect("the first edit");
         let again = add(&p, "fs.deny", "b/").expect("the same thread edits again without waiting");
-
-        let (tx, rx) = std::sync::mpsc::channel();
-        let other = {
-            let p = p.clone();
-            std::thread::spawn(move || {
-                let written = add(&p, "fs.deny", "c/").map(|w| w.outcome);
-                tx.send(()).unwrap();
-                written
-            })
-        };
-        assert!(
-            rx.recv_timeout(std::time::Duration::from_millis(300))
-                .is_err(),
-            "the other thread's edit landed while this thread held its outcomes"
-        );
         drop(first);
+
+        let guard = guard_path(&guard_root(&p).expect("a root for guards"), &p);
+        let mut other = None;
+        let edit = || other = Some(add(&p, "fs.deny", "c/").map(|written| written.outcome));
         assert!(
-            rx.recv_timeout(std::time::Duration::from_millis(300))
-                .is_err(),
-            "one outcome let go while another still holds the guard"
+            crate::testutil::waits_for_the_lock_at(&guard, again, || (), edit),
+            "the other thread's edit landed while this one held an outcome"
         );
-        drop(again);
-        rx.recv_timeout(std::time::Duration::from_secs(30))
-            .expect("the edit proceeds once the outcomes are let go");
         assert!(
-            other.join().unwrap().expect("the other edit"),
+            other.expect("it ends once the outcome is let go").unwrap(),
             "the other entry is new"
         );
         let body = std::fs::read_to_string(&p).unwrap();

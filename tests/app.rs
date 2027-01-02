@@ -3670,7 +3670,9 @@ fn every_import_names_the_launches_it_stops() {
     assert!(stops(&out).is_empty(), "{}", text(&out));
     assert!(text(&out).contains("or the app does not launch"));
     // The bundle comes second, and stops the app no more than its absence did, in other words.
-    named(&import(&fx, &["bundle"], &bundle, &[]), "demo", NO_TABLE);
+    let out = import(&fx, &["bundle"], &bundle, &[]);
+    named(&out, "demo", NO_TABLE);
+    named(&out, "demo", "in its profile, `apps/demo.toml`; or remove");
     let again = import(&fx, &["bundle"], &bundle, &["--force"]);
     assert!(stops(&again).is_empty(), "{}", text(&again));
     named(
@@ -3691,11 +3693,9 @@ fn every_import_names_the_launches_it_stops() {
     fx.write_profile("demo", "cmd = \"demo\"\n");
     fx.write_project("[app.inline]\ncmd = \"x\"\nnetwork = \"allow\"\nuse = [\"tool\"]\n");
     assert!(fx.run(&["trust", "--yes"]).status.success());
-    named(
-        &import(&fx, &["bundle"], &bundle, &["--force"]),
-        "inline",
-        NO_TABLE,
-    );
+    let out = import(&fx, &["bundle"], &bundle, &["--force"]);
+    named(&out, "inline", NO_TABLE);
+    named(&out, "inline", "in `[app.inline]` in .sbx.toml; or remove");
 
     let fx = Project::new("app");
     let table = |list: &str| format!("[network]\nmode = \"allow\"\n{list} = [\"@lane\"]\n");

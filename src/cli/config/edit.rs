@@ -2544,24 +2544,26 @@ mod tests {
         std::fs::write(&cfg, "[network]\nmode = \"deny\"\n").unwrap();
 
         // An editor that saves nothing and exits 0, so the run reaches the `--trust` tail; `--yes`,
-        // so a review left unanswered for want of a terminal is not what fails it; and no absolute
-        // `HOME`/`XDG_STATE_HOME`, which is what leaves `trust::default_store_dir` with nowhere to
-        // write a marker.
+        // so a review left unanswered for want of a terminal is not what fails it. The same edit
+        // succeeds first, where there is a store to write a marker in. Then no absolute
+        // `HOME`/`XDG_STATE_HOME` is left, and `trust::default_store_dir` has nowhere to write one.
         let _visual = crate::testutil::EnvVar::set("VISUAL", "true");
         let _editor = crate::testutil::EnvVar::set("EDITOR", "true");
         let _home = crate::testutil::EnvVar::unset("HOME");
-        let _state = crate::testutil::EnvVar::unset("XDG_STATE_HOME");
-
-        assert!(
-            !same_exit_code(ExitCode::SUCCESS, ExitCode::FAILURE),
-            "two different exit codes must compare unequal, or the assertion below proves nothing"
-        );
         let args = [
             OsString::from("-c"),
             OsString::from(cfg.as_os_str()),
             OsString::from("--trust"),
             OsString::from("--yes"),
         ];
+        {
+            let _state = crate::testutil::EnvVar::set("XDG_STATE_HOME", tmp.join("state"));
+            assert!(
+                same_exit_code(config_edit(&args), ExitCode::SUCCESS),
+                "with a store to record it in, the same edit is trusted"
+            );
+        }
+        let _state = crate::testutil::EnvVar::unset("XDG_STATE_HOME");
         assert!(
             same_exit_code(config_edit(&args), ExitCode::FAILURE),
             "a `--trust` that recorded nothing must not report success"

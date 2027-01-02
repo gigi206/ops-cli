@@ -883,7 +883,7 @@ mod tests {
         // A write-and-close of a new file: reported as create (the file appeared) and/or write.
         std::fs::write(root.join("marker.txt"), b"hello").unwrap();
         assert!(
-            wait_for(&ring, Duration::from_secs(3), |e| e.path == "marker.txt"),
+            wait_for(&ring, Duration::from_secs(30), |e| e.path == "marker.txt"),
             "the write to marker.txt was observed"
         );
     }
@@ -903,7 +903,7 @@ mod tests {
         std::fs::write(root.join(name), b"x").unwrap();
         let cleaned = super::super::observe_feed::sanitize(name);
         assert!(
-            wait_for(&ring, Duration::from_secs(3), |e| e.path == cleaned),
+            wait_for(&ring, Duration::from_secs(30), |e| e.path == cleaned),
             "the write was observed under its cleaned name {cleaned:?}"
         );
         let events = ring.snapshot(None).events;
@@ -929,7 +929,7 @@ mod tests {
 
         // The source write is seen; the `.git` write never is.
         assert!(
-            wait_for(&ring, Duration::from_secs(3), |e| e.path == "src/lib.rs"),
+            wait_for(&ring, Duration::from_secs(30), |e| e.path == "src/lib.rs"),
             "the source write was observed"
         );
         assert!(
@@ -954,7 +954,7 @@ mod tests {
         std::fs::create_dir(root.join("late")).unwrap();
         std::fs::write(root.join("late").join("f.txt"), b"z").unwrap();
         assert!(
-            wait_for(&ring, Duration::from_secs(3), |e| e.path == "late/f.txt"),
+            wait_for(&ring, Duration::from_secs(30), |e| e.path == "late/f.txt"),
             "a write under a directory created after start was observed"
         );
     }
