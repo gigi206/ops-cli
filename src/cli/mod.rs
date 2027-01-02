@@ -334,6 +334,23 @@ pub(crate) fn option_text<'a>(
         .ok_or_else(|| format!("`{flag}` needs {what}, and its value is not valid UTF-8"))
 }
 
+/// The `<N>` of a log view's `-n`/`--lines <N>`, which [`latest`] keeps.
+pub(crate) fn line_count(next: Option<&OsString>, flag: &str) -> Result<usize, String> {
+    let said = option_text(next, flag, "a count")?;
+    said.parse().map_err(|_| {
+        format!(
+            "invalid count `{}` — expected a whole number",
+            crate::diag::visible(said)
+        )
+    })
+}
+
+/// The last `limit` of `events`, or all of them without one.
+pub(crate) fn latest<T>(events: &[T], limit: Option<usize>) -> &[T] {
+    let shown = limit.unwrap_or(events.len());
+    &events[events.len().saturating_sub(shown)..]
+}
+
 /// [`option_text`] for a value that names a file: held to the same rule about what follows the
 /// flag, and handed back as it was typed, since a filename on Linux need not be UTF-8.
 pub(crate) fn option_os<'a>(

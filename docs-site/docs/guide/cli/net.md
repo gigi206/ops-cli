@@ -323,7 +323,7 @@ cannot remove, is named on standard error beside the answer the others give, and
 ## `sbx net logs`
 
 ```
-sbx net logs [-a|--app <name>] [--host <h>] [--verdict <v>] [-n <N>]
+sbx net logs [-a|--app <name>] [--host <h>] [--verdict <v>] [-n|--lines <N>]
              [--all] [--with-query] [--with-status] [--with-headers] [--with-body]
              [-f|--follow] [-i|--interval <secs>] [--json]
 ```
@@ -341,7 +341,7 @@ listing exits 1 ([exit codes](../reference/exit-codes#a-listing-that-could-not-r
 | `-a`, `--app <name>` | the sessions of one app profile; without it, every running session, whatever its project |
 | `--host <h>` | only the events whose destination host is `<h>`, in any case |
 | `--verdict <v>` | only `allow`, `deny`, `blocked`, `error` or `resolved` events. The last is a name the cage asked for rather than a decision, so it is the one value that selects questions instead of answers |
-| `-n <N>` | the last `N` events of each session (the listing is chronological, so this is a tail) |
+| `-n`, `--lines <N>` | the last `N` events of each session (the listing is chronological, so this is a tail) |
 | `--all` | also show refusals a [`[network] mute`](../configuration/network) rule suppressed, tagged `muted`; they are counted in `stats` either way |
 | `--with-query` | keep the URL query in the shown path. Dropped by default because a token can ride in one; what is shown is already redacted, the proxy masking configured secret values before an event enters the log, and a token the cage signed in with on the service it sent it to, even once newer tokens have replaced it |
 | `--with-status` | add the upstream HTTP status the server answered, for a completed inspected request (`https` or `http`) only: an L4 (`tcp://`) splice, a refusal or an `error` shows `-`, having no HTTP response to read. Distinct from the verdict: an allowed request can still get a 404. Under `--follow`, an event whose response has not returned yet prints once without a status and again carrying it, tagged `update`, since a live tail cannot un-print a line |

@@ -928,11 +928,12 @@ fn proc_live(args: &[OsString]) -> ExitCode {
     }
 }
 
-/// `sbx proc logs [<id>] [-f|--follow] [--json]`: the exec-event feed of a running observed session —
-/// the processes the agent has spawned in the cage, in order, read host-side from the session's
-/// process-observation ring over its per-session control socket. Only a session launched with
-/// observation on (`--observe`) has a ring; one without is reported as unobserved rather than empty.
-/// See [`crate::cli::logs::run`] for the flags and the follow loop it shares with its sibling lenses.
+/// `sbx proc logs [<id>] [-n|--lines <N>] [-f|--follow] [--json]`: the exec-event feed of a running
+/// observed session — the processes the agent has spawned in the cage, in order, read host-side
+/// from the session's process-observation ring over its per-session control socket. Only a session
+/// launched with observation on (`--observe`) has a ring; one without is reported as unobserved
+/// rather than empty. See [`crate::cli::logs::run`] for the flags and the follow loop it shares
+/// with its sibling lenses.
 fn proc_logs(args: &[OsString]) -> ExitCode {
     logs::run(
         args,

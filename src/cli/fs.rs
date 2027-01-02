@@ -160,11 +160,12 @@ fn persist_fs_removal(
     )
 }
 
-/// `sbx fs logs [<id>] [-f|--follow] [--json]`: read the file-write feed of a running session — the
-/// files the agent creates, writes, deletes, or moves in its project tree, observed host-side with
-/// inotify (no privilege, no cage cooperation). Only a session launched with `--observe` has a feed;
-/// a session without one is reported as unobserved (distinct from an empty feed). See
-/// [`crate::cli::logs::run`] for the flags and the follow loop it shares with its sibling lenses.
+/// `sbx fs logs [<id>] [-n|--lines <N>] [-f|--follow] [--json]`: read the file-write feed of a
+/// running session — the files the agent creates, writes, deletes, or moves in its project tree,
+/// observed host-side with inotify (no privilege, no cage cooperation). Only a session launched
+/// with `--observe` has a feed; a session without one is reported as unobserved (distinct from an
+/// empty feed). See [`crate::cli::logs::run`] for the flags and the follow loop it shares with its
+/// sibling lenses.
 fn fs_logs(args: &[OsString]) -> ExitCode {
     logs::run(
         args,

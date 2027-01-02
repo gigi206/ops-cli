@@ -351,15 +351,8 @@ fn parse_logs_args(args: &[OsString]) -> Result<LogsArgs, String> {
         match a.to_str() {
             Some("--follow") | Some("-f") => follow = true,
             Some("--all") => all = true,
-            Some("-n") | Some("--lines") => {
-                let val = it.next().ok_or("`-n` needs a count")?;
-                let n: usize = val.to_str().and_then(|s| s.parse().ok()).ok_or_else(|| {
-                    format!(
-                        "invalid count `{}` — expected a whole number",
-                        diag::visible(&val.to_string_lossy())
-                    )
-                })?;
-                limit = Some(n);
+            Some(flag @ ("-n" | "--lines")) => {
+                limit = Some(crate::cli::line_count(it.next(), flag)?);
             }
             // A bare operand is the id. A second one is a mistake, not a second target: this verb
             // reads one session's output, and silently ignoring the extra could show the wrong one.

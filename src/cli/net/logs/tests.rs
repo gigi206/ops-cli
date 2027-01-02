@@ -656,6 +656,10 @@ fn parse_log_args_reads_every_flag_and_rejects_bad_input() {
     assert!(parse_log_args(&osv(&["--host"])).is_err());
     assert!(parse_log_args(&osv(&["--verdict"])).is_err());
     assert!(parse_log_args(&osv(&["-n"])).is_err());
+    assert_eq!(
+        parse_log_args(&osv(&["--lines", "3"])).unwrap().limit,
+        Some(3)
+    );
     // An unknown flag, a surplus word and a token that is not UTF-8 are each named on the
     // refusal's first line, the verb's usage under it.
     use std::os::unix::ffi::OsStrExt as _;

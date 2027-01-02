@@ -5,7 +5,7 @@ description: "Observe the files a running sandbox writes in its project tree, an
 # `sbx fs`
 
 ```
-sbx fs logs [<id>] [-f|--follow] [--json]
+sbx fs logs [<id>] [-n|--lines <N>] [-f|--follow] [--json]
 sbx fs deny <path> [-l|--local|-g|--global] [-a|--app <name>]
 sbx fs undeny <path> [-l|--local|-g|--global] [-a|--app <name>]
 sbx fs readonly <path> [-l|--local|-g|--global] [-a|--app <name>]
@@ -108,7 +108,7 @@ project config leaves a global or app entry for the same path in force.
 ## `logs`
 
 ```
-sbx fs logs [<id>] [-f|--follow] [--json]
+sbx fs logs [<id>] [-n|--lines <N>] [-f|--follow] [--json]
 ```
 
 The **file-write feed**, each change the agent makes in its project tree, in order, stamped with
@@ -132,6 +132,7 @@ event stream, the session must have been launched with **observation on**:
 | Operand / option | Meaning |
 |---|---|
 | `<id>` | a session's NAME or PID while it runs, its PID once it has finished; omit it to use this project's sole live session, or to list its finished ones |
+| `-n`, `--lines <N>` | show only the last `N` events |
 | `-f`, `--follow` | stream new events until the session ends (`Ctrl-C` to stop) |
 | `--json` | emit one object per event (NDJSON): works in a pipe |
 

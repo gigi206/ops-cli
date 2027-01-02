@@ -7,7 +7,7 @@ description: "Observe, and under `[proc]` enforcement block, what a running sand
 ```
 sbx proc ls [<id>] [--json]
 sbx proc live [<id>] [-i|--interval <secs>] [--json]
-sbx proc logs [<id>] [-f|--follow] [--json]
+sbx proc logs [<id>] [-n|--lines <N>] [-f|--follow] [--json]
 sbx proc pending [--json]
 sbx proc pending allow <id>
 sbx proc pending deny <id>
@@ -117,7 +117,7 @@ Like `ls` it is read-only, host-side, and unprivileged: it just polls `/proc` on
 ## `logs`
 
 ```
-sbx proc logs [<id>] [-f|--follow] [--json]
+sbx proc logs [<id>] [-n|--lines <N>] [-f|--follow] [--json]
 ```
 
 The **exec-event feed**, the processes an agent spawns inside its cage, in order, each stamped
@@ -135,6 +135,7 @@ shown empty. `sbx proc log` is an accepted alias.
 | Operand / option | Meaning |
 |---|---|
 | `<id>` | a session's NAME or PID while it runs, its PID once it has finished; omit it to use this project's sole live session, or to list its finished ones |
+| `-n`, `--lines <N>` | show only the last `N` events |
 | `-f`, `--follow` | stream new events until the session ends (`Ctrl-C` to stop) |
 | `--json` | emit one object per event (NDJSON): works in a pipe |
 

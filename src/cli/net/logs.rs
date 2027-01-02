@@ -73,9 +73,10 @@ fn verdict_choices() -> String {
 }
 
 /// Parse `sbx net logs [-a|--app <name>] [--host <h>] [--verdict <v>]
-/// [-n <N>] [--with-query] [--with-status] [--follow] [-i|--interval <secs>] [--json]`. Pure (no
-/// I/O), so every reject path is unit-testable — a missing value, an unknown verdict, a non-numeric
-/// count or interval, a zero interval, or an unknown flag is an error.
+/// [-n|--lines <N>] [--with-query] [--with-status] [--follow]
+/// [-i|--interval <secs>] [--json]`. Pure (no I/O), so every reject path is unit-testable — a
+/// missing value, an unknown verdict, a non-numeric count or interval, a zero interval, or an
+/// unknown flag is an error.
 fn parse_log_args(args: &[OsString]) -> Result<LogView, String> {
     let mut v = LogView {
         interval_secs: 1,
@@ -120,15 +121,8 @@ fn parse_log_args(args: &[OsString]) -> Result<LogView, String> {
                     })?;
                 v.verdict = Some(parsed);
             }
-            Some("-n") => {
-                let val = it.next().ok_or("`-n` needs a count")?;
-                let n: usize = val.to_str().and_then(|s| s.parse().ok()).ok_or_else(|| {
-                    format!(
-                        "invalid count `{}` — expected a whole number",
-                        crate::diag::visible(&val.to_string_lossy())
-                    )
-                })?;
-                v.limit = Some(n);
+            Some(flag @ ("-n" | "--lines")) => {
+                v.limit = Some(crate::cli::line_count(it.next(), flag)?);
             }
             _ => return Err(crate::cli::unexpected_argument(a, &["net", "logs"])),
         }
@@ -185,16 +179,11 @@ fn filtered_log_events<'a>(
     events: &'a [sandbox::control::LogEvent],
     view: &LogView,
 ) -> Vec<&'a sandbox::control::LogEvent> {
-    let mut out: Vec<&sandbox::control::LogEvent> = events
+    let passing: Vec<_> = events
         .iter()
         .filter(|e| (view.all || !e.muted) && event_passes_filters(e, view))
         .collect();
-    if let Some(n) = view.limit
-        && out.len() > n
-    {
-        out = out.split_off(out.len() - n);
-    }
-    out
+    crate::cli::latest(&passing, view.limit).to_vec()
 }
 
 /// The path as displayed: the query string is dropped by default (a token can ride in a query, and
@@ -208,11 +197,11 @@ pub(crate) fn display_log_path(path: &str, with_query: bool) -> &str {
     }
 }
 
-/// `sbx net logs [-a|--app <name>] [--host <h>] [--verdict …] [-n <N>] [--with-query] [--json]`:
-/// the live egress event log — a chronological, per-session record of every egress decision the
-/// proxy made, read from the same control sockets `sbx net pending` uses. Live-only: it shows a
-/// running session's egress; a finished session's, when `[observe] record` kept it, is read through
-/// `sbx logs <id>`. No launch / nix / network.
+/// `sbx net logs [-a|--app <name>] [--host <h>] [--verdict …] [-n|--lines <N>] [--with-query]
+/// [--json]`: the live egress event log — a chronological, per-session record of every egress
+/// decision the proxy made, read from the same control sockets `sbx net pending` uses. Live-only:
+/// it shows a running session's egress; a finished session's, when `[observe] record` kept it, is
+/// read through `sbx logs <id>`. No launch / nix / network.
 pub(super) fn net_logs(args: &[OsString]) -> ExitCode {
     let view = match parse_log_args(args) {
         Ok(v) => v,

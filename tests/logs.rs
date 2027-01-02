@@ -441,6 +441,72 @@ fn a_follow_walks_its_cursor_reports_the_gap_and_stops_when_the_session_ends() {
     );
 }
 
+/// `-n` and `--lines` keep the last events of a first read, and what the ring let go of before it
+/// is told as it is without them. What a follow reads after it is shown whole.
+#[test]
+fn a_view_of_one_feed_shows_the_last_events_it_is_asked_for() {
+    let write = |n: u32| format!("event seq={n} at=170000000000{n} kind=write path=f{n}");
+    let first = format!(
+        "dropped=7\nhead=3\n{}\n{}\n{}\nok\n",
+        write(1),
+        write(2),
+        write(3)
+    );
+    let then = format!("head=5\n{}\n{}\nok\n", write(4), write(5));
+    for (asked, kept) in [
+        (&[][..], &[1, 2, 3, 4, 5][..]),
+        (&["-n", "1"], &[3, 4, 5]),
+        (&["--lines", "2"], &[2, 3, 4, 5]),
+        (&["-n", "0"], &[4, 5]),
+        (&["-n", "9"], &[1, 2, 3, 4, 5]),
+    ] {
+        let (data, project) = (TmpDir::new("l"), TmpDir::new("l"));
+        let child = Standin::new();
+        common::write_session_record(data.path(), child.pid(), "project", project.path());
+        let replies = vec![first.clone(), then.clone()];
+        serve_script(data.path(), "fs", child.pid(), replies);
+        let pid = child.pid().to_string();
+        let feed = read_feed(
+            data.path(),
+            &[&["fs", "logs", &pid, "--follow"][..], asked].concat(),
+        );
+        let shown: Vec<u32> = (1..=5)
+            .filter(|n| feed.contains(&format!("write   f{n}\n")))
+            .collect();
+        assert_eq!(shown, kept, "{asked:?}: {feed}");
+        let gone = "(7 earlier event(s) evicted from the ring before this read)";
+        assert!(feed.contains(gone), "{asked:?}: {feed}");
+    }
+
+    // The same of a session that has ended, read from the record it left.
+    let (data, project) = (TmpDir::new("l"), TmpDir::new("p"));
+    let canon = std::fs::canonicalize(project.path()).unwrap();
+    let records = data.path().join("sbx").join("fs");
+    std::fs::create_dir_all(&records).unwrap();
+    std::fs::write(
+        records.join("record-7-100.log"),
+        format!(
+            "project={}\n{}\n{}\n{}\n",
+            canon.display(),
+            write(1),
+            write(2),
+            write(3)
+        ),
+    )
+    .unwrap();
+    let out = run_view(
+        common::isolated_sbx("")
+            .args(["fs", "logs", "7", "--lines", "2", "--json"])
+            .current_dir(&canon)
+            .env("XDG_DATA_HOME", data.path()),
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+    let kept: Vec<_> = (1..=3)
+        .filter(|n| text.contains(&format!("\"f{n}\"")))
+        .collect();
+    assert_eq!(kept, [2, 3], "{out:?}");
+}
+
 /// The merged view follows several rings, and what one of them let go of between two polls is told
 /// under the name of its feed: the files an agent wrote are not the programs it ran. Under `--json`
 /// standard error says it, as it does at the first read.

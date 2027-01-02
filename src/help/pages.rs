@@ -558,7 +558,8 @@ pub(super) const PAGES: &[Page] = &[
     },
     Page {
         path: &["proc", "logs"],
-        synopsis: "sbx proc logs [<id>] [-f|--follow] [--json]  (alias: sbx proc log)",
+        synopsis: "sbx proc logs [<id>] [-n <N>] [-f|--follow] [--json]  \
+                   (alias: sbx proc log)",
         summary: "the exec-event feed of an observed session",
         options: &[
             (
@@ -566,6 +567,7 @@ pub(super) const PAGES: &[Page] = &[
                 "a session's NAME or PID while it runs, its PID once it has finished; omit it to \
                  use this project's sole live session, or to list its finished ones",
             ),
+            ("-n, --lines <N>", "show only the last N events"),
             (
                 "-f, --follow",
                 "stream new events until the session ends (Ctrl+C to stop)",
@@ -1016,7 +1018,8 @@ pub(super) const PAGES: &[Page] = &[
     },
     Page {
         path: &["fs", "logs"],
-        synopsis: "sbx fs logs [<id>] [-f|--follow] [--json]  (alias: sbx fs log)",
+        synopsis: "sbx fs logs [<id>] [-n <N>] [-f|--follow] [--json]  \
+                   (alias: sbx fs log)",
         summary: "the file-write feed of an observed session",
         options: &[
             (
@@ -1024,6 +1027,7 @@ pub(super) const PAGES: &[Page] = &[
                 "a session's NAME or PID while it runs, its PID once it has finished; omit it to \
                  use this project's sole live session, or to list its finished ones",
             ),
+            ("-n, --lines <N>", "show only the last N events"),
             (
                 "-f, --follow",
                 "stream new events until the session ends (Ctrl+C to stop)",
@@ -1063,7 +1067,8 @@ pub(super) const PAGES: &[Page] = &[
     },
     Page {
         path: &["ssh-agent", "logs"],
-        synopsis: "sbx ssh-agent logs [<id>] [-f|--follow] [--json]  (alias: sbx ssh-agent log)",
+        synopsis: "sbx ssh-agent logs [<id>] [-n <N>] [-f|--follow] [--json]  \
+                   (alias: sbx ssh-agent log)",
         summary: "the signature feed of a session with a granted key",
         options: &[
             (
@@ -1071,6 +1076,7 @@ pub(super) const PAGES: &[Page] = &[
                 "a session's NAME or PID while it runs, its PID once it has finished; omit it to \
                  use this project's sole live session, or to list its finished ones",
             ),
+            ("-n, --lines <N>", "show only the last N events"),
             (
                 "-f, --follow",
                 "stream new decisions until the session ends (Ctrl+C to stop)",
@@ -3869,7 +3875,10 @@ pub(super) const PAGES: &[Page] = &[
                 "only events with this verdict: allow, deny, blocked, error, or resolved (a name \
                        the cage asked for, which is not a decision)",
             ),
-            ("-n <N>", "show only the most recent N events (per session)"),
+            (
+                "-n, --lines <N>",
+                "show only the last N events of each session",
+            ),
             (
                 "--all",
                 "also show refusals a `[network] mute` rule suppressed (tagged `muted`); the \

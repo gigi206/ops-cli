@@ -5,7 +5,7 @@ description: "What a running sandbox asked your ssh keys to sign, and what the f
 # `sbx ssh-agent`
 
 ```
-sbx ssh-agent logs [<id>] [-f|--follow] [--json]
+sbx ssh-agent logs [<id>] [-n|--lines <N>] [-f|--follow] [--json]
 ```
 
 What a running sandbox asked your **ssh keys** to sign: the credential lens of a session, sibling
@@ -21,7 +21,7 @@ See also: [The feeds of a session](../concepts/observability#the-feeds) · [`[ss
 ## `logs`
 
 ```
-sbx ssh-agent logs [<id>] [-f|--follow] [--json]
+sbx ssh-agent logs [<id>] [-n|--lines <N>] [-f|--follow] [--json]
 ```
 
 One line per decision the broker made, in order, stamped with the time it was made.
@@ -36,6 +36,7 @@ One line per decision the broker made, in order, stamped with the time it was ma
 | Operand / option | Meaning |
 |---|---|
 | `<id>` | a session's NAME or PID while it runs, its PID once it has finished; omit it to use this project's sole live session, or to list its finished ones |
+| `-n`, `--lines <N>` | show only the last `N` events |
 | `-f`, `--follow` | stream new decisions until the session ends (`Ctrl-C` to stop) |
 | `--json` | emit one object per event (NDJSON): works in a pipe |
 

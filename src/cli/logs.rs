@@ -94,20 +94,38 @@ enum Source {
     },
 }
 
-/// `sbx <lens> logs [<id>] [-f|--follow] [--json]`. `<id>` is the PID `sbx session ls` shows, or one
-/// a session left a record under; with no id this project's sole live session is used, otherwise its
-/// live ones are listed so one can be named, and with none of them live its records are.
+/// What a view of one lens was asked for.
+#[derive(Default, Clone, Copy)]
+struct Asked {
+    /// Show the last this many events of the first read. What a follow reads after it is shown
+    /// whole.
+    limit: Option<usize>,
+    follow: bool,
+    json: bool,
+}
+
+/// `sbx <lens> logs [<id>] [-n|--lines <N>] [-f|--follow] [--json]`. `<id>` is the PID
+/// `sbx session ls` shows, or one a session left a record under; with no id this project's sole
+/// live session is used, otherwise its live ones are listed so one can be named, and with none of
+/// them live its records are.
 pub(crate) fn run<E: crate::sandbox::lens::Event>(
     args: &[OsString],
     view: &LogView<E>,
 ) -> ExitCode {
-    let mut json = false;
-    let mut follow = false;
+    let mut asked = Asked::default();
     let mut id: Option<&str> = None;
-    for a in args {
+    let mut rest = args.iter();
+    while let Some(a) = rest.next() {
         match a.to_str() {
-            Some("--json") => json = true,
-            Some("-f") | Some("--follow") => follow = true,
+            Some("--json") => asked.json = true,
+            Some("-f") | Some("--follow") => asked.follow = true,
+            Some(flag @ ("-n" | "--lines")) => match crate::cli::line_count(rest.next(), flag) {
+                Ok(n) => asked.limit = Some(n),
+                Err(why) => {
+                    diag::error(&format!("sbx: {}: {why}", view.verb));
+                    return ExitCode::from(2);
+                }
+            },
             Some(s) if !s.starts_with('-') => {
                 if id.is_some() {
                     diag::error(&format!(
@@ -160,10 +178,10 @@ pub(crate) fn run<E: crate::sandbox::lens::Event>(
     let pal = style::Palette::for_stream(std::io::stdout().is_terminal());
 
     match source {
-        Source::Live { pid, header } => live_view(view, data_dir, pid, &header, follow, json, &pal),
+        Source::Live { pid, header } => live_view(view, data_dir, pid, &header, asked, &pal),
         Source::Record {
             pid, path, reused, ..
-        } => record_view(view, pid, &path, reused, follow, json, &pal),
+        } => record_view(view, pid, &path, reused, asked, &pal),
     }
 }
 
@@ -355,10 +373,14 @@ fn live_view<E>(
     data_dir: &Path,
     pid: u32,
     header: &str,
-    follow: bool,
-    json: bool,
+    asked: Asked,
     pal: &style::Palette,
 ) -> ExitCode {
+    let Asked {
+        limit,
+        follow,
+        json,
+    } = asked;
     let socket = (view.socket)(data_dir, pid);
 
     // The first read is a tail of the whole retained window. A connect failure means this lens was
@@ -399,7 +421,7 @@ fn live_view<E>(
                 }
                 write_gaps(&mut out, "", &first.gaps, pal)?;
             }
-            for e in &first.events {
+            for e in crate::cli::latest(&first.events, limit) {
                 (view.write_event)(&mut out, pid, e, json, pal)?;
             }
             out.flush()
@@ -596,10 +618,14 @@ fn record_view<E: crate::sandbox::lens::Event>(
     pid: u32,
     path: &Path,
     reused: bool,
-    follow: bool,
-    json: bool,
+    asked: Asked,
     pal: &style::Palette,
 ) -> ExitCode {
+    let Asked {
+        limit,
+        follow,
+        json,
+    } = asked;
     let record = match crate::sandbox::lens::read_record::<E>(path) {
         Ok(r) => r,
         Err(e) => {
@@ -636,7 +662,7 @@ fn record_view<E: crate::sandbox::lens::Event>(
                 )?;
             }
         }
-        for e in &record.events {
+        for e in crate::cli::latest(&record.events, limit) {
             (view.write_event)(&mut out, pid, e, json, pal)?;
         }
         out.flush()
@@ -1299,7 +1325,7 @@ fn nothing_recorded_message(pid: u32, filtered: bool, consulted: &[&str]) -> Str
     format!("sbx: logs: session {pid} is recording nothing.")
 }
 
-/// `sbx logs [<id>] [--feed <a,b,…>] [-n <N>] [-f|--follow] [--json]`: one session's feeds,
+/// `sbx logs [<id>] [--feed <a,b,…>] [-n|--lines <N>] [-f|--follow] [--json]`: one session's feeds,
 /// interleaved in time.
 ///
 /// This reads; it stands nothing up. Every feed it shows is one a launch already decided to run, and
@@ -1316,16 +1342,10 @@ pub(crate) fn run_merged(args: &[OsString]) -> ExitCode {
         match a.to_str() {
             Some("--json") => json = true,
             Some("-f") | Some("--follow") => follow = true,
-            Some("-n") | Some("--lines") => match rest.next().and_then(|v| v.to_str()) {
-                Some(v) => match v.parse() {
-                    Ok(n) => limit = Some(n),
-                    Err(_) => {
-                        diag::error(&format!("sbx: logs: -n takes a count, not {v:?}"));
-                        return ExitCode::from(2);
-                    }
-                },
-                None => {
-                    diag::error("sbx: logs: -n takes a count");
+            Some(flag @ ("-n" | "--lines")) => match crate::cli::line_count(rest.next(), flag) {
+                Ok(n) => limit = Some(n),
+                Err(why) => {
+                    diag::error(&format!("sbx: logs: {why}"));
                     return ExitCode::from(2);
                 }
             },
@@ -1549,10 +1569,6 @@ pub(crate) fn run_merged(args: &[OsString]) -> ExitCode {
     // Stable, so two events sharing a millisecond keep the order `feeds_for` puts them in — what the
     // agent reached for before what was decided about it.
     rows.sort_by_key(|r| r.at_epoch_ms);
-    if let Some(n) = limit {
-        let from = rows.len().saturating_sub(n);
-        rows.drain(..from);
-    }
 
     let pal = style::Palette::for_stream(std::io::stdout().is_terminal());
     {
@@ -1620,7 +1636,7 @@ pub(crate) fn run_merged(args: &[OsString]) -> ExitCode {
                     )?;
                 }
             }
-            for row in &rows {
+            for row in crate::cli::latest(&rows, limit) {
                 write_row(&mut out, pid, row, json, &pal)?;
             }
             out.flush()
@@ -2269,7 +2285,12 @@ mod tests {
             write_event: |_, _, _, _, _| Ok(()),
         };
         let pal = style::Palette::for_stream(false);
-        let _ = live_view(&view, Path::new("/nonexistent"), 7, "", true, true, &pal);
+        let asked = Asked {
+            follow: true,
+            json: true,
+            ..Asked::default()
+        };
+        let _ = live_view(&view, Path::new("/nonexistent"), 7, "", asked, &pal);
         assert_eq!(
             *ASKED.lock().expect("the ask record"),
             [None, Some(5), Some(5), Some(5)],
