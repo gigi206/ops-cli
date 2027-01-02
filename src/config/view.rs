@@ -143,6 +143,8 @@ pub(crate) struct ConfigView {
     pub(crate) accepts_fresh_releases: Vec<String>,
     /// The project's mise file and whether it would be honored, when one is present.
     pub(crate) mise: Option<MiseView>,
+    /// The mise files an approved project lists that are not there, which a launch says nothing of.
+    pub(crate) mise_files_absent: Vec<String>,
     /// The tools the project's mise file declares (parsed only — nothing realised).
     pub(crate) tools: ToolsView,
     /// The nixpkgs source the tools resolve against, and its locked revision when resolved.
@@ -1455,6 +1457,7 @@ fn assemble(cwd: &Path, source: super::Source, cli: &super::CliOverrides) -> Con
         packages,
         accepts_fresh_releases: resolved.accepts_fresh_releases.clone(),
         mise,
+        mise_files_absent: crate::trust::absent_mise_files(cwd, &resolved.mise_files),
         tools,
         nixpkgs,
         engine,
@@ -2759,6 +2762,7 @@ mod tests {
                 trusted: false,
                 withheld_reason: Some("the project is untrusted".into()),
             }),
+            mise_files_absent: Vec::new(),
             tools: ToolsView::default(),
             nixpkgs: ChannelView {
                 source: "nixos-unstable".into(),

@@ -243,6 +243,16 @@ pub(crate) fn uncovered_mise_files(dir: &Path, declared: &[String]) -> Vec<Strin
     found
 }
 
+/// Those of `declared`, the names a project adds to the files its trust covers
+/// ([`usable_mise_files`]), that name nothing in the project at `dir`. A launch reads what is there
+/// and has nothing to say of the rest, since a list may name a file some checkouts only have; a
+/// verb that reviews the configuration names them, so a mistyped name is seen somewhere. One that
+/// cannot be looked at is not said to be absent.
+pub(crate) fn absent_mise_files(dir: &Path, declared: &[String]) -> Vec<String> {
+    let absent = |name: &&String| matches!(dir.join(name).try_exists(), Ok(false));
+    declared.iter().filter(absent).cloned().collect()
+}
+
 /// Every mise file under the directory of `config_path` (the `.sbx.toml`) that
 /// exists: the fixed names in precedence order, then the ones `sbx_bytes`, the config's contents,
 /// adds ([`declared_mise_files`]) — empty when the directory has none. *All* of them are folded

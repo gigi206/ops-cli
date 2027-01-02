@@ -51,14 +51,15 @@ pub(crate) use grants::{
 #[cfg(test)]
 pub(crate) use load::LOADS;
 pub(crate) use load::{
-    BindSource, FILE_NAME_RULE, Repointable, SetAside, Source, TrustBy, apps_using_bundle, bundles,
-    bundles_dir, config_file_names, control_plane_pins, control_plane_root_of, export_profile,
-    held_parents, is_project_config_file, is_read_as_the_project_config, is_valid_bundle_name,
-    is_valid_file_name, load, load_approved, load_as, load_scoped, naming_net_group, net_groups,
-    net_groups_dir, nothing_to_export, profile_path, profiles_dir, read_bundle_fragment,
-    read_net_groups_fragment, read_only_where_the_cage_writes, replaceable_control_plane,
-    repointable_binds, sbx_control_plane_roots, trust_by, undeclarable_app, undeclarable_apps,
-    undeclared_use, unloaded_profiles, validate_bundle, validate_group_file, validate_profile,
+    BindSource, FILE_NAME_RULE, Repointable, SetAside, Source, TrustBy, absent_mise_note,
+    apps_using_bundle, bundles, bundles_dir, config_file_names, control_plane_pins,
+    control_plane_root_of, export_profile, held_parents, is_project_config_file,
+    is_read_as_the_project_config, is_valid_bundle_name, is_valid_file_name, load, load_approved,
+    load_as, load_scoped, naming_net_group, net_groups, net_groups_dir, nothing_to_export,
+    profile_path, profiles_dir, read_bundle_fragment, read_net_groups_fragment,
+    read_only_where_the_cage_writes, replaceable_control_plane, repointable_binds,
+    sbx_control_plane_roots, trust_by, undeclarable_app, undeclarable_apps, undeclared_use,
+    unloaded_profiles, validate_bundle, validate_group_file, validate_profile,
 };
 pub(crate) use oneshot::one_shot;
 pub(crate) use overrides::{CliOverrides, Override};

@@ -1609,6 +1609,9 @@ pub(super) fn render_config(
         let _ = writeln!(o, "  {h}accepts_fresh_releases:{r} {fresh}");
     }
     o.push_str(&mise_section(view.mise.as_ref(), pal));
+    if let Some(note) = config::absent_mise_note(&view.mise_files_absent) {
+        let _ = writeln!(o, "    {}", style::prose(&note, pal));
+    }
     if let Some(s) = tools_section(&view.tools, view.mise.as_ref(), pal) {
         o.push_str(&s);
     }
@@ -1734,6 +1737,7 @@ mod tests {
             binds: vec![],
             packages: vec![],
             mise: None,
+            mise_files_absent: Vec::new(),
             tools: ToolsView::default(),
             nixpkgs: ChannelView {
                 source: "nixos-unstable".into(),

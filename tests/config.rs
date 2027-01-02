@@ -884,6 +884,46 @@ fn a_mise_file_is_withheld_until_the_project_is_trusted() {
     );
 }
 
+/// A file `mise_files` lists and the project does not have is named by the two verbs that review a
+/// configuration, in their text and in their document, and changes no exit code. One that is there
+/// is not named, and a launch says nothing of either.
+#[test]
+fn a_listed_mise_file_that_is_not_there_is_named_by_the_reviews() {
+    let fx = Project::new("cfg");
+    fx.write_project("mise_files = [\"here.toml\", \"gone.toml\", \"mise/conf.d/x.toml\"]\n");
+    let create = |name: &str| std::fs::write(fx.proj.path().join(name), "").unwrap();
+    create("here.toml");
+    let said = "`gone.toml` and `mise/conf.d/x.toml` are listed in `mise_files` and not there";
+    let absent = serde_json::json!(["gone.toml", "mise/conf.d/x.toml"]);
+
+    // Judged as it applies once approved, so told before anything is.
+    let check = fx.run_ok(&["config", "check", "--strict"]);
+    let notes = String::from_utf8_lossy(&check.stderr);
+    assert_eq!(notes.matches(said).count(), 1, "{notes}");
+    let check = common::json_of(&fx.run_ok(&["config", "check", "--json"]));
+    assert_eq!(check["project"]["mise_files_absent"], absent, "{check}");
+
+    fx.run_ok(&["trust", "--yes"]);
+    let show = fx.run_ok(&["config", "show"]);
+    let (shown, notes) = (
+        common::stdout_of(&show),
+        String::from_utf8_lossy(&show.stderr),
+    );
+    assert_eq!(shown.matches(said).count(), 1, "{shown}");
+    assert!(
+        !notes.contains("gone.toml"),
+        "the load names it too: {notes}"
+    );
+    let show = common::json_of(&fx.run_ok(&["config", "show", "--json"]));
+    assert_eq!(show["mise_files_absent"], absent, "{show}");
+
+    create("gone.toml");
+    fx.run_ok(&["trust", "--yes"]);
+    let shown = common::stdout_of(&fx.run_ok(&["config", "show"]));
+    let said = "`mise/conf.d/x.toml` is listed in `mise_files` and not there";
+    assert_eq!(shown.matches(said).count(), 1, "{shown}");
+}
+
 /// A trusted mise file that cannot be read as one, not TOML or not UTF-8, is named under `tools`
 /// rather than shown as declaring nothing: what it declares is unknown.
 #[test]

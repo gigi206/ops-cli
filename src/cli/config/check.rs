@@ -36,6 +36,9 @@ struct CheckedProject {
     /// The verdict the file has on this machine, which the check sets aside. `None` when none can be
     /// given: the file, or one its trust covers, could not be read, which is an error of its own.
     trust: Option<&'static str>,
+    /// The files its `mise_files` lists that are not there: no finding, since a launch goes on and
+    /// a checkout may hold them later.
+    mise_files_absent: Vec<String>,
 }
 
 /// The answer of `sbx config check`, and the document `--json` prints.
@@ -84,6 +87,10 @@ pub(super) fn config_check(args: &[OsString]) -> ExitCode {
         if let Some(note) = project_note(report.project.as_ref()) {
             diag::note(note);
         }
+        let absent = report.project.iter().map(|p| &p.mise_files_absent);
+        for note in absent.filter_map(|files| config::absent_mise_note(files)) {
+            diag::note(&note);
+        }
     }
     if report.ok {
         ExitCode::SUCCESS
@@ -103,6 +110,7 @@ fn check(cwd: &Path, strict: bool) -> Report {
             TrustState::Untrusted => "untrusted",
             TrustState::Changed => "changed",
         }),
+        mise_files_absent: crate::trust::absent_mise_files(cwd, &resolved.mise_files),
     });
     let (errors, warnings) = {
         let unloaded = config::unloaded_profiles(&resolved);

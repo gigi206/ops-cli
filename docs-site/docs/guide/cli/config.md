@@ -205,7 +205,8 @@ A project is checked as it applies once [`sbx trust`](trust) approves it. A laun
 unapproved project leaves its security fields out without reading what is in them, so a check
 under that verdict would pass a fresh checkout, where nothing is approved, whatever those
 fields hold. The verdict the file has on this machine is told in a note and does not change the
-exit code. The check approves nothing.
+exit code. Neither does a file [`mise_files`](../concepts/trust#other-mise-files-mise_files) lists
+and the project does not have, which is told in a note of its own. The check approves nothing.
 
 Two answers are the machine's rather than the file's: a [bind](../configuration/binds) whose path
 does not exist here, and a credential whose [resolver plugin](../secrets/resolvers#binding-a-resolver-plugin) is not installed
@@ -215,11 +216,11 @@ here, are each a `[warn]`. The `SBX_*` variables of a
 
 The document `--json` prints holds `ok` (true when the command exits 0), `errors` and
 `warnings`, each finding with its `message` and the `app` it concerns (`null` for any launch),
-and `project`: the `path` of the `.sbx.toml` and its `trust` on this machine (`trusted`,
-`untrusted`, `changed`, or `null` when the file, or one its trust covers, cannot be read).
-`project` is `null` where the directory has no `.sbx.toml`, and the check is then of the global
-configuration alone. A job that means to check a project tests it, so that a wrong directory
-does not pass:
+and `project`: the `path` of the `.sbx.toml`, its `trust` on this machine (`trusted`,
+`untrusted`, `changed`, or `null` when the file, or one its trust covers, cannot be read) and, in
+`mise_files_absent`, the listed mise files that are not there. `project` is `null` where the
+directory has no `.sbx.toml`, and the check is then of the global configuration alone. A job that
+means to check a project tests it, so that a wrong directory does not pass:
 
 ```sh
 sbx config check --strict --json | jq -e '.ok and .project != null'

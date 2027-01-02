@@ -1600,6 +1600,26 @@ fn mise_status(
     }
 }
 
+/// The note for the files a project lists and does not have ([`trust::absent_mise_files`]); `None`
+/// when there are none.
+pub(crate) fn absent_mise_note(files: &[String]) -> Option<String> {
+    let named: Vec<String> = files
+        .iter()
+        .map(|file| format!("`{}`", crate::diag::visible(file)))
+        .collect();
+    let are = match files {
+        [] => return None,
+        [_] => "is",
+        _ => "are",
+    };
+    Some(format!(
+        "{} {are} listed in `{}` and not there: a file is read once it exists and `sbx trust` \
+         approves what it holds",
+        crate::diag::first_named(&named, named.len()),
+        trust::MISE_FILES_KEY,
+    ))
+}
+
 /// The warning for the project files mise would read and a cage's mise is kept off
 /// ([`trust::uncovered_mise_files`]); `None` when there are none. The names are the project's, so
 /// they are written out, and a few stand for the rest.
