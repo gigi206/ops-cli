@@ -118,7 +118,12 @@ sbx upgrade [target]             # roll a managed channel forward (nix, mise, di
 sbx trust .sbx.toml              # vouch for a project config's security fields
 sbx session ls|attach|stop       # the live session registry
 sbx gc [--prune]                 # reclaim the project's Nix store
+sbx web                          # all of it from a browser on this machine
 ```
+
+[`sbx web`](docs-site/docs/guide/cli/web.md) serves a console on the loopback address,
+for who would rather not write TOML: it edits the same files, and shows what a session
+reaches while it runs.
 
 A project is configured by an optional `.sbx.toml`. Its one free field, `timezone`,
 applies from any project, and so does `[fs]`, which can only close a path off
