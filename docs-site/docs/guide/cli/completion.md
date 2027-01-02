@@ -126,8 +126,9 @@ would have to be quoted, such as an entry of `[secret]`, keyed by its host, nor 
 would read as a flag, such as a key `--trust` in a cloned `.sbx.toml`. What the file holds
 at a key is never shown beside it. A file built to spell more keys than it holds, a long
 table name over many keys, is offered only those that fit in as many bytes as a config file
-may hold. A scope flag written after the key is not read, since the shell hands the oracle
-only the words before the cursor.
+may hold. After its key, `rm` completes the entries of the list there, those that are text:
+`sbx config rm fs.deny <TAB>`. A scope flag written past the cursor is not read, since the shell
+hands the oracle only the words before it.
 
 Only a value sbx cannot enumerate is left to the shell: a filesystem path, and the line a
 launched program receives past a `--`. There the oracle answers with a reserved marker

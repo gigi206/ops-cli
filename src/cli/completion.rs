@@ -123,8 +123,9 @@ pub(crate) fn complete_cmd(args: &[OsString]) -> ExitCode {
 /// states the requirement this gate holds ("A value candidate is a single word the shell can insert
 /// as typed") and checks it across every help page — but a page is not the only source. The
 /// `rule_values` read takes egress and proc rules straight out of the config file a removal would
-/// edit. That is the **project** file unless the line says otherwise, and it may have been authored
-/// by whoever wrote the repository the user cloned.
+/// edit, and `config_entry_values` any entry of a list of it. That is the **project** file unless
+/// the line says otherwise, and it may have been authored by whoever wrote the repository the user
+/// cloned.
 ///
 /// A rule is not a bare word by construction: `re:<regex>` admits `(`, `)`, `|`, and `$`. So a
 /// project could put `re:$(…)` on the user's command line, where nothing evaluates it until they
@@ -331,6 +332,12 @@ enum ValueKind {
         /// The words typed before the key, whose scope flags name the file.
         line: Vec<String>,
     },
+    /// An entry of the list at a key of the config file `config rm` edits on the line.
+    ConfigEntries {
+        key: String,
+        /// The words typed before the entry, whose scope flags name the file.
+        line: Vec<String>,
+    },
     /// A parked `execve`'s id (`<session-pid>.<notif-id>`), from each live session's `[proc]`
     /// control socket: what `sbx proc pending allow|deny` answers.
     PendingExecs,
@@ -482,6 +489,9 @@ fn value_candidates(kind: &ValueKind, prefix: &str) -> Vec<(String, String)> {
             .unwrap_or_default(),
         ConfigKeys { verb, line } => std::env::current_dir()
             .map(|cwd| config_key_values(*verb, line, &cwd, prefix))
+            .unwrap_or_default(),
+        ConfigEntries { key, line } => std::env::current_dir()
+            .map(|cwd| config_entry_values(key, line, &cwd))
             .unwrap_or_default(),
         Bundles => named_files(
             config::bundles_dir(),
@@ -723,7 +733,14 @@ fn registry_values(kind: &ValueKind) -> Vec<(String, String)> {
         // These name no registry — `value_candidates` answers them without coming here.
         // Answering nothing rather than panicking is what keeps the promise above: a panic
         // would write to stderr, in the middle of the user's prompt.
-        Files | FileRef | Literal(_) | Rules { .. } | ConfigKeys { .. } | Bundles | Groups => {}
+        Files
+        | FileRef
+        | Literal(_)
+        | Rules { .. }
+        | ConfigKeys { .. }
+        | ConfigEntries { .. }
+        | Bundles
+        | Groups => {}
     }
     out
 }
@@ -789,12 +806,7 @@ fn config_key_values(
     cwd: &std::path::Path,
     start: &str,
 ) -> Vec<(String, String)> {
-    let words: Vec<OsString> = line.iter().map(OsString::from).collect();
-    let Ok(flags) = crate::split_scope(&words) else {
-        return Vec::new();
-    };
-    let Some((path, under)) = super::config::key_file(&flags.scope, flags.app.as_deref(), cwd)
-    else {
+    let Some((path, under)) = config_file_of(line, cwd) else {
         return Vec::new();
     };
     config::manage::keys_for(&path, under.as_deref(), verb, start)
@@ -805,6 +817,27 @@ fn config_key_values(
         })
         .map(|key| (key, String::new()))
         .collect()
+}
+
+/// The entries `config rm` can take out of the list at `key` ([`config::manage::entries_at`]), in
+/// the file the line names as [`config_key_values`] reads it. One that reads as a flag is offered
+/// past a bare `--` alone, as every operand is ([`operand_candidates`]).
+fn config_entry_values(key: &str, line: &[String], cwd: &std::path::Path) -> Vec<(String, String)> {
+    let Some((path, under)) = config_file_of(line, cwd) else {
+        return Vec::new();
+    };
+    config::manage::entries_at(&path, under.as_deref(), key)
+        .into_iter()
+        .map(|entry| (entry, String::new()))
+        .collect()
+}
+
+/// The file a `config` verb reads on `line`, and the table its keys are under there, when it takes
+/// the line.
+fn config_file_of(line: &[String], cwd: &std::path::Path) -> Option<(PathBuf, Option<String>)> {
+    let words: Vec<OsString> = line.iter().map(OsString::from).collect();
+    let flags = crate::split_scope(&words).ok()?;
+    super::config::key_file(&flags.scope, flags.app.as_deref(), cwd)
 }
 
 /// The names one **global** vocabulary declares, each with `what` as its description: the
@@ -1061,6 +1094,13 @@ fn kind_of_metavar(name: &str, path: &[&str]) -> Option<ValueKind> {
             line: Vec::new(),
         });
     }
+    if name == "entry" && path == ["config", "rm"] {
+        // The list is the one at the key typed before it, which the caller fills in with the line.
+        return Some(ValueKind::ConfigEntries {
+            key: String::new(),
+            line: Vec::new(),
+        });
+    }
     let base = match name {
         "id" | "pid" | "session" => ValueKind::Sessions,
         "name" | "app" | "profile" | "sketch" => ValueKind::Apps,
@@ -1289,6 +1329,13 @@ fn cursor_value_kind(path: &[&str], before: &[String]) -> Option<ValueKind> {
     if let Some(ValueKind::ConfigKeys { verb, .. }) = kind {
         return Some(ValueKind::ConfigKeys {
             verb,
+            line: before.to_vec(),
+        });
+    }
+    // `config rm <key> <entry>`: an entry of the list at the key just named.
+    if matches!(kind, Some(ValueKind::ConfigEntries { .. })) {
+        return first_positional.map(|key| ValueKind::ConfigEntries {
+            key,
             line: before.to_vec(),
         });
     }
@@ -3144,6 +3191,66 @@ mod tests {
         assert_eq!(names_at_with(&["config", "get"], &["-g"], "b"), ["bb.k"]);
     }
 
+    /// `config rm <key>` completes an entry of the list at that key, in the file the line names,
+    /// under the app's own table when `--app` names one inline. One the verb would read as a flag
+    /// waits for a bare `--`, a value that is no text is left out, and the entry `config add` is
+    /// given is the caller's to type.
+    #[test]
+    fn an_entry_to_remove_is_completed_from_the_list_at_the_key() {
+        let _lock = env_lock();
+        let home = TmpDir::new();
+        let project = TmpDir::new();
+        std::fs::create_dir_all(home.join("sbx")).unwrap();
+        std::fs::write(
+            home.join("sbx").join("sbx.toml"),
+            "forward = [8080, \"9090:90\"]\n\
+             [fs]\ndeny = [\".env\", \"secrets/\", \".env\", \"--trust\"]\n\
+             [env]\nFOO = \"bar\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            project.join(config::PROJECT_CONFIG),
+            "[fs]\ndeny = [\"own/\"]\n[app.demo.fs]\ndeny = [\"demo/\"]\n",
+        )
+        .unwrap();
+        let _config_home = EnvVar::set("XDG_CONFIG_HOME", home.path());
+        let rm = |typed: &[&str], cursor: &str| names_at_with(&["config", "rm"], typed, cursor);
+        assert_eq!(rm(&["-g", "fs.deny"], ""), [".env", "secrets/"]);
+        assert_eq!(rm(&["fs.deny", "-g"], "s"), ["secrets/"]);
+        assert_eq!(
+            rm(&["-g", "fs.deny", "--"], ""),
+            ["--trust", ".env", "secrets/"]
+        );
+        assert_eq!(rm(&["-g", "forward"], ""), ["9090:90"]);
+        for (key, why) in [
+            ("env.FOO", "a value that is no list"),
+            ("fs", "a table"),
+            ("fs.readonly", "a key that is not there"),
+            ("fs..deny", "a key no verb reads"),
+        ] {
+            assert_eq!(rm(&["-g", key], ""), Vec::<String>::new(), "{why}");
+        }
+        // Past the entry, the verb takes nothing more.
+        assert_eq!(rm(&["-g", "fs.deny", ".env"], ""), Vec::<String>::new());
+        assert_eq!(
+            names_at_with(&["config", "add"], &["-g", "fs.deny"], ""),
+            Vec::<String>::new()
+        );
+
+        let of = |line: &[&str]| {
+            let line: Vec<String> = line.iter().map(|word| word.to_string()).collect();
+            let found = config_entry_values("fs.deny", &line, project.path());
+            found
+                .into_iter()
+                .map(|(entry, _)| entry)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(of(&["fs.deny"]), ["own/"]);
+        assert_eq!(of(&["-a", "demo", "fs.deny"]), ["demo/"]);
+        assert_eq!(of(&["-a", "bad/name", "fs.deny"]), Vec::<String>::new());
+        assert_eq!(of(&["--nope", "fs.deny"]), Vec::<String>::new());
+    }
+
     #[test]
     fn a_key_the_verb_would_read_as_a_flag_is_not_offered() {
         // A cloned `.sbx.toml` decides its own keys: `"--trust" = 1` completed `config set <TAB>`
@@ -3495,8 +3602,8 @@ mod tests {
         // (`kind_of_metavar` answers `<rule>` on `net unallow` and friends); an add takes
         // precisely the rule that is not in the list yet.
         "rule",
-        // A list entry being added to, or removed from, an arbitrary `config` key. The
-        // removal half is enumerable in principle, from the list at the key named first.
+        // A list entry `config add` is given: one that is not in the list yet. `config rm` takes
+        // one that is, and completes it.
         "entry", // A locator, not a local name: a URL to fetch, a flake ref to resolve.
         "url", "git-url", "ref",
         // An HTTP method. The proxy's rule grammar takes any verb rather than a closed

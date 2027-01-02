@@ -1158,6 +1158,25 @@ pub(crate) fn keys_for(
     keys
 }
 
+/// The text entries of the list a config file holds at `key`, relative to `under` as a key of
+/// [`keys_for`] is: what [`remove`] can take out by its text. An entry of another type is left out,
+/// and so is everything where the key holds no list or the file cannot be read.
+pub(crate) fn entries_at(path: &Path, under: Option<&str>, key: &str) -> Vec<String> {
+    let whole = match under {
+        Some(table) => format!("{table}.{key}"),
+        None => key.to_string(),
+    };
+    let (Ok(doc), Ok(segments)) = (read_or_empty(path), split_key(&whole)) else {
+        return Vec::new();
+    };
+    let (parents, leaf) = segments.split_at(segments.len() - 1);
+    let list = existing_parent(&doc, parents)
+        .and_then(|table| table.get(&leaf[0]))
+        .and_then(Item::as_array);
+    let entries = list.into_iter().flatten().filter_map(Value::as_str);
+    entries.map(str::to_string).collect()
+}
+
 /// The bytes the keys [`keys_for`] spells may run to in all: as many as a config file may hold.
 const KEYS_SPELLED_MAX: usize = super::safety::MAX_CONFIG_BYTES as usize;
 
