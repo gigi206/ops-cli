@@ -1064,67 +1064,6 @@ fn a_rule_write_that_changes_nothing_leaves_the_project_trusted() {
     }
 }
 
-/// The files trusted by location are answered, not given a marker.
-///
-/// The global config and the profiles under `apps/` carry no per-file gate: no reader looks for a
-/// marker on either, nor on the bundles and egress groups beside them
-/// ([`every_file_trusted_by_location_is_answered_so_by_each_trust_verb`]). If `sbx trust` wrote one
-/// anyway and said "trusted", `--show` would then report a verdict about a gate the loader never
-/// opens — and "changed since it was trusted" after the next edit of a file whose fields apply as
-/// soon as they are read. The editing verbs answer the same way. The witness is a project config in
-/// the same run, which still records one.
-#[test]
-fn a_file_trusted_by_location_is_told_so_rather_than_given_a_marker() {
-    let state = TmpDir::new("trust");
-    let config = TmpDir::new("trust");
-    let sbx_dir = config.path().join("sbx");
-    std::fs::create_dir_all(sbx_dir.join("apps")).unwrap();
-    let global = sbx_dir.join("sbx.toml");
-    std::fs::write(&global, b"network = \"deny\"\n").unwrap();
-    let profile = sbx_dir.join("apps/demo.toml");
-    std::fs::write(&profile, b"cmd = \"true\"\n").unwrap();
-
-    for path in [&global, &profile] {
-        let out = sbx()
-            .arg("trust")
-            .arg("--yes")
-            .arg(path)
-            .env("XDG_CONFIG_HOME", config.path())
-            .env("XDG_STATE_HOME", state.path())
-            .output()
-            .expect("spawn sbx trust");
-        let said = String::from_utf8_lossy(&out.stdout).into_owned()
-            + &String::from_utf8_lossy(&out.stderr);
-        assert!(out.status.success(), "{}: {said}", path.display());
-        assert!(
-            said.contains("trusted by location"),
-            "{}: {said}",
-            path.display()
-        );
-        assert_eq!(
-            marker_count(state.path()),
-            0,
-            "{}: nothing to record",
-            path.display()
-        );
-    }
-
-    // The witness: an ordinary project config still gets its marker.
-    let proj = TmpDir::new("trust");
-    let cfg = proj.path().join(".sbx.toml");
-    std::fs::write(&cfg, b"network = \"deny\"\n").unwrap();
-    let out = sbx()
-        .arg("trust")
-        .arg("--yes")
-        .arg(&cfg)
-        .env("XDG_CONFIG_HOME", config.path())
-        .env("XDG_STATE_HOME", state.path())
-        .output()
-        .expect("spawn sbx trust");
-    assert!(out.status.success());
-    assert_eq!(marker_count(state.path()), 1);
-}
-
 /// A config write says that its field waits for trust only where trusting the file would change
 /// what a load reads. A key the loader ignores, written under tables the file already held,
 /// applies no more once the file is trusted, and the write's own note has named it as ignored; so
@@ -2025,8 +1964,9 @@ fn a_file_the_projects_config_links_to_is_written_under_the_links_gate() {
 /// that writes or records trust, however its path is spelled: the global config and the files of
 /// `apps/`, `bundles/` and `net-groups/` beside it. Reached by `-c`, a write there says nothing of
 /// trust, `--trust` and `config edit --trust` say it is not needed, and `trust` and `untrust` that
-/// there is nothing to record or revoke. No marker is written: no reader consults one there, and a
-/// later write would read it as a gate a launch never stops at.
+/// there is nothing to record or revoke, and `trust --show` nothing to compare. No marker is
+/// written: no reader consults one there, and a later write would read it as a gate a launch never
+/// stops at, which `--show` would say has changed since it was trusted.
 ///
 /// Two witnesses keep the gate where it is: another project's `.sbx.toml` named with `-c`, and a
 /// project's `.sbx.toml` inside `apps/`, which a launch from that directory reads as its project,
@@ -2115,6 +2055,7 @@ fn every_file_trusted_by_location_is_answered_so_by_each_trust_verb() {
                     o("--yes"),
                 ],
                 vec![o("trust"), o("--yes"), path],
+                vec![o("trust"), o("--show"), path],
                 vec![o("untrust"), path],
             ] {
                 // From the start again, so a write is never one that changes nothing.
