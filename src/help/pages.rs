@@ -4362,17 +4362,29 @@ pub(super) const PAGES: &[Page] = &[
     },
     Page {
         path: &["plugins", "store", "info"],
-        synopsis: "sbx plugins store info <name> [--json]",
-        summary: "detail a configured remote store",
+        synopsis: "sbx plugins store info <name> [<plugin>] [--json]",
+        summary: "detail a configured remote store, or a plugin it lists",
         options: &[
             ("<name>", "the configured store to detail"),
-            ("--json", "emit the store and its catalogue as JSON"),
+            (
+                "<plugin>",
+                "a plugin it lists: what it asks to run, read and reach, before it is installed",
+            ),
+            (
+                "--json",
+                "emit the store and its catalogue, or the plugin, as JSON",
+            ),
         ],
         details: "Its origin URL, the pinned public key, whether that key was supplied or merely\n\
             accepted on first use, the accepted revision, and each plugin it lists, marked as\n\
             installed from this store or blocked by what holds the name or scheme. Reads only\n\
             the owner-only cache: no fetch, no network. Exits 1 when that catalogue cannot be\n\
-            read.",
+            read.\n\
+            \n\
+            With `<plugin>`, the page `sbx plugins info` has of an installed plugin, for the\n\
+            one an install would place: its manifest and its sandbox grant, as this host answers\n\
+            them. Nothing is placed. A plugin an install would refuse, because its content is not\n\
+            what the signed catalogue pins or is not what it lists, is refused here and exits 1.",
     },
     Page {
         path: &["plugins", "store", "rm"],

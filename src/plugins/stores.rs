@@ -1167,6 +1167,40 @@ pub(crate) fn gains_ahead(
     crate::plugins::gains_of(layout, plugin_name, &plugin_dir)
 }
 
+/// What a store's cached catalogue lists under `plugin_name`, and that plugin as it would be loaded
+/// once installed ([`crate::plugins::as_installed`]), with nothing placed. A build an install would
+/// refuse for its content, or for what the catalogue says of it, is refused here.
+pub(crate) fn listed_plugin(
+    layout: &crate::store::Layout,
+    store_name: &str,
+    plugin_name: &str,
+    unplaced: &mut Vec<String>,
+) -> Result<
+    (
+        crate::plugins::catalogue::CatalogueEntry,
+        crate::plugins::Plugin,
+    ),
+    String,
+> {
+    let (entry, plugin_dir) = verified_entry(layout, store_name, plugin_name)?;
+    let claim = claim_of(plugin_name, &entry);
+    let plugin = crate::plugins::as_installed(layout, &plugin_dir, &claim, unplaced)?;
+    Ok((entry, plugin))
+}
+
+/// What a catalogue's `entry` claims of the plugin it lists as `name`.
+fn claim_of<'a>(
+    name: &'a str,
+    entry: &'a crate::plugins::catalogue::CatalogueEntry,
+) -> crate::plugins::StoreClaim<'a> {
+    crate::plugins::StoreClaim {
+        name,
+        kind: entry.kind,
+        scheme: entry.scheme.as_deref(),
+        sha256: entry.sha256.clone(),
+    }
+}
+
 /// What a store's cached catalogue lists under `plugin_name`, and the directory of the checkout it
 /// lists it at, which holds the very content the signed catalogue pins.
 fn verified_entry(
@@ -1262,31 +1296,10 @@ fn place_plugin(
         key,
         sha256: Some(entry.sha256.clone()),
     };
-    if let Some(held) = held {
-        crate::plugins::replace_from_store(
-            layout,
-            &plugin_dir,
-            crate::plugins::StoreClaim {
-                name: plugin_name,
-                kind: entry.kind,
-                scheme: entry.scheme.as_deref(),
-                sha256: entry.sha256.clone(),
-            },
-            origin,
-            held,
-        )
-    } else {
-        crate::plugins::install_from_store(
-            layout,
-            &plugin_dir,
-            crate::plugins::StoreClaim {
-                name: plugin_name,
-                kind: entry.kind,
-                scheme: entry.scheme.as_deref(),
-                sha256: entry.sha256.clone(),
-            },
-            origin,
-        )
+    let claim = claim_of(plugin_name, &entry);
+    match held {
+        Some(held) => crate::plugins::replace_from_store(layout, &plugin_dir, claim, origin, held),
+        None => crate::plugins::install_from_store(layout, &plugin_dir, claim, origin),
     }
 }
 
@@ -4357,6 +4370,9 @@ mod tests {
         let err = install_plugin(&layout, "default", "pass").unwrap_err();
         assert!(err.contains("advertises scheme `vault://`"), "{err}");
         assert!(!layout.plugins_dir().join("pass").exists());
+        // And so is the page of it, which would otherwise describe another plugin.
+        let page = listed_plugin(&layout, "default", "pass", &mut Vec::new()).unwrap_err();
+        assert_eq!(page, err);
     }
 
     #[test]

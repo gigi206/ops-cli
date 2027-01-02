@@ -122,11 +122,11 @@ const READ_ONLY_VERBS: &[&[&str]] = &[
     &["app", "export", "nope"],
     &["test", "fs", "src"],
     &["test", "proc", "/bin/true"],
-    // The target is the one positional of `test net`, and a plugin's name that of `plugins info`
-    // and a store's that of `plugins store info`.
+    // The target is the one positional of `test net`, and a plugin's name that of `plugins info`;
+    // `plugins store info` takes a store's and a plugin's.
     &["test", "net", "https://example.invalid/"],
     &["plugins", "info", "vault"],
-    &["plugins", "store", "info", "nope"],
+    &["plugins", "store", "info", "nope", "kp"],
     &["net", "rules"],
     &["net", "pending"],
     &["net", "stats"],
@@ -593,7 +593,6 @@ fn a_name_only_verb_refuses_an_option_in_the_name_slot() {
     let home = TmpDir::new("argv");
     let cases: &[&[&str]] = &[
         &["plugins", "install", "--json"],
-        &["plugins", "store", "info", "--json"],
         &["plugins", "store", "rm", "--json"],
     ];
     for args in cases {

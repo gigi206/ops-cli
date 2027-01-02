@@ -4379,6 +4379,263 @@ fn the_dry_run_of_an_upgrade_answers_a_document() {
     assert_eq!(unread, (1, json!({"plugins": [], "all_read": false})));
 }
 
+/// What a store lists is told before anything of it is placed, and it is what an install then
+/// grants: for each kind of plugin, the page and the document of the one listed are those of the
+/// one installed, but for what stands in the place of its origin and its record.
+#[test]
+fn a_store_tells_what_a_plugin_asks_before_it_is_installed() {
+    use serde_json::Value;
+    if !common::git_works() {
+        skip_incapable!("skipping: no working git on PATH");
+        return;
+    }
+    let home = TmpDir::new("plugins");
+    let repo = TmpDir::new("plugins");
+    let listed = repo.path().join("plugins");
+    let grant = "[sandbox]\nprograms=[\"sh\", \"sbxunbuilt\"]\nallow_paths=[\"/etc/hostname\"]\n\
+                 allow_env=[\"DEMO_ONE\"]\nallow_env_paths=[\"DEMO_TWO\"]\n";
+    versioned_plugin(&listed, "vault", "kp", "1.2.0", "one");
+    let manifest = listed.join("vault/plugin.toml");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    let own = "network=true\nstate=true\nbrokers=[\"agent\"]\n";
+    std::fs::write(&manifest, format!("{text}{grant}{own}")).unwrap();
+    local_broker(&listed, "agent", grant);
+    local_signer(&listed, "stamp", "authorization", grant);
+    let key_file = home.path().join("signing-key");
+    let (url, key) = signed_store(home.path(), repo.path(), &key_file, None);
+    let add = ["plugins", "store", "add", "--name", "mine", "--url", &url];
+    run(&[&add[..], &["--key", &key]].concat(), home.path());
+
+    let page = |plugin: &str| run(&["plugins", "store", "info", "mine", plugin], home.path());
+    let told = |plugin: &str| {
+        let line = ["plugins", "store", "info", "mine", plugin, "--json"];
+        document(&line, home.path())
+    };
+    let before = ["vault", "agent", "stamp"].map(|plugin| (plugin, page(plugin), told(plugin)));
+    assert!(
+        !home.path().join("sbx/plugins").exists(),
+        "nothing is placed"
+    );
+    let vault = &before[0].1;
+    for line in [
+        "resolver plugin: vault\n",
+        "  scheme:      kp://\n",
+        "  version:     1.2.0\n",
+        "  listed by:   store 'mine' (rev 1)\n",
+        "    network:     true\n",
+        "    allow_paths:  /etc/hostname\n",
+        "(install it with: sbx plugins store install mine vault)\n",
+    ] {
+        assert!(vault.contains(line), "{line:?} in:\n{vault}");
+    }
+    let exec = home.path().join("sbx/plugins/vault/resolve");
+    assert!(
+        vault.contains(&format!("  exec:        {}\n", exec.display())),
+        "{vault}"
+    );
+    let state = home.path().join("sbx/plugin-state/vault");
+    assert!(vault.contains(&format!("({})", state.display())), "{vault}");
+    for absent in ["checkout", "origin:", "integrity:"] {
+        assert!(!vault.contains(absent), "{absent:?} in:\n{vault}");
+    }
+
+    // The program, the protocol, the auth point and the grant.
+    let asked = |page: &str| {
+        let (_, asked) = page.split_once("\n  exec:").expect("the program");
+        let kept = asked
+            .lines()
+            .filter(|line| !line.starts_with("(install it"));
+        kept.map(|line| format!("{line}\n")).collect::<String>()
+    };
+    let without = |mut told: Value, fields: &[&str]| {
+        for field in fields {
+            let held = told.as_object_mut().unwrap().remove(*field);
+            assert!(held.is_some(), "no `{field}` in {told:#}");
+        }
+        told
+    };
+    let entry = [
+        "store",
+        "rev",
+        "sha256",
+        "state",
+        "why",
+        "other_key",
+        "gains",
+        "refused",
+    ];
+    let record = ["healthy", "unhealthy_why", "dir", "origin", "integrity"];
+    for (plugin, listed_page, listed_document) in before {
+        let doc = &listed_document;
+        assert_eq!(doc["store"], "mine", "{doc:#}");
+        assert_eq!(doc["rev"], 1, "{doc:#}");
+        assert_eq!(doc["state"], "free", "{doc:#}");
+        assert!(
+            doc["sha256"].as_str().is_some_and(|d| d.len() == 64),
+            "{doc:#}"
+        );
+        run(
+            &["plugins", "store", "install", "mine", plugin],
+            home.path(),
+        );
+        let key = if plugin == "vault" { "kp" } else { plugin };
+        let installed = run(&["plugins", "info", key], home.path());
+        assert_eq!(asked(&listed_page), asked(&installed), "{plugin}");
+        let installed = document(&["plugins", "info", key, "--json"], home.path());
+        assert_eq!(
+            without(listed_document, &entry),
+            without(installed, &record),
+            "{plugin}"
+        );
+        // Once it is in place, its page says so and offers no install.
+        let page = page(plugin);
+        assert!(page.contains("(rev 1)  [installed]\n"), "{page}");
+        assert!(!page.contains("(install it with"), "{page}");
+        assert_eq!(told(plugin)["state"], "installed");
+    }
+
+    // A program the config names a package for is built by the install, and is no fault before.
+    run(&["plugins", "rm", "stamp"], home.path());
+    std::fs::write(
+        home.path().join("sbx/sbx.toml"),
+        "[plugin.stamp]\nprograms = { sbxunbuilt = \"nix:hello\" }\n",
+    )
+    .unwrap();
+    let built = "sbxunbuilt -> nix:hello configured, which an install builds\n";
+    let stamp = page("stamp");
+    assert!(stamp.contains(built), "{stamp}");
+
+    // What an install refuses has no page, and a word too many is refused.
+    let checkout = home.path().join("sbx/stores/mine/checkout/plugins");
+    std::fs::write(checkout.join("stamp/sign"), "other").unwrap();
+    for (words, exit, says) in [
+        (&["mine", "stamp"][..], 1, "does not match the catalogue"),
+        (&["mine", "none"], 1, "lists no plugin named `none`"),
+        (&["other", "stamp"], 2, "no store named `other`"),
+        (&["mine", "--stamp"], 2, "--stamp"),
+        (&["mine", "stamp", "agent"], 2, "agent"),
+    ] {
+        for json in [&[][..], &["--json"]] {
+            let line = [&["plugins", "store", "info"], words, json].concat();
+            let (code, out, err) = run_both(&line, home.path());
+            assert_eq!((code, out.as_str()), (exit, ""), "{line:?}: {err}");
+            assert!(err.contains(says), "{line:?}: {err}");
+        }
+    }
+    use std::os::unix::ffi::OsStrExt as _;
+    let word = std::ffi::OsStr::from_bytes(b"k\xff");
+    let mut line = sbx(&["plugins", "store", "info", "mine"], home.path());
+    let (code, out, err) = both(line.arg(word));
+    assert_eq!((code, out.as_str()), (2, ""), "{err}");
+}
+
+/// What sbx built for the plugin that holds a name is not said to be there for the other plugin a
+/// store lists under that name, and is once that one is in place.
+#[test]
+fn a_listed_plugin_is_not_given_what_was_built_for_the_holder_of_its_name() {
+    use std::os::unix::fs::PermissionsExt as _;
+    if !common::git_works() {
+        skip_incapable!("skipping: no working git on PATH");
+        return;
+    }
+    let home = TmpDir::new("plugins");
+    let repo = TmpDir::new("plugins");
+    let held = TmpDir::new("plugins");
+    let grant = "[sandbox]\nprograms=[\"sbxnosuchprog\"]\n";
+    local_signer(
+        &repo.path().join("plugins"),
+        "stamp",
+        "authorization",
+        grant,
+    );
+    let source = local_signer(held.path(), "stamp", "x-other", grant);
+    let (nix_bin, nix) = building_nix(held.path(), home.path());
+    let on = |line: &[&str]| {
+        let (code, out, err) = both(sbx(line, home.path()).env(nix_bin, &nix));
+        assert_eq!(code, 0, "{line:?}:\n{out}{err}");
+        out
+    };
+    let (url, key) = signed_store(home.path(), repo.path(), &home.path().join("key"), None);
+    let add = ["plugins", "store", "add", "--name", "mine", "--url", &url];
+    run(&[&add[..], &["--key", &key]].concat(), home.path());
+    std::fs::write(
+        home.path().join("sbx/sbx.toml"),
+        "[plugin.stamp]\nprograms = { sbxnosuchprog = \"nix:hello\" }\n",
+    )
+    .unwrap();
+    on(&["plugins", "install", source.to_str().unwrap()]);
+    assert!(on(&["plugins", "info", "stamp"]).contains("(provisioned)"));
+
+    let ask = ["plugins", "store", "info", "mine", "stamp"];
+    let told = |line: &[&str]| -> serde_json::Value {
+        serde_json::from_str(&on(&[line, &["--json"]].concat())).expect("a document")
+    };
+    let page = on(&ask);
+    assert!(page.contains("[name taken by "), "{page}");
+    assert!(
+        page.contains("sbxnosuchprog -> nix:hello configured, which an install builds\n"),
+        "{page}"
+    );
+    assert!(!page.contains("nix closure"), "{page}");
+    assert!(!page.contains("(install it with"), "{page}");
+    let doc = told(&ask);
+    assert_eq!(doc["state"], "taken", "{doc:#}");
+    let program = &doc["host"]["programs"][0];
+    assert!(
+        program["from"].is_null() && program["path"].is_null(),
+        "{doc:#}"
+    );
+
+    on(&["plugins", "rm", "stamp"]);
+    on(&["plugins", "store", "install", "mine", "stamp"]);
+    let page = on(&ask);
+    assert!(page.contains("(provisioned)"), "{page}");
+    assert!(page.contains("nix closure: 2 store paths"), "{page}");
+    assert_eq!(told(&ask)["host"]["programs"][0]["from"], "provisioned");
+
+    // Where a directory of plugins cannot be read, nothing tells that the name is free.
+    on(&["plugins", "rm", "stamp"]);
+    assert!(on(&ask).contains("(install it with"));
+    let placed = home.path().join("sbx/plugins");
+    std::fs::set_permissions(&placed, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let readable = std::fs::read_dir(&placed).is_ok();
+    let unread = (!readable).then(|| (on(&ask), told(&ask)));
+    std::fs::set_permissions(&placed, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let Some((page, doc)) = unread else {
+        skip_incapable!("skipping: this process reads a directory without a read bit");
+        return;
+    };
+    assert!(!page.contains("(install it with"), "{page}");
+    assert!(doc["state"].is_null(), "{doc:#}");
+}
+
+/// A path the plugin asks for that this host has no place for is said with its page, as it is once
+/// it is installed: the grant shown is the one without it.
+#[test]
+fn the_page_of_a_listed_plugin_says_what_it_is_loaded_without() {
+    if !common::git_works() {
+        skip_incapable!("skipping: no working git on PATH");
+        return;
+    }
+    let home = TmpDir::new("plugins");
+    let repo = TmpDir::new("plugins");
+    let plugin = local_plugin(&repo.path().join("plugins"), "kp", "kp");
+    let manifest = plugin.join("plugin.toml");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    let grant = "[sandbox]\nallow_paths=[\"$XDG_RUNTIME_DIR/x\"]\n";
+    std::fs::write(&manifest, format!("{text}version=\"1.0.0\"\n{grant}")).unwrap();
+    let (url, key) = signed_store(home.path(), repo.path(), &home.path().join("key"), None);
+    let add = ["plugins", "store", "add", "--name", "mine", "--url", &url];
+    run(&[&add[..], &["--key", &key]].concat(), home.path());
+    for json in [&[][..], &["--json"]] {
+        let line = [&["plugins", "store", "info", "mine", "kp"], json].concat();
+        let mut asked = sbx(&line, home.path());
+        let (code, out, err) = both(asked.env_remove("XDG_RUNTIME_DIR"));
+        assert_eq!(code, 0, "{err}");
+        assert!(err.contains("$XDG_RUNTIME_DIR is not set"), "{out}{err}");
+    }
+}
+
 /// Beside what a manifest asks, `info --json` says what this host has for it, for every kind of
 /// plugin: where each program is found, and the entries of `[plugin.<name>]` with why one is left
 /// out. Of a config that cannot be read it says that, and what it can still say.

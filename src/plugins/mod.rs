@@ -1253,11 +1253,51 @@ pub(crate) struct StoreClaim<'a> {
     pub(crate) sha256: String,
 }
 
+impl StoreClaim<'_> {
+    /// Refuse a `plugin` that is not the one this claims: a divergence means the listing does not
+    /// describe what would be installed.
+    fn holds_of(&self, plugin: &Plugin) -> Result<(), String> {
+        if plugin.name() != self.name {
+            return Err(format!(
+                "the store lists this plugin as `{}`, but its manifest declares `name = \"{}\"` \
+                 — refusing the mismatch",
+                self.name,
+                plugin.name()
+            ));
+        }
+        // The type is reconciled before the scheme, because it decides whether a scheme is even
+        // the right question. A listing that describes one kind and a manifest that is another is
+        // not the plugin that was browsed, whatever its name says.
+        if plugin.type_token() != self.kind.token() {
+            return Err(format!(
+                "the store lists this plugin as a `{}`, but its manifest declares `type = \"{}\"` \
+                 — refusing the mismatch",
+                self.kind.token(),
+                plugin.type_token()
+            ));
+        }
+        match (plugin.scheme(), self.scheme) {
+            (Some(scheme), Some(want)) if scheme == want => Ok(()),
+            (Some(scheme), Some(want)) => Err(format!(
+                "the store advertises scheme `{want}://`, but the plugin's manifest claims \
+                 `{scheme}://` — refusing the mismatch"
+            )),
+            (None, None) => Ok(()),
+            // Unreachable through a parsed catalogue, which holds a listing to the same rule the
+            // manifest is held to. Refused rather than assumed, since a claim is a caller's.
+            (scheme, want) => Err(format!(
+                "the store's listing and the plugin's manifest disagree about a scheme \
+                 ({want:?} vs {scheme:?}) — refusing the mismatch"
+            )),
+        }
+    }
+}
+
 /// A validated plugin of any type. They are indexed differently (a resolver by the scheme it
 /// claims, a broker and a signer by their name) and run under different contracts, so discovery
 /// hands back which one it read rather than a single widened struct that would have to carry all.
 #[derive(Debug)]
-enum Plugin {
+pub(crate) enum Plugin {
     Resolver(Box<ResolverPlugin>),
     Broker(Box<broker::BrokerPlugin>),
     Signer(Box<signer::SignerPlugin>),
@@ -1306,6 +1346,20 @@ impl Plugin {
             Plugin::Broker(p) => &p.exec,
             Plugin::Signer(p) => &p.exec,
         }
+    }
+
+    /// Have the plugin be the one at `dir`: its directory and its executable in it, which are all
+    /// a manifest's plugin takes from where the manifest was read.
+    fn move_to(&mut self, dir: &Path) {
+        let (at, exec) = match self {
+            Plugin::Resolver(p) => (&mut p.dir, &mut p.exec),
+            Plugin::Broker(p) => (&mut p.dir, &mut p.exec),
+            Plugin::Signer(p) => (&mut p.dir, &mut p.exec),
+        };
+        if let Ok(moved) = exec.strip_prefix(&*at).map(|inside| dir.join(inside)) {
+            *exec = moved;
+        }
+        *at = dir.to_path_buf();
     }
 
     /// Whether the executable would be accepted by a runner. Applied to the *staged* copy during
@@ -1872,7 +1926,7 @@ pub(crate) fn gains_of(
     source: &Path,
 ) -> Result<Vec<String>, String> {
     let exp = Expansion::from_env();
-    let after = load_source(source, &exp)?;
+    let after = load_source(source, &exp, &mut Vec::new())?;
     let before = installed_at(&layout.plugins_dir().join(name), &exp);
     Ok(gains::gained(before.as_ref(), &after))
 }
@@ -1882,10 +1936,30 @@ fn installed_at(dest: &Path, exp: &Expansion) -> Option<Plugin> {
     load_one(dest, exp, &mut Vec::new()).ok().flatten()
 }
 
+/// What a store lists at `source` as it would be loaded once it is installed, with nothing placed:
+/// its directory is the one an install gives it, which its private state is filed under. What the
+/// store claims of it is checked as an install checks it. Each path it asks to read that this host
+/// has no place for adds a line to `unplaced`.
+pub(crate) fn as_installed(
+    layout: &crate::store::Layout,
+    source: &Path,
+    claim: &StoreClaim<'_>,
+    unplaced: &mut Vec<String>,
+) -> Result<Plugin, String> {
+    let mut plugin = load_source(source, &Expansion::from_env(), unplaced)?;
+    claim.holds_of(&plugin)?;
+    plugin.move_to(&layout.plugins_dir().join(claim.name));
+    Ok(plugin)
+}
+
 /// The plugin at `source`, which is about to be installed, or why it is none. What it would be
-/// loaded without is told of the copy that is placed.
-fn load_source(source: &Path, exp: &Expansion) -> Result<Plugin, String> {
-    load_one(source, exp, &mut Vec::new())
+/// loaded without is added to `unplaced`; an install tells it of the copy that is placed.
+fn load_source(
+    source: &Path,
+    exp: &Expansion,
+    unplaced: &mut Vec<String>,
+) -> Result<Plugin, String> {
+    load_one(source, exp, unplaced)
         .map_err(|e| {
             format!(
                 "{} is not a usable plugin: {e}",
@@ -2110,50 +2184,14 @@ fn install_inner(
 
     // Validate the source up front (fail fast, before copying): a real plugin with a sound manifest
     // and a runnable executable. This also yields the name and scheme the install keys on.
-    let probe = load_source(source, &exp)?;
+    let probe = load_source(source, &exp, &mut Vec::new())?;
 
     // Reconcile a store catalogue's advertised identity against the authoritative manifest before
     // anything else: a divergence means the listing does not describe what would be installed, so
     // refuse it by name rather than silently placing a different plugin (or one claiming a different
     // scheme than was browsed).
     if let Some(claim) = &expect {
-        if probe.name() != claim.name {
-            return Err(format!(
-                "the store lists this plugin as `{}`, but its manifest declares `name = \"{}\"` \
-                 — refusing the mismatch",
-                claim.name,
-                probe.name()
-            ));
-        }
-        // The type is reconciled before the scheme, because it decides whether a scheme is even
-        // the right question. A listing that describes one kind and a manifest that is another is
-        // not the plugin that was browsed, whatever its name says.
-        if probe.type_token() != claim.kind.token() {
-            return Err(format!(
-                "the store lists this plugin as a `{}`, but its manifest declares `type = \"{}\"` \
-                 — refusing the mismatch",
-                claim.kind.token(),
-                probe.type_token()
-            ));
-        }
-        match (probe.scheme(), claim.scheme) {
-            (Some(scheme), Some(want)) if scheme == want => {}
-            (Some(scheme), Some(want)) => {
-                return Err(format!(
-                    "the store advertises scheme `{want}://`, but the plugin's manifest claims \
-                     `{scheme}://` — refusing the mismatch"
-                ));
-            }
-            (None, None) => {}
-            // Unreachable through a parsed catalogue, which holds a listing to the same rule the
-            // manifest is held to. Refused rather than assumed, since `expect` is a caller's claim.
-            (probe_scheme, want) => {
-                return Err(format!(
-                    "the store's listing and the plugin's manifest disagree about a scheme \
-                     ({want:?} vs {probe_scheme:?}) — refusing the mismatch"
-                ));
-            }
-        }
+        claim.holds_of(&probe)?;
     }
 
     // A local source is checked up front (fail fast, before anything is copied), but against a
@@ -7129,6 +7167,25 @@ mod tests {
         let (reg, _w) = load(&layout.plugins_dir());
         assert_eq!(reg.resolver("kp").map(|p| p.name.as_str()), Some("kp"));
         assert_eq!(integrity(&layout, "kp"), Integrity::Intact);
+    }
+
+    /// A claim that gives a resolver no scheme describes another plugin than the one it names. No
+    /// catalogue that parses makes one, and a claim is a caller's.
+    #[test]
+    fn a_resolver_claimed_without_its_scheme_is_refused() {
+        let data = crate::testutil::TmpDir::new();
+        let src_root = crate::testutil::TmpDir::new();
+        let layout = crate::store::Layout::under(data.path());
+        let manifest = "name=\"kp\"\ntype=\"resolver\"\nscheme=\"kp\"\nexec=\"resolve\"\n";
+        let listed = source_plugin(src_root.path(), "v1", manifest, 0o755);
+        let whole = resolver_claim(&listed, "kp", "kp");
+        as_installed(&layout, &listed, &whole, &mut Vec::new()).expect("the claim holds");
+        let claim = StoreClaim {
+            scheme: None,
+            ..whole
+        };
+        let err = as_installed(&layout, &listed, &claim, &mut Vec::new()).expect_err("no scheme");
+        assert!(err.contains("disagree about a scheme"), "{err}");
     }
 
     /// The catalogue's digest is checked again on the staged copy, the bytes that get placed. The

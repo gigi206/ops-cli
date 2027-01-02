@@ -87,6 +87,7 @@ sbx plugins store install <store> <plugin>   # install a plugin the store lists 
 sbx plugins store verify <name> --key <hex|@file>   # confirm its key against one obtained elsewhere
 sbx plugins store rekey <name> (--key <hex|@file> | --trust) [--yes]   # the store rotated its key
 sbx plugins store info <name>         # origin URL, pinned key, accepted rev, listed plugins
+sbx plugins store info <name> <plugin>   # what a plugin it lists asks for, before installing it
 sbx plugins store rm <name>           # remove a configured store
 sbx plugins store publish <dir> --key <key-file> [--rev <n>]   # the signer (operator tool)
 ```
@@ -122,6 +123,21 @@ refusal if you try:
 sbx: cannot install plugin: a plugin named `kp` is already installed
 (from store 'mine') — remove it first with `sbx plugins rm kp`
 ```
+
+## What a plugin asks for, before installing it
+
+A signature says who published a plugin, not what it reaches. `sbx plugins store info <name>
+<plugin>` says that, from the checkout sbx already holds: the programs the plugin runs, the paths
+and the variables it reads, whether it reaches the network or keeps a state of its own, and for a
+[broker](broker) or a [signer](signer) what it is handed of a credential.
+
+```
+sbx plugins store info mine kp
+```
+
+It is the page `sbx plugins info` has of an installed plugin, and an install grants what it shows.
+The content is held to the digest the signed catalogue pins before the manifest is read, as an
+install holds it, so the page is about the build that would be placed or there is none.
 
 ## When the store lists something else
 

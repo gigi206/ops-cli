@@ -134,6 +134,11 @@ build may do that the installed one cannot, as `upgrade` says it. `refused` says
 cannot be read for them, its content not being what the signed catalogue pins or its manifest not
 being valid: an upgrade refuses it too, and `gains` is null. Each is null for any other entry.
 
+`store info <name> <plugin>` gives the document of `info`, `host` included, with the `store` and the
+revision (`rev`) that list the plugin, the `sha256` its catalogue pins, and the `state`, `why`,
+`other_key`, `gains` and `refused` of its entry. What is recorded at an install has no place there:
+`healthy`, `unhealthy_why`, `dir`, `origin` and `integrity`.
+
 A resolver is named by the `scheme://` it claims. A [broker](../configuration/broker)
 claims none, so `info` takes the name `[broker.<name>]` binds, and its page adds the
 protocol facts a launch acts on (the framing, the frame ceiling, how long `sbx` waits
@@ -184,7 +189,7 @@ sbx plugins store update [name]
 sbx plugins store install <store> <plugin>
 sbx plugins store verify <name> --key <hex|@file>
 sbx plugins store rekey <name> (--key <hex|@file> | --trust) [--yes]
-sbx plugins store info <name> [--json]
+sbx plugins store info <name> [<plugin>] [--json]
 sbx plugins store rm <name>
 sbx plugins store publish <dir> --key <key-file> [--rev <n>]
 ```
@@ -198,9 +203,16 @@ sbx plugins store publish <dir> --key <key-file> [--rev <n>]
 | `verify <name> --key <hex\|@file>` | confirm a store's pinned key against one obtained from a source the store does not control |
 | `rekey <name> (--key \| --trust) [--yes]` | replace the pinned key when a store rotated its signing key: prints a security alert and asks a terminal to confirm |
 | `info <name>` | detail a configured store, how its key was trusted, and the plugins it lists |
+| `info <name> <plugin>` | detail a plugin it lists, before it is installed: its manifest and its sandbox grant |
 | `rm <name>` | remove a configured store |
 | `publish <dir> --key <key-file>` | **operator tool**: sign a store repository, `<dir>`, with the plugins under its `plugins/` directory. A key file that is not there is generated: check the path, since a mistyped one signs the store with a new key, which every consumer then refuses |
 | `publish --rev <n>` | pin this publish at revision `n`: a non-negative integer, refused otherwise |
+
+`info <name> <plugin>` is the page `sbx plugins info` has of an installed plugin, read from the
+cached checkout: what the plugin runs, reads and reaches is known before anything of it is placed.
+In the place of its origin and its integrity, it names the store that lists it, with the mark its
+listing gives the plugin. A plugin an install would refuse, because its content is not what the
+signed catalogue pins or is not what the catalogue says of it, is refused here too, and exits 1.
 
 A store whose key was accepted rather than supplied is flagged
 `[key not confirmed elsewhere]`, with the `verify` command to close it on the next line. The catalogue's

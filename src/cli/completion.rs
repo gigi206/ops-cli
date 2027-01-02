@@ -1291,7 +1291,7 @@ fn cursor_value_kind(path: &[&str], before: &[String]) -> Option<ValueKind> {
             line: before.to_vec(),
         });
     }
-    // `plugins store install <store> <plugin>`: the second operand is a plugin of the
+    // `plugins store install <store> <plugin>`, and `info`: the second operand is a plugin of the
     // store just named, asked of that store's signed catalogue.
     if matches!(kind, Some(ValueKind::InstalledPlugins))
         && path.len() >= 2
@@ -2839,10 +2839,13 @@ mod tests {
         assert!(names.contains(&"hub".to_string()), "stores: {names:?}");
 
         // ... and the store's catalogue plugins answer after its name, with versions.
-        assert_eq!(
-            cursor_value_kind(&["plugins", "store", "install"], &words(&["hub"])),
-            Some(ValueKind::Catalogue("hub".to_string()))
-        );
+        for verb in ["install", "info"] {
+            assert_eq!(
+                cursor_value_kind(&["plugins", "store", verb], &words(&["hub"])),
+                Some(ValueKind::Catalogue("hub".to_string())),
+                "{verb}"
+            );
+        }
         let cat: Vec<String> = registry_values(&ValueKind::Catalogue("hub".to_string()))
             .into_iter()
             .map(|(n, d)| format!("{n}={d}"))

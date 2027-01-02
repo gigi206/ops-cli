@@ -1281,16 +1281,24 @@ fn plugins_store(args: &[OsString]) -> ExitCode {
         Some("verify") => plugins_store_verify(&args[1..]),
         Some("rekey") => plugins_store_rekey(&args[1..]),
         Some("info") => {
+            const PATH: &[&str] = &["plugins", "store", "info"];
             let (json, rest) = crate::split_json_flag(&args[1..]);
-            match crate::cli::reject_option_as_name(&["plugins", "store", "info"], rest.first())
-                .and_then(|()| {
-                    crate::cli::reject_extra(
-                        &["plugins", "store", "info"],
-                        rest.get(1..).unwrap_or(&[]),
-                    )
-                }) {
+            let (name, plugin) = (rest.first(), rest.get(1));
+            match crate::cli::reject_option_as_name(PATH, name)
+                .and_then(|()| crate::cli::reject_option_as_name(PATH, plugin))
+                .and_then(|()| crate::cli::reject_extra(PATH, rest.get(2..).unwrap_or(&[])))
+            {
                 Err(code) => code,
-                Ok(()) => plugins_store_info(rest.first().and_then(|a| a.to_str()), json),
+                Ok(()) => match plugin.map(|word| word.to_str()) {
+                    // Read as no plugin named, it would answer for the whole store.
+                    Some(None) => {
+                        diag::error("sbx: plugins store info: argument is not valid UTF-8");
+                        ExitCode::from(2)
+                    }
+                    plugin => {
+                        plugins_store_info(name.and_then(|a| a.to_str()), plugin.flatten(), json)
+                    }
+                },
             }
         }
         Some("rm") => {
@@ -1907,11 +1915,12 @@ fn plugins_store_install(args: &[OsString]) -> ExitCode {
     }
 }
 
-/// `sbx plugins store info <name> [--json]`: a configured remote store in detail — its origin URL,
-/// the pinned public key, the accepted catalogue revision, and each plugin it lists. Reads only the
-/// owner-only cache (trusted by location): no fetch, no network. What it lists is the answer, so a
-/// catalogue that cannot be read fails it.
-fn plugins_store_info(name: Option<&str>, json: bool) -> ExitCode {
+/// `sbx plugins store info <name> [<plugin>] [--json]`: a configured remote store in detail — its
+/// origin URL, the pinned public key, the accepted catalogue revision, and each plugin it lists —
+/// or one of those plugins ([`info_of_a_listed_plugin`]). Reads only the owner-only cache (trusted
+/// by location): no fetch, no network. What it lists is the answer, so a catalogue that cannot be
+/// read fails it.
+fn plugins_store_info(name: Option<&str>, plugin: Option<&str>, json: bool) -> ExitCode {
     let Some(name) = name else {
         diag::error(&format!(
             "sbx: usage: {}",
@@ -1930,6 +1939,9 @@ fn plugins_store_info(name: Option<&str>, json: bool) -> ExitCode {
             return store_failure(&layout, name);
         }
     };
+    if let Some(plugin) = plugin {
+        return info_of_a_listed_plugin(&layout, &cfg, plugin, json);
+    }
     let catalogue = stores::cached_catalogue(&layout, name);
     if json {
         let installed = InstalledIndex::scan(&layout);
@@ -1981,12 +1993,85 @@ fn plugins_store_info(name: Option<&str>, json: bool) -> ExitCode {
                 "    ",
                 &pal,
             );
+            outln!(
+                "  {dim}(see what one asks for with: sbx plugins store info {name} <plugin>){r}"
+            );
             outln!("  {dim}(install one with: sbx plugins store install {name} <plugin>){r}");
         }
         Err(why) => {
             diag::error(&format!("sbx: store '{name}': {why}"));
             return ExitCode::FAILURE;
         }
+    }
+    ExitCode::SUCCESS
+}
+
+/// `sbx plugins store info <name> <plugin>`: what a plugin the store `cfg` lists declares and asks
+/// to reach, before anything of it is placed. It is the page [`plugins_info`] has of an installed
+/// one, read from the checkout the signed catalogue pins.
+fn info_of_a_listed_plugin(
+    layout: &store::Layout,
+    cfg: &stores::Configured,
+    name: &str,
+    json: bool,
+) -> ExitCode {
+    let store = cfg.name.as_str();
+    let mut unplaced = Vec::new();
+    let (entry, plugin) = match stores::listed_plugin(layout, store, name, &mut unplaced) {
+        Ok(listed) => listed,
+        Err(why) => {
+            diag::error(&format!("sbx: {why}"));
+            return ExitCode::FAILURE;
+        }
+    };
+    for line in &unplaced {
+        diag::warn(line);
+    }
+    let installed = InstalledIndex::scan(layout);
+    let listed = Listed::of(name, &entry);
+    if json {
+        let here = config_here(GRANT_UNREAD);
+        let here = here.as_ref();
+        let (mut doc, dir, grant) = match &plugin {
+            plugins::Plugin::Resolver(p) => (resolver_document(p), &p.dir, &p.sandbox),
+            plugins::Plugin::Broker(p) => (broker_document(p, here), &p.dir, &p.sandbox),
+            plugins::Plugin::Signer(p) => (signer_document(p), &p.dir, &p.sandbox),
+        };
+        let built = listed
+            .in_place_from(store, &installed)
+            .then_some(dir.as_path());
+        doc["host"] = host_document(layout, built, name, grant, here);
+        // How it stands here, in the fields the listing of the store has for it.
+        let row = listed.document(layout, store, &installed);
+        for field in ["sha256", "state", "why", "other_key", "gains", "refused"] {
+            doc[field] = row[field].clone();
+        }
+        doc["store"] = store.into();
+        doc["rev"] = cfg.locked_rev.into();
+        return match crate::print_json("plugins store info", &doc) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(code) => code,
+        };
+    }
+    let pal = style::Palette::for_stream(std::io::stdout().is_terminal());
+    let standing = listed.standing(store, &installed);
+    let tree = Tree::Listed {
+        store,
+        rev: cfg.locked_rev,
+        marker: standing.marker(&pal),
+        in_place: listed.in_place_from(store, &installed),
+    };
+    match &plugin {
+        plugins::Plugin::Resolver(p) => info_resolver(layout, p, &tree, &pal),
+        plugins::Plugin::Broker(p) => info_broker(layout, p, &tree, &pal),
+        plugins::Plugin::Signer(p) => info_signer(layout, p, &tree, &pal),
+    }
+    if installed.whole && standing == Standing::Free {
+        outln!(
+            "{}(install it with: sbx plugins store install {store} {name}){}",
+            pal.dim,
+            pal.reset
+        );
     }
     ExitCode::SUCCESS
 }
@@ -2291,6 +2376,60 @@ impl Listed<'_> {
     }
 }
 
+impl<'a> Listed<'a> {
+    /// The plugin a catalogue lists as `name`.
+    fn of(name: &'a str, entry: &'a catalogue::CatalogueEntry) -> Self {
+        Listed {
+            name,
+            kind: entry.kind,
+            scheme: entry.scheme.as_deref(),
+            version: Some(&entry.version),
+            description: Some(&entry.description),
+            sha256: Some(&entry.sha256),
+        }
+    }
+
+    /// How it stands on this machine, listed by `store`.
+    fn standing(&self, store: &str, installed: &InstalledIndex) -> Standing {
+        installed.standing(self.name, self.scheme, self.version, self.sha256, store)
+    }
+
+    /// It as a document, listed by `store`.
+    fn document(
+        &self,
+        layout: &store::Layout,
+        store: &str,
+        installed: &InstalledIndex,
+    ) -> serde_json::Value {
+        // An entry nothing known stands in the way of may still be held by a plugin that could not
+        // be read.
+        let standing = self.standing(store, installed);
+        let untold = !installed.whole && standing == Standing::Free;
+        let standing = (!untold).then_some(standing);
+        let told = standing.as_ref().map(Standing::told);
+        let other = matches!(standing, Some(Standing::OtherBuild(_)));
+        let gains = other.then(|| stores::gains_ahead(layout, store, self.name));
+        let held = installed.by_name.get(self.name);
+        // Told of the build it was as well: files that changed are put back from the store, whose
+        // key is then the one the plugin comes under.
+        let here = other || standing == Some(Standing::Installed);
+        let other_key = here.then(|| held.is_some_and(|held| held.other_key));
+        serde_json::json!({
+            "name": self.name,
+            "kind": self.kind.token(),
+            "scheme": self.scheme,
+            "version": self.version.map(plugins::shown_version),
+            "description": self.description.map(plugins::shown_description),
+            "sha256": self.sha256,
+            "state": told.map(|(state, _)| state),
+            "why": told.and_then(|(_, why)| why),
+            "other_key": other_key,
+            "gains": gains.as_ref().and_then(|gains| gains.as_ref().ok()),
+            "refused": gains.as_ref().and_then(|gains| gains.as_ref().err()),
+        })
+    }
+}
+
 /// Print one source's entries at `indent`, keeping only the installed ones when asked, and return
 /// how many were shown — so the caller can say a source has nothing installed rather than leaving a
 /// bare heading. Every entry carries the marker that says whether it is in place, or what holds its
@@ -2321,8 +2460,7 @@ fn print_listed(
         if let Some(v) = e.version.filter(|v| !v.is_empty()) {
             out!("  v{}", plugins::shown_version(v));
         }
-        let standing = installed.standing(e.name, e.scheme, e.version, e.sha256, store);
-        outln!("{}", standing.marker(pal));
+        outln!("{}", e.standing(store, installed).marker(pal));
         if let Some(d) = e.description.filter(|d| !d.is_empty()) {
             outln!("{indent}  {dim}{}{r}", plugins::shown_description(d));
         }
@@ -2385,14 +2523,7 @@ fn catalogue_label(e: &catalogue::CatalogueEntry) -> String {
 fn listed_from_catalogue(cat: &catalogue::Catalogue) -> Vec<Listed<'_>> {
     cat.plugins
         .iter()
-        .map(|(name, e)| Listed {
-            name,
-            kind: e.kind,
-            scheme: e.scheme.as_deref(),
-            version: Some(&e.version),
-            description: Some(&e.description),
-            sha256: Some(&e.sha256),
-        })
+        .map(|(name, e)| Listed::of(name, e))
         .collect()
 }
 
@@ -2410,34 +2541,7 @@ fn store_document(
         Ok(cat) => listed_from_catalogue(cat)
             .iter()
             .filter(|e| !only_installed || e.in_place_from(name, installed))
-            .map(|e| {
-                // An entry nothing known stands in the way of may still be held by a plugin that
-                // could not be read.
-                let standing = installed.standing(e.name, e.scheme, e.version, e.sha256, name);
-                let untold = !installed.whole && standing == Standing::Free;
-                let standing = (!untold).then_some(standing);
-                let told = standing.as_ref().map(Standing::told);
-                let other = matches!(standing, Some(Standing::OtherBuild(_)));
-                let gains = other.then(|| stores::gains_ahead(layout, name, e.name));
-                let held = installed.by_name.get(e.name);
-                // Told of the build it was as well: files that changed are put back from the store,
-                // whose key is then the one the plugin comes under.
-                let here = other || standing == Some(Standing::Installed);
-                let other_key = here.then(|| held.is_some_and(|held| held.other_key));
-                serde_json::json!({
-                    "name": e.name,
-                    "kind": e.kind.token(),
-                    "scheme": e.scheme,
-                    "version": e.version.map(plugins::shown_version),
-                    "description": e.description.map(plugins::shown_description),
-                    "sha256": e.sha256,
-                    "state": told.map(|(state, _)| state),
-                    "why": told.and_then(|(_, why)| why),
-                    "other_key": other_key,
-                    "gains": gains.as_ref().and_then(|gains| gains.as_ref().ok()),
-                    "refused": gains.as_ref().and_then(|gains| gains.as_ref().err()),
-                })
-            })
+            .map(|e| e.document(layout, name, installed))
             .collect(),
         Err(_) => Vec::new(),
     };
@@ -3398,39 +3502,73 @@ fn plugins_info(key: Option<&str>, json: bool) -> ExitCode {
     tell_unplaced(&registry, p.dir_name());
     if json {
         let here = config_here(GRANT_UNREAD);
-        let on_host = host_document(&layout, &p.dir, &p.name, &p.sandbox, here.as_ref());
+        let on_host = host_document(&layout, Some(&p.dir), &p.name, &p.sandbox, here.as_ref());
         let doc = resolver_document(p);
         return print_info_json(&layout, p.dir_name(), p.check_exec(), doc, on_host);
     }
+    info_resolver(&layout, p, &Tree::Placed(p.check_exec()), &pal);
+    ExitCode::SUCCESS
+}
+
+/// What the page of a plugin is about, which decides what it says of the files beside the manifest.
+enum Tree<'a> {
+    /// The plugin that is installed, with why sbx would not run its program when it would not.
+    Placed(Result<(), String>),
+    /// The one a store lists at this revision, whose files are still those of the store.
+    Listed {
+        store: &'a str,
+        rev: u64,
+        /// How it stands on this machine, as the listing of the store marks it.
+        marker: String,
+        /// Whether what its name holds here is a build of it, which was installed from that store.
+        in_place: bool,
+    },
+}
+
+impl Tree<'_> {
+    /// The directory the programs sbx built for the plugin of `dir` are found by, or `None` when
+    /// those built under that name are another plugin's.
+    fn built<'a>(&self, dir: &'a Path) -> Option<&'a Path> {
+        match self {
+            Tree::Placed(_) => Some(dir),
+            Tree::Listed { in_place, .. } => in_place.then_some(dir),
+        }
+    }
+}
+
+/// The page of a resolver plugin: its scheme and its sandbox grant.
+fn info_resolver(
+    layout: &store::Layout,
+    p: &plugins::ResolverPlugin,
+    tree: &Tree<'_>,
+    pal: &style::Palette,
+) {
     let (h, n, err, r) = (pal.head, pal.name, pal.err, pal.reset);
     outln!("{h}resolver plugin:{r} {n}{}{r}", p.name);
     outln!("  scheme:      {n}{}://{r}", p.scheme);
     print_about(
-        &layout,
+        layout,
         &About {
             version: p.version.as_deref(),
             description: p.description.as_deref(),
             dir_name: p.dir_name(),
             exec: &p.exec,
         },
-        p.check_exec(),
-        &pal,
+        tree,
+        pal,
     );
     let here = config_here(GRANT_UNREAD);
     outln!("  sandbox grant:");
     outln!("    network:     {}", p.sandbox.network);
     outln!("    state:       {}", state_grant(p));
-    print_shared_grant(
-        &layout,
-        &p.dir,
-        &p.name,
-        &p.sandbox,
-        Some(&p.sandbox.brokers),
-        here.as_ref(),
-        &pal,
-    );
+    let asked = Asked {
+        dir: &p.dir,
+        name: &p.name,
+        grant: &p.sandbox,
+        brokers: Some(&p.sandbox.brokers),
+    };
+    print_shared_grant(layout, &asked, here.as_ref(), tree, pal);
     print_plugin_host_config(&p.name, &p.sandbox, here.as_ref(), err, r);
-    ExitCode::SUCCESS
 }
 
 /// Detail what is installed under `name`, the token `sbx plugins list` prints for a broker and a
@@ -3447,18 +3585,19 @@ fn info_of_a_name(
         tell_unplaced(registry, b.dir_name());
         return Some(if json {
             let here = config_here(GRANT_UNREAD);
-            let on_host = host_document(layout, &b.dir, &b.name, &b.sandbox, here.as_ref());
+            let on_host = host_document(layout, Some(&b.dir), &b.name, &b.sandbox, here.as_ref());
             let doc = broker_document(b, here.as_ref());
             print_info_json(layout, b.dir_name(), b.check_exec(), doc, on_host)
         } else {
-            info_broker(layout, b, pal)
+            info_broker(layout, b, &Tree::Placed(b.check_exec()), pal);
+            ExitCode::SUCCESS
         });
     }
     if let Some(s) = registry.signer(name) {
         tell_unplaced(registry, s.dir_name());
         return Some(if json {
             let here = config_here(GRANT_UNREAD);
-            let on_host = host_document(layout, &s.dir, &s.name, &s.sandbox, here.as_ref());
+            let on_host = host_document(layout, Some(&s.dir), &s.name, &s.sandbox, here.as_ref());
             print_info_json(
                 layout,
                 s.dir_name(),
@@ -3467,7 +3606,8 @@ fn info_of_a_name(
                 on_host,
             )
         } else {
-            info_signer(layout, s, pal)
+            info_signer(layout, s, &Tree::Placed(s.check_exec()), pal);
+            ExitCode::SUCCESS
         });
     }
     let claimants = registry.name_conflict(name)?;
@@ -3566,19 +3706,19 @@ fn print_info_json(
     }
 }
 
-/// What this host gives the plugin `name` of `dir`, apart from what its manifest asks: where each
-/// program its grant names is found here and now ([`find_programs`]), and what the host's
+/// What this host gives the plugin `name`, apart from what its manifest asks: where each program
+/// its grant names is found here and now ([`find_programs`], with `built`), and what the host's
 /// `[plugin.<name>]` holds, each entry with why a launch ignores it when it does. `config_known` is
 /// false when the config was not read, and `env` and `programs_configured` are then empty for that
 /// reason alone.
 fn host_document(
     layout: &store::Layout,
-    dir: &Path,
+    built: Option<&Path>,
     name: &str,
     grant: &plugins::SandboxGrant,
     here: Option<&crate::config::Resolved>,
 ) -> serde_json::Value {
-    let found: Vec<_> = find_programs(layout, dir, name, &grant.programs, here)
+    let found: Vec<_> = find_programs(layout, built, name, &grant.programs, here)
         .into_iter()
         .map(|found| {
             let (path, from) = match found.at {
@@ -3725,13 +3865,10 @@ struct About<'a> {
 /// The `sbx plugins info` block every type shares, under the line naming the plugin.
 ///
 /// Unlike `list`, every integrity state is named here: `info` is the detail view, and "this matches
-/// what was installed" is exactly the reassurance a user opens it for.
-fn print_about(
-    layout: &store::Layout,
-    about: &About<'_>,
-    runnable: Result<(), String>,
-    pal: &style::Palette,
-) {
+/// what was installed" is exactly the reassurance a user opens it for. Of a plugin a store lists,
+/// the store stands in the place of both: nothing is recorded of it, and its tree was held to what
+/// the signed catalogue pins before its manifest was read.
+fn print_about(layout: &store::Layout, about: &About<'_>, tree: &Tree<'_>, pal: &style::Palette) {
     let (err, r) = (pal.err, pal.reset);
     // Both are the manifest author's free text, and this page's purpose is to let a person check
     // an untrusted plugin — so neither may be able to rewrite the integrity and origin lines below.
@@ -3744,30 +3881,39 @@ fn print_about(
         plugins::shown_version(&sanitized(about.version, "(unset)"))
     );
     outln!("  description: {}", sanitized(about.description, "(none)"));
-    outln!(
-        "  origin:      {}",
-        plugins::origin::read(layout, about.dir_name).label()
-    );
-    outln!(
-        "  integrity:   {}",
-        match plugins::integrity(layout, about.dir_name) {
-            plugins::Integrity::Intact => "unchanged since install".to_string(),
-            plugins::Integrity::Modified =>
-                format!("{err}MODIFIED since install{r} (verify with: sbx plugins verify)"),
-            plugins::Integrity::Unrecorded =>
-                "no digest recorded (installed before sbx recorded one, or placed by hand)"
-                    .to_string(),
-            plugins::Integrity::Unreadable(why) => {
-                format!("{err}cannot be hashed{r} ({})", diag::visible(&why))
-            }
+    match tree {
+        Tree::Listed {
+            store, rev, marker, ..
+        } => {
+            outln!("  listed by:   store '{store}' (rev {rev}){marker}");
         }
-    );
+        Tree::Placed(_) => {
+            outln!(
+                "  origin:      {}",
+                plugins::origin::read(layout, about.dir_name).label()
+            );
+            outln!(
+                "  integrity:   {}",
+                match plugins::integrity(layout, about.dir_name) {
+                    plugins::Integrity::Intact => "unchanged since install".to_string(),
+                    plugins::Integrity::Modified =>
+                        format!("{err}MODIFIED since install{r} (verify with: sbx plugins verify)"),
+                    plugins::Integrity::Unrecorded =>
+                        "no digest recorded (installed before sbx recorded one, or placed by hand)"
+                            .to_string(),
+                    plugins::Integrity::Unreadable(why) => {
+                        format!("{err}cannot be hashed{r} ({})", diag::visible(&why))
+                    }
+                }
+            );
+        }
+    }
     // The manifest names the program by a relative path held to no charset, so it is written as
     // text: below the integrity and origin lines, an escape in it could otherwise rewrite them.
     out!("  exec:        {}", diag::visible_path(about.exec));
-    match runnable {
-        Ok(()) => outln!(),
-        Err(why) => outln!("  {err}[not runnable: {}]{r}", diag::visible(&why)),
+    match tree {
+        Tree::Placed(Err(why)) => outln!("  {err}[not runnable: {}]{r}", diag::visible(why)),
+        Tree::Placed(Ok(())) | Tree::Listed { .. } => outln!(),
     }
 }
 
@@ -3800,20 +3946,21 @@ struct FoundProgram<'a> {
     configured: Option<String>,
 }
 
-/// Where each of `programs`, which the grant of the plugin `name` of `dir` names, is found **here
-/// and now**, in the order a launch looks. Nothing here builds: the answer must be free to ask.
+/// Where each of `programs`, which the grant of the plugin `name` names, is found **here and
+/// now**, in the order a launch looks: on `PATH`, then among those sbx built for the plugin of the
+/// directory `built`, when there is one. Nothing here builds: the answer must be free to ask.
 ///
 /// Takes the grant's parts rather than a plugin, because every kind of plugin runs a program and
 /// the question is the same for all three: a signer that cannot find its interpreter fails exactly
 /// where a resolver that cannot find its CLI does.
 fn find_programs<'a>(
     layout: &store::Layout,
-    dir: &Path,
+    built: Option<&Path>,
     name: &str,
     programs: &'a [String],
     here: Option<&crate::config::Resolved>,
 ) -> Vec<FoundProgram<'a>> {
-    let dir_name = plugins::dir_name_of(dir, name);
+    let built = built.map(|dir| plugins::dir_name_of(dir, name));
     let configured: std::collections::BTreeMap<String, String> = here
         .and_then(|c| c.plugin.get(name).cloned())
         .map(|raw| {
@@ -3829,8 +3976,8 @@ fn find_programs<'a>(
         .map(|program| {
             let on_path = crate::sandbox::resolver::locate_program(program);
             let at = on_path.map(|path| (path, At::Path)).or_else(|| {
-                let built = plugins::programs::provisioned(layout, dir_name, program)?;
-                Some((built, At::Provisioned))
+                let path = plugins::programs::provisioned(layout, built?, program)?;
+                Some((path, At::Provisioned))
             });
             FoundProgram {
                 program,
@@ -3850,22 +3997,23 @@ fn find_programs<'a>(
 /// Four states are possible and each has a different remedy, so each is said rather than collapsed
 /// into "found" and "missing": on `PATH` (any configured package is inert); not on `PATH` but
 /// already provisioned; not on `PATH`, configured, and **not yet built** — the state a user reaches
-/// by adding `programs` after installing, whose remedy [`unbuilt_program_line`] spells out; and
-/// neither, which is what fails a launch.
+/// by adding `programs` after installing, whose remedy [`unbuilt_program_line`] spells out, and the
+/// state before an install, which builds it; and neither, which is what fails a launch.
 fn print_grant_programs(
     layout: &store::Layout,
     dir: &Path,
     name: &str,
     programs: &[String],
     here: Option<&crate::config::Resolved>,
-    err: &str,
-    r: &str,
+    tree: &Tree<'_>,
+    pal: &style::Palette,
 ) {
+    let (err, r) = (pal.err, pal.reset);
     if programs.is_empty() {
         outln!("    programs:    (none)");
         return;
     }
-    let shown = find_programs(layout, dir, name, programs, here)
+    let shown = find_programs(layout, tree.built(dir), name, programs, here)
         .into_iter()
         .map(|found| {
             let name = found.program;
@@ -3882,13 +4030,27 @@ fn print_grant_programs(
                 (Some((path, At::Provisioned)), _) => {
                     format!("{name} -> {} (provisioned)", diag::visible_path(&path))
                 }
-                (None, Some(attr)) => unbuilt_program_line(name, &attr, dir, err, r),
+                (None, Some(attr)) => match tree {
+                    Tree::Placed(_) => unbuilt_program_line(name, &attr, dir, err, r),
+                    Tree::Listed { .. } => {
+                        format!("{name} -> nix:{attr} configured, which an install builds")
+                    }
+                },
                 (None, None) => format!("{name} -> {err}not on PATH{r}"),
             }
         })
         .collect::<Vec<_>>()
         .join(", ");
     outln!("    programs:    {shown}");
+}
+
+/// What a plugin asks for, and the directory and the name it is answered under.
+struct Asked<'a> {
+    dir: &'a Path,
+    name: &'a str,
+    grant: &'a plugins::SandboxGrant,
+    /// The broker fences of a resolver, `None` for the kinds that may ask for none.
+    brokers: Option<&'a [String]>,
 }
 
 /// The `sbx plugins info` grant lines every kind of plugin shares.
@@ -3900,20 +4062,21 @@ fn print_grant_programs(
 /// What a broker's and a signer's paths may *be* is narrower, and
 /// [`print_kind_path_rule`] states that above this block.
 ///
-/// `brokers` is the exception, and it is passed rather than read off the grant: a broker and a
-/// signer are refused the field at load, so an empty line here would report as a choice what is a
-/// rule of the type.
+/// `brokers` is the exception, and it is said apart from the grant: a broker and a signer are
+/// refused the field at load, so an empty line here would report as a choice what is a rule of the
+/// type.
 fn print_shared_grant(
     layout: &store::Layout,
-    dir: &Path,
-    name: &str,
-    grant: &plugins::SandboxGrant,
-    fences: Option<&[String]>,
+    asked: &Asked<'_>,
     here: Option<&crate::config::Resolved>,
+    tree: &Tree<'_>,
     pal: &style::Palette,
 ) {
     let (err, r) = (pal.err, pal.reset);
-    print_grant_programs(layout, dir, name, &grant.programs, here, err, r);
+    let Asked {
+        dir, name, grant, ..
+    } = *asked;
+    print_grant_programs(layout, dir, name, &grant.programs, here, tree, pal);
     print_grant_paths("allow_paths", &grant.allow_paths);
     print_grant_masks(&grant.mask_paths);
     print_grant_env("allow_env", &grant.allow_env);
@@ -3921,13 +4084,14 @@ fn print_shared_grant(
         .and_then(|cfg| cfg.plugin.get(name))
         .map(|raw| &raw.env);
     print_grant_env_paths(name, &grant.allow_env_paths, configured, err, r);
-    if let Some(brokers) = fences {
+    if let Some(brokers) = asked.brokers {
         print_grant_brokers(brokers, here);
     }
     // The closure, when a declared program lives in the nix store. Shown because it is the one part
     // of the grant no manifest names, so it would otherwise be the largest thing a launch binds and
     // the only one a reader cannot see coming.
-    if let Some(n) = crate::sandbox::resolver::nix_closure_paths(dir, &grant.programs) {
+    let built = tree.built(dir);
+    if let Some(n) = crate::sandbox::resolver::nix_closure_paths(built, &grant.programs) {
         outln!("    nix closure: {n} store paths, so a store-installed program can run");
     }
 }
@@ -4000,8 +4164,9 @@ fn print_grant_env(label: &str, keys: &[String]) {
 fn info_broker(
     layout: &crate::store::Layout,
     p: &crate::plugins::broker::BrokerPlugin,
+    tree: &Tree<'_>,
     pal: &style::Palette,
-) -> ExitCode {
+) {
     let (h, n, err, r) = (pal.head, pal.name, pal.err, pal.reset);
     outln!("{h}broker plugin:{r} {n}{}{r}", p.name);
     print_about(
@@ -4012,7 +4177,7 @@ fn info_broker(
             dir_name: p.dir_name(),
             exec: &p.exec,
         },
-        p.check_exec(),
+        tree,
         pal,
     );
     outln!("  protocol:");
@@ -4087,17 +4252,14 @@ fn info_broker(
          none of the three"
     );
     print_kind_path_rule("broker");
-    print_shared_grant(
-        layout,
-        &p.dir,
-        &p.name,
-        &p.sandbox,
-        None,
-        here.as_ref(),
-        pal,
-    );
+    let asked = Asked {
+        dir: &p.dir,
+        name: &p.name,
+        grant: &p.sandbox,
+        brokers: None,
+    };
+    print_shared_grant(layout, &asked, here.as_ref(), tree, pal);
     print_plugin_host_config(&p.name, &p.sandbox, here.as_ref(), err, r);
-    ExitCode::SUCCESS
 }
 
 /// `sbx plugins info <name>` for a signer plugin. Two questions it has to answer that no other
@@ -4106,8 +4268,9 @@ fn info_broker(
 fn info_signer(
     layout: &store::Layout,
     p: &crate::plugins::signer::SignerPlugin,
+    tree: &Tree<'_>,
     pal: &style::Palette,
-) -> ExitCode {
+) {
     let (h, n, err, r) = (pal.head, pal.name, pal.err, pal.reset);
     outln!("{h}signer plugin:{r} {n}{}{r}", p.name);
     print_about(
@@ -4118,7 +4281,7 @@ fn info_signer(
             dir_name: p.dir_name(),
             exec: &p.exec,
         },
-        p.check_exec(),
+        tree,
         pal,
     );
     outln!("  auth point:");
@@ -4156,17 +4319,14 @@ fn info_signer(
          none of the three"
     );
     print_kind_path_rule("signer");
-    print_shared_grant(
-        layout,
-        &p.dir,
-        &p.name,
-        &p.sandbox,
-        None,
-        here.as_ref(),
-        pal,
-    );
+    let asked = Asked {
+        dir: &p.dir,
+        name: &p.name,
+        grant: &p.sandbox,
+        brokers: None,
+    };
+    print_shared_grant(layout, &asked, here.as_ref(), tree, pal);
     print_plugin_host_config(&p.name, &p.sandbox, here.as_ref(), err, r);
-    ExitCode::SUCCESS
 }
 
 /// What this host answers a plugin, from `[plugin.<name>]` in the resolved config.

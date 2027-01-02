@@ -1024,7 +1024,7 @@ fn is_own_directory(path: &Path) -> bool {
 fn resolve_programs(plugin: &CagePlan<'_>) -> io::Result<Vec<Program>> {
     let mut out = Vec::with_capacity(plugin.grant.programs.len());
     for name in &plugin.grant.programs {
-        if let Some(found) = find_program(plugin.dir, name) {
+        if let Some(found) = find_program(Some(plugin.dir), name) {
             out.push(found);
             continue;
         }
@@ -1048,9 +1048,9 @@ fn resolve_programs(plugin: &CagePlan<'_>) -> io::Result<Vec<Program>> {
     Ok(out)
 }
 
-/// Where the program `name` of the plugin installed at `dir` is found: on `PATH`, or else among the
-/// ones built for that plugin. `None` when neither has it.
-fn find_program(dir: &Path, name: &str) -> Option<Program> {
+/// Where the program `name` of a plugin is found: on `PATH`, or else among the ones built for the
+/// plugin installed at `built`, when there is one. `None` when neither has it.
+fn find_program(built: Option<&Path>, name: &str) -> Option<Program> {
     if let Some(path) = locate_program(name) {
         return Some(Program {
             name: name.to_string(),
@@ -1061,7 +1061,7 @@ fn find_program(dir: &Path, name: &str) -> Option<Program> {
     // The installed directory's name is the key provisioned out-links are filed under, not the
     // manifest's `name`. It is `None` when it is not UTF-8, which no `sbx plugins install`
     // produces: such a plugin has no provisioned programs to find.
-    let dir_name = dir.file_name().and_then(|n| n.to_str())?;
+    let dir_name = built?.file_name().and_then(|n| n.to_str())?;
     let layout = crate::store::Layout::from_env()?;
     crate::plugins::programs::provisioned(&layout, dir_name, name).map(|path| Program {
         name: name.to_string(),
@@ -1114,18 +1114,19 @@ impl Program {
     }
 }
 
-/// How many store paths a launch would bind for these declared programs of the plugin installed at
-/// `dir`, or `None` when none of them lives in the nix store and no closure is involved.
+/// How many store paths a launch would bind for these declared programs of a plugin, found as
+/// [`find_program`] finds them with `built`, or `None` when none of them lives in the nix store and
+/// no closure is involved.
 ///
 /// For `sbx plugins info`. A closure is the one part of a grant a reader cannot infer from the
 /// manifest, which names no store path at all, so leaving it off the inspection view would hide
 /// the largest thing a launch binds. Resolved exactly as a launch resolves it. An error is
 /// reported as no closure rather than failing the inspection: `info` describes a grant, and a
 /// launch is where an unreadable closure has to be fatal.
-pub(crate) fn nix_closure_paths(dir: &Path, programs: &[String]) -> Option<usize> {
+pub(crate) fn nix_closure_paths(built: Option<&Path>, programs: &[String]) -> Option<usize> {
     let resolved: Vec<Program> = programs
         .iter()
-        .filter_map(|name| find_program(dir, name))
+        .filter_map(|name| find_program(built, name))
         .collect();
     if !resolved.iter().any(|p| p.path.starts_with(NIX_STORE)) {
         return None;
