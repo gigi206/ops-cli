@@ -1673,11 +1673,11 @@ pub(super) const PAGES: &[Page] = &[
             bind, port or relaxation the approval opens, resolved as a launch would and marked\n\
             !! (hard to take back) or ! (a named hole); then the lines of the config, of its mise\n\
             files and of its sops files that changed since they were last approved, or every line\n\
-            when nothing was approved before. It then asks a terminal to confirm; without\n\
-            one it refuses unless --yes is given. A config that already matches its approval is\n\
-            recorded without a question, since it grants nothing new. One whose apps hold more\n\
-            network rules than sbx reads together is shown and refused, --yes or not: what it\n\
-            grants cannot be listed whole.\n\
+            when nothing was approved before; then how many of the grants are marked. It then\n\
+            asks a terminal to confirm; without one it refuses unless --yes is given. A config\n\
+            that already matches its approval is recorded without a question, since it grants\n\
+            nothing new. One whose apps hold more network rules than sbx reads together is shown\n\
+            and refused, --yes or not: what it grants cannot be listed whole.\n\
             \n\
             Only a project's .sbx.toml has a trust to record, under its own path: a project\n\
             whose .sbx.toml links elsewhere is trusted by trusting that link. The global config,\n\

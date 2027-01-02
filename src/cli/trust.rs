@@ -453,7 +453,8 @@ fn files_of(
 
 /// The review printed before a trust is recorded: what the approval brings ([`render_approval`]),
 /// then per file what changed since the approved contents — or, when none are
-/// recorded, every line, since all of it is being granted. A file that appeared shows as all added,
+/// recorded, every line, since all of it is being granted — and last how many of the grants are
+/// marked ([`render_marked`]). A file that appeared shows as all added,
 /// one that went away as all removed, and an unchanged file is not shown. An empty file has no line
 /// to show, so its coming or going is said in words. A pure presenter (its layout is asserted in a
 /// test).
@@ -488,7 +489,32 @@ fn render_trust_review(
             (old, new) => render_line_diff(old, new, pal),
         });
     }
+    if let Some(Ok(approval)) = approval {
+        out.push_str(&render_marked(&approval.grants, pal));
+    }
     out
+}
+
+/// How many of `grants` carry each mark of [`render_approval`], as the line a review ends on: the
+/// files shown in between may have taken them off the screen by the time the question is asked.
+/// Empty where none is marked.
+fn render_marked(grants: &[config::Grant], pal: &style::Palette) -> String {
+    let of = |risk| grants.iter().filter(|g| g.risk == risk).count();
+    let counted: Vec<String> = [
+        (of(config::Risk::High), pal.err, "!!"),
+        (of(config::Risk::Notable), pal.warn, "!"),
+    ]
+    .into_iter()
+    .filter(|(count, ..)| *count > 0)
+    .map(|(count, hue, mark)| format!("{count} marked {hue}{mark}{}", pal.reset))
+    .collect();
+    if counted.is_empty() {
+        return String::new();
+    }
+    format!(
+        "sbx: of the grants listed above, {}\n",
+        diag::first_named(&counted, counted.len())
+    )
 }
 
 /// How many apps the line of a grant names before it counts the rest: a project may give one thing
@@ -1196,8 +1222,24 @@ mod tests {
              a launch then stops: app `demo`: refused\n\
              --- .sbx.toml\n\
              @@ -1 +1 @@\n\
-             +x = 1\n"
+             +x = 1\n\
+             sbx: of the grants listed above, 1 marked !! and 1 marked !\n"
         );
+        // The marks are counted again under the files, each that some grant carries.
+        let marked = |risks: &[config::Risk]| {
+            let grants = risks.iter().map(|&risk| grant(None, "task", "t", risk, ""));
+            render_marked(&grants.collect::<Vec<_>>(), &p)
+        };
+        use config::Risk::{High, Info, Notable};
+        let above = "sbx: of the grants listed above,";
+        for (risks, said) in [
+            (&[][..], String::new()),
+            (&[Info, Info], String::new()),
+            (&[High, Info, High], format!("{above} 2 marked !!\n")),
+            (&[Notable, Info], format!("{above} 1 marked !\n")),
+        ] {
+            assert_eq!(marked(risks), said);
+        }
         assert_eq!(
             render_approval(&approval(vec![], &[]), &p),
             "  no security field changes\n"

@@ -42,7 +42,8 @@ opens, one per line, read off the configuration as a launch would resolve it, ov
 approved contents or, on a first approval, over what the project gets untrusted. Then the
 lines of the config, of its mise files and of its sops files (shown as `sops:<path>`) that
 changed since they were last approved, as a diff, or every line when nothing was approved
-before. It then asks for confirmation on a terminal. Without a
+before. Under them it counts the grants it [marked](#reading-the-grants), since a long diff takes
+them off the screen. It then asks for confirmation on a terminal. Without a
 terminal it refuses unless `--yes` is given, so a script that trusts a config has to say
 so. A config that already matches its approval is recorded without a question, since it
 grants nothing new. The bytes recorded are the ones shown: a change written to the file
@@ -95,6 +96,7 @@ sbx: .sbx.toml changed since it was trusted; trusting it grants:
      packages: jq -> nix:jq — built or fetched for the cage
 --- .sbx.toml
 …
+sbx: of the grants listed above, 2 marked !! and 4 marked !
 ```
 
 A grant marked `!!` hands the cage something hard to take back: a credential sent to a
