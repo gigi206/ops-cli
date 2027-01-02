@@ -809,6 +809,19 @@ mod tests {
         drop(second);
     }
 
+    /// `judge`, and every name it resolves from now on. Each is given an address the guard opens to
+    /// an exact rule alone: a host let through by mistake fails without a packet leaving the
+    /// machine.
+    fn recording(judge: Judge) -> (Judge, Arc<Mutex<Vec<String>>>) {
+        let resolved = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = Arc::clone(&resolved);
+        judge.set_resolver(Arc::new(move |host: &str| {
+            locked(&seen).push(host.to_string());
+            Ok(vec![IpAddr::from([192, 0, 2, 1])])
+        }));
+        (judge, resolved)
+    }
+
     /// A host no plane of the proxy hands on is refused before any rule reads it or any resolver
     /// sees it, by a check and by a connect that names none.
     ///
@@ -818,19 +831,8 @@ mod tests {
     /// the subdomain rule are there so the refusal is seen whatever rule would have admitted it.
     #[test]
     fn a_host_no_plane_hands_on_is_refused_before_it_is_decided_or_resolved() {
-        // A judge that records every name it resolves, to an address the guard opens to an exact
-        // rule alone.
-        let recording = |rules: &[&str]| {
-            let resolved = Arc::new(Mutex::new(Vec::<String>::new()));
-            let seen = Arc::clone(&resolved);
-            let judge = judge(rules, DefaultAction::Deny, vec![]);
-            judge.set_resolver(Arc::new(move |host: &str| {
-                locked(&seen).push(host.to_string());
-                Ok(vec![IpAddr::from([192, 0, 2, 1])])
-            }));
-            (judge, resolved)
-        };
-        let (judge, resolved) = recording(&[
+        let recorded = |rules: &[&str]| recording(judge(rules, DefaultAction::Deny, vec![]));
+        let (judge, resolved) = recorded(&[
             "re:^https://allowed\\.test/",
             "allowed.test",
             "*.allowed.test",
@@ -869,7 +871,7 @@ mod tests {
             );
         }
         // And the name resolved is the one decided.
-        let (exact, resolved) = recording(&["allowed.test"]);
+        let (exact, resolved) = recorded(&["allowed.test"]);
         exact
             .check(2, &Asked::inspected("allowed.test", 443, "GET", "/"))
             .unwrap();
@@ -882,15 +884,7 @@ mod tests {
     fn a_name_that_ends_in_a_number_is_refused_before_an_address_rule_can_miss_it() {
         let policy = EgressPolicy::new(vec![], vec![classify("1.1.1.1").unwrap()])
             .with_default(DefaultAction::Allow);
-        let judge = Judge::new(&policy.encode().unwrap()).unwrap();
-        let resolved = Arc::new(Mutex::new(Vec::<String>::new()));
-        let seen = Arc::clone(&resolved);
-        // An address the guard refuses to a request no exact rule decides: a host let through by
-        // mistake fails without a packet leaving the machine.
-        judge.set_resolver(Arc::new(move |host: &str| {
-            locked(&seen).push(host.to_string());
-            Ok(vec![IpAddr::from([192, 0, 2, 1])])
-        }));
+        let (judge, resolved) = recording(Judge::new(&policy.encode().unwrap()).unwrap());
         for host in [
             "1.1.1.1",
             "0x01010101",
@@ -915,15 +909,7 @@ mod tests {
     fn an_ipv6_spelling_of_an_ipv4_is_refused_before_an_address_rule_can_miss_it() {
         let policy = EgressPolicy::new(vec![], vec![classify("1.1.1.1").unwrap()])
             .with_default(DefaultAction::Allow);
-        let judge = Judge::new(&policy.encode().unwrap()).unwrap();
-        let resolved = Arc::new(Mutex::new(Vec::<String>::new()));
-        let seen = Arc::clone(&resolved);
-        // An address the guard refuses to a request no exact rule decides: a host let through by
-        // mistake fails without a packet leaving the machine.
-        judge.set_resolver(Arc::new(move |host: &str| {
-            locked(&seen).push(host.to_string());
-            Ok(vec![IpAddr::from([192, 0, 2, 1])])
-        }));
+        let (judge, resolved) = recording(Judge::new(&policy.encode().unwrap()).unwrap());
         for host in ["::ffff:1.1.1.1", "64:ff9b::101:101", "2002:101:101::"] {
             let asked = Asked::inspected(host, 443, "GET", "/");
             assert_eq!(
@@ -952,15 +938,7 @@ mod tests {
                 vec![classify("1.1.1.1").unwrap()],
             )
             .with_default(DefaultAction::Allow);
-            let judge = Judge::new(&policy.encode().unwrap()).unwrap();
-            let resolved = Arc::new(Mutex::new(Vec::<String>::new()));
-            let seen = Arc::clone(&resolved);
-            // An address the guard refuses to a request no exact rule decides, so nothing is
-            // dialled whatever the verdict.
-            judge.set_resolver(Arc::new(move |host: &str| {
-                locked(&seen).push(host.to_string());
-                Ok(vec![IpAddr::from([192, 0, 2, 1])])
-            }));
+            let (judge, resolved) = recording(Judge::new(&policy.encode().unwrap()).unwrap());
             let asked = Asked::inspected(&host, 443, "GET", "/");
             if judge.admits(&asked) {
                 proptest::prop_assert!(is_request_host(&host), "{:?}", host);
