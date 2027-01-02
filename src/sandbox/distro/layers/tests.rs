@@ -1,4 +1,5 @@
 use super::*;
+use crate::sandbox::distro::gzip::tests::member_of;
 use proptest::collection::vec;
 use proptest::prelude::{Just, Strategy, any, prop_oneof};
 use proptest::sample::{Index, select};
@@ -361,19 +362,9 @@ fn tar_with_raw_name(name: &str, body: &str) -> Vec<u8> {
 fn an_absolute_or_climbing_member_is_refused_not_sanitised() {
     let tmp = crate::testutil::TmpDir::new();
     let root = tmp.join("root");
-    for (i, path) in ["/etc/passwd", "../escaped", "usr/../../escaped"]
-        .iter()
-        .enumerate()
-    {
-        let blob = tmp.join(&format!("hostile-{i}"));
-        fs::write(&blob, tar_with_raw_name(path, "x")).unwrap();
-        let err = apply(
-            &blob,
-            "application/vnd.oci.image.layer.v1.tar",
-            &root,
-            &mut Budget::new(),
-        )
-        .expect_err("a member that leaves the root is refused");
+    for path in ["/etc/passwd", "../escaped", "usr/../../escaped"] {
+        let err = apply_tar(tmp.path(), &root, &tar_with_raw_name(path, "x"))
+            .expect_err("a member that leaves the root is refused");
         assert!(err.to_string().contains("leaves the image root"), "{err}");
     }
     assert!(
@@ -399,15 +390,8 @@ fn a_member_is_never_written_through_a_symlink_an_earlier_layer_planted() {
     .expect("a symlink is data, so the first layer applies");
 
     let second = tar_of(&[("etc/passwd", Member::File("root:x:0:0:"))]);
-    let blob = tmp.join("second");
-    fs::write(&blob, &second).unwrap();
-    let err = apply(
-        &blob,
-        "application/vnd.oci.image.layer.v1.tar",
-        &root,
-        &mut Budget::new(),
-    )
-    .expect_err("writing through the planted link is refused");
+    let err = apply_tar(tmp.path(), &root, &second)
+        .expect_err("writing through the planted link is refused");
     assert!(err.to_string().contains("through the symlink"), "{err}");
     assert!(
         !outside.join("passwd").exists(),
@@ -559,13 +543,10 @@ fn a_whiteout_removes_what_a_lower_layer_put_there() {
     )
     .unwrap();
 
-    let blob = tmp.join("whiteout");
-    fs::write(&blob, tar_of(&[("var/.wh.gone", Member::File(""))])).unwrap();
-    apply(
-        &blob,
-        "application/vnd.oci.image.layer.v1.tar",
+    apply_tar(
+        tmp.path(),
         &root,
-        &mut Budget::new(),
+        &tar_of(&[("var/.wh.gone", Member::File(""))]),
     )
     .unwrap();
 
@@ -594,20 +575,13 @@ fn an_opaque_marker_empties_the_directory_it_sits_in() {
     )
     .unwrap();
 
-    let blob = tmp.join("opaque");
-    fs::write(
-        &blob,
-        tar_of(&[
+    apply_tar(
+        tmp.path(),
+        &root,
+        &tar_of(&[
             ("opt/.wh..wh..opq", Member::File("")),
             ("opt/fresh", Member::File("fresh")),
         ]),
-    )
-    .unwrap();
-    apply(
-        &blob,
-        "application/vnd.oci.image.layer.v1.tar",
-        &root,
-        &mut Budget::new(),
     )
     .unwrap();
 
@@ -750,13 +724,10 @@ fn an_opaque_marker_never_empties_through_a_symlink_an_earlier_layer_planted() {
         )
         .expect("a symlink is data, so the first layer applies");
 
-        let blob = tmp.join("opaque");
-        fs::write(&blob, tar_of(&[("opt/.wh..wh..opq", Member::File(""))])).unwrap();
-        let err = apply(
-            &blob,
-            "application/vnd.oci.image.layer.v1.tar",
+        let err = apply_tar(
+            tmp.path(),
             &root,
-            &mut Budget::new(),
+            &tar_of(&[("opt/.wh..wh..opq", Member::File(""))]),
         )
         .expect_err("emptying through the planted link is refused");
         assert!(err.to_string().contains("is a symlink"), "{err}");
@@ -809,7 +780,7 @@ fn a_layer_media_type_with_no_decoder_is_refused_by_name() {
 fn a_gzip_layer_is_inflated_under_each_spelling_of_its_media_type() {
     let tmp = crate::testutil::TmpDir::new();
     let blob = tmp.join("gzip");
-    fs::write(&blob, gzip_member(&tar_of(&[("f", Member::File("x"))]))).unwrap();
+    fs::write(&blob, member_of(&tar_of(&[("f", Member::File("x"))]))).unwrap();
     for media_type in [
         "application/vnd.oci.image.layer.v1.tar+gzip",
         "application/vnd.oci.image.layer.nondistributable.v1.tar+gzip",
@@ -1361,21 +1332,14 @@ fn an_opaque_marker_at_the_layer_root_empties_the_root() {
     )
     .unwrap();
 
-    let blob = tmp.join("opaque-root");
-    fs::write(
-        &blob,
-        tar_of(&[
+    apply_tar(
+        tmp.path(),
+        &root,
+        &tar_of(&[
             (".wh..wh..opq", Member::File("")),
             ("etc/", Member::Dir),
             ("etc/new", Member::File("new")),
         ]),
-    )
-    .unwrap();
-    apply(
-        &blob,
-        "application/vnd.oci.image.layer.v1.tar",
-        &root,
-        &mut Budget::new(),
     )
     .expect("a root-level opaque marker applies");
 
@@ -1570,7 +1534,7 @@ impl Ground {
     fn apply(&self, n: usize, layer: &[u8], gzip: bool, budget: &mut Budget) -> io::Result<()> {
         let blob = self.tmp.join(&format!("blobs/{n}"));
         let media_type = if gzip {
-            fs::write(&blob, gzip_member(layer)).unwrap();
+            fs::write(&blob, member_of(layer)).unwrap();
             "application/vnd.oci.image.layer.v1.tar+gzip"
         } else {
             fs::write(&blob, layer).unwrap();
@@ -1704,14 +1668,6 @@ fn a_root_left_locked_privileged_or_a_link_is_reported() {
             "a root left {state} went unreported: {wrong:?}"
         );
     }
-}
-
-/// `bytes` as one gzip member, the trailer left as zeros: the unpacker does not check it.
-fn gzip_member(bytes: &[u8]) -> Vec<u8> {
-    let mut member = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3];
-    member.extend(miniz_oxide::deflate::compress_to_vec(bytes, 1));
-    member.extend([0u8; 8]);
-    member
 }
 
 /// A tar of `members`, each name and link name written into its header field as generated, since

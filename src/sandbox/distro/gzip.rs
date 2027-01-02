@@ -197,4 +197,4 @@ impl<R: BufRead> Read for GzipReader<R> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

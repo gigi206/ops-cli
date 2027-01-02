@@ -221,7 +221,7 @@ fn an_incompressible_payload_larger_than_a_pipe_crosses_the_oracle() {
 
 /// One gzip member around `payload`, deflated in process, for a test whose expectation is its own
 /// input rather than the host's `gzip`. The trailer is zeros: this reader does not check it.
-fn member_of(payload: &[u8]) -> Vec<u8> {
+pub(in crate::sandbox::distro) fn member_of(payload: &[u8]) -> Vec<u8> {
     let mut member = vec![0x1f, 0x8b, DEFLATE, 0, 0, 0, 0, 0, 0, 3];
     member.extend(miniz_oxide::deflate::compress_to_vec(payload, 6));
     member.extend([0u8; 8]);

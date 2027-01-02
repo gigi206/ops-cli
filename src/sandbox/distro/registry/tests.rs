@@ -1187,14 +1187,11 @@ fn a_challenge_field_the_grammar_cannot_read_ends_the_reading() {
         "Bearer realm=\"é\",scope=\"ü\"",
         "Negotiate YIIF==, Bearer realm=\"https://auth.example/token\"",
     ];
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let read: Vec<Vec<Challenge>> = fields.iter().map(|field| challenges(field)).collect();
-        let _ = tx.send(read);
-    });
-    let read = rx
-        .recv_timeout(std::time::Duration::from_secs(10))
-        .expect("every field is read to an end, without a panic, inside the deadline");
+    let within = std::time::Duration::from_secs(10);
+    let read: Vec<Vec<Challenge>> =
+        crate::testutil::returns_within(within, "reading every field to its end", move || {
+            fields.iter().map(|field| challenges(field)).collect()
+        });
     let bearer = || challenge("Bearer", &[]);
     let expected: Vec<Vec<Challenge>> = vec![
         vec![],

@@ -14,6 +14,16 @@ struct Wire {
     response: std::io::Cursor<Vec<u8>>,
 }
 
+impl Wire {
+    /// A server that answers `response` to whatever it is sent.
+    fn answering(response: &[u8]) -> Self {
+        Self {
+            written: Default::default(),
+            response: std::io::Cursor::new(response.to_vec()),
+        }
+    }
+}
+
 impl Read for Wire {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.response.read(buf)
@@ -37,10 +47,7 @@ impl Write for Wire {
 /// names a control byte, so it is refused rather than escaped.
 #[test]
 fn a_control_byte_in_a_request_part_is_refused_before_a_byte_is_written() {
-    let wire = || Wire {
-        written: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
-        response: std::io::Cursor::new(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec()),
-    };
+    let wire = || Wire::answering(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
     let url = |host: &str, target: &str| Url {
         host: host.to_string(),
         port: 443,
@@ -101,10 +108,7 @@ fn a_control_byte_in_a_request_part_is_refused_before_a_byte_is_written() {
 /// it. The port the TCP connection used is not visible on the wire.
 #[test]
 fn the_host_header_carries_the_port_when_it_is_not_the_default() {
-    let wire = || Wire {
-        written: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
-        response: std::io::Cursor::new(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec()),
-    };
+    let wire = || Wire::answering(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
     let sent = |u: &Url| {
         let w = wire();
         let seen = std::rc::Rc::clone(&w.written);
@@ -690,10 +694,7 @@ fn a_space_or_a_non_ascii_character_in_the_request_line_is_refused() {
         url("r.test", "/é"),
         url("r test", "/"),
     ] {
-        let w = Wire {
-            written: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
-            response: std::io::Cursor::new(Vec::new()),
-        };
+        let w = Wire::answering(b"");
         let seen = std::rc::Rc::clone(&w.written);
         let err = send(w, &u, &[]).expect_err("refused");
         assert!(err.to_string().contains("space or a non-ASCII"), "{err}");
@@ -714,12 +715,7 @@ fn a_space_or_a_non_ascii_character_in_the_request_line_is_refused() {
 /// A response header line with no colon makes the head malformed, rather than being passed over.
 #[test]
 fn a_header_line_without_a_colon_is_a_malformed_head() {
-    let w = Wire {
-        written: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
-        response: std::io::Cursor::new(
-            b"HTTP/1.1 200 OK\r\nX-No-Colon-Here\r\nContent-Length: 0\r\n\r\n".to_vec(),
-        ),
-    };
+    let w = Wire::answering(b"HTTP/1.1 200 OK\r\nX-No-Colon-Here\r\nContent-Length: 0\r\n\r\n");
     let u = parse_url("https://r.test/v2/").unwrap();
     let Err(err) = send(w, &u, &[]) else {
         panic!("a malformed head is refused");
