@@ -12,7 +12,7 @@
 #     sbx net groups import examples/net-groups/npm-audit.toml
 #     sbx net groups import examples/net-groups/npm-jsr.toml
 #     sbx net groups import examples/net-groups/github-install.toml
-# One extra step, and it buys the thing that was actually broken here: a hand-copy of an agent's
+# One extra step, and it keeps this file from drifting: a hand-copy of an agent's
 # requirements silently falls behind the agent.
 #
 # WHAT IT IS. Traycer is an orchestrator: it plans a task and then drives a coding agent to carry it

@@ -8,7 +8,7 @@
 # BUNDLE, so import it too:
 #     sbx bundle import examples/bundle/omp.toml
 #     sbx app import examples/app/omp.toml
-# One extra step, and it buys the thing that was actually broken here: a hand-copy of an agent's
+# One extra step, and it keeps this file from drifting: a hand-copy of an agent's
 # requirements silently falls behind the agent.
 #
 # omp (site https://omp.sh) is can1357's fork of Pi (earendil-works/pi, profiled alongside it

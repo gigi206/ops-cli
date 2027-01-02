@@ -125,9 +125,8 @@ A step runs on every launch and guards itself — sbx does not remember that one
 what proves an install finished is a path only the step knows. That is also what makes it
 self-healing: delete what it produced and the next launch puts it back.
 
-Five profiles left this shape entirely once their artifact was measured rather than assumed:
-`cursor-agent`, `devin`, `pool` and `warp` moved to `tarball:resolve`, and `rovo` to the nixpkgs
-attribute that now exists.
+Whether a tool needs a step is read from its artifact: `cursor-agent`, `devin`, `pool` and `warp`
+fit `tarball:resolve`, and `rovo` is a nixpkgs attribute, so none of them has one.
 
 A related discriminator is worth keeping in mind: "is a postinstall skipped" is not the question —
 **can the tool still find what that postinstall would have placed** is. An agent that looks its
@@ -322,8 +321,8 @@ override:
 | `prime-agent` | `sbx app run prime-agent --env PRIME_AGENT_SBX_UPDATE=1` |
 | `trae` | `sbx app run trae --env TRAE_SBX_UPDATE=1` |
 
-`cursor-agent`, `devin`, `pool`, `rovo` and `warp` used to be in that table and are not any more:
-their artifact turned out to fit a backend, so `sbx upgrade` rolls them like every other package.
+`cursor-agent`, `devin`, `pool`, `rovo` and `warp` are not in that table: their artifact fits a
+backend, so `sbx upgrade` rolls them like every other package.
 
 `--env` is authoritative and read on the host. A source checkout keeps the same contract as `sbx
 upgrade`: **its version moves only when you ask**, never on an sbx binary update. Two vendor

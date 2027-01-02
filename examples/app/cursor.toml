@@ -8,7 +8,7 @@
 # the sign-in browser and the hosts they reach come from a shared BUNDLE, so import it too:
 #     sbx bundle import examples/bundle/cursor.toml
 #     sbx app import examples/app/cursor.toml
-# One extra step, and it buys the thing that was actually broken here: a hand-copy of an app's
+# One extra step, and it keeps this file from drifting: a hand-copy of an app's
 # requirements silently falls behind the app.
 #
 #   EGRESS GROUPS — shared lanes, imported once (shared, not per-agent):

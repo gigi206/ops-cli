@@ -8,7 +8,7 @@
 # BUNDLE, so import it too:
 #     sbx bundle import examples/bundle/grok.toml
 #     sbx app import examples/app/grok.toml
-# One extra step, and it buys the thing that was actually broken here: a hand-copy of an agent's
+# One extra step, and it keeps this file from drifting: a hand-copy of an agent's
 # requirements silently falls behind the agent.
 #
 # xAI publishes the CLI as a single static release binary in its own public artifact bucket

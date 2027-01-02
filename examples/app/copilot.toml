@@ -9,7 +9,7 @@
 #     sbx bundle import examples/bundle/copilot.toml
 #     sbx net groups import examples/net-groups/github-oauth.toml
 #     sbx app import examples/app/copilot.toml
-# One extra step, and it buys the thing that was actually broken here: a hand-copy of an agent's
+# One extra step, and it keeps this file from drifting: a hand-copy of an agent's
 # requirements silently falls behind the agent.
 #
 # GitHub ships the Copilot CLI as a self-contained release binary (`copilot-linux-x64.tar.gz`

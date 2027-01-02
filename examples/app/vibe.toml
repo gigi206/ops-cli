@@ -8,7 +8,7 @@
 # hosts they reach come from a shared BUNDLE, so import it too:
 #     sbx bundle import examples/bundle/vibe.toml
 #     sbx app import examples/app/vibe.toml
-# One extra step, and it buys the thing that was actually broken here: a hand-copy of an agent's
+# One extra step, and it keeps this file from drifting: a hand-copy of an agent's
 # requirements silently falls behind the agent.
 #
 #   EGRESS GROUPS — shared lanes, imported once (shared, not per-agent):
@@ -48,11 +48,10 @@
 # Chromium's output goes to `~/.sbx-open.log` in the isolated home, in case a launch ever fails.
 #
 # Why no `BROWSER` variable, and why `gui` is load-bearing beyond the window: with `BROWSER` unset,
-# Python's `webbrowser` registers the `xdg-open` sbx puts on PATH as a *background* browser, which it
-# starts without waiting — verified on the Python this cage receives (3.12). That registration
+# Python's `webbrowser` registers the `xdg-open` sbx puts on PATH as a *background* browser, which
+# it starts without waiting — verified on the Python this cage receives (3.12). That registration
 # happens only when `DISPLAY` or `WAYLAND_DISPLAY` is set, which `gui = "wayland"` provides. Setting
-# `BROWSER` to an unknown command is what makes `webbrowser.open` block, and it is what this profile
-# used to have to do.
+# `BROWSER` to an unknown command is what makes `webbrowser.open` block.
 #
 # API-KEY (BYOK) is available as an alternative to the browser sign-in — see the [env]/[secret]
 # blocks at the bottom of this file.

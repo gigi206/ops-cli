@@ -9,7 +9,7 @@
 #     sbx bundle import examples/bundle/agy.toml
 #     sbx net groups import examples/net-groups/google-oauth.toml
 #     sbx app import examples/app/agy.toml
-# One extra step, and it buys the thing that was actually broken here: a hand-copy of an agent's
+# One extra step, and it keeps this file from drifting: a hand-copy of an agent's
 # requirements silently falls behind the agent.
 #
 # `agy` is a genuine terminal TUI (distinct from the Antigravity *IDE*, a GUI desktop

@@ -8,7 +8,7 @@
 # BUNDLE, so import it too:
 #     sbx bundle import examples/bundle/vtcode.toml
 #     sbx app import examples/app/vtcode.toml
-# One extra step, and it buys the thing that was actually broken here: a hand-copy of an agent's
+# One extra step, and it keeps this file from drifting: a hand-copy of an agent's
 # requirements silently falls behind the agent.
 #
 # VT Code ships as a self-contained Rust release binary on its own GitHub releases

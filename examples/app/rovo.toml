@@ -9,7 +9,7 @@
 # hosts it reaches, come from a shared BUNDLE, so import it too:
 #     sbx bundle import examples/bundle/rovo.toml
 #     sbx app import examples/app/rovo.toml
-# One extra step, and it buys the thing that was actually broken here: a hand-copy of an agent's
+# One extra step, and it keeps this file from drifting: a hand-copy of an agent's
 # requirements silently falls behind the agent.
 #
 # PACKAGING — nixpkgs, host-side. Rovo Dev is an EXTENSION of the Atlassian CLI (ACLI): the
@@ -19,12 +19,11 @@
 # binary; nixpkgs packages it from Atlassian's own release with its sha256, so `sbx upgrade nix`
 # rolls it with the channel.
 #
-# This profile used to download that tarball from its own `cmd`, because there was no nixpkgs
-# attribute when it was written. There is one now. The bundle uses `acli.unwrapped`: the default
-# wraps the binary in `buildFHSEnv`, which runs bubblewrap at launch, and the cage's seccomp
-# denylist refuses the mount and namespace family — so the FHS wrapper cannot come up in a cage
-# while the plain binary runs fine. The trade is version lag: the channel may sit a release behind
-# Atlassian's own, and the CLI says so on every run; nothing self-updates behind your back.
+# The bundle uses `acli.unwrapped`: the default wraps the binary in `buildFHSEnv`, which runs
+# bubblewrap at launch, and the cage's seccomp denylist refuses the mount and namespace family — so
+# the FHS wrapper cannot come up in a cage while the plain binary runs fine. The trade is version
+# lag: the channel may sit a release behind Atlassian's own, and the CLI says so on every run;
+# nothing self-updates behind your back.
 #
 
 # CREDENTIAL POSTURE — an Atlassian API token, scoped to Rovo Dev. ACLI calls it

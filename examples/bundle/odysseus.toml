@@ -195,8 +195,8 @@ CHROMADB_PORT = "8100"
 # reaches the literal IPv4 loopback: a `localhost` resolving to ::1 in the cage would refuse silently
 # while the server is up. NOTE: modern chromadb installs its server as `chroma`, NOT `chromadb`.
 #
-# `ready` is what the app's command used to do by hand. The gate is not fatal: on expiry the
-# workspace starts anyway and degrades, which is what it does without a store at all.
+# `ready` holds the app's command back until the store takes a connection. The gate is not fatal: on
+# expiry the workspace starts anyway and degrades, which is what it does without a store at all.
 cmd = [
     "bash",
     "-c",

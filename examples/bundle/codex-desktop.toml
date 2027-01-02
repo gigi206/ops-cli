@@ -127,8 +127,7 @@ chromium = "nix:chromium"
 # `persistent.oaistatic.com` (already allowed above) — and unpacks it by spawning `tar -xf … -C …`.
 # Neither `tar` nor the `xz` it delegates decompression to is part of the cage's base toolset, so
 # without these the download succeeds and the extraction fails with `spawn tar ENOENT`, leaving the
-# runtime uninstalled. The app used to tolerate that and start anyway; it no longer does, and the
-# window stops at its error screen instead.
+# runtime uninstalled and the window stopped at its error screen.
 tar = "nix:gnutar"
 xz = "nix:xz"
 

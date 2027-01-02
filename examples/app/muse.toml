@@ -8,7 +8,7 @@
 # auto-update opt-out come from a shared BUNDLE, so import it too:
 #     sbx bundle import examples/bundle/muse.toml
 #     sbx app import examples/app/muse.toml
-# One extra step, and it buys the thing that was actually broken here: a hand-copy of an agent's
+# One extra step, and it keeps this file from drifting: a hand-copy of an agent's
 # requirements silently falls behind the agent.
 #
 # PACKAGING — a bootstrap install, NOT a clean sbx backend. Meta distributes Muse

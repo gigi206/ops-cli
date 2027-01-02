@@ -8,7 +8,7 @@
 # BUNDLE, so import it too:
 #     sbx bundle import examples/bundle/warp.toml
 #     sbx app import examples/app/warp.toml
-# One extra step, and it buys the thing that was actually broken here: a hand-copy of an agent's
+# One extra step, and it keeps this file from drifting: a hand-copy of an agent's
 # requirements silently falls behind the agent.
 #
 # PACKAGING — the vendor's own tarball, tracked automatically. Warp exposes a stable artifact
@@ -18,10 +18,8 @@
 # location. The bundle declares it `tarball:resolve` with a resolver that reads that redirect
 # host-side, so `sbx upgrade --app warp` rolls the version forward.
 #
-# This profile used to run that download from its own `cmd`, with a background-updater dance in the
-# isolated home. Nothing about the artifact required it: a lone executable at an archive root is
-# wrapped under the `[packages]` key, and the wrapper execs the real binary in place, so its
-# sibling `resources/` are still found.
+# `cmd` is the agent alone: a lone executable at an archive root is wrapped under the `[packages]`
+# key, and the wrapper execs the real binary in place, so its sibling `resources/` are still found.
 #
 # CREDENTIAL POSTURE — a Warp account. Two paths:
 #

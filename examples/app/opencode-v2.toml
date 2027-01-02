@@ -8,7 +8,7 @@
 # BUNDLE, so import it too:
 #     sbx bundle import examples/bundle/opencode-v2.toml
 #     sbx app import examples/app/opencode-v2.toml
-# One extra step, and it buys the thing that was actually broken here: a hand-copy of an agent's
+# One extra step, and it keeps this file from drifting: a hand-copy of an agent's
 # requirements silently falls behind the agent.
 #
 #   EGRESS GROUPS — shared lanes, imported once (shared, not per-agent):

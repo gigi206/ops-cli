@@ -8,7 +8,7 @@
 # environment they read and the hosts they reach come from a shared BUNDLE, so import it too:
 #     sbx bundle import examples/bundle/hermes-desktop.toml
 #     sbx app import examples/app/hermes-desktop.toml
-# One extra step, and it buys the thing that was actually broken here: a hand-copy of an app's
+# One extra step, and it keeps this file from drifting: a hand-copy of an app's
 # requirements silently falls behind the app.
 #
 #   EGRESS GROUPS — shared lanes, imported once (shared, not per-agent):
@@ -62,9 +62,8 @@
 # [secret] block below, and provide $OPENROUTER_API_KEY on the host to have the egress proxy inject
 # an OpenRouter key on the wire instead (the plaintext never enters the cage).
 #
-# The `.install_method` marker this profile used to write here now lives in the `hermes-desktop`
-# bundle as its `provision` step: it finishes the install rather than launching anything, so it
-# belongs with the tool.
+# The `.install_method` marker is written by the `hermes-desktop` bundle's `provision` step, not
+# here: it finishes the install rather than launching anything, so it belongs with the tool.
 cmd = [
     "bash",
     "-c",

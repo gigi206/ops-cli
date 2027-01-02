@@ -29,10 +29,9 @@
 # BUNDLE, so import it too:
 #     sbx bundle import examples/bundle/opencode.toml
 #     sbx app import examples/app/aionui.toml
-# One extra step, and it buys the thing that was actually broken here: a hand-copy of an agent's
-# requirements silently falls behind the agent (this file used to miss `platform.claude.com`). The
-# other standalone agent profiles point at their own bundles the same way.
-# With `use` empty you Cowork with AionUi's BUILT-IN agent alone, which needs no CLI.
+# One extra step, and it keeps this file from drifting: a hand-copy of an agent's requirements
+# silently falls behind the agent. The other standalone agent profiles point at their own bundles
+# the same way. With `use` empty you Cowork with AionUi's BUILT-IN agent alone, which needs no CLI.
 #
 # THE `deb:` BACKEND. Upstream distributes AionUi for Linux only as a `.deb`/`.AppImage`/`.rpm`,
 # none of which install in the hermetic cage. sbx fetches the `.deb`, resolves it to a content hash
@@ -168,12 +167,11 @@ dbus = true
 # AionUi auto-detects an agent by running `<command> --version` (a 3s probe): having a CLI on the
 # cage PATH under its standard command name flips it from "Non installé" to "Disponible".
 #
-# The agent is named here rather than restated: `use` pulls in that agent's BUNDLE — its package, the
-# environment it reads, and the hosts it must reach — from one declaration shared with the agent's own
-# profile, so this file cannot fall behind when the agent's requirements change. It did exactly that
-# before: this profile carried a hand-copy of Claude Code's hosts that was missing
-# `platform.claude.com`, which the CLI contacts at EVERY startup — the co-worked agent was unusable
-# and nothing said why.
+# The agent is named here rather than restated: `use` pulls in that agent's BUNDLE — its package,
+# the environment it reads, and the hosts it must reach — from one declaration shared with the
+# agent's own profile, so this file cannot fall behind when the agent's requirements change. A
+# hand-copy can, and one host the CLI contacts at startup missing from it leaves the co-worked agent
+# unusable, with nothing to say why.
 #
 # THE BUNDLE IS NOT IN THIS FILE — import it too, in either order:
 #     sbx bundle import examples/bundle/opencode.toml

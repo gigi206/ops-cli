@@ -14,11 +14,10 @@
 # could move its posture.
 #
 # THIS BUNDLE IS COMPLETE — an app that names it gets the agent, with no install step to reproduce.
-# The profile used to download the release tarball from its own `cmd`, on the grounds that no sbx
-# backend fit. One does: the vendor's artifact endpoint 302s to a versioned `.tar.gz` whose payload
-# is a lone `warp-tui-stable` executable at the archive root beside its `resources/` tree, which is
-# the shape the shared install phase wraps under the `[packages]` KEY. The wrapper execs the real
-# binary in place, so the `resources/` it resolves relative to its own location are still beside it.
+# The vendor's artifact endpoint 302s to a versioned `.tar.gz` whose payload is a lone
+# `warp-tui-stable` executable at the archive root beside its `resources/` tree, which is the shape
+# the shared install phase wraps under the `[packages]` KEY. The wrapper execs the real binary in
+# place, so the `resources/` it resolves relative to its own location are still beside it.
 # `sbx upgrade` re-runs the resolver and rolls the version forward.
 #
 # FIELD ORDER MATTERS. The arrays come BEFORE the sub-tables: TOML reads a key after a

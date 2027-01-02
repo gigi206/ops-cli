@@ -9,7 +9,7 @@
 # current and the hosts it reaches come from a shared BUNDLE, so import it too:
 #     sbx bundle import examples/bundle/pool.toml
 #     sbx app import examples/app/pool.toml
-# One extra step, and it buys the thing that was actually broken here: a hand-copy of an agent's
+# One extra step, and it keeps this file from drifting: a hand-copy of an agent's
 # requirements silently falls behind the agent.
 #
 # PACKAGING — the vendor's own tarball, tracked automatically. Poolside publishes a statically
@@ -18,11 +18,9 @@
 # `tarball:resolve`, so sbx composes the URL host-side, pins it with its own content hash, and
 # `sbx upgrade --app pool` rolls it forward.
 #
-# This profile used to run that installer inside the cage on first launch, with a one-shot
-# `POOL_SBX_UPDATE=1` to advance the version. Nothing about the artifact required it: a lone
-# executable at an archive root is a shape the install phase already wrapped, under the `[packages]`
-# key rather than the vendor's file name. The install therefore moved host-side, and `cmd` went back
-# to being the agent alone.
+# `cmd` is the agent alone, and the vendor's installer is not run in the cage: a lone executable at
+# an archive root is a shape the install phase wraps, under the `[packages]` key rather than the
+# vendor's file name.
 #
 # CREDENTIAL POSTURE — a Poolside API token, NOT a header-injectable provider key.
 # The platform issues a single API key (surfaced via `POOLSIDE_API_KEY`, or saved in

@@ -9,7 +9,7 @@
 # shared BUNDLE, so import it too:
 #     sbx bundle import examples/bundle/cursor-agent.toml
 #     sbx app import examples/app/cursor-agent.toml
-# One extra step, and it buys the thing that was actually broken here: a hand-copy of an agent's
+# One extra step, and it keeps this file from drifting: a hand-copy of an agent's
 # requirements silently falls behind the agent.
 #
 # This is the Cursor **CLI** (`cursor-agent`, a.k.a. `agent`), NOT the Cursor desktop editor

@@ -10,7 +10,7 @@
 # install needs and the hosts it reaches come from a shared BUNDLE, so import it too:
 #     sbx bundle import examples/bundle/trae.toml
 #     sbx app import examples/app/trae.toml
-# One extra step, and it buys the thing that was actually broken here: a hand-copy of an agent's
+# One extra step, and it keeps this file from drifting: a hand-copy of an agent's
 # requirements silently falls behind the agent.
 #
 #   EGRESS GROUPS — shared lanes, imported once (shared, not per-agent):

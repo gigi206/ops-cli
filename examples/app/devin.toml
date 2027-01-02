@@ -8,7 +8,7 @@
 # current and the hosts it reaches come from a shared BUNDLE, so import it too:
 #     sbx bundle import examples/bundle/devin.toml
 #     sbx app import examples/app/devin.toml
-# One extra step, and it buys the thing that was actually broken here: a hand-copy of an agent's
+# One extra step, and it keeps this file from drifting: a hand-copy of an agent's
 # requirements silently falls behind the agent.
 #
 # PACKAGING — the vendor's own tarball, tracked automatically. Cognition ships the terminal agent
@@ -19,11 +19,10 @@
 # vendor's live manifest host-side, pins the URL with its own content hash, and `sbx upgrade`
 # rolls it forward.
 #
-# This profile used to bootstrap that download from `cmd`, because the shared install phase refused
-# an archive whose program lands on `$out/bin/<name>` — the wrapper's own destination. It now moves
-# such a program aside and wraps it from there, so the install left the cage and `cmd` went back to
-# being the agent alone. `devin update` still works in-cage (its manifest host is allowed); the two
-# paths are independent, and `sbx upgrade --app devin` is the one that moves the pinned artifact.
+# `cmd` is the agent alone: the shared install phase fetches the archive, and a program that lands
+# on `$out/bin/<name>`, the wrapper's own destination, is moved aside and wrapped from there.
+# `devin update` works in-cage too (its manifest host is allowed); the two paths are independent,
+# and `sbx upgrade --app devin` is the one that moves the pinned artifact.
 #
 # CREDENTIAL POSTURE — three paths, headless-first (this profile is for the empty netns):
 #

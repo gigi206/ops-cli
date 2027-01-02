@@ -140,11 +140,11 @@ program that opens `libvulkan.so.1` without shipping it finds none. For a prebui
 at all: the loader searches host directories a hermetic cage does not have, so without
 `VK_DRIVER_FILES` it enumerates nothing, not even a software device.
 
-The NVIDIA half carries one more piece, and it is the reason a bare cage could not use it:
+The NVIDIA half carries one more piece, without which a bare cage could not use it:
 NVIDIA's vendor library links **GLVND's** `libEGL.so.1`, which it resolves through the ordinary
 loader search. A library bound under `/run/sbx-nvidia` inherits neither the app's `RUNPATH` nor
 an `ldconfig` cache, and a cage carrying no graphical package has no `libEGL.so.1` of its own,
-so the driver used to answer `NULL` for `vkCreateInstance` without ever touching the card or
+so the driver would answer `NULL` for `vkCreateInstance` without ever touching the card or
 naming a reason. sbx therefore provisions GLVND beside mesa, from the same pinned nixpkgs, and
 puts it on the cage's loader path. Should GLVND alone fail to be provisioned, the launch says so and
 keeps mesa, so the machine's other card still renders.

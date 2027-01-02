@@ -14,9 +14,8 @@
 # the consuming app writes that command itself.
 #
 # THIS BUNDLE IS COMPLETE — an app that names it gets the CLI, with no install step to reproduce.
-# The profile used to download Atlassian's tarball from its own `cmd`, on the grounds that there
-# was no nixpkgs attribute. There is one now (`acli`, the official binary with its sha256), and it
-# rolls with `sbx upgrade nix` like every other `nix:` package.
+# The package is nixpkgs' `acli`, the official binary with its sha256, and it rolls with
+# `sbx upgrade nix` like every other `nix:` package.
 #
 # WHY `.unwrapped`. The nixpkgs default wraps the binary in `buildFHSEnv`, which runs bubblewrap at
 # launch — and the cage's mandatory seccomp denylist refuses the mount and namespace family, so that

@@ -207,11 +207,10 @@ a posture of its own for the app replaces the profile's network whole, rules inc
 the profile's bundle could not take no longer stops it there, and each `deny` it drops is named
 instead: the bundle page says how.
 
-Note the direction, if you knew the old behaviour: a file that used to vanish now
-applies. A trusted project writing `mode = "allow"` beside a mistyped `allow` list
-used to fall back to whatever the global config said, which could be `deny`; now the
-project's own `mode` takes effect, because that is what the project wrote and what
-you trusted. The mistyped value itself is still dropped, and still named.
+Note the direction: a file with a mistyped value still applies. Where a trusted
+project writes `mode = "allow"` beside a mistyped `allow` list, its own `mode` takes
+effect, even over a global config that says `deny`, because that is what the project
+wrote and what you trusted. The mistyped value itself is dropped, and named.
 
 ## A worked example
 

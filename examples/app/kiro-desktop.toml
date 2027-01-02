@@ -8,7 +8,7 @@
 # sign-in browser and the hosts they reach come from a shared BUNDLE, so import it too:
 #     sbx bundle import examples/bundle/kiro-desktop.toml
 #     sbx app import examples/app/kiro-desktop.toml
-# One extra step, and it buys the thing that was actually broken here: a hand-copy of an app's
+# One extra step, and it keeps this file from drifting: a hand-copy of an app's
 # requirements silently falls behind the app.
 #
 #   EGRESS GROUPS — shared lanes, imported once (shared, not per-agent):
@@ -108,15 +108,14 @@
 # the isolated home, then run filtered after. That keeps `sbx net logs -a kiro-desktop` useful for
 # filling the allowlist afterwards, which `--net shared` does not: it removes the proxy outright.
 #
-# TRANSPORT NOTE (diagnosed live via `sbx net logs`). The browser half of the sign-in works under the
+# TRANSPORT NOTE (read from `sbx net logs`). The browser half of the sign-in works under the
 # allowlist (Google/GitHub → app.kiro.dev → the localhost callback), and the IDE's BACKEND then
 # exchanges the code at `POST https://prod.us-east-1.auth.desktop.kiro.dev/oauth/token` with an HTTP
-# client that does NOT open a CONNECT tunnel — it sends the request in absolute-form (`POST
-# https://…`) as if to an old forward proxy. That used to be refused `405 method-not-allowed`; sbx's
-# proxy now serves it under the ordinary `https` policy (same verdict, same guards, a validated TLS
-# connection to the upstream), so the exchange no longer needs `--net shared`. What is still UNVERIFIED
-# with a real account is whether the login then COMPLETES — see the upstream gate above, which is a
-# separate, upstream bug.
+# client that does NOT open a CONNECT tunnel — it sends the request in absolute-form
+# (`POST https://…`) as if to an old forward proxy. sbx's proxy serves that form under the ordinary
+# `https` policy (same verdict, same guards, a validated TLS connection to the upstream), so the
+# exchange needs no `--net shared`. What is UNVERIFIED with a real account is whether the login then
+# COMPLETES — see the upstream gate above, which is a separate, upstream bug.
 #
 # EGRESS AND HTTP/2 (gRPC). sbx's MITM proxy speaks HTTP/1.1 by default; a host listed in `[network]
 # http2` is instead man-in-the-middled as HTTP/2 (ALPN h2) for gRPC, every stream still inspected +

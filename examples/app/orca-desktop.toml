@@ -15,7 +15,7 @@
 #     sbx net groups import examples/net-groups/chromium-spellcheck.toml
 #     sbx net groups import examples/net-groups/chromium-background.toml
 #     sbx app import examples/app/orca-desktop.toml
-# One extra step, and it buys the thing that was actually broken here: a hand-copy of an agent's
+# One extra step, and it keeps this file from drifting: a hand-copy of an agent's
 # requirements silently falls behind the agent.
 #
 # Orca (github.com/stablyai/orca, MIT, onorca.dev) is a DESKTOP "ADE": an Electron app that runs

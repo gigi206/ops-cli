@@ -13,7 +13,7 @@
 # BUNDLE, so import it too:
 #     sbx bundle import examples/bundle/openfox.toml
 #     sbx app import examples/app/openfox.toml
-# One extra step, and it buys the thing that was actually broken here: a hand-copy of an agent's
+# One extra step, and it keeps this file from drifting: a hand-copy of an agent's
 # requirements silently falls behind the agent.
 #
 # OpenFox is a Node.js/TypeScript coding agent with a "Plan → Builder" workflow, an integrated
