@@ -79,6 +79,17 @@ impl Drop for Place {
     }
 }
 
+/// An error of a script, a promise whose failure nothing took and a load the policy refused fail
+/// the test at its end, whatever it came to look at. One that provokes some takes them first.
+impl Drop for Stage {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            let thrown = self.browser.thrown();
+            assert!(thrown.is_empty(), "the page let fall: {thrown:#?}");
+        }
+    }
+}
+
 impl Stage {
     /// Open the page on what `writes` puts in the folders of the desk, or `None` where there is no
     /// browser. The console runs a script of the project in place of `sbx`, the one named as the verb.

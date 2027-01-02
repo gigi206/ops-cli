@@ -158,6 +158,8 @@ globalThis.sbx = {
     columns: Number(getComputedStyle(document.querySelector(".terminal")).getPropertyValue("--columns")),
     rows: document.querySelectorAll(".sheet > div").length,
   }),
+  /** What its scripts let fall, and what its policy refused, since it was loaded or last asked. */
+  thrown: () => wrong.splice(0),
   /** What is wrong with the page as it is now. */
   wrong: () => [...wrong.splice(0), ...unread(), ...faint(), ...ring(), ...wide(), ...instead()],
   /** The button, link or tab that reads `name`, in the dialog when there is one. */

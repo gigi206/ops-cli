@@ -394,6 +394,15 @@ impl Browser {
         serde_json::from_value(self.tells("sbx.wrong()")).expect("a list")
     }
 
+    /// What the scripts of the page let fall since it was loaded or last asked. Nothing for a page
+    /// that is not the console's.
+    pub(super) fn thrown(&mut self) -> Vec<String> {
+        let thrown = self.told("globalThis.sbx?.thrown() ?? []");
+        thrown.map_or_else(Vec::new, |thrown| {
+            serde_json::from_value(thrown).expect("a list")
+        })
+    }
+
     /// Click what `expression` is, once it is there. The page may move between the look and the
     /// press, as a pane slides or an answer comes above: a press that falls beside is kept from
     /// what is there, and done again where the thing is by then.
