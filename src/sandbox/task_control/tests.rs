@@ -879,6 +879,46 @@ fn client_programs() -> Option<[PathBuf; 3]> {
     Some([bash?, socat?, head?])
 }
 
+/// What the in-cage client makes of each of `outcomes`, handed to it by a plane that answers a run
+/// with them, one after another. `None` where a program the client is made of is missing.
+fn replayed<const N: usize>(
+    outcomes: [super::super::task::TaskOutcome; N],
+) -> Option<[std::process::Output; N]> {
+    let [bash, socat, head] = client_programs()?;
+    let dir = TmpDir::new();
+    let socket = dir.path().join("replay.sock");
+    let listener = UnixListener::bind(&socket).expect("bind");
+    std::thread::spawn(move || {
+        for outcome in outcomes {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            // Drain the request up to its terminator, so the client's write side never blocks.
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 && line.trim_end() != "run" {
+                line.clear();
+            }
+            let _ = write_outcome(&mut stream, 7, &outcome);
+        }
+    });
+    let script = dir.path().join("client");
+    super::super::task_shim::write(
+        &script,
+        &bash,
+        &socat,
+        &head,
+        socket
+            .to_str()
+            .expect("the client names its socket as text: a launch passes a constant"),
+        Duration::from_secs(30),
+    )
+    .expect("write the client");
+    Some(std::array::from_fn(|_| {
+        run_client(&script, &["task", "run", "probe"])
+    }))
+}
+
 /// The script `body` in `dir`, standing in for bubblewrap. It ends as a command that failed does by
 /// `ends <code>`, which reports the code where bubblewrap would: a plain `exit <code>` is a cage
 /// that was never set up.
@@ -3027,18 +3067,6 @@ fn the_inventory_writes_what_a_declaration_chose_as_text_that_drives_nothing() {
 // payload containing the protocol's own keywords is copied rather than re-read as headers.
 #[test]
 fn the_client_parses_what_write_outcome_produces() {
-    let (Some(bash), Some(socat), Some(head)) = (
-        crate::pathfind::find_on_path("bash"),
-        crate::pathfind::find_on_path("socat"),
-        crate::pathfind::find_on_path("head"),
-    ) else {
-        skip_incapable!("skipping: bash, socat or head is not on PATH");
-        return;
-    };
-    let dir = TmpDir::new();
-    let socket = dir.path().join("replay.sock");
-    let listener = UnixListener::bind(&socket).expect("bind");
-
     let outcome = super::super::task::TaskOutcome {
         exit: 3,
         stdout: Some(b"exit 42\nok\nstderr 7\n\xff\0".to_vec()),
@@ -3053,33 +3081,10 @@ fn the_client_parses_what_write_outcome_produces() {
         refused: Refused::default(),
         output: None,
     };
-    std::thread::spawn(move || {
-        if let Ok((stream, _)) = listener.accept() {
-            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
-            // Drain the request up to its terminator, so the client's write side never blocks.
-            let mut line = String::new();
-            while reader.read_line(&mut line).unwrap_or(0) > 0 {
-                if line.trim_end() == "run" {
-                    break;
-                }
-                line.clear();
-            }
-            let mut writer = stream;
-            let _ = write_outcome(&mut writer, 7, &outcome);
-        }
-    });
-
-    let script = dir.path().join("client");
-    super::super::task_shim::write(
-        &script,
-        &bash,
-        &socat,
-        &head,
-        socket.to_str().expect("a utf-8 socket path"),
-        Duration::from_secs(30),
-    )
-    .expect("write the client");
-    let out = run_client(&script, &["task", "run", "probe"]);
+    let Some([out]) = replayed([outcome]) else {
+        skip_incapable!("skipping: bash, socat or head is not on PATH");
+        return;
+    };
 
     assert_eq!(out.status.code(), Some(3), "the command's own exit code");
     assert_eq!(
@@ -3102,19 +3107,7 @@ fn the_client_parses_what_write_outcome_produces() {
 // declaring `spawn` turns a missing entry into an unexplainable command.
 #[test]
 fn a_refused_exec_is_reported_to_the_caller_by_name() {
-    let (Some(bash), Some(socat), Some(head)) = (
-        crate::pathfind::find_on_path("bash"),
-        crate::pathfind::find_on_path("socat"),
-        crate::pathfind::find_on_path("head"),
-    ) else {
-        skip_incapable!("skipping: bash, socat or head is not on PATH");
-        return;
-    };
-    let dir = TmpDir::new();
-    let socket = dir.path().join("replay.sock");
-    let listener = UnixListener::bind(&socket).expect("bind");
-
-    let outcome = super::super::task::TaskOutcome {
+    let outcome = |more| super::super::task::TaskOutcome {
         exit: 0,
         // What a refused `psql \!` actually looks like: nothing printed, a success code.
         stdout: Some(Vec::new()),
@@ -3137,44 +3130,16 @@ fn a_refused_exec_is_reported_to_the_caller_by_name() {
                     target: "/nix/store/demo/bin/base64".to_string(),
                 },
             ],
-            more: false,
+            more,
         },
         output: None,
     };
     // Answered twice: as a report that names every refusal, then as one that leaves some out.
-    std::thread::spawn(move || {
-        let mut outcome = outcome;
-        for more in [false, true] {
-            let Ok((stream, _)) = listener.accept() else {
-                return;
-            };
-            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
-            let mut line = String::new();
-            while reader.read_line(&mut line).unwrap_or(0) > 0 {
-                if line.trim_end() == "run" {
-                    break;
-                }
-                line.clear();
-            }
-            outcome.refused.more = more;
-            let mut writer = stream;
-            let _ = write_outcome(&mut writer, 7, &outcome);
-        }
-    });
-
-    let script = dir.path().join("client");
-    super::super::task_shim::write(
-        &script,
-        &bash,
-        &socat,
-        &head,
-        socket.to_str().expect("a utf-8 socket path"),
-        Duration::from_secs(30),
-    )
-    .expect("write the client");
-    for more in [false, true] {
-        let out = run_client(&script, &["task", "run", "probe"]);
-
+    let Some(answered) = replayed([false, true].map(outcome)) else {
+        skip_incapable!("skipping: bash, socat or head is not on PATH");
+        return;
+    };
+    for (more, out) in [false, true].into_iter().zip(answered) {
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(
             err.contains("not allowed to run"),
@@ -3248,17 +3213,6 @@ fn an_answer_that_leaves_refusals_out_is_read_as_one_that_does() {
 // next header as payload.
 #[test]
 fn a_hidden_stream_and_an_empty_one_stay_distinguishable() {
-    let (Some(bash), Some(socat), Some(head)) = (
-        crate::pathfind::find_on_path("bash"),
-        crate::pathfind::find_on_path("socat"),
-        crate::pathfind::find_on_path("head"),
-    ) else {
-        skip_incapable!("skipping: bash, socat or head is not on PATH");
-        return;
-    };
-    let dir = TmpDir::new();
-    let socket = dir.path().join("replay.sock");
-    let listener = UnixListener::bind(&socket).expect("bind");
     let outcome = super::super::task::TaskOutcome {
         exit: 0,
         // Shown but empty, beside a hidden one: the pair that a mis-framed reader confuses.
@@ -3274,33 +3228,10 @@ fn a_hidden_stream_and_an_empty_one_stay_distinguishable() {
         refused: Refused::default(),
         output: None,
     };
-    std::thread::spawn(move || {
-        if let Ok((stream, _)) = listener.accept() {
-            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
-            let mut line = String::new();
-            while reader.read_line(&mut line).unwrap_or(0) > 0 {
-                if line.trim_end() == "run" {
-                    break;
-                }
-                line.clear();
-            }
-            let mut writer = stream;
-            let _ = write_outcome(&mut writer, 7, &outcome);
-        }
-    });
-    let script = dir.path().join("client");
-    super::super::task_shim::write(
-        &script,
-        &bash,
-        &socat,
-        &head,
-        socket
-            .to_str()
-            .expect("the client names its socket as text: a launch passes a constant"),
-        Duration::from_secs(30),
-    )
-    .expect("write the client");
-    let out = run_client(&script, &["task", "run", "probe"]);
+    let Some([out]) = replayed([outcome]) else {
+        skip_incapable!("skipping: bash, socat or head is not on PATH");
+        return;
+    };
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     assert!(out.stdout.is_empty(), "{out:?}");
     assert!(
