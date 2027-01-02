@@ -562,31 +562,23 @@ const MAX_KEPT_LOGS: usize = 100;
 /// enforced by the same act that would breach it.
 ///
 /// `opening` is never removed: it is this launch's own log, and it is counted as one of the kept,
-/// which is why the others are trimmed to one fewer. Neither is the log of any session the
-/// registry still reports live: nothing heartbeats these files, so a session that has simply been
-/// quiet for hours has an old mtime and would otherwise sort into the tail — and unlinking it
-/// leaves its daemon appending to a nameless inode while `sbx session logs <id>`, which resolves
-/// the very path [`detach_log_path`] keyed on that pid, finds nothing for the rest of the
-/// session's life. Best-effort throughout — a directory that cannot be read, a registry that
-/// cannot be read, a file whose age cannot be told or that cannot be removed, all cost a bounded
-/// directory and never a session that was otherwise ready to run, nor a live session's log.
+/// which is why the others are trimmed to one fewer. Neither is the log of a process that still
+/// runs: nothing heartbeats these files, so a session that has simply been quiet for hours has an
+/// old mtime and would otherwise sort into the tail — and unlinking it leaves its daemon appending
+/// to a nameless inode while `sbx session logs <id>`, which resolves the very path
+/// [`detach_log_path`] keyed on that pid, finds nothing for the rest of the session's life.
+///
+/// The process is asked about, and not the registry: a session whose record could not be written
+/// runs all the same, and a registry that cannot be read says nothing of any. A pid the kernel gave
+/// to something else keeps the log it named for as long as that runs, past the bound.
+///
+/// Best-effort throughout — a directory that cannot be read, a file whose age cannot be told or
+/// that cannot be removed, all cost a bounded directory and never a session that was otherwise
+/// ready to run, nor a live session's log.
 fn reap_old_logs(dir: &Path, opening: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    // `dir` is `<data>/logs`, so its parent is the data directory the registry is rooted under.
-    // `live` validates each record's `(pid, start_ticks)` pair, so a pid the kernel has reused
-    // cannot make a dead session look alive. A registry that cannot be read leaves this launch's
-    // trim undone: which logs are live is then unknown, and trimming without the guard would
-    // unlink the log of a session that has only been quiet. A registry that does not exist yet is
-    // no sessions, and is trimmed.
-    let Some(sessions) = dir
-        .parent()
-        .and_then(|data| crate::session::Registry::at(data).live().ok())
-    else {
-        return;
-    };
-    let live: std::collections::HashSet<u32> = sessions.iter().map(|s| s.pid).collect();
     let mut logs: Vec<(std::time::SystemTime, PathBuf)> = entries
         .filter_map(Result::ok)
         .map(|e| e.path())
@@ -596,7 +588,7 @@ fn reap_old_logs(dir: &Path, opening: &Path) {
             !p.file_stem()
                 .and_then(|s| s.to_str())
                 .and_then(|s| s.parse::<u32>().ok())
-                .is_some_and(|pid| live.contains(&pid))
+                .is_some_and(crate::session::pid_is_live)
         })
         .filter_map(|p| Some((p.metadata().ok()?.modified().ok()?, p)))
         .collect();

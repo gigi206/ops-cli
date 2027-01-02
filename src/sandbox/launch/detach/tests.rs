@@ -340,6 +340,9 @@ fn a_session_header_needs_its_pid_and_its_start_to_parse() {
     }
 }
 
+/// Above every pid the kernel gives, so a log named from it on is the log of no process.
+const NO_PID: usize = 4_194_305;
+
 /// A detached session's log outlives its session, so without a ceiling the directory would grow by
 /// a file per launch, for as long as the host is used. The ceiling is enforced where a new log is
 /// opened, which is the only moment the directory grows.
@@ -357,7 +360,7 @@ fn opening_a_detached_log_trims_the_directory_to_its_ceiling() {
     let written = super::MAX_KEPT_LOGS + 45;
     let mut by_age = Vec::new();
     for i in 0..written {
-        let path = logs.join(format!("{i}.log"));
+        let path = logs.join(format!("{}.log", NO_PID + i));
         // 37 shares no factor with the count, so every log has an age of its own.
         let age = (i * 37 % written) as u64;
         let at = std::time::SystemTime::now() - std::time::Duration::from_secs(3600 + age);
@@ -403,63 +406,28 @@ fn opening_a_detached_log_trims_the_directory_to_its_ceiling() {
     );
 }
 
-/// A registry that cannot be read leaves the trim undone rather than running it unguarded: which
-/// logs belong to live sessions is then unknown, and the guard above is what keeps a quiet
-/// session's log from being unlinked. The directory goes over its ceiling for one launch, which is
-/// the cost the reaper accepts for every other failure. A registry that does not exist yet is no
-/// sessions, and is trimmed: that half is `opening_a_detached_log_trims_the_directory_to_its_ceiling`.
+/// The ceiling reclaims finished sessions, never running ones. Nothing heartbeats a session log:
+/// a detached session that has been quiet for hours carries the oldest mtime in the directory and
+/// would sort straight into the tail — yet unlinking it strands its daemon writing to a nameless
+/// inode, while `sbx session logs <id>` resolves the same pid-keyed path and finds nothing for the
+/// rest of that session's life.
+///
+/// The session here is one no record names, in a registry that cannot be read: neither says that it
+/// ended, and neither keeps the finished ones past the ceiling.
 #[test]
-fn an_unreadable_registry_leaves_the_logs_untrimmed() {
+fn a_live_sessions_log_survives_the_ceiling_however_old_it_is() {
     let dir = crate::testutil::TmpDir::new();
     let logs = dir.path().join("logs");
     std::fs::create_dir_all(&logs).unwrap();
     // A `sessions` entry that is a plain file: reading it as the registry fails with an error that
     // is not `NotFound`.
     std::fs::write(dir.path().join("sessions"), b"not a directory").unwrap();
-    let past_the_ceiling = super::MAX_KEPT_LOGS + 45;
-    for i in 0..past_the_ceiling {
-        std::fs::write(logs.join(format!("{i}.log")), b"x").unwrap();
-    }
-    let opening = logs.join("99999.log");
-    std::fs::write(&opening, b"x").unwrap();
-    super::reap_old_logs(&logs, &opening);
-
-    let kept = std::fs::read_dir(&logs)
-        .unwrap()
-        .filter_map(Result::ok)
-        .filter(|e| e.path().extension().is_some_and(|x| x == "log"))
-        .count();
-    assert_eq!(kept, past_the_ceiling + 1, "no log is removed");
-}
-
-/// The ceiling reclaims finished sessions, never running ones. Nothing heartbeats a session log:
-/// a detached session that has been quiet for hours carries the oldest mtime in the directory and
-/// would sort straight into the tail — yet unlinking it strands its daemon writing to a nameless
-/// inode, while `sbx session logs <id>` resolves the same pid-keyed path and finds nothing for the
-/// rest of that session's life.
-#[test]
-fn a_live_sessions_log_survives_the_ceiling_however_old_it_is() {
-    let dir = crate::testutil::TmpDir::new();
-    let logs = dir.path().join("logs");
-    std::fs::create_dir_all(&logs).unwrap();
-
-    // This process is a genuinely live session: its `(pid, start_ticks)` pair validates, so the
-    // registry reports it live rather than pruning it as a reused pid.
-    let registry = crate::session::Registry::at(dir.path());
-    let session = crate::session::Session::current(
-        std::path::PathBuf::from("/tmp"),
-        crate::session::Kind::Run,
-        crate::session::SessionRuntime::Project,
-    )
-    .expect("the test process itself is a live session")
-    .detached();
-    registry.register(&session).expect("a registered session");
 
     // The oldest thing in the directory — the far end of the tail — by a modification time set
     // rather than by being written first: a hundred files written in one filesystem tick tie, and
-    // the tie is broken on the path, which puts a pid's log ahead of every `dead-…` one and so in
-    // what is kept whether or not the guard holds.
-    let alive = logs.join(format!("{}.log", session.pid));
+    // the tie is broken on the path, which may put this log in what is kept whether or not the
+    // guard holds.
+    let alive = logs.join(format!("{}.log", std::process::id()));
     std::fs::write(&alive, b"quiet but running").unwrap();
     std::fs::File::options()
         .write(true)
@@ -468,7 +436,7 @@ fn a_live_sessions_log_survives_the_ceiling_however_old_it_is() {
         .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(86_400))
         .unwrap();
     for i in 0..(super::MAX_KEPT_LOGS + 45) {
-        std::fs::write(logs.join(format!("dead-{i}.log")), b"x").unwrap();
+        std::fs::write(logs.join(format!("{}.log", NO_PID + i)), b"x").unwrap();
     }
 
     let opening = logs.join("99999.log");
@@ -477,7 +445,7 @@ fn a_live_sessions_log_survives_the_ceiling_however_old_it_is() {
 
     assert!(
         alive.exists(),
-        "the log of a session the registry still reports live is not the reaper's to remove"
+        "the log of a session that still runs is not the reaper's to remove"
     );
     let kept = std::fs::read_dir(&logs)
         .unwrap()

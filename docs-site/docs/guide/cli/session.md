@@ -209,9 +209,9 @@ either marker. That hides its own earlier output from the default view, which `-
 shows; it is not a boundary the agent can cross.
 
 > **Note.** The hundred-log ceiling is the only pruning: neither [`sbx gc`](gc) nor session
-> teardown removes a log. The ceiling never counts out the log of a session still running, so
-> the directory holds more than a hundred while more sessions than that run at once. A session whose
-> launch said it could not be recorded is not known to be running, so its log can be trimmed.
+> teardown removes a log. The ceiling never counts out the log of a session still running, one whose
+> launch said it could not be recorded included, so the directory holds more than a hundred while
+> more sessions than that run at once.
 
 If you lose the id, the launch message is the only place it is reported: `sbx session ls` can
 only show sessions that are still alive. Failing that, list the directory:
