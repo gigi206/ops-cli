@@ -1,5 +1,28 @@
-use super::render::{paint_inline_code, paint_synopsis};
+use super::render::{item, paint_inline_code, paint_synopsis};
 use super::*;
+use crate::style::Palette;
+
+/// A stream that is no terminal: no color, and no width.
+fn captured() -> Sheet {
+    Sheet {
+        pal: Palette::plain(),
+        columns: None,
+    }
+}
+
+/// A terminal that is painted, `columns` wide when it gives its size.
+fn painted(columns: Option<usize>) -> Sheet {
+    Sheet {
+        pal: Palette::colored(),
+        columns,
+    }
+}
+
+/// `text` without the sequences that paint it.
+fn unpainted(text: &str) -> String {
+    let sequence = regex::Regex::new("\x1b\\[[0-9;]*m").expect("a pattern");
+    sequence.replace_all(text, "").into_owned()
+}
 
 /// Count the ANSI styling in a rendered string and assert it is balanced: every color span
 /// is closed by a reset (opens == resets), at least one span exists, and the output never
@@ -25,8 +48,107 @@ fn assert_balanced(s: &str) {
 fn colored_render_balances_every_span() {
     // A page with a header, options, and a subcommand list exercises all three colors.
     let page = find(&["app"]).expect("app page");
-    assert_balanced(&render(page, &Palette::colored()));
-    assert_balanced(&top_level(&Palette::colored()));
+    assert_balanced(&render(page, &painted(None)));
+    assert_balanced(&top_level(&painted(None)));
+}
+
+/// On a terminal a description is folded at the last column and goes on under its own start, or is
+/// set under its key where there is too little room beside it. Anywhere else it is one line.
+#[test]
+fn a_description_is_folded_at_the_last_column_of_the_terminal() {
+    let row = |sheet: &Sheet| {
+        let mut out = String::new();
+        let desc = "Print `all` of the configuration, as the launch reads it.";
+        item(&mut out, sheet.pal.flag, "--json", 10, desc, sheet);
+        unpainted(&out)
+    };
+    let one = "  --json      Print all of the configuration, as the launch reads it.\n";
+    let wide = one.len() - 1;
+    for (columns, shown) in [
+        (None, one),
+        (Some(wide), one),
+        (
+            Some(wide - 1),
+            "  --json      Print all of the configuration, as the launch reads\n              it.\n",
+        ),
+        (
+            Some(44),
+            "  --json      Print all of the\n              configuration, as the launch\n              \
+             reads it.\n",
+        ),
+        (
+            Some(43),
+            "  --json\n      Print all of the configuration, as\n      the launch reads it.\n",
+        ),
+    ] {
+        assert_eq!(row(&painted(columns)), shown, "{columns:?}");
+    }
+    // The backticks that are kept where nothing is painted take a column each.
+    let plain = |columns| Sheet {
+        columns,
+        ..captured()
+    };
+    assert_eq!(
+        row(&plain(None)),
+        "  --json      Print `all` of the configuration, as the launch reads it.\n"
+    );
+    assert_eq!(
+        row(&plain(Some(wide))),
+        "  --json      Print `all` of the configuration, as the launch reads\n              it.\n"
+    );
+}
+
+/// No row of the help passes the last column of a usual terminal, and each has the same words on
+/// any of them.
+#[test]
+fn every_row_of_the_help_fits_its_terminal_and_keeps_its_words() {
+    let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    for page in PAGES {
+        let below = subcommands_of(page.path).into_iter();
+        for (key, desc) in page.options.iter().copied().chain(below) {
+            let row = |columns| {
+                let mut out = String::new();
+                item(&mut out, "", key, key.len(), desc, &painted(columns));
+                unpainted(&out)
+            };
+            for columns in [120, 80, 60] {
+                let shown = row(Some(columns));
+                assert_eq!(words(&shown), words(&row(None)), "{:?}", page.path);
+                for line in shown.lines() {
+                    assert!(
+                        line.chars().count() <= columns || line.trim() == key,
+                        "{:?} at {columns}: {line}",
+                        page.path
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Each list a page may hold is folded: its options, its subcommands, and the commands of the whole
+/// program.
+#[test]
+fn every_list_of_the_help_is_folded() {
+    for (heading, path) in [
+        ("Options:", &["run"][..]),
+        ("Subcommands:", &["net"]),
+        ("Commands:", &[]),
+    ] {
+        let widest = |columns| {
+            let sheet = painted(columns);
+            let shown = match find(path) {
+                Some(page) => render(page, &sheet),
+                None => top_level(&sheet),
+            };
+            let shown = unpainted(&shown);
+            let rows = shown.lines().skip_while(|line| *line != heading).skip(1);
+            let rows = rows.take_while(|line| !line.is_empty());
+            rows.map(|line| line.chars().count()).max().expect("rows")
+        };
+        assert!(widest(None) > 60, "{heading}");
+        assert!(widest(Some(60)) <= 60, "{heading}");
+    }
 }
 
 /// A folded option group changes where a row is PRINTED and nothing else.
@@ -38,7 +160,7 @@ fn colored_render_balances_every_span() {
 #[test]
 fn a_folded_option_group_moves_the_row_without_removing_it() {
     let page = find(&["upgrade"]).expect("upgrade page");
-    let rendered = render(page, &Palette::plain());
+    let rendered = render(page, &captured());
     // Spelled out rather than read back from `OPTION_GROUPS`, so this asserts the members instead
     // of restating the table. Every one of them is here: a member left out could take a line of its
     // own unseen.
@@ -77,8 +199,8 @@ fn a_folded_option_group_moves_the_row_without_removing_it() {
 #[test]
 fn plain_render_emits_no_escapes() {
     let page = find(&["app"]).expect("app page");
-    assert!(!render(page, &Palette::plain()).contains('\x1b'));
-    assert!(!top_level(&Palette::plain()).contains('\x1b'));
+    assert!(!render(page, &captured()).contains('\x1b'));
+    assert!(!top_level(&captured()).contains('\x1b'));
 }
 
 #[test]
@@ -128,7 +250,7 @@ fn the_verdict_option_names_every_verdict_it_accepts() {
 fn every_page_renders_balanced_in_color() {
     // Guard the whole table, not just one page: a future page that forgets a reset is caught.
     for page in PAGES {
-        assert_balanced(&render(page, &Palette::colored()));
+        assert_balanced(&render(page, &painted(None)));
     }
 }
 
@@ -1200,7 +1322,7 @@ fn every_dispatched_alias_is_declared_in_the_table() {
 #[test]
 fn top_level_commands_are_listed_alphabetically() {
     // Parse the rendered command column and assert its order — the user-visible property.
-    let plain = top_level(&Palette::plain());
+    let plain = top_level(&captured());
     let block = plain
         .split_once("Commands:\n")
         .and_then(|(_, rest)| rest.split_once("\n\nRun "))

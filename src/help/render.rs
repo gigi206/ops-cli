@@ -2,7 +2,7 @@
 //! command list, and the per-page layout.
 //!
 //! Kept apart from the queries and the entry points because it decides only *how* a page reads —
-//! never which page, and never which stream's palette applies. Every function here is total on
+//! never which page, and never which stream it goes to. Every function here is total on
 //! malformed input: an unterminated `<` or backtick is emitted verbatim rather than left as a
 //! dangling style span, so a bad table entry can only under-style, never corrupt the output.
 
@@ -14,14 +14,96 @@
 use super::pages::PAGES;
 use super::{Page, children};
 use crate::style::Palette;
+use std::io::IsTerminal;
+use std::os::fd::AsRawFd;
 
-/// One aligned `  flag    description` line, the flag painted in `color`.
-fn item(out: &mut String, color: &str, reset: &str, key: &str, width: usize, desc: &str) {
+/// What a page is written on: the styles of the stream, and how many columns it has when it is a
+/// terminal.
+pub(super) struct Sheet {
+    pub(super) pal: Palette,
+    pub(super) columns: Option<usize>,
+}
+
+impl Sheet {
+    /// The sheet `stream` is.
+    pub(super) fn of(stream: &(impl IsTerminal + AsRawFd)) -> Self {
+        Self {
+            pal: Palette::for_stream(stream.is_terminal()),
+            columns: crate::sandbox::terminal_columns(stream),
+        }
+    }
+}
+
+/// The columns a description needs to stand beside its key; with fewer, it starts under it.
+const BESIDE: usize = 30;
+
+/// How far a description that starts under its key is set in.
+const UNDER: usize = 6;
+
+/// One aligned `  flag    description` row, the flag painted in `color`.
+///
+/// On a terminal the description is folded at the last column and goes on under its own start, so
+/// that the keys stay apart from it at any width. Anywhere else it is one line, which is what a
+/// search through the help reads.
+pub(super) fn item(
+    out: &mut String,
+    color: &str,
+    key: &str,
+    width: usize,
+    desc: &str,
+    sheet: &Sheet,
+) {
+    let reset = sheet.pal.reset;
     if desc.is_empty() {
         out.push_str(&format!("  {color}{key}{reset}\n"));
-    } else {
-        out.push_str(&format!("  {color}{key:<width$}{reset}  {desc}\n"));
+        return;
     }
+    let desc = paint_inline_code(desc, &sheet.pal);
+    let beside = width + 4;
+    match sheet.columns {
+        None => out.push_str(&format!("  {color}{key:<width$}{reset}  {desc}\n")),
+        Some(columns) if columns < beside + BESIDE => out.push_str(&format!(
+            "  {color}{key}{reset}\n{:UNDER$}{}\n",
+            "",
+            folded(&desc, UNDER, columns)
+        )),
+        Some(columns) => out.push_str(&format!(
+            "  {color}{key:<width$}{reset}  {}\n",
+            folded(&desc, beside, columns)
+        )),
+    }
+}
+
+/// `text`, which starts at the column `from`, with a new line set in as far at each place where the
+/// next word would pass the last of the `columns`.
+fn folded(text: &str, from: usize, columns: usize) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut at = from;
+    for (i, word) in text.split(' ').enumerate() {
+        let wide = shown_width(word);
+        if i > 0 && at + 1 + wide > columns {
+            out.push_str(&format!("\n{:from$}", ""));
+            at = from;
+        } else if i > 0 {
+            out.push(' ');
+            at += 1;
+        }
+        out.push_str(word);
+        at += wide;
+    }
+    out
+}
+
+/// The columns `text` takes once shown: its characters, without the sequences that paint it.
+fn shown_width(text: &str) -> usize {
+    let mut painting = false;
+    text.chars()
+        .filter(|&c| {
+            let shown = !painting && c != '\x1b';
+            painting = if painting { c != 'm' } else { !shown };
+            shown
+        })
+        .count()
 }
 
 /// Paint the `<metavar>` placeholders in a usage synopsis, leaving the literal command words,
@@ -64,7 +146,8 @@ pub(super) fn paint_inline_code(text: &str, pal: &Palette) -> String {
 /// Render the top-level command list — the body of `sbx --help` and the no-command usage.
 ///
 /// Top-level commands are sorted alphabetically, like each subcommand listing.
-pub(super) fn top_level(pal: &Palette) -> String {
+pub(super) fn top_level(sheet: &Sheet) -> String {
+    let pal = &sheet.pal;
     let mut out = String::from("sbx — a sandbox launcher (bubblewrap + daemonless nix)\n\n");
     out.push_str(&format!(
         "{}Usage:{}\n  {}\n\n",
@@ -77,14 +160,7 @@ pub(super) fn top_level(pal: &Palette) -> String {
     tops.sort_by_key(|p| p.path[0]);
     let width = tops.iter().map(|p| p.path[0].len()).max().unwrap_or(0);
     for p in tops {
-        item(
-            &mut out,
-            pal.name,
-            pal.reset,
-            p.path[0],
-            width,
-            &paint_inline_code(p.summary, pal),
-        );
+        item(&mut out, pal.name, p.path[0], width, p.summary, sheet);
     }
     out.push_str(&paint_inline_code(
         "\nRun `sbx help <command>` (or `sbx <command> --help`) for usage and details.\n",
@@ -113,7 +189,8 @@ fn emit_group(
 }
 
 /// Render one page: header, usage, options, subcommands (alphabetical), then prose.
-pub(super) fn render(page: &Page, pal: &Palette) -> String {
+pub(super) fn render(page: &Page, sheet: &Sheet) -> String {
+    let pal = &sheet.pal;
     let joined = page.path.join(" ");
     let mut out = format!(
         "{}sbx {}{} — {}\n\n",
@@ -161,14 +238,7 @@ pub(super) fn render(page: &Page, pal: &Palette) -> String {
                 emit_group(&mut out, folded, &folded_names, pal);
                 group_emitted = true;
             }
-            item(
-                &mut out,
-                pal.flag,
-                pal.reset,
-                flag,
-                width,
-                &paint_inline_code(desc, pal),
-            );
+            item(&mut out, pal.flag, flag, width, desc, sheet);
         }
         if !group_emitted {
             emit_group(&mut out, folded, &folded_names, pal);
@@ -184,14 +254,8 @@ pub(super) fn render(page: &Page, pal: &Palette) -> String {
             .max()
             .unwrap_or(0);
         for k in &kids {
-            item(
-                &mut out,
-                pal.name,
-                pal.reset,
-                k.path.last().unwrap(),
-                width,
-                &paint_inline_code(k.summary, pal),
-            );
+            let name = k.path.last().unwrap();
+            item(&mut out, pal.name, name, width, k.summary, sheet);
         }
         out.push_str(&paint_inline_code(
             &format!("\nRun `sbx help {joined} <subcommand>` for a subcommand's options.\n"),

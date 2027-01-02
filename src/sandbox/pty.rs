@@ -756,17 +756,29 @@ fn end_as_asked() -> ! {
     }
 }
 
+/// The window size of the terminal `fd` is, or `None` where it is no terminal.
+fn size_of(fd: libc::c_int) -> Option<libc::winsize> {
+    // SAFETY: `winsize` is four `c_ushort`s, so all-zero is a valid value; it is handed on only
+    // after the `ioctl` below has filled it.
+    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+    // SAFETY: `TIOCGWINSZ` takes a `struct winsize *` out-param, which is what `ws` is; an `fd`
+    // that is not a terminal is refused with `ENOTTY` rather than written through.
+    (unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) } == 0).then_some(ws)
+}
+
+/// How many columns the terminal `stream` is has, or `None` where it is no terminal or one whose
+/// size nobody set.
+pub(crate) fn columns(stream: &impl std::os::fd::AsRawFd) -> Option<usize> {
+    size_of(stream.as_raw_fd())
+        .map(|ws| usize::from(ws.ws_col))
+        .filter(|columns| *columns > 0)
+}
+
 /// Copy `src`'s window size onto `dst` (`TIOCGWINSZ` → `TIOCSWINSZ`). Best effort: if `src` has no
 /// size (not a terminal), `dst` is left unchanged.
 pub(crate) fn copy_winsize(src: libc::c_int, dst: libc::c_int) {
-    // SAFETY: `winsize` is four `c_ushort`s, so all-zero is a valid value; it is passed on only
-    // after the `ioctl` below has filled it.
-    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
-    // SAFETY: `TIOCGWINSZ` takes a `struct winsize *` out-param, which is what `ws` is; a `src`
-    // that is not a terminal is refused with `ENOTTY` rather than written through.
-    if unsafe { libc::ioctl(src, libc::TIOCGWINSZ, &mut ws) } == 0 {
-        // SAFETY: `TIOCSWINSZ` only reads the `struct winsize *` it is given, and `ws` was filled
-        // by the successful `TIOCGWINSZ` on the line above.
+    if let Some(ws) = size_of(src) {
+        // SAFETY: `TIOCSWINSZ` only reads the `struct winsize *` it is given, which `ws` is.
         unsafe { libc::ioctl(dst, libc::TIOCSWINSZ, &ws) };
     }
 }
@@ -978,14 +990,7 @@ pub(super) unsafe fn fork_with_pty_telling(
 ) -> Result<i32, PtyFailure> {
     // Carry the real terminal's window size onto the pty so the inner shell wraps correctly from
     // the start.
-    // SAFETY: all-zero is a valid `winsize` (four `c_ushort`s), and it is handed to `open_pty_pair`
-    // only on the branch where the `ioctl` below filled it.
-    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
-    // SAFETY: fd 0 is the process's own stdin and `TIOCGWINSZ` takes the `struct winsize *` out-
-    // param `ws` is; a stdin that is not a terminal fails with `ENOTTY` and writes nothing.
-    let size = (unsafe { libc::ioctl(0, libc::TIOCGWINSZ, &mut ws) } == 0).then_some(&ws);
-
-    let (master, slave) = open_pty_pair(size).map_err(PtyFailure::BeforeFork)?;
+    let (master, slave) = open_pty_pair(size_of(0).as_ref()).map_err(PtyFailure::BeforeFork)?;
 
     // SAFETY: the child branch below runs only `close` and the caller's closure, whose contract is
     // the async-signal-safety this function documents.

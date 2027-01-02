@@ -308,9 +308,22 @@ fn a_line_takes_its_palette_from_the_stream_it_is_written_to() {
     );
 }
 
-/// What `cmd` writes to the one of its two streams that is on a terminal, `stderr` or its output.
-fn on_a_terminal(mut cmd: Command, stderr: bool) -> String {
-    let mut terminal = Pty::open(None);
+/// What `cmd`, which succeeds, writes to the one of its two streams that is on a terminal, `stderr`
+/// or its output.
+fn on_a_terminal(cmd: Command, stderr: bool) -> String {
+    let (status, said) = on_a_terminal_of(None, cmd, stderr);
+    assert!(status.success(), "{said}");
+    said
+}
+
+/// How `cmd` ends, and what it writes to the one of its two streams that is on a terminal of
+/// `size`.
+fn on_a_terminal_of(
+    size: Option<(u16, u16)>,
+    mut cmd: Command,
+    stderr: bool,
+) -> (std::process::ExitStatus, String) {
+    let mut terminal = Pty::open(size);
     let (on, off) = (terminal.stdio(), std::process::Stdio::null());
     let status = match stderr {
         true => cmd.stdout(off).stderr(on).status(),
@@ -319,11 +332,48 @@ fn on_a_terminal(mut cmd: Command, stderr: bool) -> String {
     // The command holds the terminal open until it is dropped.
     drop(cmd);
     terminal.release_slave();
-    assert!(status.expect("spawn sbx").success());
     let mut said = Vec::new();
     let by = std::time::Instant::now() + std::time::Duration::from_secs(30);
     terminal.read_until(&mut said, by, |_| false);
-    String::from_utf8_lossy(&said).into_owned()
+    (
+        status.expect("spawn sbx"),
+        String::from_utf8_lossy(&said).into_owned(),
+    )
+}
+
+/// The help is folded at the width of the terminal it goes to, which each of the two streams has
+/// its own of. A terminal that gives no size and a pipe get each description on one line.
+#[test]
+fn the_help_is_folded_at_the_width_of_its_terminal() {
+    let home = TmpDir::new("color");
+    let cwd = TmpDir::new("color");
+    for (stderr, args) in [
+        (false, &["help"][..]),
+        (false, &["help", "run"]),
+        (true, &[]),
+        (true, &["config"]),
+    ] {
+        let asked = || {
+            let mut cmd = command(args, home.path(), cwd.path());
+            cmd.env("NO_COLOR", "1");
+            cmd
+        };
+        let widest = |said: &str| {
+            let listed = ["Commands:", "Options:", "Subcommands:"];
+            let rows = said.lines().skip_while(|line| !listed.contains(line));
+            let rows = rows.skip(1).take_while(|line| !line.is_empty());
+            let wide = rows.map(|line| line.chars().count()).max();
+            wide.unwrap_or_else(|| panic!("{args:?} shows no list: {said}"))
+        };
+        let (_, folded) = on_a_terminal_of(Some((24, 60)), asked(), stderr);
+        assert!(widest(&folded) <= 60, "{args:?}: {folded}");
+        let (_, unsized_one) = on_a_terminal_of(None, asked(), stderr);
+        assert!(widest(&unsized_one) > 60, "{args:?}: {unsized_one}");
+        let piped = asked().output().expect("spawn sbx");
+        let piped = if stderr { piped.stderr } else { piped.stdout };
+        let piped = String::from_utf8_lossy(&piped);
+        assert_eq!(piped, unsized_one.replace("\r\n", "\n"), "{args:?}");
+    }
 }
 
 /// A terminal is painted, on either stream, unless the environment says it is not to be: without

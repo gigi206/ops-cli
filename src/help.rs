@@ -35,13 +35,10 @@ mod pages;
 mod render;
 
 use std::ffi::OsString;
-use std::io::IsTerminal;
 use std::process::ExitCode;
 
-use crate::style::Palette;
-
 use pages::PAGES;
-use render::{render, top_level};
+use render::{Sheet, render, top_level};
 
 /// One option or operand line: the flag/operand token and its one-line description.
 type Opt = (&'static str, &'static str);
@@ -197,8 +194,7 @@ pub fn options_of(path: &[&str]) -> &'static [Opt] {
 pub fn show(path: &[&str]) -> ExitCode {
     match find(path) {
         Some(page) => {
-            let pal = Palette::for_stream(std::io::stdout().is_terminal());
-            crate::cli::print_document(&render(page, &pal));
+            crate::cli::print_document(&render(page, &Sheet::of(&std::io::stdout())));
             ExitCode::SUCCESS
         }
         None => {
@@ -285,8 +281,7 @@ pub fn dispatch(args: &[OsString]) -> ExitCode {
         }
     }
     if path.is_empty() {
-        let pal = Palette::for_stream(std::io::stdout().is_terminal());
-        crate::cli::print_document(&top_level(&pal));
+        crate::cli::print_document(&top_level(&Sheet::of(&std::io::stdout())));
         ExitCode::SUCCESS
     } else {
         show(&path)
@@ -294,17 +289,18 @@ pub fn dispatch(args: &[OsString]) -> ExitCode {
 }
 
 /// Render the top-level list to a string for the no-command usage error (the caller writes
-/// it to stderr and exits non-zero). Color is decided for stderr.
+/// it to stderr and exits non-zero). Color and width are decided for stderr.
 pub fn top_level_usage() -> String {
-    top_level(&Palette::for_stream(std::io::stderr().is_terminal()))
+    top_level(&Sheet::of(&std::io::stderr()))
 }
 
 /// Render a command's page to a string for a no-subcommand usage error — the caller writes it to
 /// stderr and exits non-zero, the way bare `sbx` writes [`top_level_usage`]. The page lists the
 /// command's subcommands, so `sbx config` reveals `show`/`get`/… instead of silently acting. An
-/// unknown path (only an internal caller can pass one) yields `None`. Color is decided for stderr.
+/// unknown path (only an internal caller can pass one) yields `None`. Color and width are decided
+/// for stderr.
 pub fn page_usage(path: &[&str]) -> Option<String> {
-    find(path).map(|page| render(page, &Palette::for_stream(std::io::stderr().is_terminal())))
+    find(path).map(|page| render(page, &Sheet::of(&std::io::stderr())))
 }
 
 #[cfg(test)]
