@@ -106,16 +106,6 @@ fn sbx_isolated() -> Command {
     common::isolated_sbx("fs-")
 }
 
-/// Extract the pid from the detached-launch line `sbx: started `run` as detached session <pid> …`.
-fn parse_detached_pid(msg: &str) -> Option<u32> {
-    let after = msg.split("detached session ").nth(1)?;
-    after
-        .split(|c: char| !c.is_ascii_digit())
-        .find(|s| !s.is_empty())?
-        .parse()
-        .ok()
-}
-
 #[test]
 fn detached_observe_records_fs_writes_for_fs_logs() {
     // The load-bearing property: a DETACHED session — which has no terminal for an inline feed —
@@ -153,8 +143,8 @@ fn detached_observe_records_fs_writes_for_fs_logs() {
         .expect("run --detach --observe");
     let msg = String::from_utf8_lossy(&started.stderr).into_owned();
     assert!(started.status.success(), "detached launch failed:\n{msg}");
-    let pid =
-        parse_detached_pid(&msg).unwrap_or_else(|| panic!("no detached session pid in:\n{msg}"));
+    let pid = common::procs::parse_detach_pid(&started.stderr)
+        .unwrap_or_else(|| panic!("no detached session pid in:\n{msg}"));
 
     // Poll `sbx fs logs <pid>` until the marker write appears in the fs ring — read over the socket,
     // the ONLY channel for a detached session. A stunted watcher never converges and the assertion

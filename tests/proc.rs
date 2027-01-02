@@ -482,6 +482,18 @@ fn sbx_isolated() -> Command {
     common::isolated_sbx("proc-")
 }
 
+/// `sbx <args>` in `project`, on the data directory `data` and with the trust store kept beside it,
+/// so that an approval given this way is read by the launches run this way and by nothing else.
+fn sbx_in(project: &TmpDir, data: &TmpDir, args: &[&str]) -> Command {
+    let mut cmd = sbx_isolated();
+    cmd.args(args)
+        .current_dir(project.path())
+        .env("XDG_DATA_HOME", data.path())
+        .env("XDG_STATE_HOME", data.path())
+        .stdin(Stdio::null());
+    cmd
+}
+
 #[test]
 fn proc_logs_with_no_sessions_reports_none_and_exits_2() {
     let (data, proj) = (TmpDir::new("p"), TmpDir::new("p"));
@@ -567,16 +579,6 @@ fn feed_records_exec_of(stderr: &str, program: &str) -> bool {
         })
 }
 
-/// Extract the pid from the detached-launch line `sbx: started `run` as detached session <pid> …`.
-fn parse_detached_pid(msg: &str) -> Option<u32> {
-    let after = msg.split("detached session ").nth(1)?;
-    after
-        .split(|c: char| !c.is_ascii_digit())
-        .find(|s| !s.is_empty())?
-        .parse()
-        .ok()
-}
-
 #[test]
 fn detached_observe_records_exec_events_for_proc_logs() {
     // The load-bearing property: a DETACHED session — which has no terminal for an inline feed —
@@ -615,8 +617,8 @@ fn detached_observe_records_exec_events_for_proc_logs() {
         .expect("run --detach --observe");
     let msg = String::from_utf8_lossy(&started.stderr).into_owned();
     assert!(started.status.success(), "detached launch failed:\n{msg}");
-    let pid =
-        parse_detached_pid(&msg).unwrap_or_else(|| panic!("no detached session pid in:\n{msg}"));
+    let pid = common::procs::parse_detach_pid(&started.stderr)
+        .unwrap_or_else(|| panic!("no detached session pid in:\n{msg}"));
 
     // Poll `sbx proc logs <pid>` until the spawned `sleep` appears in the ring — read over the socket,
     // the ONLY channel for a detached session. A stunted observer never converges and the assertion
@@ -838,26 +840,10 @@ fn enforce_decides_the_interpreter_a_shebang_names_in_a_real_cage() {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let trusted = sbx_isolated()
-            .args(["trust", "--yes"])
-            .current_dir(project.path())
-            .env("XDG_DATA_HOME", data.path())
-            .env("XDG_STATE_HOME", data.path())
+        common::output_ok(&mut sbx_in(&project, &data, &["trust", "--yes"]));
+        let run = sbx_in(&project, &data, &["run", "--", "./s.sh"])
             .output()
-            .expect("sbx trust");
-        assert!(
-            trusted.status.success(),
-            "trust failed: {}",
-            String::from_utf8_lossy(&trusted.stderr)
-        );
-        let run = sbx_isolated()
-            .args(["run", "--", "./s.sh"])
-            .current_dir(project.path())
-            .env("XDG_DATA_HOME", data.path())
-            .env("XDG_STATE_HOME", data.path())
-            .stdin(Stdio::null())
-            .output()
-            .expect("run the script");
+            .expect("run sbx");
         (
             String::from_utf8_lossy(&run.stdout).into_owned(),
             format!("{}: {}", run.status, String::from_utf8_lossy(&run.stderr)),
@@ -916,28 +902,12 @@ fn enforce_blocks_a_denied_binary_in_a_real_cage() {
 
     // Trust the project so the security-gated `[proc]` applies; isolate the trust state alongside the
     // data dir so the run below reads the same marker.
-    let trusted = sbx_isolated()
-        .args(["trust", "--yes"])
-        .current_dir(project.path())
-        .env("XDG_DATA_HOME", data.path())
-        .env("XDG_STATE_HOME", data.path())
-        .output()
-        .expect("sbx trust");
-    assert!(
-        trusted.status.success(),
-        "trust failed: {}",
-        String::from_utf8_lossy(&trusted.stderr)
-    );
+    common::output_ok(&mut sbx_in(&project, &data, &["trust", "--yes"]));
 
     // Allowed: `echo` is not denied, so it runs and prints.
-    let allowed = sbx_isolated()
-        .args(["run", "--", "echo", "ENFORCE-OK"])
-        .current_dir(project.path())
-        .env("XDG_DATA_HOME", data.path())
-        .env("XDG_STATE_HOME", data.path())
-        .stdin(Stdio::null())
+    let allowed = sbx_in(&project, &data, &["run", "--", "echo", "ENFORCE-OK"])
         .output()
-        .expect("run echo");
+        .expect("run sbx");
     assert!(
         String::from_utf8_lossy(&allowed.stdout).contains("ENFORCE-OK"),
         "an allowed command must run under enforce; stderr:\n{}",
@@ -946,14 +916,9 @@ fn enforce_blocks_a_denied_binary_in_a_real_cage() {
 
     // Denied: `id` traps to the supervisor, is refused with EPERM (the syscall never runs), so the
     // command fails and its real output (`uid=…`) never appears.
-    let denied = sbx_isolated()
-        .args(["run", "--", "id"])
-        .current_dir(project.path())
-        .env("XDG_DATA_HOME", data.path())
-        .env("XDG_STATE_HOME", data.path())
-        .stdin(Stdio::null())
+    let denied = sbx_in(&project, &data, &["run", "--", "id"])
         .output()
-        .expect("run id");
+        .expect("run sbx");
     let out = String::from_utf8_lossy(&denied.stdout);
     let err = String::from_utf8_lossy(&denied.stderr);
     assert!(
@@ -1094,14 +1059,9 @@ fn an_override_config_proc_enforces_without_trusting_the_project() {
     );
 
     // Control: no override, no project `[proc]` → `id` runs and prints its uid.
-    let control = sbx_isolated()
-        .args(["run", "--", "id"])
-        .current_dir(project.path())
-        .env("XDG_DATA_HOME", data.path())
-        .env("XDG_STATE_HOME", data.path())
-        .stdin(Stdio::null())
+    let control = sbx_in(&project, &data, &["run", "--", "id"])
         .output()
-        .expect("run id");
+        .expect("run sbx");
     assert!(
         String::from_utf8_lossy(&control.stdout).contains("uid="),
         "the control `id` must run (no enforcement); stderr:\n{}",
@@ -1153,28 +1113,12 @@ fn a_typed_proc_off_override_disables_a_trusted_projects_enforcement() {
         "typed-proc-off e2e",
         sandbox_probe(project.path(), data.path())
     );
-    let trusted = sbx_isolated()
-        .args(["trust", "--yes"])
-        .current_dir(project.path())
-        .env("XDG_DATA_HOME", data.path())
-        .env("XDG_STATE_HOME", data.path())
-        .output()
-        .expect("sbx trust");
-    assert!(
-        trusted.status.success(),
-        "trust failed: {}",
-        String::from_utf8_lossy(&trusted.stderr)
-    );
+    common::output_ok(&mut sbx_in(&project, &data, &["trust", "--yes"]));
 
     // Baseline: the trusted `enforce` blocks `id`.
-    let blocked = sbx_isolated()
-        .args(["run", "--", "id"])
-        .current_dir(project.path())
-        .env("XDG_DATA_HOME", data.path())
-        .env("XDG_STATE_HOME", data.path())
-        .stdin(Stdio::null())
+    let blocked = sbx_in(&project, &data, &["run", "--", "id"])
         .output()
-        .expect("run id");
+        .expect("run sbx");
     assert!(
         !blocked.status.success() && !String::from_utf8_lossy(&blocked.stdout).contains("uid="),
         "the trusted enforce must block `id`; stderr:\n{}",
@@ -1182,14 +1126,9 @@ fn a_typed_proc_off_override_disables_a_trusted_projects_enforcement() {
     );
 
     // `--proc off` disables enforcement for this one launch → `id` runs and prints its uid.
-    let re_enabled = sbx_isolated()
-        .args(["run", "--proc", "off", "--", "id"])
-        .current_dir(project.path())
-        .env("XDG_DATA_HOME", data.path())
-        .env("XDG_STATE_HOME", data.path())
-        .stdin(Stdio::null())
+    let re_enabled = sbx_in(&project, &data, &["run", "--proc", "off", "--", "id"])
         .output()
-        .expect("run id under --proc off");
+        .expect("run sbx");
     assert!(
         String::from_utf8_lossy(&re_enabled.stdout).contains("uid="),
         "`--proc off` must disable the trusted enforcement so `id` runs; stderr:\n{}",
@@ -1960,18 +1899,7 @@ fn deny_session_loads_a_rule_into_a_running_enforcing_cage() {
         "proc --session e2e",
         sandbox_probe(project.path(), data.path())
     );
-    let trusted = sbx_isolated()
-        .args(["trust", "--yes"])
-        .current_dir(project.path())
-        .env("XDG_DATA_HOME", data.path())
-        .env("XDG_STATE_HOME", data.path())
-        .output()
-        .expect("sbx trust");
-    assert!(
-        trusted.status.success(),
-        "trust failed: {}",
-        String::from_utf8_lossy(&trusted.stderr)
-    );
+    common::output_ok(&mut sbx_in(&project, &data, &["trust", "--yes"]));
 
     // A long-running detached enforce cage: it registers a session and binds its proc control
     // socket. Its `sleep` carries a fingerprint unique across the suites ([`common::procs`]), so
@@ -1984,14 +1912,13 @@ fn deny_session_loads_a_rule_into_a_running_enforcing_cage() {
     // it could not execute.
     let script = "n=0; while :; do if [ -e ask-$n ]; then awk 'BEGIN { exit 3 }' 2>/dev/null; \
                   echo $? > said-$n; n=$((n + 1)); fi; sleep 0.1; done & exec sleep 120.364";
-    let launched = sbx_isolated()
-        .args(["run", "--detach", "--", "sh", "-c", script])
-        .current_dir(project.path())
-        .env("XDG_DATA_HOME", data.path())
-        .env("XDG_STATE_HOME", data.path())
-        .stdin(Stdio::null())
-        .output()
-        .expect("detached run");
+    let launched = sbx_in(
+        &project,
+        &data,
+        &["run", "--detach", "--", "sh", "-c", script],
+    )
+    .output()
+    .expect("run sbx");
     assert!(
         launched.status.success(),
         "detach failed: {}",

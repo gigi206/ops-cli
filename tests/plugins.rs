@@ -92,23 +92,27 @@ fn install(source: &Path, home: &Path) -> String {
     ok(sbx(&["plugins", "install"], home).arg(source))
 }
 
+/// Write the source directory of a plugin at `dir`, over whatever was there: its `manifest`, and
+/// `script` as the program `exec` that manifest names.
+fn write_plugin(dir: &Path, manifest: &str, exec: &str, script: &str) {
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(dir.join("plugin.toml"), manifest).unwrap();
+    common::write_executable(&dir.join(exec), script);
+}
+
 /// A local plugin source directory: a manifest and the executable it names.
 fn local_plugin(root: &Path, name: &str, scheme: &str) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let dir = root.join(name);
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(
-        dir.join("plugin.toml"),
-        format!(
+    write_plugin(
+        &dir,
+        &format!(
             "name={}\ntype=\"resolver\"\nscheme={}\nexec=\"resolve\"\n",
             common::toml_text(name),
             common::toml_text(scheme)
         ),
-    )
-    .unwrap();
-    let exec = dir.join("resolve");
-    std::fs::write(&exec, "#!/bin/sh\necho secret\n").unwrap();
-    std::fs::set_permissions(&exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+        "resolve",
+        "#!/bin/sh\necho secret\n",
+    );
     dir
 }
 
@@ -446,28 +450,20 @@ fn signed_store(home: &Path, repo: &Path, key_file: &Path, rev: Option<&str>) ->
 /// Write a plugin with an explicit version and resolver body, over whatever was there — the shape a
 /// store republishes.
 fn versioned_plugin(root: &Path, name: &str, scheme: &str, version: &str, body: &str) {
-    use std::os::unix::fs::PermissionsExt;
     let dir = root.join(name);
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(
-        dir.join("plugin.toml"),
-        format!(
+    // The body is printed as data: written into the format, a `%` or a `\` in it would be read as
+    // a directive or an escape, and a `'` would end the quoting.
+    write_plugin(
+        &dir,
+        &format!(
             "name={}\ntype=\"resolver\"\nscheme={}\nexec=\"resolve\"\nversion={}\n",
             common::toml_text(name),
             common::toml_text(scheme),
             common::toml_text(version)
         ),
-    )
-    .unwrap();
-    let exec = dir.join("resolve");
-    // The body is printed as data: written into the format, a `%` or a `\` in it would be read as
-    // a directive or an escape, and a `'` would end the quoting.
-    std::fs::write(
-        &exec,
-        format!("#!/bin/sh\nprintf '%s' {}\n", common::sh_word(body)),
-    )
-    .unwrap();
-    std::fs::set_permissions(&exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+        "resolve",
+        &format!("#!/bin/sh\nprintf '%s' {}\n", common::sh_word(body)),
+    );
 }
 
 #[test]
@@ -3349,41 +3345,33 @@ fn a_scheme_claimed_twice_disables_every_claimant_until_one_remains() {
 /// A signer plugin source directory: a manifest declaring an auth point, and the executable it
 /// names.
 fn local_signer(root: &Path, name: &str, sets: &str, extra: &str) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let dir = root.join(name);
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(
-        dir.join("plugin.toml"),
-        format!(
+    write_plugin(
+        &dir,
+        &format!(
             "name={}\ntype=\"signer\"\nexec=\"sign\"\n[signer]\nsets_headers=[{}]\n{extra}",
             common::toml_text(name),
             common::toml_text(sets)
         ),
-    )
-    .unwrap();
-    let exec = dir.join("sign");
-    std::fs::write(&exec, "#!/bin/sh\nexit 0\n").unwrap();
-    std::fs::set_permissions(&exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+        "sign",
+        "#!/bin/sh\nexit 0\n",
+    );
     dir
 }
 
 /// A broker plugin source directory: a manifest declaring a protocol, and the executable it names.
 fn local_broker(root: &Path, name: &str, extra: &str) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let dir = root.join(name);
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(
-        dir.join("plugin.toml"),
-        format!(
+    write_plugin(
+        &dir,
+        &format!(
             "name={}\ntype=\"broker\"\nexec=\"broker\"\n[broker]\n\
              cage_env=[\"DEMO_SOCK\"]\nframing=\"line\"\nmax_frame=1024\n{extra}",
             common::toml_text(name)
         ),
-    )
-    .unwrap();
-    let exec = dir.join("broker");
-    std::fs::write(&exec, "#!/bin/sh\nexit 0\n").unwrap();
-    std::fs::set_permissions(&exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+        "broker",
+        "#!/bin/sh\nexit 0\n",
+    );
     dir
 }
 
@@ -3395,7 +3383,6 @@ fn local_broker(root: &Path, name: &str, extra: &str) -> PathBuf {
 /// is a real socket that has to be on the other end of the entry.
 #[test]
 fn a_signer_whose_grant_names_a_socket_is_refused_by_name() {
-    use std::os::unix::fs::PermissionsExt;
     let home = TmpDir::new("plugins");
     let src = TmpDir::new("plugins");
     let sockets = TmpDir::new("plugins");
@@ -3404,20 +3391,17 @@ fn a_signer_whose_grant_names_a_socket_is_refused_by_name() {
         .unwrap_or_else(|e| panic!("binding {}: {e}", socket.display()));
 
     let dir = src.path().join("greedy");
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(
-        dir.join("plugin.toml"),
-        format!(
+    write_plugin(
+        &dir,
+        &format!(
             "name=\"greedy\"\ntype=\"signer\"\nexec=\"sign\"\n\
              [signer]\nsets_headers=[\"Authorization\"]\n\
              [sandbox]\nnetwork=false\nallow_paths=[{}]\n",
             common::toml_str(&socket)
         ),
-    )
-    .unwrap();
-    let exec = dir.join("sign");
-    std::fs::write(&exec, "#!/bin/sh\nexit 0\n").unwrap();
-    std::fs::set_permissions(&exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+        "sign",
+        "#!/bin/sh\nexit 0\n",
+    );
 
     let (code, _stdout, stderr) = install_both(&dir, home.path());
     assert_ne!(code, 0, "the install must refuse:\n{stderr}");
@@ -3440,23 +3424,19 @@ fn a_signer_whose_grant_names_a_socket_is_refused_by_name() {
 /// resolved from the environment, and this harness is what redirects it.
 #[test]
 fn a_manifest_naming_sbxs_own_directories_is_refused_by_name() {
-    use std::os::unix::fs::PermissionsExt;
     let home = TmpDir::new("plugins");
     let src = TmpDir::new("plugins");
 
     // `~/sbx` is the global config directory under this harness's redirected `XDG_CONFIG_HOME`,
     // and `~` is one of the two prefixes a manifest may expand.
     let dir = src.path().join("nosy");
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(
-        dir.join("plugin.toml"),
+    write_plugin(
+        &dir,
         "name=\"nosy\"\ntype=\"resolver\"\nscheme=\"nosy\"\nexec=\"resolve\"\n\
          [sandbox]\nallow_paths=[\"~/sbx\"]\n",
-    )
-    .unwrap();
-    let exec = dir.join("resolve");
-    std::fs::write(&exec, "#!/bin/sh\necho secret\n").unwrap();
-    std::fs::set_permissions(&exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+        "resolve",
+        "#!/bin/sh\necho secret\n",
+    );
 
     let (code, _stdout, stderr) = install_both(&dir, home.path());
     assert_ne!(code, 0, "the install must refuse:\n{stderr}");
@@ -3765,19 +3745,13 @@ fn a_signer_installs_under_its_name_and_states_the_auth_point_it_holds() {
     // state: every install path refuses a name another plugin already holds.
     let plugins_dir = home.path().join("sbx/plugins");
     let clash = plugins_dir.join("also-demo");
-    std::fs::create_dir_all(&clash).unwrap();
-    std::fs::write(
-        clash.join("plugin.toml"),
+    write_plugin(
+        &clash,
         "name=\"demo-sigv4\"\ntype=\"broker\"\nexec=\"broker\"\n[broker]\n\
          cage_env=[\"DEMO_SOCK\"]\nframing=\"line\"\nmax_frame=1024\n",
-    )
-    .unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let exec = clash.join("broker");
-        std::fs::write(&exec, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&exec, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+        "broker",
+        "#!/bin/sh\nexit 0\n",
+    );
 
     // Both are disabled, and the name answers as neither.
     let (code, out, err) = run_both(&["plugins", "info", "demo-sigv4"], home.path());
@@ -3821,23 +3795,19 @@ fn a_signer_installs_under_its_name_and_states_the_auth_point_it_holds() {
 /// changed it chose.
 #[test]
 fn plugins_info_writes_what_a_manifest_or_a_config_chose_as_text_that_drives_nothing() {
-    use std::os::unix::fs::PermissionsExt;
     let home = TmpDir::new("plugins");
     let src = TmpDir::new("plugins");
 
     let dir = src.path().join("odd");
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(
-        dir.join("plugin.toml"),
+    write_plugin(
+        &dir,
         "name=\"odd\"\ntype=\"resolver\"\nscheme=\"odd\"\nexec=\"R01\\u001b[7m\\u202eX\"\n\
          description=\"D07\\u001b[2K\\u202eX\\n  integrity:   forged\"\n\
          [sandbox]\nallow_paths=[\"/nonexistent/P02\\u202eX\"]\n\
          mask_paths=[\"/nonexistent/P02\\u202eX/M03\\u001b[7m\"]\n",
-    )
-    .unwrap();
-    let exec = dir.join("R01\u{1b}[7m\u{202e}X");
-    std::fs::write(&exec, "#!/bin/sh\necho secret\n").unwrap();
-    std::fs::set_permissions(&exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+        "R01\u{1b}[7m\u{202e}X",
+        "#!/bin/sh\necho secret\n",
+    );
     let broker = local_broker(src.path(), "demo-broker", "");
     for source in [&dir, &broker] {
         install(source, home.path());

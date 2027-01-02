@@ -156,6 +156,19 @@ impl Project {
         tree
     }
 
+    /// Put a plain file where the registry of sessions belongs, whatever it held, so that listing
+    /// it answers `ENOTDIR`.
+    ///
+    /// That is neither of the two states a listing absorbs: a missing directory means no sessions,
+    /// and a single unreadable record is skipped so one bad entry cannot blank the answer. What is
+    /// left is a verb that cannot know which sessions are live.
+    pub fn break_the_registry(&self) {
+        let sessions = self.data_home.path().join("sbx/sessions");
+        std::fs::create_dir_all(sessions.parent().unwrap()).unwrap();
+        let _ = std::fs::remove_dir_all(&sessions);
+        std::fs::write(&sessions, b"not a directory").unwrap();
+    }
+
     /// Write an imported app profile at [`Project::profile_path`] — the artifact `sbx app import`
     /// produces, trusted by its location beside the global config. A global app exists only as a
     /// profile file; an inline `[app.<name>]` in `sbx.toml` is refused, so every test that needs

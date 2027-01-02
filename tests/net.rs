@@ -2397,9 +2397,7 @@ fn net_pending_all_save_local_refuses_an_unreadable_session_registry() {
         "no registry yet is no sessions, and nothing to drain: {quiet:?}"
     );
 
-    let data = fx.data_home.path().join("sbx");
-    std::fs::create_dir_all(&data).unwrap();
-    std::fs::write(data.join("sessions"), b"not a directory").unwrap();
+    fx.break_the_registry();
     let refused = fx.run(&drain);
     let stderr = String::from_utf8_lossy(&refused.stderr);
     assert_eq!(refused.status.code(), Some(1), "{stderr}");
@@ -5472,9 +5470,7 @@ fn a_follow_narrowed_to_an_app_ends_once_the_registry_cannot_be_read() {
         }
     }
 
-    let data = fx.data_home.path().join("sbx");
-    std::fs::create_dir_all(&data).unwrap();
-    std::fs::write(data.join("sessions"), b"not a directory").unwrap();
+    fx.break_the_registry();
     let deadline = Instant::now() + Duration::from_secs(10);
     let ended = loop {
         if let Some(status) = follower.try_wait().expect("poll the follow") {

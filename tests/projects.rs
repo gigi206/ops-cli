@@ -708,16 +708,9 @@ fn rm_dry_run_previews_without_removing() {
 fn rm_refuses_when_the_session_registry_cannot_be_read() {
     let fx = Project::new("projects");
     let dir = fx.make_tree("1234567890abcdef", Some(&fx.proj.path().join("gone")));
-    // A plain file where the registry's directory belongs, so `read_dir` answers `ENOTDIR`. That is
-    // neither of the two states the scan already absorbs: a missing directory means no sessions,
-    // and a single unreadable record is skipped so one bad entry cannot blank the answer. What is
-    // left is the guard being unable to know — and there is exactly one gate between an id and the
-    // removal, so reading that as an all-clear deletes the home and store of a project a session is
-    // still running in.
-    let sessions = fx.data_home.path().join("sbx/sessions");
-    std::fs::create_dir_all(sessions.parent().unwrap()).unwrap();
-    let _ = std::fs::remove_dir_all(&sessions);
-    std::fs::write(&sessions, b"not a directory").unwrap();
+    // The guard cannot know, and there is exactly one gate between an id and the removal: reading
+    // that as an all-clear deletes the home and store of a project a session is still running in.
+    fx.break_the_registry();
 
     let out = fx.run(&["projects", "rm", "1234567890abcdef"]);
     assert!(
@@ -774,10 +767,7 @@ fn a_preview_without_the_registry_does_not_present_a_tree_as_free() {
     let fx = Project::new("projects");
     let dir = fx.make_tree("1234567890abcdef", Some(&fx.proj.path().join("gone")));
     let markerless = fx.make_tree("fedcba0987654321", None);
-    let sessions = fx.data_home.path().join("sbx/sessions");
-    std::fs::create_dir_all(sessions.parent().unwrap()).unwrap();
-    let _ = std::fs::remove_dir_all(&sessions);
-    std::fs::write(&sessions, b"not a directory").unwrap();
+    fx.break_the_registry();
 
     for args in [
         &["projects", "rm", "1234567890abcdef", "--dry-run"][..],
@@ -943,9 +933,7 @@ fn what_projects_names_a_tree_by_is_written_out() {
         let gone = fx.proj.path().join("gone");
         fx.make_tree(&odd, marked.then_some(gone.as_path()));
         if !registry {
-            let sessions = fx.data_home.path().join("sbx/sessions");
-            let _ = std::fs::remove_dir_all(&sessions);
-            std::fs::write(&sessions, b"not a directory").unwrap();
+            fx.break_the_registry();
         }
         let args: Vec<&str> = args
             .iter()
@@ -1004,10 +992,7 @@ fn what_projects_show_names_is_written_out() {
 fn a_listing_reports_liveness_as_unknown_when_the_registry_cannot_be_read() {
     let fx = Project::new("projects");
     fx.make_tree("deadfeeddeadfeed", Some(fx.proj.path()));
-    let sessions = fx.data_home.path().join("sbx/sessions");
-    std::fs::create_dir_all(sessions.parent().unwrap()).unwrap();
-    let _ = std::fs::remove_dir_all(&sessions);
-    std::fs::write(&sessions, b"not a directory").unwrap();
+    fx.break_the_registry();
 
     let out = fx.run(&["projects", "list", "--json"]);
     assert!(
@@ -1057,10 +1042,7 @@ fn gc_all_leaves_a_distribution_tree_alone_when_the_registry_cannot_be_read() {
         .join(format!(".sbx-removing-{}", "0a".repeat(16)));
     std::fs::create_dir_all(&aside).unwrap();
 
-    let sessions = fx.data_home.path().join("sbx/sessions");
-    std::fs::create_dir_all(sessions.parent().unwrap()).unwrap();
-    let _ = std::fs::remove_dir_all(&sessions);
-    std::fs::write(&sessions, b"not a directory").unwrap();
+    fx.break_the_registry();
 
     let out = fx.run(&["gc", "--all", "--prune"]);
     assert!(aside.is_dir(), "{}", text(&out));

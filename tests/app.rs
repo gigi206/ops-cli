@@ -1340,15 +1340,9 @@ fn prune_yes_refuses_while_a_session_of_that_app_is_live() {
 #[test]
 fn prune_yes_refuses_when_the_session_registry_cannot_be_read() {
     let fx = fixture_with_a_leftover();
-    // A plain file where the registry's directory belongs, so `read_dir` answers `ENOTDIR`. That is
-    // neither of the two states the scan already absorbs: a missing directory means no sessions,
-    // and a single unreadable record is skipped so one bad entry cannot blank the answer. What is
-    // left is the guard being unable to know, and the applying form has to refuse rather than read
-    // it as an all-clear — the alternative deletes a running agent's interpreters.
-    let sessions = fx.data_home.path().join("sbx/sessions");
-    std::fs::create_dir_all(sessions.parent().unwrap()).unwrap();
-    let _ = std::fs::remove_dir_all(&sessions);
-    std::fs::write(&sessions, b"not a directory").unwrap();
+    // The guard cannot know, and the applying form has to refuse rather than read that as an
+    // all-clear: the alternative deletes a running agent's interpreters.
+    fx.break_the_registry();
 
     let out = fx.run(&["app", "prune", "demo-app", "--yes"]);
     assert!(
