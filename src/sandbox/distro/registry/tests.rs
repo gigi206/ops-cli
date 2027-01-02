@@ -429,6 +429,45 @@ fn a_stated_layer_size_cannot_raise_the_write_ceiling() {
     );
 }
 
+/// A layer is fetched only where it leaves the host the room an unpack leaves it: one that says it
+/// needs more is refused before it is asked for, with both figures, and one that says nothing is
+/// held to what there is. A filesystem that cannot say what it has left changes nothing.
+#[test]
+fn a_layer_the_filesystem_has_no_room_for_is_not_asked_for() {
+    const BODY: &[u8] = b"the layer's own bytes";
+    let size = BODY.len() as u64;
+    let fetched = |size: u64, free: Option<u64>| {
+        let dir = crate::testutil::TmpDir::new();
+        let layer = Layer {
+            digest: digest_of(BODY),
+            media_type: "application/vnd.oci.image.layer.v1.tar+gzip".to_string(),
+            size,
+        };
+        let mut asked = None;
+        let result = fetch_layer_with(&layer, dir.path(), free, |sink, cap| {
+            asked = Some(cap);
+            sink.write_all(BODY)?;
+            Ok(BODY.len() as u64)
+        });
+        (result.map(drop).map_err(|e| e.to_string()), asked)
+    };
+    let kept = layers::ROOM_KEPT;
+    assert_eq!(fetched(size, Some(kept + size)), (Ok(()), Some(size)));
+    assert_eq!(fetched(size, None), (Ok(()), Some(size)));
+    assert_eq!(fetched(0, Some(kept + 4096)), (Ok(()), Some(4096)));
+    assert_eq!(fetched(0, None), (Ok(()), Some(http::MAX_STREAMED_BODY)));
+    for (stated, free) in [(size, kept + size - 1), (size, 0), (0, kept), (0, 0)] {
+        let (result, asked) = fetched(stated, Some(free));
+        let why = result.expect_err("there is no room for it");
+        assert_eq!(asked, None, "asked for with {free} free: {why}");
+        let has = format!("it has {} free", crate::sandbox::human_bytes(free));
+        assert!(
+            why.contains(&has) && why.contains("1.0 GiB of that"),
+            "{why}"
+        );
+    }
+}
+
 /// A sink that takes nothing: its first write records that a body got this far, and is refused.
 struct Refusing {
     reached: bool,
@@ -780,7 +819,7 @@ fn a_file_already_under_the_layers_name_is_not_taken_for_the_layer() {
     let planted = dir.path().join(layer.digest.replace(':', "-"));
     std::fs::write(&planted, b"bytes nothing checked").expect("plant a file under the name");
 
-    let path = fetch_layer_with(&layer, dir.path(), |sink, _| {
+    let path = fetch_layer_with(&layer, dir.path(), None, |sink, _| {
         sink.write_all(body)?;
         Ok(body.len() as u64)
     })
@@ -827,7 +866,7 @@ fn a_link_where_a_layer_downloads_is_refused_rather_than_written_through() {
             .collect();
     planted.iter().cloned().for_each(link);
 
-    let err = fetch_layer_with(&layer, dir.path(), |sink, _| {
+    let err = fetch_layer_with(&layer, dir.path(), None, |sink, _| {
         sink.write_all(body)?;
         Ok(body.len() as u64)
     })
@@ -876,7 +915,7 @@ fn a_name_another_fetch_holds_is_stepped_over_and_left_as_it_was() {
         std::fs::write(at, b"another's").expect("plant a name");
     }
 
-    let path = fetch_layer_with(&layer, dir.path(), |sink, _| {
+    let path = fetch_layer_with(&layer, dir.path(), None, |sink, _| {
         sink.write_all(body)?;
         Ok(body.len() as u64)
     })
@@ -956,7 +995,7 @@ fn no_failure_of_a_layer_fetch_leaves_its_download_behind() {
         if planted {
             std::fs::create_dir(dir.path().join(&name)).expect("plant a directory at the name");
         }
-        let result = fetch_layer_with(&layer, dir.path(), body);
+        let result = fetch_layer_with(&layer, dir.path(), None, body);
         let mut left: Vec<String> = std::fs::read_dir(dir.path())
             .expect("the layer directory")
             .map(|e| {

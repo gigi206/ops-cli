@@ -15,6 +15,7 @@
 //! never sends the challenge, and the first request is the only one.
 
 use super::http;
+use super::layers;
 use super::reference::{self, ImageRef, Reference};
 use sha2::{Digest, Sha256};
 use std::io;
@@ -619,6 +620,32 @@ fn blob_cap(size: u64) -> u64 {
     }
 }
 
+/// What may be written of `layer` on a filesystem with `free` bytes left: [`blob_cap`], and no more
+/// than leaves the host the room an unpack leaves it ([`layers::ROOM_KEPT`]). A layer that says it
+/// needs more is refused before it is asked for. A filesystem that cannot say what it has left
+/// changes nothing.
+fn cap_within(layer: &Layer, free: Option<u64>) -> io::Result<u64> {
+    let cap = blob_cap(layer.size);
+    let Some(free) = free else {
+        return Ok(cap);
+    };
+    let room = free.saturating_sub(layers::ROOM_KEPT);
+    if room == 0 || (layer.size > 0 && cap > room) {
+        let size = match layer.size {
+            0 => String::new(),
+            size => format!(" ({})", crate::sandbox::human_bytes(size)),
+        };
+        return Err(io::Error::other(format!(
+            "layer {}{size} needs more room than the store's filesystem has: it has {} free, and \
+             {} of that is kept for the host: refusing rather than filling it",
+            layer.digest,
+            crate::sandbox::human_bytes(free),
+            crate::sandbox::human_bytes(layers::ROOM_KEPT)
+        )));
+    }
+    Ok(cap.min(room))
+}
+
 /// Fetch one layer into `dir`, named by its digest, and return the path.
 ///
 /// The digest is verified over the bytes as they are written, so a blob that is not what was asked
@@ -638,8 +665,10 @@ pub(super) fn fetch_layer(
     time_left: &mut Duration,
 ) -> io::Result<PathBuf> {
     let url = v2_url(image, "blobs", &layer.digest);
+    // Read for each layer: what the ones before it unpacked to is on the same filesystem.
+    let free = crate::storage::free_bytes(dir);
     spend(time_left, |by| {
-        fetch_layer_with(layer, dir, |mut sink, cap| {
+        fetch_layer_with(layer, dir, free, |mut sink, cap| {
             get_authenticated_to_writer(&url, credential, &mut sink, cap, by)
         })
     })
@@ -690,12 +719,15 @@ fn out_of_fetch_time() -> io::Error {
 }
 
 /// [`fetch_layer`], with the body written by `fetch` into the sink it is handed, held to the cap it
-/// is handed: the transport is the caller's, and what the bytes must be is decided here.
+/// is handed ([`cap_within`] the `free` bytes of the filesystem): the transport is the caller's,
+/// and what the bytes must be is decided here.
 fn fetch_layer_with(
     layer: &Layer,
     dir: &Path,
+    free: Option<u64>,
     fetch: impl FnOnce(&mut dyn io::Write, u64) -> io::Result<u64>,
 ) -> io::Result<PathBuf> {
+    let cap = cap_within(layer, free)?;
     let path = dir.join(layer.digest.replace(':', "-"));
     // The download goes to a temp of this fetch's own, created rather than opened: two fetches of
     // one layer never write into one file, and a symlink left at the name is refused rather than
@@ -707,7 +739,7 @@ fn fetch_layer_with(
             inner: file,
             hasher: Sha256::new(),
         };
-        let written = fetch(&mut sink, blob_cap(layer.size))?;
+        let written = fetch(&mut sink, cap)?;
         let got = format!(
             "sha256:{}",
             crate::plugins::catalogue::to_hex(&sink.hasher.finalize())
