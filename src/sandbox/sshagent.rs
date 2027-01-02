@@ -821,16 +821,18 @@ fn serve_conn(
     }
 }
 
-/// Accept cage connections until the listener closes, serving each on its own thread. Beyond
-/// [`MAX_CONCURRENT_CONNS`] a connection is dropped rather than allowed to pin another thread.
+/// Accept cage connections until the listener closes, serving each on its own thread. Beyond `most`
+/// of them a connection is dropped rather than allowed to pin another thread. `most` is
+/// [`MAX_CONCURRENT_CONNS`] outside a test.
 pub(crate) fn serve(
     listener: UnixListener,
     agent: HostSocket,
     filter: Filter,
     ring: Arc<AgentRing>,
     confirm: Option<Arc<Confirmer>>,
+    most: usize,
 ) {
-    let cap = super::conncap::ConnCap::new(MAX_CONCURRENT_CONNS);
+    let cap = super::conncap::ConnCap::new(most);
     // What a refusal at the ceiling is recorded as, and when ([`super::conncap::Refusals`]).
     const CEILING: &str = "broker's concurrency ceiling";
     let mut refusals = super::conncap::Refusals::new();
@@ -1035,7 +1037,14 @@ pub(crate) fn start(
     let serving = ring;
     let confirm = confirm_with.map(|askpass| Arc::new(Confirmer::new(askpass)));
     super::conncap::spawn_server("the ssh-agent broker", move || {
-        serve(listener, agent, filter, serving, confirm)
+        serve(
+            listener,
+            agent,
+            filter,
+            serving,
+            confirm,
+            MAX_CONCURRENT_CONNS,
+        )
     })?;
 
     Ok((
@@ -1617,6 +1626,55 @@ mod tests {
         );
     }
 
+    /// Past its ceiling the broker closes a connection instead of giving it a thread, and says so
+    /// in the session's record; the place of one that ended serves the next.
+    #[test]
+    fn the_broker_closes_a_connection_past_its_ceiling() {
+        let tmp = crate::testutil::TmpDir::new();
+        let path = tmp.join("broker.sock");
+        let listener = UnixListener::bind(&path).expect("the broker socket binds");
+        let ring = Arc::new(AgentRing::new(64));
+        let served = ring.clone();
+        // No agent stands behind it, so what is asked is answered by a failure of the broker's own.
+        let agent = at(&tmp.join("no-agent.sock"));
+        // Never joined: the accept loop has no end of its own, and goes with the process.
+        std::thread::spawn(move || serve(listener, agent, Filter::default(), served, None, 1));
+        let within = std::time::Duration::from_secs(30);
+        let asks = || {
+            let mut cage = UnixStream::connect(&path).expect("the broker is there");
+            cage.set_read_timeout(Some(within)).unwrap();
+            // A connection closed before its request was read refuses the write or resets the read.
+            write_message(&mut cage, &[REQUEST_IDENTITIES])
+                .and_then(|()| read_message(&mut cage))
+                .map_err(|e| {
+                    assert_ne!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock,
+                        "neither served nor closed"
+                    );
+                })
+        };
+        let silent = UnixStream::connect(&path).expect("the first is accepted");
+        asks().expect_err("the second is past the ceiling");
+        let events = ring.snapshot(None).events;
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].kind, AgentKind::Refuse);
+        assert!(
+            events[0]
+                .detail
+                .contains("the broker's concurrency ceiling"),
+            "{events:?}"
+        );
+        drop(silent);
+        let deadline = std::time::Instant::now() + within;
+        while asks().is_err() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "its place is not given back"
+            );
+        }
+    }
+
     #[test]
     fn a_real_agent_behind_the_broker_exposes_one_key_and_refuses_the_rest() {
         let tmp = crate::testutil::TmpDir::new();
@@ -1641,6 +1699,7 @@ mod tests {
                 Filter::new(&["alpha-key".to_string()]),
                 served,
                 None,
+                MAX_CONCURRENT_CONNS,
             )
         });
 

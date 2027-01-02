@@ -1117,9 +1117,18 @@ fn serve(listeners: Listeners, uds: &Path, table: &Arc<Mutex<FakeIps>>, reporter
     {
         let table = Arc::clone(table);
         let reporter = Arc::clone(reporter);
-        std::thread::spawn(move || serve_dns_tcp(&dns_tcp, &table, &reporter));
+        std::thread::spawn(move || {
+            serve_dns_tcp(&dns_tcp, &table, &reporter, MAX_CONCURRENT_CONNS)
+        });
     }
-    serve_captured(&captured, table, reporter, uds);
+    serve_captured(
+        &captured,
+        original_dst,
+        table,
+        reporter,
+        uds,
+        MAX_CONCURRENT_CONNS,
+    );
 }
 
 /// The UDP resolver. The socket is bound to loopback on purpose: the redirect rewrites the
@@ -1141,8 +1150,14 @@ fn serve_dns_udp(sock: &std::net::UdpSocket, table: &Mutex<FakeIps>, reporter: &
 /// The TCP resolver, for clients configured with `options use-vc` and for any answer a client
 /// retries over TCP. One connection carries **several** queries (RFC 7766), so each is served until
 /// the peer closes; serving only the first is a hang for every client that reuses the connection.
-fn serve_dns_tcp(listener: &TcpListener, table: &Arc<Mutex<FakeIps>>, reporter: &Arc<Reporter>) {
-    let cap = super::conncap::ConnCap::new(MAX_CONCURRENT_CONNS);
+/// `most` is how many are served at once, [`MAX_CONCURRENT_CONNS`] outside a test.
+fn serve_dns_tcp(
+    listener: &TcpListener,
+    table: &Arc<Mutex<FakeIps>>,
+    reporter: &Arc<Reporter>,
+    most: usize,
+) {
+    let cap = super::conncap::ConnCap::new(most);
     let mut faults = super::conncap::Faults::of("net-tap-dns");
     loop {
         let Some((stream, _)) = faults.past(listener.accept()) else {
@@ -1200,14 +1215,18 @@ fn serve_dns_stream(
     }
 }
 
-/// The captured-TCP loop.
+/// The captured-TCP loop. `destination` says where a connection was going before the redirect,
+/// which is [`original_dst`] outside a test, and `most` is how many are served at once,
+/// [`MAX_CONCURRENT_CONNS`] outside one.
 fn serve_captured(
     listener: &TcpListener,
+    destination: impl Fn(&TcpStream) -> io::Result<SocketAddrV4>,
     table: &Arc<Mutex<FakeIps>>,
     reporter: &Arc<Reporter>,
     uds: &Path,
+    most: usize,
 ) {
-    let cap = super::conncap::ConnCap::new(MAX_CONCURRENT_CONNS);
+    let cap = super::conncap::ConnCap::new(most);
     let mut faults = super::conncap::Faults::of("net-tap");
     loop {
         // The address the client connected from, which the tap states to the proxy so the program
@@ -1215,7 +1234,7 @@ fn serve_captured(
         let Some((stream, source)) = faults.past(listener.accept()) else {
             continue;
         };
-        let dest = match original_dst(&stream) {
+        let dest = match destination(&stream) {
             Ok(dest) => dest,
             Err(e) => {
                 // Without the original destination there is no name and nothing to dial. A

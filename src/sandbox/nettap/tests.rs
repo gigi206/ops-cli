@@ -687,6 +687,106 @@ fn one_dns_connection_serves_several_queries() {
     assert_eq!(addrs.len(), 3, "each name gets its own address");
 }
 
+/// What a resolver answers to one query on `client`, or the error of a connection it closed
+/// instead: the end of the stream, or a reset where the query was still to be read.
+fn asked(client: &mut TcpStream) -> io::Result<Vec<u8>> {
+    client.set_read_timeout(Some(Duration::from_secs(30)))?;
+    let query = query("one.test", QTYPE_A);
+    client.write_all(&u16::try_from(query.len()).expect("fits").to_be_bytes())?;
+    client.write_all(&query)?;
+    let mut len = [0u8; 2];
+    client.read_exact(&mut len)?;
+    let mut reply = vec![0u8; usize::from(u16::from_be_bytes(len))];
+    client.read_exact(&mut reply)?;
+    Ok(reply)
+}
+
+/// Past its ceiling the TCP resolver closes a connection instead of giving it a thread, and the
+/// place of one that ended serves the next.
+#[test]
+fn the_tcp_resolver_closes_a_connection_past_its_ceiling() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+    let at = listener.local_addr().expect("addr");
+    let table = Arc::new(Mutex::new(FakeIps::new()));
+    // Never joined: the loop has no end of its own, and goes with the process.
+    std::thread::spawn(move || serve_dns_tcp(&listener, &table, &Arc::default(), 1));
+    let asks = || {
+        let mut client = TcpStream::connect(at).expect("connect");
+        asked(&mut client).map_err(|e| {
+            assert_ne!(
+                e.kind(),
+                io::ErrorKind::WouldBlock,
+                "neither served nor closed"
+            );
+        })
+    };
+    let mut first = TcpStream::connect(at).expect("connect");
+    asked(&mut first).expect("the first is served");
+    asks().expect_err("the second is past the ceiling");
+    drop(first);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while asks().is_err() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "its place is not given back"
+        );
+    }
+}
+
+/// Past its ceiling the tap closes a captured connection without introducing it to the proxy, and
+/// the place of one that ended serves the next.
+#[test]
+fn a_captured_connection_past_the_ceiling_is_closed() {
+    let dir = TmpDir::new();
+    let uds = dir.join("proxy.sock");
+    // Silent, so a connection introduced to it stays held.
+    let proxy = UnixListener::bind(&uds).expect("bind the stand-in proxy");
+    proxy
+        .set_nonblocking(true)
+        .expect("polled, never waited on");
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+    let at = listener.local_addr().expect("addr");
+    let (table, ip) = one_name("github.com");
+    let going = move |_: &TcpStream| Ok(SocketAddrV4::new(ip, 443));
+    // Never joined: the loop has no end of its own, and goes with the process.
+    std::thread::spawn(move || {
+        serve_captured(&listener, going, &Arc::new(table), &Arc::default(), &uds, 1)
+    });
+    // A client, with the proxy's end of its connection, or none when it was closed unanswered.
+    let connects = || {
+        let mut client = TcpStream::connect(at).expect("connect to the tap");
+        client
+            .set_nonblocking(true)
+            .expect("polled, never waited on");
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Ok((introduced, _)) = proxy.accept() {
+                return Some((client, introduced));
+            }
+            match client.read(&mut [0]) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                // The end of the stream, or a reset.
+                _ => return None,
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "neither introduced nor closed"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let first = connects().expect("the first is introduced");
+    assert!(connects().is_none(), "the second is past the ceiling");
+    drop(first);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while connects().is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "its place is not given back"
+        );
+    }
+}
+
 /// A malformed query is dropped, and the connection stays serving — the workload cannot take its
 /// own resolver down (and with it the cage's egress) by writing rubbish at it.
 #[test]
