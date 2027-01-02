@@ -75,6 +75,10 @@ const MOST_SMALL_FRAMES: usize = 65_535 * 16;
 /// What h2 allows by itself, and the least a connection gets: a hundred frames of next to nothing.
 const LEAST_SMALL_FRAMES: usize = 256 * 100;
 
+/// How long a tunnel that was told it ends may still take to close. The program is asked to
+/// acknowledge the end, which one that no longer reads never does.
+const LEAVING: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// The overhead of small DATA frames each connection may run up, on a host with `ram` bytes of memory
 /// whose proxy serves `max_conns` connections at once.
 ///
@@ -266,6 +270,11 @@ async fn serve(
 /// already being read and the bound is how long that read may take; here the handshake is done and
 /// the only question left is whether anything is using the tunnel at all, which is precisely what
 /// `[network] idle_timeout` answers.
+///
+/// A tunnel let go this way is told so first (`GOAWAY`), and stays at work until the program has
+/// acknowledged it: a stream the program opened as the end was on its way to it is answered like
+/// any other, and one it opens later goes to a new connection, by its own choice. What the program
+/// does not acknowledge within [`LEAVING`] is closed on it.
 async fn accept_streams<T>(
     conn: &mut h2::server::Connection<T, Bytes>,
     connect_host: &str,
@@ -276,14 +285,15 @@ async fn accept_streams<T>(
 ) where
     T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    let bound = ctx.idle;
+    let mut bound = ctx.idle;
+    let mut leaving = false;
     let mut inflight = FuturesUnordered::new();
     loop {
         // Read before the timer is built rather than inside it: the future is pinned across the
         // `select!`, so a borrow of `inflight` taken here would still be live while the accept arm
         // pushes onto it.
         let quiet = inflight.is_empty();
-        let idle = async {
+        let idle = async move {
             match quiet {
                 true => tokio::time::sleep(bound).await,
                 false => std::future::pending::<()>().await,
@@ -319,8 +329,16 @@ async fn accept_streams<T>(
                 None => break,
             },
             Some(()) = inflight.next(), if !inflight.is_empty() => {}
-            // An established tunnel carrying nothing, for longer than the launch's idle bound.
-            () = &mut idle => break,
+            // An established tunnel carrying nothing, for longer than the launch's idle bound, or
+            // than one that was told it ends is given to close.
+            () = &mut idle => {
+                if leaving {
+                    break;
+                }
+                conn.graceful_shutdown();
+                leaving = true;
+                bound = LEAVING;
+            }
         }
     }
     // Drain the in-flight streams, but bounded: once `accept()` has returned (the connection is
@@ -2065,6 +2083,7 @@ fn forbidden_response_header(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncReadExt as _;
     // Named here rather than per-test because the shared verdict harness carries them in its
     // signature; the tests below still spell their own policy imports where they build one.
     use crate::allowlist::EgressPolicy;
@@ -6074,7 +6093,11 @@ mod tests {
             let client = async {
                 let (keep_open, conn) = h2::client::handshake(near).await.unwrap();
                 let _ = conn.await;
-                drop(keep_open);
+                let told = keep_open.ready().await.expect_err("the tunnel ended");
+                assert!(
+                    told.is_go_away() && told.reason() == Some(h2::Reason::NO_ERROR),
+                    "the program is told the tunnel ends, and that nothing is wrong: {told:?}"
+                );
             };
             let who = super::super::Who::nobody();
             let proxy = tunnelled(far, &ctx, &who, "grpc.test", 443);
@@ -6087,6 +6110,111 @@ mod tests {
                  pins its host thread and its connection slot for the life of the launch",
             );
         });
+    }
+
+    /// A program that reads nothing acknowledges no end: its tunnel is closed on it all the same.
+    #[test]
+    fn an_h2_tunnel_whose_program_reads_nothing_is_still_let_go() {
+        use std::time::Duration;
+        let policy = EgressPolicy::new(vec![], vec![]);
+        let policy = policy.with_idle_timeout(Some(Duration::from_millis(50)));
+        let ca = Arc::new(super::super::Ca::ephemeral().unwrap());
+        let ctx = ProxyCtx::new(ca, policy).unwrap();
+        runtime().unwrap().block_on(async {
+            let (mut near, far) = tokio::io::duplex(16 * 1024);
+            // The opening of a connection and its empty SETTINGS, then silence.
+            let opening = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0";
+            near.write_all(opening).await.unwrap();
+            let who = super::super::Who::nobody();
+            let ended = tunnelled(far, &ctx, &who, "grpc.test", 443);
+            tokio::time::timeout(Duration::from_secs(20), ended)
+                .await
+                .expect("a tunnel whose end is not acknowledged is closed on its program");
+            drop(near);
+        });
+    }
+
+    /// The first frame of `kind` that `from` sends, the ones before it carried to `to`. Empty when
+    /// `from` ends without one.
+    async fn carried_up_to(
+        kind: u8,
+        from: &mut (impl tokio::io::AsyncRead + Unpin),
+        to: &mut (impl tokio::io::AsyncWrite + Unpin),
+    ) -> Vec<u8> {
+        loop {
+            let mut frame = vec![0; 9];
+            if from.read_exact(&mut frame).await.is_err() {
+                return Vec::new();
+            }
+            let length = u32::from_be_bytes([0, frame[0], frame[1], frame[2]]) as usize;
+            frame.resize(9 + length, 0);
+            from.read_exact(&mut frame[9..]).await.unwrap();
+            if frame[3] == kind {
+                return frame;
+            }
+            to.write_all(&frame).await.unwrap();
+        }
+    }
+
+    /// A call the program sent before it read that its idle tunnel ends is answered: the end is
+    /// held back here until the call has reached the proxy.
+    #[test]
+    fn a_call_that_crosses_the_end_of_an_idle_tunnel_is_answered() {
+        const HEADERS: u8 = 1;
+        const GO_AWAY: u8 = 7;
+        let (addr, upstream_ca) =
+            spawn_h2_upstream_answering(65_535, |_body, mut respond| async move {
+                let _ = respond.send_response(Response::new(()), true);
+            });
+        let allowed = crate::allowlist::classify("grpc.test:*").unwrap();
+        let idle = Some(std::time::Duration::from_millis(50));
+        let policy = EgressPolicy::new(vec![allowed], vec![]).with_idle_timeout(idle);
+        let (ctx, _stats, _log, _dir) = relaying_ctx_under(upstream_ca, policy);
+        let who = super::super::Who::nobody();
+        let answered = beside_a_tunnel(&ctx, &who, "grpc.test", addr.port(), |io| async move {
+            let (near, between) = tokio::io::duplex(64 * 1024);
+            let (mut from_proxy, mut to_proxy) = tokio::io::split(io);
+            let (mut from_client, mut to_client) = tokio::io::split(between);
+            let (ends, sent) = (tokio::sync::Notify::new(), tokio::sync::Notify::new());
+            let outward = async {
+                let mut opening = [0; 24];
+                from_client.read_exact(&mut opening).await.unwrap();
+                to_proxy.write_all(&opening).await.unwrap();
+                let call = carried_up_to(HEADERS, &mut from_client, &mut to_proxy).await;
+                to_proxy.write_all(&call).await.unwrap();
+                sent.notify_one();
+                let _ = tokio::io::copy(&mut from_client, &mut to_proxy).await;
+            };
+            let inward = async {
+                let end = carried_up_to(GO_AWAY, &mut from_proxy, &mut to_client).await;
+                ends.notify_one();
+                sent.notified().await;
+                to_client.write_all(&end).await.unwrap();
+                let _ = tokio::io::copy(&mut from_proxy, &mut to_client).await;
+            };
+            let client = async {
+                let (mut calls, conn) = h2::client::handshake(near).await.unwrap();
+                let call = async {
+                    ends.notified().await;
+                    let mut call = grpc_request(&[]);
+                    *call.uri_mut() = format!("https://grpc.test:{}/pkg.Svc/Method", addr.port())
+                        .parse()
+                        .unwrap();
+                    let (answer, _) = calls.send_request(call, true).unwrap();
+                    answer.await.map(|answer| answer.status())
+                };
+                tokio::pin!(call);
+                tokio::select! {
+                    answer = &mut call => answer,
+                    _ = conn => call.await,
+                }
+            };
+            tokio::select! {
+                answer = client => answer.map_err(|e| e.to_string()),
+                _ = async { tokio::join!(outward, inward) } => Err("the relay ended".into()),
+            }
+        });
+        assert_eq!(answered, Some(Ok(StatusCode::OK)));
     }
 
     /// The idle bound is for a tunnel that carries nothing. While a call is open the tunnel stays,

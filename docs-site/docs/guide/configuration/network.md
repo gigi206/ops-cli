@@ -432,6 +432,9 @@ allow = ["api.example.com"]
 idle_timeout = "60s"   # default "10s"
 ```
 
+An HTTP/2 tunnel is told that it ends before it is closed, and a request already on its way is still
+answered.
+
 Longer suits a caller that comes back after thinking: an agent between API calls keeps its
 tunnel instead of paying for a new handshake. It costs a host thread and a descriptor per
 idle connection, bounded by `max_connections` below, and slightly widens the window in
