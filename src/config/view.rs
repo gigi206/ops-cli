@@ -2415,6 +2415,7 @@ fn app_field_origin(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::{app_with, resolved};
 
     /// Thousands of apps are read one by one, without a copy of the whole table for each.
     #[test]
@@ -3036,7 +3037,7 @@ mod tests {
     /// package in an app overlay rather than the baseline.
     #[test]
     fn a_pinned_flake_revision_surfaces_keyed_by_the_locator() {
-        use crate::config::{AppHomeScope, Package, ResolvedApp};
+        use crate::config::{Package, ResolvedApp};
 
         let reference = "github:example/pinned-tool#default";
         let rev = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
@@ -3070,54 +3071,8 @@ mod tests {
 
         // App projection: the compact list carries the same pin, keyed identically.
         let app = ResolvedApp {
-            contract: None,
-            accepts_fresh_releases: Default::default(),
-            provisions: Vec::new(),
-            open: Default::default(),
-            service: Default::default(),
-            fs: Default::default(),
-            fs_origin: crate::config::Provenance::Default,
-            notify: None,
-            notify_origin: Default::default(),
-            ssh_agent_confirm: false,
-            ssh_agent_origin: Default::default(),
-            ssh_agent: Vec::new(),
             cmd: vec!["pinned-tool".into()],
-            home_scope: AppHomeScope::Global,
-            env: vec![],
-            binds: vec![],
-            bind_sources: vec![],
-            packages: vec![flake],
-            network: None,
-            gui: None,
-            proc: None,
-            proc_origin: Default::default(),
-            gpu: None,
-            allow_insecure_http: None,
-            audio: None,
-            dbus: None,
-            limits: Default::default(),
-            forward: vec![],
-            secrets: vec![],
-            tasks: vec![],
-            default_methods: crate::allowlist::Methods::Unspecified,
-            cmd_origin: Default::default(),
-            network_origin: Default::default(),
-            gui_origin: Default::default(),
-            gpu_origin: Default::default(),
-            allow_insecure_http_origin: Default::default(),
-            audio_origin: Default::default(),
-            dbus_origin: Default::default(),
-            forward_origin: Default::default(),
-            limits_origin: Default::default(),
-            seccomp: Default::default(),
-            seccomp_origin: Default::default(),
-            devices: Vec::new(),
-            devices_origin: Default::default(),
-            home_scope_origin: None,
-            warnings: vec![],
-            left_out: Default::default(),
-            refusals: Vec::new(),
+            ..app_with(vec![flake])
         };
         let launched = credentials_of("");
         let view = app_view("demo-app", &app, &launched, &pins);
@@ -3791,135 +3746,35 @@ mod tests {
     /// with the merge: a drift would make `config show --app` misreport what the app launches with.
     #[test]
     fn the_detail_views_effective_scalars_agree_with_merge_app() {
-        use crate::config::{AppHomeScope, GuiPolicy, Provenance, ResolvedApp};
+        use crate::config::{GuiPolicy, Provenance, ResolvedApp};
         // A baseline credential the app inherits — and that the app's narrowed network drops, the
         // residual this pins: the detail view's secret count must equal merge_app's.
+        let bind = |path: &str, writable| crate::config::Bind {
+            path: path.into(),
+            writable,
+        };
         let baseline = Resolved {
-            apps_share_install_pools: false,
-            apps_share_install_pools_origin: Default::default(),
-            apps_read_project_pool: false,
-            apps_read_project_pool_origin: Default::default(),
-            apps_network: Default::default(),
-            apps_network_origin: Default::default(),
-            distro_run: Vec::new(),
-            accepts_fresh_releases: Default::default(),
-            timezone: None,
-            timezone_origin: Provenance::Default,
-            distro: None,
-            distro_auth: None,
-            distro_origin: Provenance::Default,
-            plugin: Default::default(),
-            net_groups: Default::default(),
-            brokers: Vec::new(),
-            fs: Default::default(),
-            fs_origin: crate::config::Provenance::Default,
-            notify: Default::default(),
-            notify_origin: Default::default(),
-            ssh_agent_confirm: false,
-            ssh_agent_confirm_origin: Default::default(),
-            env: vec![],
-            env_layer: Default::default(),
-            tasks: vec![],
             // One bind the app shadows by path (with a different mode), one it inherits unchanged.
-            binds: vec![
-                crate::config::Bind {
-                    path: std::path::PathBuf::from("/shared"),
-                    writable: false,
-                },
-                crate::config::Bind {
-                    path: std::path::PathBuf::from("/base-only"),
-                    writable: false,
-                },
-            ],
-            bind_layer: Default::default(),
-            bind_sources: vec![],
-            packages: vec![],
-            open: Default::default(),
-            service: Default::default(),
-            provisions: Default::default(),
-            nixpkgs_global: None,
-            mise_engine: None,
-            nixpkgs_project: None,
-            nixpkgs_override: None,
-            mise: None,
-            mise_ignored: Vec::new(),
-            mise_files: Vec::new(),
-            network: NetworkPolicy::Shared,
-            network_origin: Provenance::Default,
-            egress_stats: true,
-            egress_stats_origin: Default::default(),
-            redact_min_len: crate::sandbox::redact::MIN_LEN_DEFAULT,
-            redact_min_len_origin: Default::default(),
-            observe_record: false,
-            observe_record_origin: Default::default(),
+            binds: vec![bind("/shared", false), bind("/base-only", false)],
             gui: GuiPolicy::Wayland,
             gui_origin: Provenance::Global,
-            gpu: false,
-            allow_insecure_http: false,
-            audio: false,
-            dbus: false,
-            gpu_origin: Provenance::Default,
-            allow_insecure_http_origin: Provenance::Default,
-            audio_origin: Provenance::Default,
-            dbus_origin: Provenance::Default,
             forward: vec![ForwardPort::same(9090)],
             forward_origin: Provenance::Global,
-            proc: Default::default(),
-            proc_origin: Default::default(),
             limits: sandbox::cgroup::Limits {
                 memory_high: Some("50%".into()),
                 memory_max: None,
                 tasks_max: None,
             },
-            limits_origin: Default::default(),
             secrets: vec![a_header_secret()],
-            seccomp: Default::default(),
-            seccomp_origin: Default::default(),
-            devices: Vec::new(),
-            devices_origin: Default::default(),
-            ssh_agent: vec![],
-            ssh_agent_origin: Default::default(),
             declared_secrets: vec![a_header_secret()],
-            apps: Default::default(),
-            warnings: vec![],
-            refusals: Vec::new(),
+            ..resolved(vec![], vec![])
         };
         // The app overrides the network and the task cap, leaves the GUI and the throttle alone.
         let app = ResolvedApp {
-            contract: None,
-            accepts_fresh_releases: Default::default(),
-            provisions: Vec::new(),
-            open: Default::default(),
-            service: Default::default(),
-            fs: Default::default(),
-            fs_origin: crate::config::Provenance::Default,
-            notify: None,
-            notify_origin: Default::default(),
-            ssh_agent_confirm: false,
-            ssh_agent_origin: Default::default(),
-            ssh_agent: Vec::new(),
             cmd: vec!["demo".into()],
-            home_scope: AppHomeScope::Global,
-            env: vec![],
-            bind_sources: vec![],
             // Shadows the baseline `/shared` (read-write) and adds a new `/app-only`.
-            binds: vec![
-                crate::config::Bind {
-                    path: std::path::PathBuf::from("/shared"),
-                    writable: true,
-                },
-                crate::config::Bind {
-                    path: std::path::PathBuf::from("/app-only"),
-                    writable: true,
-                },
-            ],
-            packages: vec![],
+            binds: vec![bind("/shared", true), bind("/app-only", true)],
             network: Some(NetworkPolicy::Isolated),
-            gui: None,
-            gpu: None,
-            allow_insecure_http: None,
-            audio: None,
-            dbus: None,
             limits: sandbox::cgroup::Limits {
                 memory_high: None,
                 memory_max: None,
@@ -3927,32 +3782,15 @@ mod tests {
             },
             // The app adds its own port; the baseline's 9090 must survive the union.
             forward: vec![ForwardPort::same(1455)],
-            secrets: vec![],
-            tasks: vec![],
-            proc: None,
-            proc_origin: Default::default(),
-            default_methods: crate::allowlist::Methods::Unspecified,
             cmd_origin: Provenance::Global,
             network_origin: Provenance::Global,
-            gui_origin: Provenance::Default,
-            gpu_origin: Provenance::Default,
-            allow_insecure_http_origin: Provenance::Default,
-            audio_origin: Provenance::Default,
-            dbus_origin: Provenance::Default,
             forward_origin: Provenance::Global,
             limits_origin: crate::config::LimitsOrigin {
                 memory_high: Provenance::Default,
                 memory_max: Provenance::Default,
                 tasks_max: Provenance::Global,
             },
-            seccomp: Default::default(),
-            seccomp_origin: Default::default(),
-            devices: Vec::new(),
-            devices_origin: Default::default(),
-            home_scope_origin: None,
-            warnings: vec![],
-            left_out: Default::default(),
-            refusals: Vec::new(),
+            ..app_with(vec![])
         };
 
         let mut merged = baseline.clone();
