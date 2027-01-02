@@ -242,8 +242,7 @@ pub(crate) fn dir_digest(root: &Path) -> Result<[u8; 32], String> {
         ));
     }
 
-    let mut entries: Vec<(String, bool, [u8; 32])> = Vec::new();
-    collect_files(root, &mut entries)?;
+    let mut entries = files_of(root)?;
     entries.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
     let mut h = Sha256::new();
     for (rel, exec, file_hash) in &entries {
@@ -268,19 +267,20 @@ pub(crate) fn dir_digest_hex(root: &Path) -> Result<String, String> {
     Ok(to_hex(&dir_digest(root)?))
 }
 
-/// Every regular file under `root`, with its repo-relative path, executable bit and SHA-256, in no
-/// particular order: [`dir_digest`] sorts them.
+/// Every regular file under `root`, as the digest of it takes each: its repo-relative path, its
+/// executable bit and its SHA-256, in no particular order. [`dir_digest`] sorts them.
 ///
 /// The directories still to read are kept on the heap rather than on the call stack. A fetched
 /// store chooses its tree's depth, and a checkout can write one a few thousand levels deep: a
 /// descent that spent a stack frame per level overflowed a thread's stack there, which aborts sbx
 /// where it should have hashed the tree or refused it.
-fn collect_files(root: &Path, out: &mut Vec<(String, bool, [u8; 32])>) -> Result<(), String> {
+pub(super) fn files_of(root: &Path) -> Result<Vec<(String, bool, [u8; 32])>, String> {
+    let mut out = Vec::new();
     let mut pending = vec![root.to_path_buf()];
     while let Some(dir) = pending.pop() {
-        collect_dir(root, &dir, out, &mut pending)?;
+        collect_dir(root, &dir, &mut out, &mut pending)?;
     }
-    Ok(())
+    Ok(out)
 }
 
 /// The regular files of `dir` into `out`, and its subdirectories onto `pending`.

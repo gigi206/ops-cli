@@ -323,6 +323,13 @@ git records a commit for the directory that holds one, and none of its files. De
 commit recorded before that stays, and is refused too: `git rm --cached -f plugins/<name>`, then
 `git add plugins/<name>`, puts the files in its place.
 
+A `.gitattributes` under `plugins/`, which a plugin copied from a repository of its own can bring,
+has git rewrite the files it names: line ends under `text` or `eol`, an `$Id$` under `ident`, all of
+a file under `filter`. A file git would hand a clone with other bytes is refused by name, and one
+whose bytes come back as they are is not, whatever its attributes. Take the attribute off the file,
+or write the file as git returns it. Where sbx cannot have git compare the files, it says so and
+publishes.
+
 An omitted `--rev` continues the sequence (`1`, then `+1`) from the catalogue already there, and one
 that states no `rev` is refused rather than counted from zero; a `--rev` below it is stamped with a
 warning. It writes `.gitattributes` (`* -text`) so the signed bytes survive a clone verbatim. The

@@ -19,6 +19,7 @@ use super::catalogue::Unverified;
 use super::{ensure_owner_only, write_owner_only};
 use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -62,6 +63,9 @@ const REPO_PUBKEY: &str = "pubkey";
 /// The git attribute file a publish writes at the store root, disabling end-of-line conversion for
 /// every file so the signed catalogue bytes survive a clone unchanged.
 const GITATTRIBUTES: &str = ".gitattributes";
+
+/// What [`GITATTRIBUTES`] holds: git converts the line ends of no file.
+const KEEP_BYTES: &[u8] = b"* -text\n";
 
 /// The four files a publish writes at the store root.
 const ROOT_FILES: [&str; 4] = [CATALOGUE, CATALOGUE_SIG, REPO_PUBKEY, GITATTRIBUTES];
@@ -566,6 +570,8 @@ pub(crate) fn publish(dir: &Path, key_path: &Path, rev: Option<u64>) -> Result<P
         );
     }
 
+    refuse_what_git_would_rewrite(&dir)?;
+
     // The root files are checked before the revision is read, the key touched, or any of them
     // written, so a refused publish leaves the tree and the key as they were. `overwrite` asks the
     // same again before each write; this is what makes the refusal come first.
@@ -625,7 +631,7 @@ pub(crate) fn publish(dir: &Path, key_path: &Path, rev: Option<u64>) -> Result<P
     // git must deliver the signed bytes verbatim: `* -text` disables end-of-line conversion so the
     // catalogue a consumer clones is byte-identical to the one signed here. (sbx's own fetch also
     // nulls git's config, neutralizing this verifier-side; the attribute protects other clients.)
-    overwrite(&dir.join(GITATTRIBUTES), b"* -text\n")?;
+    overwrite(&dir.join(GITATTRIBUTES), KEEP_BYTES)?;
 
     listing.sort();
     Ok(Published {
@@ -801,20 +807,14 @@ fn refuse_what_git_would_not_deliver(dir: &Path) -> Result<(), String> {
 /// The name is held in any letter case: git takes none of them for a file to record.
 fn refuse_a_repository_inside(dir: &Path) -> Result<(), String> {
     let mut found = Vec::new();
-    let mut pending = vec![dir.join("plugins")];
-    while let Some(at) = pending.pop() {
-        let failed =
-            |e: std::io::Error| format!("cannot read `{}`: {e}", crate::diag::visible_path(&at));
-        for entry in std::fs::read_dir(&at).map_err(failed)? {
-            let entry = entry.map_err(failed)?;
-            if entry.file_name().eq_ignore_ascii_case(".git") {
-                let path = entry.path();
-                found.push(path.strip_prefix(dir).unwrap_or(&path).to_path_buf());
-            } else if entry.file_type().map_err(failed)?.is_dir() {
-                pending.push(entry.path());
-            }
+    each_under_plugins(dir, |entry, _| {
+        let is_one = entry.file_name().eq_ignore_ascii_case(".git");
+        if is_one {
+            let path = entry.path();
+            found.push(path.strip_prefix(dir).unwrap_or(&path).to_path_buf());
         }
-    }
+        !is_one
+    })?;
     if found.is_empty() {
         return Ok(());
     }
@@ -825,6 +825,151 @@ fn refuse_a_repository_inside(dir: &Path) -> Result<(), String> {
          (delete each, and have git record the files beside it)",
         first_named(&found)
     ))
+}
+
+/// Hand every entry under `plugins/` to `each`, with what `lstat` says of it. A directory is
+/// entered when `each` returns true for it, and a link is never followed.
+fn each_under_plugins(
+    dir: &Path,
+    mut each: impl FnMut(&std::fs::DirEntry, &std::fs::Metadata) -> bool,
+) -> Result<(), String> {
+    let mut pending = vec![dir.join("plugins")];
+    while let Some(at) = pending.pop() {
+        let failed =
+            |e: std::io::Error| format!("cannot read `{}`: {e}", crate::diag::visible_path(&at));
+        for entry in std::fs::read_dir(&at).map_err(failed)? {
+            let entry = entry.map_err(failed)?;
+            let meta = entry.metadata().map_err(failed)?;
+            if each(&entry, &meta) && meta.is_dir() {
+                pending.push(entry.path());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The most the files under `plugins/` may hold for [`rewritten`] to compare them with what git
+/// makes of them, which takes about as much again on the disk for as long as it lasts.
+const COMPARED_MAX: u64 = 256 * 1024 * 1024;
+
+/// Refuse to sign a file a clone would hold with other bytes ([`rewritten`]): the digest covers the
+/// bytes that are here, so a plugin signed with one would match its digest in no clone.
+///
+/// git that cannot answer is said and does not stop the publish, which needs no git otherwise.
+fn refuse_what_git_would_rewrite(dir: &Path) -> Result<(), String> {
+    let found = match rewritten(dir, Path::new("/var/tmp"), COMPARED_MAX) {
+        Ok(found) => found,
+        Err(why) => {
+            crate::diag::warn(&format!(
+                "a `{GITATTRIBUTES}` under `plugins/` can have git rewrite a plugin's files, and \
+                 sbx cannot tell whether it does ({why}): a file it rewrites reaches every clone \
+                 of the store with other bytes than the ones signed, and its consumers then refuse \
+                 the plugin"
+            ));
+            return Ok(());
+        }
+    };
+    if found.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "refusing to publish — a `{GITATTRIBUTES}` under `plugins/` has git rewrite these files, \
+         so every clone of the store would hold other bytes than the ones signed, and every \
+         consumer would refuse the plugin: {} (take the `text`, `eol`, `ident`, \
+         `working-tree-encoding` and `filter` attributes off them)",
+        first_named(&found)
+    ))
+}
+
+/// The files under `plugins/` a clone of the store `dir` would hold with other bytes than they have
+/// here, as paths in it. The attributes at the store's root have git rewrite none, and a
+/// [`GITATTRIBUTES`] under `plugins/` wins over them for the files beside it. Nothing is asked of
+/// git when there is none.
+///
+/// git is the one to say what it makes of a file, which its content decides as much as its
+/// attributes do: the files are recorded in a repository made for this in `scratch`, and checked
+/// out from it. Nothing is written in the store. git runs as it does to clone one
+/// ([`git_command`]), with neither the operator's configuration nor the repository's, so the
+/// program a `filter` attribute names is run by none of this. What it would return cannot be told
+/// without it, so a file under one is counted as rewritten.
+///
+/// Files that hold more than `most` bytes between them are not compared.
+fn rewritten(dir: &Path, scratch: &Path, most: u64) -> Result<Vec<PathBuf>, String> {
+    let (mut attributes, mut held) = (false, 0u64);
+    each_under_plugins(dir, |entry, meta| {
+        attributes |= entry.file_name() == GITATTRIBUTES;
+        held = held.saturating_add(if meta.is_file() { meta.len() } else { 0 });
+        true
+    })?;
+    if !attributes {
+        return Ok(Vec::new());
+    }
+    if held > most {
+        return Err(format!(
+            "the files under `plugins/` hold more than {} MiB",
+            most / (1024 * 1024)
+        ));
+    }
+    let git = crate::store::resolve_git().ok_or("no git found on PATH")?;
+    let made = Stage(crate::plugins::create_fresh_sibling(scratch, || {
+        crate::sandbox::atomicfile::temp_name("sbx-publish")
+    })?);
+    let plugins = dir.join("plugins");
+    // The top of the tree git is shown is `plugins/`, so the file at the store's root is not read:
+    // it is written anew by this publish, and what it will hold stands here in its place.
+    let root = made.0.join("attributes");
+    std::fs::write(&root, KEEP_BYTES)
+        .map_err(|e| format!("cannot write `{}`: {e}", crate::diag::visible_path(&root)))?;
+    let repository = made.0.join("git");
+    let ask = |command: &str, args: &[&std::ffi::OsStr]| {
+        let mut cmd = git_command(&git);
+        cmd.env("GIT_ATTR_NOSYSTEM", "1")
+            .current_dir(&plugins)
+            .arg("-c")
+            .arg(setting("core.attributesFile=", &root))
+            .arg(setting("--git-dir=", &repository))
+            .arg(setting("--work-tree=", &plugins))
+            .arg(command)
+            .args(args);
+        let what = format!("git {command}");
+        let out = crate::sandbox::resolver::output_within(&mut cmd, LS_FILES_DEADLINE, &what)
+            .map_err(|e| e.to_string())?;
+        match out.status.success() {
+            true => Ok(out.stdout),
+            false => Err(crate::sandbox::resolver::one_line(&out.stderr)),
+        }
+    };
+    let cloned = made.0.join("cloned");
+    ask("init", &["-q", "--template="].map(std::ffi::OsStr::new))?;
+    ask("add", &["-f", "-A", "."].map(std::ffi::OsStr::new))?;
+    let mut prefix = setting("--prefix=", &cloned);
+    prefix.push("/");
+    ask("checkout-index", &["-a".as_ref(), "-q".as_ref(), &prefix])?;
+    // Every file but those whose `filter` is unspecified or unset.
+    let but = [
+        "-z",
+        "--",
+        ":(exclude,attr:!filter)",
+        ":(exclude,attr:-filter)",
+    ];
+    let filtered = ask("ls-files", &but.map(std::ffi::OsStr::new))?;
+    let filtered: HashSet<&[u8]> = filtered.split(|byte| *byte == 0).collect();
+    let there = crate::plugins::catalogue::files_of(&cloned)?;
+    let there: HashSet<_> = there.into_iter().collect();
+    let mut found: Vec<PathBuf> = crate::plugins::catalogue::files_of(&plugins)?
+        .into_iter()
+        .filter(|file| filtered.contains(file.0.as_bytes()) || !there.contains(file))
+        .map(|(path, ..)| Path::new("plugins").join(path))
+        .collect();
+    found.sort();
+    Ok(found)
+}
+
+/// `name` followed by `path`, as one argument of git's.
+fn setting(name: &str, path: &Path) -> std::ffi::OsString {
+    let mut setting = std::ffi::OsString::from(name);
+    setting.push(path);
+    setting
 }
 
 /// The first of `paths`, written out for a refusal, and how many more there are.
@@ -4749,6 +4894,190 @@ mod tests {
         }
         std::fs::write(plugin.join(".gitattributes"), "").unwrap();
         publish(&repo, &key, None).expect("none of them");
+    }
+
+    /// A [`GITATTRIBUTES`] under `plugins/` can have git rewrite a file when it is recorded or
+    /// checked out: a publish names each one it does rewrite and signs nothing, in git or not. One
+    /// whose bytes come back as they are is no reason to refuse, whatever its attributes say.
+    #[test]
+    fn a_publish_refuses_the_files_git_would_rewrite() {
+        if git_or_skip().is_none() {
+            return;
+        }
+        const LF: &[u8] = b"one\ntwo\n";
+        const CRLF: &[u8] = b"one\r\ntwo\r\n";
+        const BINARY: &[u8] = b"\x89PNG\r\n\x1a\n\0\0";
+        for (attributes, held, rewritten) in [
+            ("data text=auto", LF, false),
+            ("data text=auto", CRLF, true),
+            ("data text=auto", BINARY, false),
+            ("data text", BINARY, true),
+            ("data text eol=crlf", LF, true),
+            ("data text eol=crlf", CRLF, false),
+            // The root's `-text` holds where nothing says `text`.
+            ("data eol=crlf", LF, false),
+            ("data ident", b"$Id$\n", true),
+            ("data ident", LF, false),
+            ("data working-tree-encoding=UTF-16LE", b"a\0\n\0", false),
+            ("data filter=lfs", LF, true),
+            ("data filter", LF, true),
+            ("data -filter", LF, false),
+            ("data linguist-vendored", CRLF, false),
+            ("", CRLF, false),
+        ] {
+            let outer = crate::testutil::TmpDir::new();
+            let repo = outer.path().join("store");
+            write_source_plugin(&repo, "pass", "secret-store");
+            let plugin = repo.join("plugins/pass");
+            std::fs::write(plugin.join("data"), held).unwrap();
+            std::fs::write(plugin.join(GITATTRIBUTES), attributes).unwrap();
+            let key = outer.path().join("store.key");
+            let published = publish(&repo, &key, None);
+            let case = format!("{attributes:?} over {held:?}");
+            if !rewritten {
+                published.expect(&case);
+                continue;
+            }
+            let err = published.expect_err(&case);
+            assert!(
+                err.contains("other bytes") && err.contains(": plugins/pass/data ("),
+                "{case}: {err}"
+            );
+            assert!(!repo.join(CATALOGUE).exists() && !key.exists(), "{case}");
+        }
+    }
+
+    /// The attributes that count are the ones a clone has: those of every level under `plugins/`,
+    /// and at the store's root what a publish writes there, not what it replaces.
+    #[test]
+    fn a_publish_reads_the_attributes_a_clone_would_have() {
+        if git_or_skip().is_none() {
+            return;
+        }
+        for (at, refused) in [
+            (".gitattributes", false),
+            ("plugins/.gitattributes", true),
+            ("plugins/pass/lib/deep/.gitattributes", true),
+        ] {
+            let outer = crate::testutil::TmpDir::new();
+            let repo = outer.path().join("store");
+            write_source_plugin(&repo, "pass", "secret-store");
+            let deep = repo.join("plugins/pass/lib/deep");
+            std::fs::create_dir_all(&deep).unwrap();
+            std::fs::write(deep.join("data"), "one\r\n").unwrap();
+            if !refused {
+                // One that says nothing, for git to be asked.
+                std::fs::write(repo.join("plugins/pass").join(GITATTRIBUTES), "").unwrap();
+            }
+            std::fs::write(repo.join(at), "data text\n").unwrap();
+            let published = publish(&repo, &outer.path().join("store.key"), None);
+            let named = published.map_err(|err| err.contains(": plugins/pass/lib/deep/data ("));
+            assert_eq!(named.err(), refused.then_some(true), "{at}");
+        }
+    }
+
+    /// The program a `filter` attribute names is the one the operator's configuration, or the
+    /// repository's, gives it. A publish runs neither, and names the files they would rewrite.
+    #[test]
+    fn a_publish_runs_no_filter_the_attributes_name() {
+        let Some(git) = git_or_skip() else { return };
+        let _env = crate::testutil::env_lock();
+        let outer = crate::testutil::TmpDir::new();
+        let repo = outer.path().join("store");
+        write_source_plugin(&repo, "pass", "secret-store");
+        let ran = outer.path().join("ran");
+        let filter = outer.path().join("filter");
+        let body = format!("echo ran >> {}\ncat", crate::testutil::sh_word(&ran));
+        crate::testutil::write_script(&filter, &body);
+        let filter = filter.to_str().expect("a fixture path is UTF-8");
+        let config = outer.path().join("config");
+        std::fs::create_dir_all(config.join("git")).unwrap();
+        std::fs::write(
+            config.join("git/config"),
+            format!("[filter \"mine\"]\n\tclean = {filter}\n\tsmudge = {filter}\n"),
+        )
+        .unwrap();
+        let _config = crate::testutil::EnvVar::set("XDG_CONFIG_HOME", &config);
+        let _global = crate::testutil::EnvVar::unset("GIT_CONFIG_GLOBAL");
+        git_run(&git, &repo, &["init", "-q"]);
+        for of in ["clean", "smudge"] {
+            git_run(
+                &git,
+                &repo,
+                &["config", &format!("filter.its.{of}"), filter],
+            );
+        }
+        let plugin = repo.join("plugins/pass");
+        for name in ["mine", "its"] {
+            std::fs::write(plugin.join(name), "one\n").unwrap();
+            git_run(&git, &repo, &["add", "plugins"]);
+            assert!(!ran.exists(), "calibration: nothing names a filter yet");
+        }
+        std::fs::write(
+            plugin.join(GITATTRIBUTES),
+            "mine filter=mine\nits filter=its\n",
+        )
+        .unwrap();
+        for name in ["mine", "its"] {
+            let path = format!("plugins/pass/{name}");
+            git_run(&git, &repo, &["hash-object", &path]);
+            assert!(ran.exists(), "calibration: git runs the filter `{name}`");
+            std::fs::remove_file(&ran).unwrap();
+        }
+        let err = publish(&repo, &outer.path().join("store.key"), None).expect_err("two filters");
+        assert!(
+            err.contains(": plugins/pass/its, plugins/pass/mine ("),
+            "{err}"
+        );
+        assert!(!ran.exists());
+    }
+
+    /// What the files are compared with is made outside the store, which is left as it was, and
+    /// goes whatever came of it: an answer, a git that stops, or a tree too large to compare. None
+    /// is made where no attribute could have a file rewritten, and a file git is told to ignore is
+    /// compared like any other.
+    #[test]
+    fn what_a_publish_compares_the_files_with_leaves_nothing() {
+        if git_or_skip().is_none() {
+            return;
+        }
+        let outer = crate::testutil::TmpDir::new();
+        let (repo, scratch) = (outer.path().join("store"), outer.path().join("scratch"));
+        write_source_plugin(&repo, "pass", "secret-store");
+        std::fs::create_dir(&scratch).unwrap();
+        let plugin = repo.join("plugins/pass");
+        std::fs::write(plugin.join("data"), "one\r\n").unwrap();
+        let of = |path: &Path| {
+            let mut files = crate::plugins::catalogue::files_of(path).unwrap();
+            files.sort();
+            files
+        };
+        let data = PathBuf::from("plugins/pass/data");
+        let nowhere = outer.path().join("nowhere");
+        assert_eq!(rewritten(&repo, &nowhere, 0), Ok(Vec::new()));
+        // git records no file under this encoding without the mark that tells its byte order.
+        for (attributes, most, answer) in [
+            ("data text", 1 << 20, Ok(vec![data])),
+            ("data working-tree-encoding=UTF-16", 1 << 20, Err("data")),
+            ("data text", 1 << 4, Err("hold more than 0 MiB")),
+        ] {
+            std::fs::write(plugin.join(GITATTRIBUTES), attributes).unwrap();
+            let before = of(&repo);
+            match (rewritten(&repo, &scratch, most), &answer) {
+                (Ok(found), Ok(expected)) => assert_eq!(&found, expected, "{attributes}"),
+                (Err(why), Err(said)) => assert!(why.contains(said), "{attributes}: {why}"),
+                (got, _) => panic!("{attributes}: {got:?}"),
+            }
+            assert!(of(&repo) == before, "{attributes}: the store is changed");
+            assert_eq!(
+                std::fs::read_dir(&scratch).unwrap().count(),
+                0,
+                "{attributes}"
+            );
+        }
+        std::fs::write(plugin.join(GITATTRIBUTES), "").unwrap();
+        std::fs::write(plugin.join(".gitignore"), "data\n").unwrap();
+        assert_eq!(rewritten(&repo, &scratch, 1 << 20), Ok(Vec::new()));
     }
 
     /// The commit git recorded for a plugin that was a repository of its own outlives the `.git`

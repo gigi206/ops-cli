@@ -1317,6 +1317,37 @@ fn a_publish_flag_without_a_usable_value_is_refused_and_writes_no_key() {
     assert!(slipped.is_empty(), "{}", slipped.join("\n"));
 }
 
+/// A plugin's own `.gitattributes` can have git rewrite its files. A publish refuses one it does
+/// rewrite, and where git stops before it has an answer, says so and goes on: it needs no git
+/// otherwise. What it compares them with is made where no variable leads: `TMPDIR` may name a
+/// directory that is not there, or one in the store itself.
+#[test]
+fn a_publish_says_when_it_cannot_tell_what_git_makes_of_the_files() {
+    if !common::git_works() {
+        skip_incapable!("skipping: no working git");
+        return;
+    }
+    let home = TmpDir::new("plugins");
+    let repo = TmpDir::new("plugins");
+    let dir = local_plugin(&repo.path().join("plugins"), "kp", "kp");
+    std::fs::write(dir.join("data"), "one\r\n").unwrap();
+    let publish = |attributes: &str| {
+        std::fs::write(dir.join(".gitattributes"), attributes).unwrap();
+        let mut cmd = sbx(&["plugins", "store", "publish"], home.path());
+        cmd.env("TMPDIR", "/nonexistent");
+        both(cmd.arg(repo.path()).args(["--key", "store.key"]))
+    };
+    let (code, out, err) = publish("data text\n");
+    assert_eq!(code, 1, "{out}{err}");
+    assert!(err.contains("plugins/kp/data"), "{err}");
+    assert!(!repo.path().join("catalogue.toml").exists());
+    // git records no file under this encoding without the mark that tells its byte order.
+    let (code, out, err) = publish("data working-tree-encoding=UTF-16\n");
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(err.contains("cannot tell whether it does ("), "{err}");
+    assert!(repo.path().join("catalogue.toml").exists());
+}
+
 /// After a trust-on-first-use add, a terminal is asked whether it holds the store's key from
 /// elsewhere, then for the key. An answer to either that cannot be read, here one that is not
 /// UTF-8, is said with the command that confirms the key later, rather than ending the exchange in
