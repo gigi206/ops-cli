@@ -974,7 +974,7 @@ fn watched(fd: std::os::fd::RawFd, reads: bool, writes: bool, ended: bool) -> li
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sandbox::proxy::wsframe::{NEEDLE_VALUE, frame, needle};
+    use crate::sandbox::proxy::wsframe::{NEEDLE_VALUE, deflated_to_a_flush, frame, needle};
 
     /// A side the relay neither reads nor writes is watched only once its reading is over: `poll`
     /// answers at once for a closed socket nothing is asked of, so one held back until the other
@@ -1388,7 +1388,7 @@ mod tests {
     /// it ends.
     #[test]
     fn a_compressed_frame_carrying_a_secret_is_gated_before_its_message_ends() {
-        use miniz_oxide::deflate::core::{CompressorOxide, TDEFLFlush, compress};
+        use miniz_oxide::deflate::core::CompressorOxide;
         let ctx = ProxyCtx::new(
             Arc::new(Ca::ephemeral().unwrap()),
             crate::allowlist::EgressPolicy::default(),
@@ -1405,10 +1405,7 @@ mod tests {
         let mut c = CompressorOxide::new(flags);
         let mut text = b"token=".to_vec();
         text.extend_from_slice(NEEDLE_VALUE);
-        let mut body = vec![0u8; text.len() * 2 + 64];
-        let (_, consumed, n) = compress(&mut c, &text, &mut body, TDEFLFlush::Sync);
-        assert_eq!(consumed, text.len());
-        body.truncate(n);
+        let body = deflated_to_a_flush(&text, &mut c);
         let mut opening = frame(0x1, &body, Some([0x37, 0xfa, 0x21, 0x3d]));
         opening[0] = 0x41; // RSV1 | text, and not the message's last frame
         assert!(

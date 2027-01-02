@@ -982,6 +982,27 @@ pub(super) fn frame(opcode: u8, payload: &[u8], mask: Option<[u8; 4]>) -> Vec<u8
     frame_with_fin(opcode, payload, mask, true)
 }
 
+/// `text` as raw DEFLATE against `c`'s running window, up to the empty block a sync flush ends
+/// with, which a `permessage-deflate` sender elides at the end of a message.
+#[cfg(test)]
+pub(super) fn deflated_to_a_flush(
+    text: &[u8],
+    c: &mut miniz_oxide::deflate::core::CompressorOxide,
+) -> Vec<u8> {
+    use miniz_oxide::deflate::core::{TDEFLFlush, compress};
+    let mut body = vec![0u8; text.len() * 2 + 4096];
+    let (status, consumed, n) = compress(c, text, &mut body, TDEFLFlush::Sync);
+    // Asserted, not assumed: a short write would silently compress a *prefix* of the payload, and a
+    // test whose big message turned out not to be big proves nothing.
+    assert_eq!(
+        consumed,
+        text.len(),
+        "the whole payload must compress in one call (status {status:?})"
+    );
+    body.truncate(n);
+    body
+}
+
 /// The same, with `fin` chosen: a fragmented message is a first frame with `fin` clear followed
 /// by continuations (opcode `0x0`), the last of which sets it.
 #[cfg(test)]
@@ -1101,17 +1122,7 @@ mod tests {
     /// The payload a `permessage-deflate` sender puts on the wire for `text`: raw DEFLATE against
     /// `c`'s running window, with the trailing empty block elided.
     fn deflated(text: &[u8], c: &mut miniz_oxide::deflate::core::CompressorOxide) -> Vec<u8> {
-        use miniz_oxide::deflate::core::{TDEFLFlush, compress};
-        let mut body = vec![0u8; text.len() * 2 + 4096];
-        let (status, consumed, n) = compress(c, text, &mut body, TDEFLFlush::Sync);
-        // Asserted, not assumed: a short write would silently compress a *prefix* of the payload,
-        // and a test whose big message turned out not to be big proves nothing.
-        assert_eq!(
-            consumed,
-            text.len(),
-            "the whole payload must compress in one call (status {status:?})"
-        );
-        body.truncate(n);
+        let mut body = deflated_to_a_flush(text, c);
         if body.ends_with(&[0x00, 0x00, 0xff, 0xff]) {
             body.truncate(body.len() - 4);
         }
@@ -1349,26 +1360,6 @@ mod tests {
         miniz_oxide::deflate::core::create_comp_flags_from_zip_params(9, -15, 0)
     }
 
-    /// One compressed frame, built the way a `permessage-deflate` peer builds it: raw DEFLATE with
-    /// the trailing empty block stripped, and `RSV1` set on the message's first frame.
-    fn deflated_frame(
-        payload: &[u8],
-        compressor: &mut miniz_oxide::deflate::core::CompressorOxide,
-    ) -> Vec<u8> {
-        use miniz_oxide::deflate::core::{TDEFLFlush, compress};
-        let mut out = vec![0u8; payload.len() * 2 + 128];
-        let (_, _, written) = compress(compressor, payload, &mut out, TDEFLFlush::Sync);
-        out.truncate(written);
-        // The sync flush ends with the empty block `00 00 FF FF`, which the wire format elides.
-        if out.ends_with(&[0x00, 0x00, 0xff, 0xff]) {
-            out.truncate(out.len() - 4);
-        }
-        let mut framed = vec![0xc1]; // FIN | RSV1 | text
-        framed.push(out.len() as u8);
-        framed.extend_from_slice(&out);
-        framed
-    }
-
     fn captured(sink: &CapBuf) -> CaptureBytes {
         sink.snapshot()
     }
@@ -1497,12 +1488,11 @@ mod tests {
     /// bytes that crossed and PRESENT in the capture.
     #[test]
     fn a_compressed_message_is_captured_as_the_text_it_carries() {
-        use miniz_oxide::deflate::core::{CompressorOxide, TDEFLFlush};
-        let _ = TDEFLFlush::Sync;
+        use miniz_oxide::deflate::core::CompressorOxide;
         let mut comp = CompressorOxide::new(raw_deflate_flags());
         let payload =
             br#"{"type":"session.update","session":{"voice":"alloy","session":"session"}}"#;
-        let wire = deflated_frame(payload, &mut comp);
+        let wire = deflated_message(payload, &mut comp);
         assert!(
             !wire.windows(payload.len()).any(|w| w == payload),
             "the payload must be compressed on the wire, else this test proves nothing"
@@ -1521,8 +1511,8 @@ mod tests {
         let mut comp = CompressorOxide::new(raw_deflate_flags());
         let first = br#"{"type":"response.delta","text":"hello"}"#;
         let second = br#"{"type":"response.delta","text":"world"}"#;
-        let mut wire = deflated_frame(first, &mut comp);
-        wire.extend(deflated_frame(second, &mut comp));
+        let mut wire = deflated_message(first, &mut comp);
+        wire.extend(deflated_message(second, &mut comp));
 
         let (mut t, sink) = deflating_tee(4096, false);
         t.push(&wire);
@@ -1578,8 +1568,7 @@ mod tests {
             let mut text = b"token=".to_vec();
             text.extend_from_slice(NEEDLE_VALUE);
             // The flush's empty block stays within a message: only the message's end elides it.
-            let mut flushed = deflated(&text, &mut c);
-            flushed.extend_from_slice(&[0x00, 0x00, 0xff, 0xff]);
+            let flushed = deflated_to_a_flush(&text, &mut c);
             let mut opening = frame_with_fin(0x1, &flushed, KEY, false);
             opening[0] |= 0x40; // RSV1: the message is compressed
             let closing = frame_with_fin(0x0, &deflated(b" and the rest", &mut c), KEY, true);
@@ -1659,7 +1648,7 @@ mod tests {
         // A real compressed message first, so the assertion below cannot be satisfied by a tee that
         // captures nothing at all.
         let mut c = CompressorOxide::new(raw_deflate_flags());
-        t.push(&deflated_frame(b"decoded-and-kept", &mut c));
+        t.push(&deflated_message(b"decoded-and-kept", &mut c));
         assert_eq!(
             captured(&sink).bytes,
             b"decoded-and-kept",
@@ -1812,7 +1801,7 @@ mod tests {
         use miniz_oxide::deflate::core::CompressorOxide;
         let mut payload = b"token=".to_vec();
         payload.extend_from_slice(NEEDLE_VALUE);
-        let compressed = deflated_frame(&payload, &mut CompressorOxide::new(raw_deflate_flags()));
+        let compressed = deflated_message(&payload, &mut CompressorOxide::new(raw_deflate_flags()));
 
         let mut scan = scanning_tee(&[needle()], None);
         scan.push(&frame(0x1, b"plain", Some([1, 2, 3, 4])));
@@ -2214,7 +2203,7 @@ mod tests {
         // pass for the wrong reason.
         let mut payload = b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".repeat(20);
         payload.extend_from_slice(br#"{"authorization":"Bearer SECRET-VALUE-0123456789"}"#);
-        let wire = deflated_frame(&payload, &mut comp);
+        let wire = deflated_message(&payload, &mut comp);
         assert!(
             !wire
                 .windows(b"SECRET-VALUE-0123456789".len())
