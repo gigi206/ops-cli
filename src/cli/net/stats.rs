@@ -98,6 +98,7 @@ pub(super) fn net_stats(args: &[OsString]) -> ExitCode {
                     "allow": c.allow,
                     "deny": c.deny,
                     "blocked": c.blocked,
+                    "first_allowed": tally.first.get(host),
                 })
             })
             .collect();
@@ -126,7 +127,8 @@ pub(super) fn net_stats(args: &[OsString]) -> ExitCode {
         return name_missed(&missed, NOT_COUNTED);
     }
     let pal = style::Palette::for_stream(std::io::stdout().is_terminal());
-    crate::cli::print_document(&render_stats(project, app.as_deref(), &tally, &pal));
+    let now = sandbox::egress_stats::now();
+    crate::cli::print_document(&render_stats(project, app.as_deref(), &tally, now, &pal));
     name_missed(&missed, NOT_COUNTED)
 }
 
@@ -158,7 +160,9 @@ const FOLD_LABEL: &str = "(other hosts)";
 
 /// Render the per-host egress stats table — a pure presenter (its layout is asserted in a
 /// test): a project/app header, then one row per destination with its allow/deny/blocked counts,
-/// busiest first (ties broken by host for stable output). An empty result says nothing has been
+/// busiest first (ties broken by host for stable output). One let out for the first time in the day
+/// before `now` says so at the end of its row, where the new ones stand out
+/// ([`sandbox::egress_stats::Tally::tells_the_new`]). An empty result says nothing has been
 /// recorded yet and when recording happens.
 ///
 /// Every name is shown the way [`diag::visible`] writes it: the project's path is whatever its
@@ -168,6 +172,7 @@ fn render_stats(
     project: &str,
     app: Option<&str>,
     tally: &sandbox::egress_stats::Tally,
+    now: u64,
     pal: &style::Palette,
 ) -> String {
     use std::fmt::Write as _;
@@ -189,9 +194,15 @@ fn render_stats(
     // Busiest host first; ties by host name so the order is stable run to run.
     let mut rows: Vec<(&String, &sandbox::egress_stats::Counts)> = tally.hosts.iter().collect();
     rows.sort_by(|(ha, a), (hb, b)| b.total().cmp(&a.total()).then(ha.cmp(hb)));
-    let rows: Vec<(String, &sandbox::egress_stats::Counts)> = rows
+    let stand_out = tally.tells_the_new(now);
+    let new = |host: &str| {
+        let ago = tally.first_way_out(host, now)?;
+        (stand_out && tally.is_new(host, now))
+            .then(|| format!("  {dim}first allowed {} ago{r}", crate::format_age(ago)))
+    };
+    let rows: Vec<(String, &sandbox::egress_stats::Counts, String)> = rows
         .into_iter()
-        .map(|(host, c)| (diag::visible(host), c))
+        .map(|(host, c)| (diag::visible(host), c, new(host).unwrap_or_default()))
         .collect();
     // The folded-destinations row below prints its label in the host column, so that label is part
     // of the column's width: padded to a narrower one it would overflow and push its own counts
@@ -205,7 +216,7 @@ fn render_stats(
     };
     let host_w = rows
         .iter()
-        .map(|(host, _)| host.chars().count())
+        .map(|(host, ..)| host.chars().count())
         .max()
         .unwrap_or(0)
         .max(4)
@@ -215,10 +226,10 @@ fn render_stats(
         "  {dim}{:<host_w$}  {:>6}  {:>6}  {:>7}{r}",
         "HOST", "ALLOW", "DENY", "BLOCKED"
     );
-    for (host, c) in rows {
+    for (host, c, new) in rows {
         let _ = writeln!(
             o,
-            "  {n}{:<host_w$}{r}  {:>6}  {:>6}  {:>7}",
+            "  {n}{:<host_w$}{r}  {:>6}  {:>6}  {:>7}{new}",
             host, c.allow, c.deny, c.blocked
         );
     }
@@ -255,7 +266,7 @@ mod tests {
 
         // Empty → the project header plus the "nothing recorded yet" line.
         let empty = sandbox::egress_stats::Tally::default();
-        let out = render_stats("/home/u/proj", None, &empty, &p);
+        let out = render_stats("/home/u/proj", None, &empty, 0, &p);
         assert!(
             out.contains("/home/u/proj") && out.contains("nothing recorded yet"),
             "{out}"
@@ -282,7 +293,7 @@ mod tests {
             hosts: counts,
             ..Default::default()
         };
-        let out = render_stats("/home/u/proj", Some("demo"), &tally, &p);
+        let out = render_stats("/home/u/proj", Some("demo"), &tally, 0, &p);
         assert!(
             !out.contains("(other hosts)"),
             "no fold row when nothing was folded: {out}"
@@ -326,9 +337,9 @@ mod tests {
         };
         let plain_host = one_host("h.test");
         let render = |what: &str, v: &str| match what {
-            "project" => render_stats(v, Some("demo"), &plain_host, &p),
-            "app" => render_stats("/p", Some(v), &plain_host, &p),
-            _ => render_stats("/p", Some("demo"), &one_host(v), &p),
+            "project" => render_stats(v, Some("demo"), &plain_host, 0, &p),
+            "app" => render_stats("/p", Some(v), &plain_host, 0, &p),
+            _ => render_stats("/p", Some("demo"), &one_host(v), 0, &p),
         };
         let raw = |c: char| {
             (c.is_control() && c != '\n') || diag::reorders(c) || diag::separates_lines(c)
@@ -362,7 +373,7 @@ mod tests {
             .into(),
             ..Default::default()
         };
-        let out = render_stats("/p", None, &tally, &style::Palette::plain());
+        let out = render_stats("/p", None, &tally, 0, &style::Palette::plain());
         let lines: Vec<&str> = out.lines().collect();
         assert_eq!(
             lines[1..],
@@ -399,7 +410,7 @@ mod tests {
             },
             ..Tally::default()
         };
-        let out = render_stats("/home/u/proj", None, &tally, &p);
+        let out = render_stats("/home/u/proj", None, &tally, 0, &p);
         let folded = out
             .lines()
             .find(|l| l.contains("(other hosts)"))
@@ -415,9 +426,61 @@ mod tests {
             },
             ..Default::default()
         };
-        let out = render_stats("/home/u/proj", None, &only_folded, &p);
+        let out = render_stats("/home/u/proj", None, &only_folded, 0, &p);
         assert!(!out.contains("nothing recorded yet"), "{out}");
         assert!(out.contains("(other hosts)"), "{out}");
+    }
+
+    /// A host let out for the first time in the last day says so on its row, and no other does: not
+    /// one let out before, nor one whose date nobody kept or is still to come, nor one only ever
+    /// refused. Where every host let out is new, none says it.
+    #[test]
+    fn a_host_first_allowed_in_the_last_day_says_so_on_its_row() {
+        use sandbox::egress_stats::{Counts, NEW_FOR, Tally};
+        let now = 10 * NEW_FOR;
+        let counts = |allow, deny| Counts {
+            allow,
+            deny,
+            blocked: 0,
+        };
+        let mut tally = Tally {
+            hosts: [
+                ("new.test", counts(3, 0)),
+                ("edge.test", counts(2, 0)),
+                ("refused.test", counts(0, 5)),
+            ]
+            .map(|(host, counts)| (host.to_string(), counts))
+            .into(),
+            first: [("new.test", now - 7200), ("edge.test", now - NEW_FOR + 1)]
+                .map(|(host, at)| (host.to_string(), at))
+                .into(),
+            ..Tally::default()
+        };
+        let told = |tally: &Tally| -> Vec<String> {
+            let out = render_stats("/p", None, tally, now, &style::Palette::plain());
+            let rows = out.lines().filter(|line| line.contains("first allowed"));
+            rows.map(|row| row.split_whitespace().collect::<Vec<_>>().join(" "))
+                .collect()
+        };
+        assert_eq!(told(&tally), Vec::<String>::new());
+
+        for (host, at) in [
+            ("past.test", Some(now - NEW_FOR)),
+            ("ahead.test", Some(now + 60)),
+            ("undated.test", None),
+        ] {
+            tally.hosts.insert(host.to_string(), counts(1, 0));
+            if let Some(at) = at {
+                tally.first.insert(host.to_string(), at);
+            }
+        }
+        assert_eq!(
+            told(&tally),
+            [
+                "new.test 3 0 0 first allowed 2h00m ago",
+                "edge.test 2 0 0 first allowed 23h59m ago",
+            ]
+        );
     }
 
     /// The fold row prints its label in the host column, so the label is part of that column's
@@ -447,7 +510,7 @@ mod tests {
             },
             ..Tally::default()
         };
-        let out = render_stats("/home/u/proj", None, &tally, &p);
+        let out = render_stats("/home/u/proj", None, &tally, 0, &p);
         let row = |needle: &str| -> String {
             out.lines()
                 .find(|l| l.contains(needle))

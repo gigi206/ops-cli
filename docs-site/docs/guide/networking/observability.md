@@ -155,8 +155,11 @@ For each destination host it reports how many requests this project's launches:
   other programs, a signer that refused, or a limit reached (connections, raw tunnels, request
   bodies). [`sbx net logs`](#sbx-net-logs) names which.
 
-The file also keeps when each destination was first let out, which the
-[console](../cli/web#connections) tells the new ones by.
+A destination let out for the first time in the last day says so at the end of its row
+(`first allowed 2h05m ago`). Where every one let out is new, as in a project that has just begun,
+none does. `--json` gives when that was as `first_allowed`, in seconds since the epoch: `null` for
+a destination that was only ever refused, or whose first time was not kept. The
+[console](../cli/web#connections) tells the new ones by the same date.
 
 A host, the project's path and an app name are shown as written: a control character, a
 character that reorders a line or a line separator is written out as an escape (`\x1b`,

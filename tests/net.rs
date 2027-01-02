@@ -4011,6 +4011,19 @@ fn net_stats_aggregates_a_projects_sessions_and_filters_by_app() {
         );
     }
 
+    // Of the dates several sessions first let a host out at, the earliest holds, and a host let out
+    // at a time nobody kept has none.
+    assert_eq!(cache["first_allowed"], serde_json::Value::Null, "{v}");
+    for (name, at) in [("stats-4", 1_767_225_600_u64), ("stats-5", 1_767_225_000)] {
+        let body = format!("project={proj}\napp=dated\nnew.test\t1\t0\t0\nfirst=new.test\t{at}\n");
+        std::fs::write(egress.join(name), body).unwrap();
+    }
+    let dated = common::json_of(&fx.run_ok(&["net", "stats", "--app", "dated", "--json"]));
+    assert_eq!(
+        dated["stats"][0]["first_allowed"], 1_767_225_000_u64,
+        "{dated}"
+    );
+
     // `--app demo`: only the tagged session (allow 5), the untagged session's evil.test is gone.
     let v = common::json_of(&fx.run_ok(&["net", "stats", "--app", "demo", "--json"]));
     let rows = v["stats"].as_array().unwrap();
@@ -4018,11 +4031,11 @@ fn net_stats_aggregates_a_projects_sessions_and_filters_by_app() {
     assert_eq!(rows[0]["host"], "cache.nixos.org");
     assert_eq!(rows[0]["allow"], 5);
 
-    // `--reset` clears this project's two files; the unrelated project's file is untouched.
+    // `--reset` clears this project's four files; the unrelated project's file is untouched.
     let out = fx.run(&["net", "stats", "--reset"]);
     assert!(out.status.success());
     assert!(
-        String::from_utf8_lossy(&out.stdout).contains("reset 2"),
+        String::from_utf8_lossy(&out.stdout).contains("reset 4"),
         "{:?}",
         String::from_utf8_lossy(&out.stdout)
     );

@@ -15,7 +15,7 @@ use crate::allowlist::{DefaultAction, EgressPolicy, is_request_host};
 use crate::config::{self, NetworkPolicy, launched};
 use crate::diag;
 use crate::sandbox::builtin_allow_rules;
-use crate::sandbox::egress_stats::{self, Counts, Missed, Tally};
+use crate::sandbox::egress_stats::{self, Counts, Missed, NEW_FOR, Tally};
 
 /// How long clearing the counters may take before the page is told that it goes on without it. It
 /// waits for a launch that is folding them, which is short unless that launch is stopped.
@@ -51,7 +51,7 @@ pub(super) fn counts(data_dir: &Path, args: &Of) -> Answer {
             let mut row = counts_json(counts);
             row["host"] = json!(diag::visible(host));
             // Told of the new ones alone: when the others were first reached is of no use there.
-            row["new"] = json!(first_way_out(&tally, host, now).filter(|ago| *ago < NEW_FOR));
+            row["new"] = json!(tally.first_way_out(host, now).filter(|ago| *ago < NEW_FOR));
             row
         })
         .collect();
@@ -123,38 +123,27 @@ pub(super) fn unruled(data_dir: &Path, args: &Of) -> Answer {
     }))
 }
 
-/// For how long an address is told as new, in seconds.
-const NEW_FOR: u64 = 24 * 60 * 60;
-
-/// How many seconds ago `tally` has `host` let out for the first time, when it knows. A date to come
-/// was written before the clock was put back, and tells nothing.
-fn first_way_out(tally: &Tally, host: &str, now: u64) -> Option<u64> {
-    now.checked_sub(*tally.first.get(host)?)
-}
-
 /// The addresses the sessions of a project were let out to for the first time less than [`NEW_FOR`]
 /// ago, the latest first, each with the app that went there first. One that a rule names is a
-/// decision taken, and one that sbx opens by itself is not the project's. Where all are new, as in a
-/// project that has just begun, none stands out.
+/// decision taken, and one that sbx opens by itself is not the project's. None is told where all
+/// are new ([`Tally::tells_the_new`]).
 pub(super) fn fresh(data_dir: &Path, args: &Of) -> Answer {
     let project = project_key(&args.project)?;
     let (whole, _) = egress_stats::aggregate(&data_dir.join("egress"), &project, None);
     let now = egress_stats::now();
-    let new = |host: &str| first_way_out(&whole, host, now).is_some_and(|ago| ago < NEW_FOR);
     let own = EgressPolicy::new(builtin_allow_rules(), Vec::new());
-    let mut let_out = whole.hosts.iter().filter(|(_, counts)| counts.allow > 0);
     let mut found: BTreeMap<String, (u64, Option<String>)> = BTreeMap::new();
-    if !let_out.all(|(host, _)| new(host)) {
+    if whole.tells_the_new(now) {
         for (app, tally, policy) in by_launch(data_dir, args)? {
             let named = |host: &str| match &policy {
                 NetworkPolicy::Allowlist(policy) => policy.names(host),
                 _ => false,
             };
             for host in tally.hosts.keys() {
-                let Some(ago) = first_way_out(&tally, host, now) else {
+                let Some(ago) = tally.first_way_out(host, now) else {
                     continue;
                 };
-                if !new(host) || named(host) || own.speaks_of(host) {
+                if !whole.is_new(host, now) || named(host) || own.speaks_of(host) {
                     continue;
                 }
                 if found.get(host).is_none_or(|(before, _)| *before < ago) {

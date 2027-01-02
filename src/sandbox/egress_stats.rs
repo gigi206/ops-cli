@@ -146,6 +146,9 @@ pub(crate) fn now() -> u64 {
         .map_or(0, |since| since.as_secs())
 }
 
+/// For how long after it was first let out a destination is told as new, in seconds.
+pub(crate) const NEW_FOR: u64 = 24 * 60 * 60;
+
 /// The line prefixes the session-file format reserves for its own lines: the two identity headers,
 /// the folded counters, the resolutions and the dates. [`parse`] recognises a line by these, so a
 /// destination whose name begins with one would write a row that reads back as that line instead of
@@ -252,6 +255,25 @@ impl Tally {
             (false, true) => theirs,
             (false, false) => None,
         }
+    }
+
+    /// How many seconds before `now` the destination `host` was let out for the first time, when
+    /// that is known. A date to come was written before the clock was put back, and tells nothing.
+    pub(crate) fn first_way_out(&self, host: &str, now: u64) -> Option<u64> {
+        now.checked_sub(*self.first.get(host)?)
+    }
+
+    /// Whether `host` was let out for the first time less than [`NEW_FOR`] before `now`.
+    pub(crate) fn is_new(&self, host: &str, now: u64) -> bool {
+        self.first_way_out(host, now)
+            .is_some_and(|ago| ago < NEW_FOR)
+    }
+
+    /// Whether the new destinations stand out at `now`. Where every one let out is new, as in a
+    /// project that has just begun, none does.
+    pub(crate) fn tells_the_new(&self, now: u64) -> bool {
+        let mut let_out = self.hosts.iter().filter(|(_, counts)| counts.allow > 0);
+        !let_out.all(|(host, _)| self.is_new(host, now))
     }
 
     /// Whether nothing has been recorded at all — the "nothing recorded yet" case, which the

@@ -313,7 +313,9 @@ sbx net stats [-a|--app <name>] [--reset] [--json]
 
 Per destination host, how many requests this project's launches **allowed**, **denied**
 (by a rule or an `ask` decision), or had **blocked** by a security guard (SSRF, an
-outbound-secret tripwire, a host mismatch). Persist after the session (owner-only);
+outbound-secret tripwire, a host mismatch). A host let out for the first time in the last day
+says so at the end of its row, and `--json` gives the date of each as `first_allowed`. Persist
+after the session (owner-only);
 recording is on by default (a trusted `[network] stats = false` disables it). A project
 whose path is not UTF-8 text records none, and the command run there says so and exits 1.
 A stat file that cannot be read, that does not say which project it counts for, or that `--reset`

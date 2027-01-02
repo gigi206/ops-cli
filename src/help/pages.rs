@@ -3883,8 +3883,9 @@ pub(super) const PAGES: &[Page] = &[
             destination or a credential held for other programs, a signer that refused, or a limit\n\
             reached. Each request is counted once. Counters accrue while a filtering posture (deny /\n\
             allow / ask) runs and persist after the session; they are owner-only under the data dir.\n\
-            Transport/protocol failures (DNS, an\n\
-            unreachable upstream, a malformed request) are not a policy verdict and are not counted.\n\
+            A host let out for the first time in the last day says so at the end of its row, unless\n\
+            every host let out is new. Transport/protocol failures (DNS, an unreachable upstream, a\n\
+            malformed request) are not a policy verdict and are not counted.\n\
             Recording is on by default; a trusted `[network] stats = false` turns it off. Host-side\n\
             and read-only — no launch, no nix, no network.",
     },
