@@ -85,7 +85,8 @@ Matching is otherwise exact (`curl` never matches `curlish`), and **`deny` alway
 ### Prefer a basename, and what a path rule costs
 
 Both shapes are accepted, and a launch **warns** when a rule that decides something is written as
-a path, because the shape promises more than the lens delivers. The two limits differ by direction:
+a path, because the shape promises more than the lens delivers. `sbx proc deny` and `sbx proc allow`
+say the same of the rule they add, as they add it. The two limits differ by direction:
 
 - A path `deny` matches that spelling and no other. No symlink is resolved, so `deny = ["/usr/bin/*"]`
   says nothing about the same program reached as `/tmp/mycurl` or through a bind mount. A basename

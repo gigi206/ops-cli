@@ -2078,6 +2078,9 @@ fn persist_proc_rule(
         })?;
     }
 
+    for note in &written.notes {
+        diag::note(note);
+    }
     let shown = diag::visible(rule);
     Ok(match written.outcome {
         AddOutcome::AlreadyPresent => {

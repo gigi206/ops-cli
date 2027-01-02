@@ -556,39 +556,47 @@ fn warn_on_path_shaped_proc_rules(
     allow: &[String],
     deny: &[String],
 ) {
-    let path_shaped = |rules: &[String]| -> Vec<String> {
-        rules
-            .iter()
-            .filter(|r| r.contains('/'))
-            .cloned()
-            .collect::<Vec<_>>()
+    let mut warn = |list, rules| {
+        let note = path_shaped_proc_note(source_label, list, rules);
+        warnings.extend(note);
     };
     // A `deny` decides under every enforcing mode.
     if mode.enforcing() {
-        let named = path_shaped(deny);
-        if !named.is_empty() {
-            warnings.push(format!(
-                "{source_label}: `proc.deny` {} written as a path, which matches that spelling \
-                 and no other: no symlink is resolved, so the same program reached by another \
-                 name still runs. A basename rule (`curl`) holds wherever the program is spelled \
-                 from, and is the form to reach for.",
-                quoted_rules(&named)
-            ));
-        }
+        warn(super::manage::ProcList::Deny, deny);
     }
     // An `allow` decides where an unmatched target is parked or refused.
     if mode.heeds_allow() {
-        let named = path_shaped(allow);
-        if !named.is_empty() {
-            warnings.push(format!(
-                "{source_label}: `proc.allow` {} written as a path. Allowing a named path is a \
-                 guard-rail, not a guarantee: the kernel re-resolves the target after the \
-                 supervisor has answered, so a sibling thread in the cage can point it elsewhere \
-                 in between. Refusing a path is not exposed to this; allowing one is.",
-                quoted_rules(&named)
-            ));
-        }
+        warn(super::manage::ProcList::Allow, allow);
     }
+}
+
+/// What those of `rules`, entries of the `[proc]` list `list`, that are written as a path are worth
+/// less than they look, or `None` where none is: said by a load under a mode the list decides in,
+/// and by the verb that adds one ([`super::manage::add_proc_rule`]), for the rule it adds.
+pub(super) fn path_shaped_proc_note(
+    source_label: &str,
+    list: super::manage::ProcList,
+    rules: &[String],
+) -> Option<String> {
+    let named: Vec<String> = rules.iter().filter(|r| r.contains('/')).cloned().collect();
+    if named.is_empty() {
+        return None;
+    }
+    let has = quoted_rules(&named);
+    Some(match list {
+        super::manage::ProcList::Deny => format!(
+            "{source_label}: `proc.deny` {has} written as a path, which matches that spelling \
+             and no other: no symlink is resolved, so the same program reached by another \
+             name still runs. A basename rule (`curl`) holds wherever the program is spelled \
+             from, and is the form to reach for."
+        ),
+        super::manage::ProcList::Allow => format!(
+            "{source_label}: `proc.allow` {has} written as a path. Allowing a named path is a \
+             guard-rail, not a guarantee: the kernel re-resolves the target after the \
+             supervisor has answered, so a sibling thread in the cage can point it elsewhere \
+             in between. Refusing a path is not exposed to this; allowing one is."
+        ),
+    })
 }
 
 /// `` `a` `` for one rule and `` `a`, `b` `` for several, with the verb that agrees with the count —

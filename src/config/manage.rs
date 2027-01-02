@@ -4711,11 +4711,21 @@ pub(crate) fn add_proc_rule(
     let before = doc.to_string();
     let outcome = lay_proc_rule(path, &mut doc, app, list, rule, below)?;
     let text = commit_rule(path, &doc, &before, &outcome)?;
+    // What the next load says of the rule, said as it is written: its mode reads it, or it would
+    // have been refused.
+    let note = match &outcome {
+        AddOutcome::AlreadyPresent => None,
+        AddOutcome::Added { .. } => super::validate::path_shaped_proc_note(
+            &crate::diag::visible_path(path),
+            list,
+            &[crate::diag::visible(rule)],
+        ),
+    };
     Ok(Written {
         outcome,
         text,
         writing,
-        notes: Vec::new(),
+        notes: note.into_iter().collect(),
         ignored: false,
     })
 }

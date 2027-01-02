@@ -1761,6 +1761,37 @@ fn proc_allow_with_no_posture_is_refused_and_writes_nothing() {
     );
 }
 
+/// A rule written as a path is added with what that shape is worth less, in the direction of its
+/// list, and for that rule alone: neither one the file held nor one it holds already is named.
+#[test]
+fn an_exec_rule_written_as_a_path_is_added_with_what_it_does_not_cover() {
+    let fx = Project::new("proc");
+    fx.write_global("[proc]\nmode = \"ask\"\ndeny = [\"/usr/bin/ssh\"]\n");
+    let says = |args: &[&str]| {
+        let out = fx.run_ok(&[&["proc"][..], args, &["-g"]].concat());
+        let err = String::from_utf8(out.stderr).unwrap();
+        let notes = err
+            .lines()
+            .filter(|line| line.contains("written as a path"));
+        notes.map(str::to_string).collect::<Vec<_>>()
+    };
+    let named = says(&["deny", "/usr/bin/curl"]);
+    assert_eq!(named.len(), 1, "{named:?}");
+    let of_deny = "`proc.deny` has `/usr/bin/curl` written as a path, which matches that spelling";
+    assert!(named[0].contains(of_deny), "{named:?}");
+    let named = says(&["allow", "/usr/bin/git"]);
+    assert_eq!(named.len(), 1, "{named:?}");
+    let of_allow = "`proc.allow` has `/usr/bin/git` written as a path. Allowing a named path";
+    assert!(named[0].contains(of_allow), "{named:?}");
+    for silent in [
+        ["deny", "/usr/bin/curl"],
+        ["deny", "wget"],
+        ["allow", "make"],
+    ] {
+        assert_eq!(says(&silent), Vec::<String>::new(), "{silent:?}");
+    }
+}
+
 /// A rule refused for the mode it would stand under is refused with the command that sets one, in
 /// the file the rule was for and under the key that file holds it by: run as it is written, it lets
 /// the same rule through. An unapproved project is approved again between the two, as the refusal
