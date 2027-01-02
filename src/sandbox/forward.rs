@@ -853,14 +853,13 @@ mod tests {
             "the port must be held by the running forwarder"
         );
         // It is held on `127.0.0.1` alone. Every other address of `127.0.0.0/8` is this machine's
-        // too, so one that answers is a listener on more than it: on every interface.
-        let elsewhere = TcpStream::connect(("127.0.0.2", port));
-        assert_eq!(
-            elsewhere
-                .expect_err("the port is open past the loopback")
-                .kind(),
-            io::ErrorKind::ConnectionRefused
-        );
+        // too, so a listener on every interface answers at all of them, where one of a test
+        // running beside this one answers at its own.
+        let refused = |last| {
+            TcpStream::connect(std::net::SocketAddr::from(([127, 0, 0, last], port)))
+                .is_err_and(|e| e.kind() == io::ErrorKind::ConnectionRefused)
+        };
+        assert!((2..10).any(refused), "the port is open past the loopback");
         drop(guard);
     }
 

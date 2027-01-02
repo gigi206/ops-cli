@@ -480,7 +480,7 @@ mod tests {
     #[test]
     fn a_dial_to_an_address_that_never_answers_ends_on_its_deadline() {
         let limit = std::time::Duration::from_millis(200);
-        let (listener, _queued) = crate::testutil::unanswering_at([127, 0, 0, 1], 0);
+        let (listener, _queued) = crate::testutil::unanswering_at([127, 0, 0, 1], 0).unwrap();
         let at = listener.local_addr().unwrap();
         let start = std::time::Instant::now();
         let got = dial_bounded(at.ip(), at.port(), limit);

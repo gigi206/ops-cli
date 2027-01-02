@@ -420,38 +420,68 @@ pub(crate) fn stopped_accepting(
     (listener, queued)
 }
 
+/// What `make` built, and what `hold` holds on each of `ips`, at the port `make` returns with it.
+///
+/// `make` is run again while that port is taken on one of `ips`. The kernel chooses a port for one
+/// address, and a test running beside this one can hold the same number on another, the source port
+/// of a connection to it included: a test that counts on what answers at an address, or on nothing
+/// answering there, holds it. Every address is held before any is used, so an attempt that fails
+/// keeps none of them.
+pub(crate) fn beside<T, H>(
+    ips: &[[u8; 4]],
+    mut make: impl FnMut() -> (T, u16),
+    hold: impl Fn([u8; 4], u16) -> std::io::Result<H>,
+) -> (T, Vec<H>) {
+    loop {
+        let (built, port) = make();
+        match ips.iter().map(|ip| hold(*ip, port)).collect() {
+            Ok(held) => return (built, held),
+            Err(e) if std::io::Error::kind(&e) == std::io::ErrorKind::AddrInUse => {}
+            Err(e) => panic!("holding port {port} on {ips:?}: {e}"),
+        }
+    }
+}
+
 /// A listener on `ip:port`, any free port for zero, whose queue is full: a connection to it is
 /// never answered, since the kernel drops the handshake a listener has no room for, and a dial
 /// waits out its bound. The queue is full for as long as the pair is held.
 pub(crate) fn unanswering_at(
     ip: [u8; 4],
     port: u16,
-) -> (std::net::TcpListener, std::net::TcpStream) {
+) -> std::io::Result<(std::net::TcpListener, std::net::TcpStream)> {
     use std::os::fd::AsRawFd;
-    let listener = std::net::TcpListener::bind((std::net::IpAddr::from(ip), port)).expect("bind");
+    let listener = std::net::TcpListener::bind((std::net::IpAddr::from(ip), port))?;
     // SAFETY: listen(2) on a listening socket this owns; it only lowers the backlog, and one of
     // zero holds one connection.
     assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
     let addr = listener.local_addr().expect("its address");
     let queued = std::net::TcpStream::connect(addr).expect("the first fits the backlog");
-    (listener, queued)
+    Ok((listener, queued))
 }
 
-/// A port of the loopback where a connection is refused, and the socket that holds it: bound and
-/// never listening, it keeps every other socket from being given the port for as long as it lives.
-pub(crate) fn refusing_port() -> (std::os::fd::OwnedFd, u16) {
+/// A port of the loopback where a connection is refused, and the socket that holds it
+/// ([`refusing_at`]).
+pub(crate) fn refusing_port() -> (std::net::TcpListener, u16) {
+    let held = refusing_at([127, 0, 0, 1], 0).expect("a free port");
+    let port = held.local_addr().expect("its address").port();
+    (held, port)
+}
+
+/// The socket that has a connection to `ip:port`, any free port for zero, refused: bound and never
+/// listening, it keeps every other socket from being given the port for as long as it lives. The
+/// type is there for its `local_addr`, which reads the address of any stream socket.
+pub(crate) fn refusing_at(ip: [u8; 4], port: u16) -> std::io::Result<std::net::TcpListener> {
     use std::os::fd::FromRawFd;
     // SAFETY: plain socket creation; the descriptor is owned at once.
     let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
     assert!(fd >= 0, "{}", std::io::Error::last_os_error());
-    // SAFETY: `fd` was just returned by `socket` and is owned by nothing else. The type is there
-    // for its `local_addr`, which reads the address of any stream socket.
+    // SAFETY: `fd` was just returned by `socket` and is owned by nothing else.
     let socket = unsafe { std::net::TcpListener::from_raw_fd(fd) };
     let addr = libc::sockaddr_in {
         sin_family: libc::AF_INET as libc::sa_family_t,
-        sin_port: 0,
+        sin_port: port.to_be(),
         sin_addr: libc::in_addr {
-            s_addr: libc::INADDR_LOOPBACK.to_be(),
+            s_addr: u32::from_ne_bytes(ip),
         },
         sin_zero: [0; 8],
     };
@@ -463,9 +493,10 @@ pub(crate) fn refusing_port() -> (std::os::fd::OwnedFd, u16) {
             std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
         )
     };
-    assert_eq!(bound, 0, "{}", std::io::Error::last_os_error());
-    let port = socket.local_addr().expect("its address").port();
-    (socket.into(), port)
+    match bound {
+        0 => Ok(socket),
+        _ => Err(std::io::Error::last_os_error()),
+    }
 }
 
 /// Wait for a connect to the closed listener at `path` to be refused: a copy a neighbour's fork

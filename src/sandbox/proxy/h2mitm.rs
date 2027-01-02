@@ -2069,7 +2069,7 @@ mod tests {
     // signature; the tests below still spell their own policy imports where they build one.
     use crate::allowlist::EgressPolicy;
     use crate::sandbox::egress_stats::Counts;
-    use crate::testutil::unanswering_at;
+    use crate::testutil::{beside, refusing_at, unanswering_at};
 
     /// A header this plane drops from a client is one the HTTP/2 crate refuses on a request it is
     /// asked to send, the authority it writes itself (`host`), or the hop's own credential
@@ -3405,6 +3405,28 @@ mod tests {
         let mut cfg = super::super::ca::server_tls(ca);
         cfg.alpn_protocols = alpn;
         (spawn_h2_upstream_under(cfg, conns, reply, trace), ca_der)
+    }
+
+    /// A [`spawn_h2_upstream`] that answers a gRPC call over `conns` connections, and the port it
+    /// serves on.
+    fn h2_upstream(
+        conns: usize,
+        trace: &Arc<H2Trace>,
+    ) -> (
+        (
+            std::net::SocketAddr,
+            rustls::pki_types::CertificateDer<'static>,
+        ),
+        u16,
+    ) {
+        let up = spawn_h2_upstream(
+            conns,
+            vec![b"h2".to_vec()],
+            UpstreamReply::grpc("PONG"),
+            Arc::clone(trace),
+        );
+        let port = up.0.port();
+        (up, port)
     }
 
     /// The next connection to `listener`, or `None` past a bound no exchange of these tests lasts
@@ -6766,13 +6788,8 @@ mod tests {
         use std::sync::atomic::Ordering;
         use std::time::Duration;
         let trace = Arc::new(H2Trace::default());
-        let (addr, upstream_ca) = spawn_h2_upstream(
-            8,
-            vec![b"h2".to_vec()],
-            UpstreamReply::grpc("PONG"),
-            Arc::clone(&trace),
-        );
-        let _stalled = unanswering_at([127, 0, 0, 2], addr.port());
+        let ((addr, upstream_ca), _stalled) =
+            beside(&[[127, 0, 0, 2]], || h2_upstream(8, &trace), unanswering_at);
         for (reuse, connections) in [(true, 1), (false, 3)] {
             let mut ctx = ProxyCtx::new(
                 Arc::new(super::super::Ca::ephemeral().unwrap()),
@@ -6824,13 +6841,8 @@ mod tests {
                 .unwrap()
         };
         let trace = Arc::new(H2Trace::default());
-        let (addr, upstream_ca) = spawn_h2_upstream(
-            2,
-            vec![b"h2".to_vec()],
-            UpstreamReply::grpc("PONG"),
-            Arc::clone(&trace),
-        );
-        let stalled = unanswering_at([127, 0, 0, 2], addr.port());
+        let ((addr, upstream_ca), stalled) =
+            beside(&[[127, 0, 0, 2]], || h2_upstream(2, &trace), unanswering_at);
         let (ctx, _stats, _log, _dir) = relaying_ctx(upstream_ca);
         let ctx = ctx.with_injections(vec![HeaderInjection::fixed(
             classify("grpc.test:*/pkg.Svc/Secret").unwrap(),
@@ -6880,13 +6892,8 @@ mod tests {
         use crate::allowlist::classify;
         use std::time::Duration;
         let trace = Arc::new(H2Trace::default());
-        let (addr, upstream_ca) = spawn_h2_upstream(
-            8,
-            vec![b"h2".to_vec()],
-            UpstreamReply::grpc("PONG"),
-            Arc::clone(&trace),
-        );
-        let _stalled = unanswering_at([127, 0, 0, 2], addr.port());
+        let ((addr, upstream_ca), _stalled) =
+            beside(&[[127, 0, 0, 2]], || h2_upstream(8, &trace), unanswering_at);
         let policy = EgressPolicy::new(vec![classify("grpc.test:*").unwrap()], vec![]);
         let judge = super::super::link::Judge::new(&policy.encode().unwrap())
             .unwrap()
@@ -6992,16 +6999,7 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let trace = Arc::new(H2Trace::default());
         let ((addr, upstream_ca), refusers) =
-            super::super::tests::refusing_tls_beside(&[[127, 0, 0, 2]], || {
-                let up = spawn_h2_upstream(
-                    1,
-                    vec![b"h2".to_vec()],
-                    UpstreamReply::grpc("PONG"),
-                    Arc::clone(&trace),
-                );
-                let port = up.0.port();
-                (up, port)
-            });
+            super::super::tests::refusing_tls_beside(&[[127, 0, 0, 2]], || h2_upstream(1, &trace));
         let not_tls = refusers[0].clone();
         let resolved = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&resolved);
@@ -7040,19 +7038,14 @@ mod tests {
     #[test]
     fn a_stream_no_address_serves_leaves_one_line_naming_the_last_failure() {
         let trace = Arc::new(H2Trace::default());
-        // Only its port is used: no address below is the upstream's.
-        let ((addr, upstream_ca), _refusers) =
+        // Only its port is used: no address below is the upstream's. A dial to 127.0.0.4 is
+        // refused.
+        let (((addr, upstream_ca), _refusing), _refusers) =
             super::super::tests::refusing_tls_beside(&[[127, 0, 0, 2], [127, 0, 0, 3]], || {
-                let up = spawn_h2_upstream(
-                    1,
-                    vec![b"h2".to_vec()],
-                    UpstreamReply::grpc("PONG"),
-                    Arc::clone(&trace),
-                );
-                let port = up.0.port();
+                let up = beside(&[[127, 0, 0, 4]], || h2_upstream(1, &trace), refusing_at);
+                let port = up.0.0.port();
                 (up, port)
             });
-        // 127.0.0.4 has nothing listening on the port, so its dial is refused.
         for (last, reason) in [
             ([127, 0, 0, 3], "upstream-cert-rejected"),
             ([127, 0, 0, 4], "upstream-unreachable"),

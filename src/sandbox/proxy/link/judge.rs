@@ -744,8 +744,12 @@ mod tests {
     /// that refuses, at the next; from past the last, nowhere.
     #[test]
     fn a_connection_starts_from_the_position_asked_and_says_where_it_was_reached() {
-        let (_listener, port) = listening(LOOPBACK);
-        // 127.0.0.2 is loopback with nothing listening on this port: the dial is refused at once.
+        let (listener, _refusing) = crate::testutil::beside(
+            &[[127, 0, 0, 2]],
+            || listening(LOOPBACK),
+            crate::testutil::refusing_at,
+        );
+        let port = listener.local_addr().unwrap().port();
         let judge = judge(
             &["api.test:*"],
             DefaultAction::Deny,
