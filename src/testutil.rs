@@ -758,18 +758,35 @@ pub(crate) fn while_renaming_in<T>(dir: &Path, during: impl FnOnce() -> T) -> T 
 
 /// Run `f` on a thread of its own and hand back what it returned, failing the test when that takes
 /// longer than `limit`. A read that blocks then shows as a red test naming `what`, not as a run
-/// that never ends; the blocked thread is left behind and goes with the test process.
+/// that never ends; the blocked thread is left behind and goes with the test process. A panic of
+/// `f` is the test's own, so that what it checks is what the test fails on.
 pub(crate) fn returns_within<T: Send + 'static>(
     limit: std::time::Duration,
     what: &str,
     f: impl FnOnce() -> T + Send + 'static,
 ) -> T {
+    use std::sync::mpsc::RecvTimeoutError;
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
+    let ran = std::thread::spawn(move || {
         let _ = tx.send(f());
     });
-    rx.recv_timeout(limit)
-        .unwrap_or_else(|_| panic!("{what} did not return within {limit:?}"))
+    match rx.recv_timeout(limit) {
+        Ok(gave) => gave,
+        Err(RecvTimeoutError::Timeout) => panic!("{what} did not return within {limit:?}"),
+        // Nothing but a panic lets go of the channel with nothing sent on it.
+        Err(RecvTimeoutError::Disconnected) => match ran.join() {
+            Ok(()) => unreachable!("{what} gave nothing back"),
+            Err(panicked) => std::panic::resume_unwind(panicked),
+        },
+    }
+}
+
+/// A call that panics under [`returns_within`] is not one that took too long.
+#[test]
+#[should_panic(expected = "the reason it has")]
+fn a_bounded_call_that_panics_fails_the_test_for_its_own_reason() {
+    let limit = std::time::Duration::from_secs(20);
+    returns_within::<()>(limit, "the call", || panic!("the reason it has"));
 }
 
 /// What the thread of a stand-in gave back, failing the test when it still waits long after it was
