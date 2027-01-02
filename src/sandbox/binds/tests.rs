@@ -3329,15 +3329,10 @@ fn distro_mountpoints_cover_every_structural_destination() {
     //
     // The ssh client configuration is one of them on a launch that needs it, and `distro_writable`,
     // which reads the binds, does not see it: the tree carries a mountpoint for it like the others.
-    for dest in crate::sandbox::binds::STRUCTURAL_DESTS
-        .iter()
-        .chain(&[SSH_CONFIG_INCAGE])
-    {
-        let supplied = crate::sandbox::binds::DISTRO_SUPPLIED.contains(dest);
-        let carried = crate::sandbox::binds::DISTRO_MOUNTPOINTS
-            .iter()
-            .any(|(p, _)| p == dest);
-        let covered = crate::sandbox::binds::DISTRO_TMPFS
+    for dest in STRUCTURAL_DESTS.iter().chain(&[SSH_CONFIG_INCAGE]) {
+        let supplied = DISTRO_SUPPLIED.contains(dest);
+        let carried = DISTRO_MOUNTPOINTS.iter().any(|(p, _)| p == dest);
+        let covered = DISTRO_TMPFS
             .iter()
             .any(|t| Path::new(dest).starts_with(t) && *dest != *t);
         assert!(
@@ -3366,8 +3361,7 @@ fn image_like(dir: &Path) -> PathBuf {
 fn the_writable_set_covers_the_project_without_naming_it() {
     let tmp = crate::testutil::TmpDir::new();
     let rootfs = image_like(tmp.path());
-    let writable =
-        crate::sandbox::binds::distro_writable(&rootfs, Path::new("/home/u/proj"), &[]).unwrap();
+    let writable = distro_writable(&rootfs, Path::new("/home/u/proj"), &[]).unwrap();
 
     // The ones sbx always takes, and nothing more: the project is under one of them, so no other
     // directory is covered and no project-specific name is written into a tree others share.
@@ -3384,14 +3378,12 @@ fn a_project_outside_the_image_gets_one_directory_and_one_only() {
     let rootfs = image_like(tmp.path());
 
     // An empty directory the image does carry is covered as it is.
-    let writable =
-        crate::sandbox::binds::distro_writable(&rootfs, Path::new("/srv/work/proj"), &[]).unwrap();
+    let writable = distro_writable(&rootfs, Path::new("/srv/work/proj"), &[]).unwrap();
     assert!(writable.contains(&PathBuf::from("/srv")), "{writable:?}");
     assert!(!rootfs.join("srv/work").exists());
 
     // A top-level directory it does not carry is created, and nothing below it is.
-    let writable =
-        crate::sandbox::binds::distro_writable(&rootfs, Path::new("/data/team/proj"), &[]).unwrap();
+    let writable = distro_writable(&rootfs, Path::new("/data/team/proj"), &[]).unwrap();
     assert!(writable.contains(&PathBuf::from("/data")), "{writable:?}");
     assert!(rootfs.join("data").is_dir());
     assert!(
@@ -3409,7 +3401,7 @@ fn a_mount_that_would_hide_the_distributions_own_directory_is_refused() {
         dest: PathBuf::from("/etc/myapp.conf"),
         writable: false,
     };
-    let err = crate::sandbox::binds::distro_writable(&rootfs, Path::new("/home/u/proj"), &[bind])
+    let err = distro_writable(&rootfs, Path::new("/home/u/proj"), &[bind])
         .expect_err("covering /etc would empty the distribution's own");
     let message = err.to_string();
     assert!(message.contains("/etc/myapp.conf"), "{message}");
@@ -3421,9 +3413,7 @@ fn a_mount_that_would_hide_the_distributions_own_directory_is_refused() {
         dest: PathBuf::from("/etc/passwd"),
         writable: false,
     };
-    let writable =
-        crate::sandbox::binds::distro_writable(&rootfs, Path::new("/home/u/proj"), &[bind])
-            .unwrap();
+    let writable = distro_writable(&rootfs, Path::new("/home/u/proj"), &[bind]).unwrap();
     assert_eq!(writable, ["/home", "/opt", "/tmp"].map(PathBuf::from));
 }
 
@@ -3461,9 +3451,8 @@ fn a_destination_that_is_not_an_absolute_cage_path_is_refused() {
             dest: PathBuf::from(dest),
             writable: false,
         };
-        let err =
-            crate::sandbox::binds::distro_writable(&rootfs, Path::new("/home/u/proj"), &[bind])
-                .expect_err("a destination the rules cannot read is refused");
+        let err = distro_writable(&rootfs, Path::new("/home/u/proj"), &[bind])
+            .expect_err("a destination the rules cannot read is refused");
         assert!(
             err.to_string()
                 .contains("is not a path a mount can be given"),
@@ -3490,9 +3479,7 @@ fn a_mount_below_a_missing_directory_in_a_populated_one_gets_that_directory() {
         dest: PathBuf::from("/run/user/1000/gnupg/S.gpg-agent"),
         writable: false,
     };
-    let writable =
-        crate::sandbox::binds::distro_writable(&rootfs, Path::new("/home/u/proj"), &[bind])
-            .unwrap();
+    let writable = distro_writable(&rootfs, Path::new("/home/u/proj"), &[bind]).unwrap();
     assert!(
         writable.contains(&PathBuf::from("/run/user")),
         "{writable:?}"
@@ -3522,8 +3509,7 @@ fn a_mount_below_a_missing_directory_in_a_populated_one_gets_that_directory() {
         writable: false,
     };
     assert!(
-        crate::sandbox::binds::distro_writable(&rootfs, Path::new("/home/u/proj"), &[bind])
-            .is_err(),
+        distro_writable(&rootfs, Path::new("/home/u/proj"), &[bind]).is_err(),
         "a link in the image is refused rather than followed"
     );
 }
@@ -3546,10 +3532,10 @@ fn the_mountpoints_a_tree_is_given_are_empty_and_of_the_right_kind() {
         std::os::unix::fs::symlink(target, rootfs.join(link)).unwrap();
     }
 
-    crate::sandbox::binds::create_distro_mountpoints(&rootfs).unwrap();
+    create_distro_mountpoints(&rootfs).unwrap();
 
     let meta = |rel: &str| std::fs::symlink_metadata(rootfs.join(rel)).unwrap();
-    for (path, kind) in crate::sandbox::binds::DISTRO_MOUNTPOINTS {
+    for (path, kind) in DISTRO_MOUNTPOINTS {
         let meta = meta(path.trim_start_matches('/'));
         let of_its_kind = match kind {
             Mountpoint::Dir => meta.is_dir(),
@@ -3575,13 +3561,13 @@ fn the_mountpoints_a_tree_is_given_are_empty_and_of_the_right_kind() {
     // running cage may stand on.
     let inodes = || {
         use std::os::unix::fs::MetadataExt as _;
-        crate::sandbox::binds::DISTRO_MOUNTPOINTS
+        DISTRO_MOUNTPOINTS
             .iter()
             .map(|(path, _)| meta(path.trim_start_matches('/')).ino())
             .collect::<Vec<_>>()
     };
     let before = inodes();
-    crate::sandbox::binds::create_distro_mountpoints(&rootfs).unwrap();
+    create_distro_mountpoints(&rootfs).unwrap();
     assert_eq!(inodes(), before);
 }
 
@@ -3592,7 +3578,7 @@ fn the_launchers_mounts_in_a_populated_directory_land_in_an_image() {
     let tmp = crate::testutil::TmpDir::new();
     let rootfs = image_like(tmp.path());
     std::fs::create_dir_all(rootfs.join("run/lock")).unwrap();
-    crate::sandbox::binds::create_distro_mountpoints(&rootfs).unwrap();
+    create_distro_mountpoints(&rootfs).unwrap();
     let binds = [
         super::super::audio::ASOUND_CONF_INCAGE,
         super::super::audio::CAGE_SOCK,
@@ -3628,7 +3614,7 @@ fn an_empty_run_takes_a_bind_beside_the_launchers_mountpoints() {
         if let Some(dir) = made {
             std::fs::create_dir_all(rootfs.join(dir)).unwrap();
         }
-        crate::sandbox::binds::create_distro_mountpoints(&rootfs).unwrap();
+        create_distro_mountpoints(&rootfs).unwrap();
         let binds = ["/run/docker.sock", super::super::audio::CAGE_SOCK].map(|dest| ExtraBind {
             src: PathBuf::from("/host/source"),
             dest: PathBuf::from(dest),
@@ -3691,7 +3677,7 @@ fn a_mountpoint_is_never_created_through_a_link_the_image_put_above_it() {
         };
         std::os::unix::fs::symlink(&link, rootfs.join("etc")).unwrap();
 
-        let err = crate::sandbox::binds::create_distro_mountpoints(&rootfs)
+        let err = create_distro_mountpoints(&rootfs)
             .expect_err("a link above a mountpoint must be refused");
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{err}");
         // Said for what it is: no cage writes this tree, and `sbx gc` brings the link back with it.
@@ -3788,7 +3774,7 @@ fn a_distribution_leads_the_base_userland_on_path_but_not_the_declared_tools() {
         .iter()
         .position(|d| d.starts_with("/store/"))
         .expect("the base userland is still on PATH");
-    for dir in crate::sandbox::binds::DISTRO_BIN_DIRS {
+    for dir in DISTRO_BIN_DIRS {
         assert!(
             at(dir) < first_store,
             "`{dir}` must precede the base: {path}"
