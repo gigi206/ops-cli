@@ -18,8 +18,8 @@
 //!
 //! Option descriptions duplicate knowledge that also lives in each handler's argument
 //! parser, under `src/cli/` — a deliberate, documented maintenance seam, since options change
-//! rarely. The guard test enforces the one invariant the structure is exposed to: every
-//! dispatched command and verb resolves to a page.
+//! rarely. Two guard tests hold what that leaves open: every dispatched command and verb
+//! resolves to a page, and every option a parser reads has a row on the page of its verb.
 //!
 //! The table lives in [`pages`], as one flat const — that single definition site is what makes it
 //! the source of truth — and the painting in [`mod@render`]. This file owns the page type, the

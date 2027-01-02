@@ -1326,6 +1326,341 @@ fn no_page_offers_a_run_of_flags_one_of_which_it_does_not_take() {
     );
 }
 
+/// The functions that read options from a command line, by file under `src/`, each with the verbs
+/// it reads them for.
+const OPTION_READERS: &[(&str, &str, &[&[&str]])] = &[
+    ("cli/app.rs", "app_cmd", &[&["app", "list"]]),
+    ("cli/app.rs", "app_export", &[&["app", "export"]]),
+    ("cli/app.rs", "app_show", &[&["app", "show"]]),
+    ("cli/app.rs", "parse_app_launch", &[&["app", "run"]]),
+    ("cli/app.rs", "parse_app_rm", &[&["app", "rm"]]),
+    ("cli/app.rs", "parse_prune_args", &[&["app", "prune"]]),
+    ("cli/bundle.rs", "bundle_export", &[&["bundle", "export"]]),
+    ("cli/bundle.rs", "bundle_list", &[&["bundle"]]),
+    ("cli/config.rs", "config_show", &[&["config", "show"]]),
+    (
+        "cli/config/check.rs",
+        "config_check",
+        &[&["config", "check"]],
+    ),
+    ("cli/config/edit.rs", "config_edit", &[&["config", "edit"]]),
+    ("cli/gc.rs", "parse", &[&["gc"]]),
+    ("cli/logs.rs", "run_merged", &[&["logs"]]),
+    (
+        "cli/logs.rs",
+        "run",
+        &[&["fs", "logs"], &["proc", "logs"], &["ssh-agent", "logs"]],
+    ),
+    (
+        "cli/mod.rs",
+        "import_args",
+        &[&["app", "import"], &["bundle", "import"]],
+    ),
+    ("cli/mod.rs", "parse_run_launch", &[&["run"]]),
+    (
+        "cli/net/groups.rs",
+        "net_groups_export",
+        &[&["net", "groups", "export"]],
+    ),
+    (
+        "cli/net/groups.rs",
+        "net_groups_list",
+        &[&["net", "groups"]],
+    ),
+    ("cli/net/live.rs", "parse_live_args", &[&["net", "live"]]),
+    ("cli/net/logs.rs", "parse_log_args", &[&["net", "logs"]]),
+    (
+        "cli/net/pending.rs",
+        "net_pending_answer",
+        &[&["net", "pending", "allow"], &["net", "pending", "deny"]],
+    ),
+    (
+        "cli/net/pending.rs",
+        "net_pending_list",
+        &[&["net", "pending"]],
+    ),
+    (
+        "cli/net/pending.rs",
+        "parse_watch_args",
+        &[&["net", "pending", "watch"]],
+    ),
+    ("cli/net/rules.rs", "net_rules", &[&["net", "rules"]]),
+    ("cli/net/stats.rs", "net_stats", &[&["net", "stats"]]),
+    (
+        "cli/plugins.rs",
+        "parse_store_add_args",
+        &[&["plugins", "store", "add"]],
+    ),
+    (
+        "cli/plugins.rs",
+        "parse_store_list_args",
+        &[&["plugins", "store", "list"]],
+    ),
+    (
+        "cli/plugins.rs",
+        "parse_store_verify_args",
+        &[&["plugins", "store", "verify"]],
+    ),
+    (
+        "cli/plugins.rs",
+        "parse_upgrade_args",
+        &[&["plugins", "upgrade"]],
+    ),
+    (
+        "cli/plugins.rs",
+        "plugins_store_publish",
+        &[&["plugins", "store", "publish"]],
+    ),
+    (
+        "cli/plugins.rs",
+        "plugins_store_rekey",
+        &[&["plugins", "store", "rekey"]],
+    ),
+    ("cli/proc.rs", "parse_proc_live_args", &[&["proc", "live"]]),
+    ("cli/proc.rs", "proc_ls", &[&["proc", "ls"]]),
+    ("cli/proc.rs", "proc_rules", &[&["proc", "rules"]]),
+    ("cli/projects.rs", "parse_rm_args", &[&["projects", "rm"]]),
+    (
+        "cli/projects.rs",
+        "projects_list_cmd",
+        &[&["projects", "list"]],
+    ),
+    (
+        "cli/projects.rs",
+        "projects_show_cmd",
+        &[&["projects", "show"]],
+    ),
+    ("cli/search.rs", "parse_search_args", &[&["search"]]),
+    ("cli/secret.rs", "secret_list", &[&["secret", "list"]]),
+    (
+        "cli/secret/check.rs",
+        "secret_check",
+        &[&["secret", "check"]],
+    ),
+    ("cli/session.rs", "parse_logs_args", &[&["session", "logs"]]),
+    ("cli/session.rs", "parse_stop_args", &[&["session", "stop"]]),
+    (
+        "cli/storage.rs",
+        "parse_opts",
+        &[
+            &["storage", "init"],
+            &["storage", "migrate"],
+            &["storage", "use"],
+            &["storage", "status"],
+            &["storage", "up"],
+            &["storage", "down"],
+        ],
+    ),
+    (
+        "cli/storage.rs",
+        "parse_opts_for",
+        &[
+            &["storage", "init"],
+            &["storage", "migrate"],
+            &["storage", "use"],
+            &["storage", "status"],
+            &["storage", "up"],
+            &["storage", "down"],
+        ],
+    ),
+    ("cli/store.rs", "store_cmd", &[&["store"]]),
+    (
+        "cli/task.rs",
+        "listing_args",
+        &[
+            &["task", "list"],
+            &["task", "secrets"],
+            &["task", "status"],
+            &["task", "show"],
+            &["task", "stop"],
+            &["task", "logs"],
+        ],
+    ),
+    ("cli/task.rs", "task_result", &[&["task", "result"]]),
+    ("cli/task.rs", "task_run", &[&["task", "run"]]),
+    ("cli/test.rs", "parse_fs_test_args", &[&["test", "fs"]]),
+    ("cli/test.rs", "parse_net_test_args", &[&["test", "net"]]),
+    ("cli/test.rs", "parse_proc_test_args", &[&["test", "proc"]]),
+    ("cli/trust.rs", "parse_trust_args", &[&["trust"]]),
+    ("cli/upgrade.rs", "app_upgrade_cmd", &[&["app", "upgrade"]]),
+    ("cli/upgrade.rs", "parse_upgrade_args", &[&["upgrade"]]),
+    ("cli/web.rs", "parse", &[&["web"]]),
+    ("main.rs", "path_cmd", &[&["path"]]),
+    (
+        "main.rs",
+        "split_for_flag",
+        &[
+            &["net", "allow"],
+            &["net", "deny"],
+            &["net", "pending", "allow"],
+            &["net", "pending", "deny"],
+            &["proc", "allow"],
+            &["proc", "deny"],
+        ],
+    ),
+    (
+        "main.rs",
+        "split_json_flag",
+        &[&["plugins", "info"], &["proc", "rules"], &["session", "ls"]],
+    ),
+    (
+        "main.rs",
+        "split_scope",
+        &[
+            &["config", "set"],
+            &["config", "add"],
+            &["config", "rm"],
+            &["config", "unset"],
+            &["config", "edit"],
+        ],
+    ),
+    (
+        "main.rs",
+        "split_session_flags",
+        &[
+            &["fs", "deny"],
+            &["net", "allow"],
+            &["net", "deny"],
+            &["proc", "allow"],
+            &["proc", "deny"],
+        ],
+    ),
+    (
+        "main.rs",
+        "take_override_flag",
+        &[&["run"], &["app", "run"]],
+    ),
+];
+
+/// The functions that hold the text of an option and read none from a command line, by file under
+/// `src/`, each with what it is there for.
+const NO_OPTION_READERS: &[(&str, &str, &str)] = &[
+    ("cli/app.rs", "prune_args", "writes the line of a prune"),
+    ("cli/app.rs", "purge_args", "writes the line of a removal"),
+    ("cli/completion.rs", "cursor_value_kind", "completes one"),
+    ("cli/completion.rs", "flag_literals", "completes one"),
+    ("cli/completion.rs", "walk_operands", "completes one"),
+    ("cli/config.rs", "config_cmd", "names one in a refusal"),
+    ("cli/doctor.rs", "safe_bare_repository", "asks git"),
+    ("cli/gc.rs", "gc_args", "writes the line of a sweep"),
+    ("cli/mod.rs", "unknown_run_flag", "names one in a refusal"),
+    ("cli/plugins.rs", "plugin_args", "writes the line of a verb"),
+    (
+        "cli/storage.rs",
+        "storage_args",
+        "writes the line of a verb",
+    ),
+    ("cli/upgrade.rs", "roll_args", "writes the line of a roll"),
+    ("cli/upgrade_self.rs", "version_of", "asks the new binary"),
+    ("main.rs", "nix_version_within", "asks nix"),
+    ("main.rs", "run", "takes one for the verb it spells"),
+];
+
+/// The top-level functions of a source that hold the text of an option, each with those it holds.
+/// What a comment quotes and what the tests give are left out, and so is the help, which every
+/// verb answers before its own reading.
+fn options_held(source: &str) -> Vec<(String, std::collections::BTreeSet<String>)> {
+    let signature = regex::Regex::new(r"^(?:pub(?:\([a-z]+\))? )?fn (\w+)").expect("a pattern");
+    let option = regex::Regex::new(r#""(--?[a-z][a-z0-9-]*)""#).expect("a pattern");
+    let mut held: Vec<(String, std::collections::BTreeSet<String>)> = Vec::new();
+    let mut within = false;
+    for line in crate::testutil::production_half(source).lines() {
+        if let Some(name) = signature.captures(line) {
+            held.push((name[1].to_string(), std::collections::BTreeSet::new()));
+            within = true;
+        }
+        if within && !line.trim_start().starts_with("//") {
+            let found = option.captures_iter(line).map(|flag| flag[1].to_string());
+            let found = found.filter(|flag| !matches!(flag.as_str(), "-h" | "--help"));
+            held.last_mut().expect("a signature").1.extend(found);
+        }
+        // What follows a function is none of it, a table of options included.
+        within &= line != "}";
+    }
+    held.retain(|(_, options)| !options.is_empty());
+    held
+}
+
+/// An option is found in the function that holds it, and nowhere else.
+#[test]
+fn the_options_of_a_function_are_its_own() {
+    let source = "const ALL: &[&str] = &[\"--table\"];\n\
+        fn read(a: &str) {\n    // \"--said\"\n    match a {\n        \"-y\" | \"--yes\" => {}\n        \
+        \"--help\" => {}\n    }\n}\nconst MORE: &str = \"--more\";\n\
+        pub(crate) fn none() {\n    say(\"--no option\");\n}\n\
+        #[cfg(test)]\nmod tests {\n    fn given() {\n        read(\"--test\");\n    }\n}\n";
+    let held = options_held(source);
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert_eq!(held[0].0, "read");
+    assert!(held[0].1.iter().eq(["--yes", "-y"]), "{held:?}");
+}
+
+/// An option a parser reads is on the page of its verb, or the help, the refusals and the
+/// completion all leave it out: one taken in silence is one nobody is told of.
+///
+/// Where several verbs share a parser, a page of one of them answers for it: the verb that does not
+/// take one of its options refuses it itself.
+#[test]
+fn every_option_a_parser_reads_is_on_a_page() {
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = crate::testutil::cli_sources();
+    files.retain(|path| !crate::testutil::is_test_only_source(path));
+    files.push(src.join("main.rs"));
+    let mut missing: Vec<String> = Vec::new();
+    let mut read = std::collections::BTreeSet::new();
+    for path in files {
+        let file = path.strip_prefix(&src).expect("a source of the crate");
+        let file = file.to_str().expect("a source has a plain name");
+        let text = std::fs::read_to_string(&path).expect("a crate source");
+        for (function, options) in options_held(&text) {
+            let is_this = |of: &str, name: &str| of == file && name == function;
+            if NO_OPTION_READERS
+                .iter()
+                .any(|(of, name, _)| is_this(of, name))
+            {
+                read.insert((file.to_string(), function));
+                continue;
+            }
+            let Some((_, _, verbs)) = OPTION_READERS
+                .iter()
+                .find(|(of, name, _)| is_this(of, name))
+            else {
+                missing.push(format!(
+                    "src/{file}: `{function}` holds {options:?} and is in neither list"
+                ));
+                continue;
+            };
+            let listed: Vec<String> = verbs
+                .iter()
+                .map(|verb| find(verb).unwrap_or_else(|| panic!("no page for {verb:?}")))
+                .flat_map(flags_of)
+                .collect();
+            missing.extend(
+                options
+                    .iter()
+                    .filter(|option| !listed.contains(option))
+                    .map(|option| {
+                        format!(
+                            "src/{file}: `{function}` reads `{option}`, on no page of {verbs:?}"
+                        )
+                    }),
+            );
+            read.insert((file.to_string(), function));
+        }
+    }
+    assert!(missing.is_empty(), "{}", missing.join("\n"));
+    let listed = OPTION_READERS.iter().map(|(file, name, _)| (*file, *name));
+    let gone: Vec<_> = listed
+        .chain(
+            NO_OPTION_READERS
+                .iter()
+                .map(|(file, name, _)| (*file, *name)),
+        )
+        .filter(|(file, name)| !read.contains(&(file.to_string(), name.to_string())))
+        .collect();
+    assert!(gone.is_empty(), "listed, and holds no option: {gone:?}");
+}
+
 /// The sweeps of `tests/argv.rs` that run a verb with a token it cannot mean, each a const of rows:
 /// a verb's words, then the arguments it legitimately takes.
 const ARGV_SWEEPS: &[&str] = &[
