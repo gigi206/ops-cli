@@ -1259,6 +1259,26 @@ fn a_store_flag_without_a_usable_value_is_refused_naming_the_flag() {
     assert!(slipped.is_empty(), "{}", slipped.join("\n"));
 }
 
+/// Where git stops before it has said which files no clone would hold, a publish says so and goes
+/// on: it needs no git otherwise.
+#[test]
+fn a_publish_says_when_it_cannot_tell_which_files_git_leaves_out() {
+    if !common::git_works() {
+        skip_incapable!("skipping: no working git");
+        return;
+    }
+    let home = TmpDir::new("plugins");
+    let repo = TmpDir::new("plugins");
+    local_plugin(&repo.path().join("plugins"), "kp", "kp");
+    std::fs::write(repo.path().join(".git"), "gitdir: nowhere\n").unwrap();
+    let mut cmd = sbx(&["plugins", "store", "publish"], home.path());
+    let (code, out, err) = both(cmd.arg(repo.path()).args(["--key", "store.key"]));
+    assert_eq!(code, 0, "{out}{err}");
+    let said = "cannot tell which files under `plugins/` git ignores or does not record (";
+    assert!(err.contains(said), "{err}");
+    assert!(repo.path().join("catalogue.toml").exists());
+}
+
 /// `store publish` holds its flags' values to the same rule: an option in place of `--key` is not
 /// taken for the key file, which would have the store's secret signing key generated under that
 /// option's name in the current directory, and a `--key` or `--rev` without a value names the flag.

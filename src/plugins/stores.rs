@@ -694,7 +694,7 @@ fn present_rev(dir: &Path) -> Result<Option<u64>, String> {
     Ok(Some(existing.rev))
 }
 
-/// How long git may take over each listing of a store's repository.
+/// How long git may take over each question about the files of a store.
 const LS_FILES_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// What git lists of `plugins/` when asked for `what`, in the repository `dir` is the top of, or
@@ -703,7 +703,10 @@ const LS_FILES_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30
 ///
 /// The operator's own git configuration is read, unlike for a clone, since `core.excludesFile` is
 /// where an editor's leftovers are most often ignored. The repository's is read with it, and the
-/// one setting there that would have this listing run a program is turned off on the command line.
+/// two settings there that would have this listing run a program are made to run none:
+/// `core.fsmonitor` on the command line, and a remote's `uploadpack` by allowing git no protocol.
+/// A partial clone asks that remote for an ignore file it holds neither here nor in its objects,
+/// and git then stops and says so, where `GIT_NO_LAZY_FETCH` would have it list without the file.
 fn listed_by_git(dir: &Path, what: &[&str]) -> Result<Vec<Vec<u8>>, String> {
     if std::fs::symlink_metadata(dir.join(".git")).is_err() {
         return Ok(Vec::new());
@@ -713,6 +716,7 @@ fn listed_by_git(dir: &Path, what: &[&str]) -> Result<Vec<Vec<u8>>, String> {
     cmd.env_remove("GIT_CONFIG_GLOBAL")
         .env_remove("GIT_CONFIG_SYSTEM")
         .env_remove("GIT_CONFIG_NOSYSTEM")
+        .env("GIT_ALLOW_PROTOCOL", "")
         .arg("-C")
         .arg(dir)
         .args(["-c", "core.fsmonitor=false", "ls-files", "-z"])
@@ -2224,6 +2228,56 @@ mod tests {
         assert!(ran.exists(), "calibration: a listing runs what is named");
         std::fs::remove_file(&ran).unwrap();
         publish(repo.path(), &keys.path().join("signing.key"), None).expect("a publish");
+        assert!(!ran.exists());
+    }
+
+    /// A partial clone fetches an ignore file it has neither in its tree nor in its objects, and
+    /// has the program the repository's `remote.<name>.uploadpack` names serve it: a publish from
+    /// one runs no such program, and is not stopped by git having no answer.
+    #[test]
+    fn a_publish_from_a_partial_clone_runs_no_program_the_repository_names() {
+        let Some(git) = git_or_skip() else { return };
+        let outer = crate::testutil::TmpDir::new();
+        let origin = outer.path().join("origin");
+        write_source_plugin(&origin, "pass", "pass-store");
+        std::fs::write(origin.join("plugins/pass/.gitignore"), "*.o\n").unwrap();
+        let url = commit_repo(&git, &origin);
+        git_run(&git, &origin, &["config", "uploadpack.allowFilter", "true"]);
+        let ran = outer.path().join("ran");
+        let pack = outer.path().join("pack");
+        let body = format!(
+            "echo ran >> {}\nexec git-upload-pack \"$@\"",
+            crate::testutil::sh_word(&ran)
+        );
+        crate::testutil::write_script(&pack, &body);
+        let pack = pack.to_str().expect("a fixture path is UTF-8");
+        let partial = |name: &str| {
+            let repo = outer.path().join(name);
+            let clone = [
+                "clone",
+                "-q",
+                "--filter=blob:none",
+                "--no-checkout",
+                &url,
+                name,
+            ];
+            git_run(&git, outer.path(), &clone);
+            git_run(&git, &repo, &["read-tree", "HEAD"]);
+            let absent = ["update-index", "--skip-worktree", "plugins/pass/.gitignore"];
+            git_run(&git, &repo, &absent);
+            write_source_plugin(&repo, "pass", "pass-store");
+            // The ignore files are read for a file the index does not hold.
+            std::fs::write(repo.join("plugins/pass/added"), "new").unwrap();
+            git_run(&git, &repo, &["config", "remote.origin.uploadpack", pack]);
+            repo
+        };
+        let listing = ["ls-files", "--others", "--ignored", "--exclude-standard"];
+        git_run(&git, &partial("asked"), &listing);
+        assert!(ran.exists(), "calibration: a listing runs what is named");
+        std::fs::remove_file(&ran).unwrap();
+        let repo = partial("published");
+        undelivered(&repo).expect_err("git lists nothing without the file it lacks");
+        publish(&repo, &outer.path().join("store.key"), None).expect("a publish");
         assert!(!ran.exists());
     }
 
