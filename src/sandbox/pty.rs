@@ -1825,21 +1825,7 @@ mod tests {
     fn a_relay_whose_child_leaves_a_holder_behind() {
         crate::testutil::when_run_alone(|holder| {
             let writes_on = holder == WRITES_ON;
-            let mut pair = [-1 as libc::c_int; 2];
-            // SAFETY: `openpty` fills the two out-params; the name, termios and size are null.
-            assert_eq!(
-                unsafe {
-                    libc::openpty(
-                        &mut pair[0],
-                        &mut pair[1],
-                        std::ptr::null_mut(),
-                        std::ptr::null(),
-                        std::ptr::null(),
-                    )
-                },
-                0
-            );
-            let (master, slave) = (pair[0], pair[1]);
+            let (master, slave) = open_pty_pair(None).unwrap();
             let mut ends = [0 as libc::c_int; 2];
             // SAFETY: `pipe2` fills the two-element array it is handed.
             assert_eq!(
@@ -1966,25 +1952,13 @@ mod tests {
     #[ignore = "run alone by the test that reads how it ended, with stdin off any terminal"]
     fn a_relay_whose_output_is_gone() {
         crate::testutil::when_run_alone(|_| {
-            let mut pair = [-1 as libc::c_int; 2];
+            let (master, slave) = open_pty_pair(None).unwrap();
             let mut ends = [0 as libc::c_int; 2];
-            // SAFETY: `openpty` fills the two out-params, its name, termios and size null; `pipe2`
-            // fills the array it is handed; `dup` takes and returns a descriptor.
+            // SAFETY: `pipe2` fills the array it is handed; `dup` takes and returns a descriptor.
             let saved = unsafe {
-                assert_eq!(
-                    libc::openpty(
-                        &mut pair[0],
-                        &mut pair[1],
-                        std::ptr::null_mut(),
-                        std::ptr::null(),
-                        std::ptr::null(),
-                    ),
-                    0
-                );
                 assert_eq!(libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC), 0);
                 libc::dup(1)
             };
-            let (master, slave) = (pair[0], pair[1]);
             // SAFETY: the child runs only `close`, `write`, `sleep` and `_exit`, all
             // async-signal-safe, on descriptors and a local array prepared before the fork.
             let child = unsafe { libc::fork() };
@@ -2253,21 +2227,7 @@ mod tests {
     /// relay whose wait fails on it and leaves the status word at zero would read as a clean exit.
     #[test]
     fn a_child_whose_status_cannot_be_read_is_not_reported_as_a_success() {
-        let mut pair = [-1 as libc::c_int; 2];
-        // SAFETY: `openpty` fills the two out-params; the name, termios and size are null.
-        assert_eq!(
-            unsafe {
-                libc::openpty(
-                    &mut pair[0],
-                    &mut pair[1],
-                    std::ptr::null_mut(),
-                    std::ptr::null(),
-                    std::ptr::null(),
-                )
-            },
-            0
-        );
-        let (master, slave) = (pair[0], pair[1]);
+        let (master, slave) = open_pty_pair(None).unwrap();
         // SAFETY: the child calls `_exit` only.
         let child = unsafe { libc::fork() };
         assert!(child >= 0, "fork failed");
