@@ -33,6 +33,7 @@ immediately. See [Deduplication](../cli/gc#deduplication).
 | `sbx gc --prune` | the current project's store (reclaim) |
 | `sbx gc --all` | also the **shared** store's orphaned closures, the unpacked distribution trees nothing names, and the runtime files of launches that are gone (dry run) |
 | `sbx gc --all --prune` | the above, collected under an exclusive lock |
+| `sbx gc --logs` | what the **ended detached sessions** of this project [printed](../cli/gc#session-logs), and no store (dry run) |
 
 ### The build of a removed package
 

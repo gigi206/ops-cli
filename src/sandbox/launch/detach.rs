@@ -515,6 +515,29 @@ pub(crate) fn parse_session_header(line: &[u8]) -> Option<SessionHeader> {
     })
 }
 
+/// The pid of each detached session that has a log under `data_dir`, in order, or why the logs
+/// cannot be listed. None yet is none, and a file not named as [`detach_log_path`] names one is not
+/// a log.
+pub(crate) fn logged_pids(data_dir: &Path) -> io::Result<Vec<u32>> {
+    // Only the directory is wanted of it, which every pid shares.
+    let any = detach_log_path(data_dir, 0);
+    let logs = match std::fs::read_dir(any.parent().unwrap_or(data_dir)) {
+        Ok(logs) => logs,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut pids = Vec::new();
+    for log in logs {
+        let path = log?.path();
+        let named = path
+            .file_stem()
+            .and_then(|name| name.to_str()?.parse().ok());
+        pids.extend(named.filter(|pid| path == detach_log_path(data_dir, *pid)));
+    }
+    pids.sort_unstable();
+    Ok(pids)
+}
+
 /// The most of a log read for its first line: a header with the longest path there is.
 const SESSION_LOG_HEAD_MAX: u64 = 8 * 1024;
 

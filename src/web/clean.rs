@@ -94,15 +94,15 @@ pub(super) fn clean(data_dir: &Path, runs: &Runs, args: &Clean) -> Answer {
         What::Unused { all } => gc_args(Sweep {
             all: *all,
             prune: apply,
-            optimise: false,
+            ..Sweep::default()
         }),
         What::Copies { .. } | What::Trees { .. } | What::App { .. } if args.check => {
             return Err(unfit("this is done or not, and has nothing to check"));
         }
         What::Copies { all } => gc_args(Sweep {
             all: *all,
-            prune: false,
             optimise: true,
+            ..Sweep::default()
         }),
         What::Trees { trees } => {
             let ids: Vec<String> = trees.iter().map(|tree| tree.id.clone()).collect();

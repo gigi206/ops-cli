@@ -209,6 +209,87 @@ fn a_follow_prints_what_a_live_session_adds_and_ends_with_it() {
     assert_eq!(status.code(), Some(0));
 }
 
+/// `sbx gc --logs` takes the logs of this project's ended sessions, and under `--all` those of
+/// every project: counted until `--prune`, which alone removes. A session that runs keeps its log
+/// though no record names it, and a collection of the stores removes none.
+#[test]
+fn the_logs_of_ended_sessions_are_removed_on_request() {
+    let data = Data::new("gc");
+    let here = TmpDir::prefixed("slogs", "here");
+    let project = here.path().canonicalize().expect("resolve the project");
+    let gc = |args: &[&str]| {
+        let out = common::procs::output_within(
+            common::isolated_sbx("slogs-")
+                .arg("gc")
+                .args(args)
+                .current_dir(here.path())
+                .env("SBX_DATA_DIR", data.0.path()),
+            Duration::from_secs(60),
+        );
+        let out = out.expect("the collection ends");
+        (out.status.code(), self::out(&out), err(&out))
+    };
+    let (code, said, _) = gc(&["--logs", "--all", "--prune"]);
+    assert_eq!(code, Some(0));
+    let none = "sbx gc: session logs — no ended session has one here.\n";
+    assert_eq!(said, none);
+
+    let sleep = Command::new("sleep").arg("300.628").spawn();
+    let session = Reaped(sleep.expect("spawn the session's process"));
+    let (ours, theirs) = (project.to_str().expect("text"), "/work/other");
+    // No process has either pid: both are above the highest the kernel gives.
+    let logs = [
+        (4_194_305, ours),
+        (4_194_306, theirs),
+        (session.0.id(), ours),
+    ];
+    for (pid, project) in logs {
+        let head = format!("=== sbx session {pid} started=1 ticks=2 project={project} ===\n");
+        std::fs::write(data.log(pid), head).expect("write a log");
+    }
+    let left = || logs.map(|(pid, _)| data.log(pid).exists());
+
+    let (code, said, _) = gc(&["--logs"]);
+    assert_eq!(code, Some(0));
+    for line in [
+        "1 of ended session(s) would be removed, ",
+        "Run `sbx gc --logs --prune` to remove them.\n",
+        "  1 kept: the session still runs.\n",
+        "  1 left alone: of another project, or of none that can be told.",
+    ] {
+        assert!(said.contains(line), "{line}: {said}");
+    }
+    let (code, _, said) = gc(&["--logs", "--optimise"]);
+    assert_eq!(code, Some(2), "{said}");
+    gc(&["--all", "--prune"]);
+    assert_eq!(left(), [true; 3], "none of these removes one");
+
+    let (code, said, _) = gc(&["--logs", "--prune"]);
+    assert_eq!(code, Some(0));
+    assert!(said.contains("removed 1 of ended session(s), "), "{said}");
+    assert_eq!(left(), [false, true, true]);
+    let (code, _, _) = gc(&["--all", "--logs", "--prune"]);
+    assert_eq!(code, Some(0));
+    assert_eq!(left(), [false, false, true]);
+}
+
+/// A log that cannot be removed fails the run, which still removes the others.
+#[test]
+fn a_log_that_cannot_be_removed_fails_the_collection_and_stops_nothing() {
+    let data = Data::new("gcfail");
+    let (kept, gone) = (4_194_305, 4_194_306);
+    // A directory is no file to remove, whoever asks.
+    std::fs::create_dir(data.log(kept)).expect("make the directory");
+    std::fs::write(data.log(gone), "said").expect("write a log");
+    let done = sbx_in(data.0.path(), &["gc", "--logs", "--all", "--prune"]);
+    assert_eq!(done.status.code(), Some(1));
+    let said = err(&done);
+    assert!(said.contains("sbx: gc: cannot remove `"), "{said}");
+    assert!(said.contains("4194305.log"), "{said}");
+    assert!(out(&done).contains("removed 1 of ended"), "{}", out(&done));
+    assert!(data.log(kept).exists() && !data.log(gone).exists());
+}
+
 /// A log that is not there, for an id the registry cannot be asked about: whether the id names a
 /// session is not known, so the answer is the 1 of a failure about it rather than the 2 of a name
 /// that names nothing. No hint points at `sbx session ls`, which reads the same registry.

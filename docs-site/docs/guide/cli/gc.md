@@ -6,6 +6,7 @@ description: "Reclaim the space sbx's per-project nix stores leave behind."
 
 ```
 sbx gc [--all] [--prune] [--optimise|--optimize]
+sbx gc --logs [--all] [--prune]
 ```
 
 Reclaim `sbx`'s nix store space. By default it sweeps the **current project's**
@@ -19,6 +20,7 @@ collection (see
 | `--all` | also collect the **shared** store across every project (orphaned closures), and sweep the unpacked [distribution images](#distribution-image-trees) nothing names any more and the runtime files of launches that are gone |
 | `--prune` | actually reclaim (default is a dry run) |
 | `--optimise`, `--optimize` | **deduplicate** the store afterwards: replace identical files by hardlinks to one copy |
+| `--logs` | remove the [logs of detached sessions](#session-logs) that ended, and nothing else |
 
 Removing whole per-project runtime **trees** (a project whose directory is gone, or a
 markerless legacy tree) is a separate command: [`sbx projects rm`](projects).
@@ -198,6 +200,30 @@ So the finished ones are added together into one file per project (and app), and
 originals go. The totals are identical before and after; what changes is how many files
 hold them. A running session's file is left alone, since it is still being written.
 `sbx net stats --reset` remains the way to actually discard counters.
+
+## Session logs
+
+What a [detached session](session#logs) printed stays in `<data>/logs` once the session is gone, and
+opening a new log removes the oldest beyond a hundred. `sbx gc --logs` removes them sooner. It
+collects no store, and a collection removes no log.
+
+```sh
+sbx gc --logs                 # dry run: how many, and how much they hold
+sbx gc --logs --prune         # remove those of this project
+sbx gc --logs --all --prune   # remove those of every project
+```
+
+The log of a session still running stays, whether or not sbx could
+[record that session](../housekeeping/sessions#which-launches-register). When the kernel gives the
+PID of an ended session to another process, the log it names stays too, until that process ends.
+
+Without `--all`, a log goes only when sbx wrote this project in the header of every session it
+holds. One whose first line is no such header stays, and so does one that two projects' sessions
+wrote to, the kernel having given one PID to both. An agent can print a line that looks like a
+header, which can only leave its own log out. `--all` removes all of them.
+
+A log that cannot be removed is named on stderr, and the run exits non-zero once it has tried the
+others.
 
 ## Unfinished removals
 

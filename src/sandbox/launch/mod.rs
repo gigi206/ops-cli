@@ -94,8 +94,8 @@ pub(crate) use credentials::{Brokered, CredentialProbe, unread_broker_secrets};
 #[cfg(test)]
 pub(crate) use detach::{Launched, session_header};
 pub(crate) use detach::{
-    SessionHeader, announced_session, away_from_the_terminal, detach_log_path, logged_sessions,
-    parse_session_header,
+    SessionHeader, announced_session, away_from_the_terminal, detach_log_path, logged_pids,
+    logged_sessions, parse_session_header,
 };
 pub(crate) use reclaim::{gc, superseded_reclaimable_hint};
 pub(crate) use roll::{

@@ -1601,7 +1601,7 @@ pub(super) const PAGES: &[Page] = &[
             later reuses writes into the same file — the header line separates them and only the\n\
             most recent session is shown unless you pass --all.\n\
             Host-side: reads a file, launches nothing. The hundred most recent logs are kept, and a\n\
-            running session's log is never removed.",
+            running session's log is never removed. `sbx gc --logs` removes the others sooner.",
     },
     Page {
         path: &["session", "attach"],
@@ -2370,7 +2370,7 @@ pub(super) const PAGES: &[Page] = &[
     },
     Page {
         path: &["gc"],
-        synopsis: "sbx gc [--all] [--prune] [--optimise]",
+        synopsis: "sbx gc [--all] [--prune] [--optimise] | sbx gc --logs [--all] [--prune]",
         summary: "reclaim sbx's nix store space",
         options: &[
             (
@@ -2387,6 +2387,11 @@ pub(super) const PAGES: &[Page] = &[
                  copy. Applies immediately — asking for it is the consent — and reports the bytes \
                  and inodes freed. Covers this project's store, and the shared store under --all.",
             ),
+            (
+                "--logs",
+                "remove the logs of detached sessions that ended, and nothing else: of this \
+                 project, or of every one under --all. A dry run without --prune.",
+            ),
         ],
         details: "By default it sweeps the current project's store. Reclamation is irreversible, so\n\
             the destructive form is opt-in.\n\
@@ -2402,6 +2407,11 @@ pub(super) const PAGES: &[Page] = &[
             creation cut short left (see `sbx help storage`).\n\
             Per-session egress statistics are never swept — they are what `sbx net stats` reads;\n\
             `sbx net stats --reset` is their purge.\n\
+            \n\
+            Nor is what a detached session printed, which `sbx session logs` reads after the session\n\
+            is gone: `--logs` removes that, and collects no store. The log of a session still\n\
+            running stays. Without `--all`, so does one in which sbx does not find this project\n\
+            alone.\n\
             \n\
             With `--all`, a run that collected the shared store succeeds even where this project's\n\
             store could not be; one that collected neither fails. A directory with no store of its\n\

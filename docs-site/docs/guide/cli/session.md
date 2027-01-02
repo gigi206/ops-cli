@@ -126,7 +126,8 @@ alias.
 A log outlives the session that wrote it, so it can still be read once the session is gone.
 The **hundred most recent** are kept: opening a new one removes the oldest beyond that, which
 is the only moment the directory grows. Copy a log elsewhere if you need it longer than a
-hundred detached launches.
+hundred detached launches. [`sbx gc --logs`](gc#session-logs) removes those of ended sessions
+sooner.
 
 | Operand / flag | Meaning |
 |---|---|
@@ -208,10 +209,10 @@ The honest limit: the agent writes into this same file and can print a line that
 either marker. That hides its own earlier output from the default view, which `--all` still
 shows; it is not a boundary the agent can cross.
 
-> **Note.** The hundred-log ceiling is the only pruning: neither [`sbx gc`](gc) nor session
-> teardown removes a log. The ceiling never counts out the log of a session still running, one whose
-> launch said it could not be recorded included, so the directory holds more than a hundred while
-> more sessions than that run at once.
+> **Note.** Only that ceiling and [`sbx gc --logs`](gc#session-logs) remove a log: neither a
+> collection nor session teardown does. The ceiling never counts out the log of a session still
+> running, one whose launch said it could not be recorded included, so the directory holds more than
+> a hundred while more sessions than that run at once.
 
 If you lose the id, the launch message is the only place it is reported: `sbx session ls` can
 only show sessions that are still alive. Failing that, list the directory:
