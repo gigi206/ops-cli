@@ -847,7 +847,6 @@ function useCinematic(): void {
     const media = document.getElementById('home-hero-media');
     const copy = document.getElementById('home-hero-copy');
     const cue = document.getElementById('home-hero-cue');
-    const progress = document.getElementById('home-progress');
     const dots = Array.from(document.querySelectorAll<HTMLElement>('.home__rail-dot'));
     const blocks = dots.map((dot) => document.getElementById(dot.dataset.block ?? ''));
 
@@ -858,17 +857,6 @@ function useCinematic(): void {
       if (!hero) return;
       const past = hero.getBoundingClientRect().bottom <= (bar?.offsetHeight ?? 0);
       document.body.classList.toggle('is-past-hero', past);
-    };
-
-    // How far down a page this long the reader has come. A state, like the bar
-    // above it, so it runs under reduced motion too: it reports a position, it
-    // does not animate one. Server-rendered at zero width, so a page with no
-    // script shows nothing rather than a bar stuck at the start.
-    const progressState = (): void => {
-      if (!progress) return;
-      const travel = document.documentElement.scrollHeight - window.innerHeight;
-      const done = travel > 0 ? Math.min(window.scrollY / travel, 1) : 0;
-      progress.style.width = `${(done * 100).toFixed(2)}%`;
     };
 
     // Which block the reader is in, by the same rule the rail's dots imply: the
@@ -896,7 +884,6 @@ function useCinematic(): void {
     const paint = (): void => {
       frame = 0;
       barState();
-      progressState();
       railState();
 
       // Below is parallax, which is motion and nothing else.
@@ -1628,10 +1615,6 @@ export default function Home(): ReactNode {
   return (
     <Layout description={siteConfig.tagline}>
       <main className="home">
-        <div className="home__progress" aria-hidden="true">
-          <div className="home__progress-fill" id="home-progress" />
-        </div>
-
         {/* One dot per numbered block, in the page's gutter. Plain anchors, so
             it navigates with no script; the script only lights the dot the
             reader is standing on. Hidden where the gutter is too narrow to hold

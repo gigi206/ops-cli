@@ -1770,26 +1770,6 @@ a.home__chip:focus-visible {
   color: var(--keep-accent);
 }
 
-/* Reading position, pinned above the bar. Server-rendered at zero width, so a
-   page whose script never runs shows no bar at all rather than one frozen at
-   the start. It reports a position rather than animating one, so it runs under
-   reduced motion like the bar's own frosted/solid state. */
-.home__progress {
-  position: fixed;
-  top: 0;
-  left: 0;
-  right: 0;
-  height: 2px;
-  z-index: calc(var(--ifm-z-index-fixed) + 1);
-  pointer-events: none;
-}
-
-.home__progress-fill {
-  width: 0;
-  height: 100%;
-  background: var(--keep-accent);
-}
-
 /* The section rail: one dot per numbered block, in the page's right gutter.
    The dots are in-page anchors, so the rail navigates with no script at all;
    the script only adds which one is lit. It lives in the gutter and is hidden
