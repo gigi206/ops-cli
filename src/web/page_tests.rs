@@ -1763,6 +1763,20 @@ fn a_request_is_answered_and_its_rule_kept_from_the_page() {
     machine.program(1, "/usr/bin/git");
     stage.browser.until("document.title.includes('2')");
     stage.browser.goes("#/requests");
+    let card = "document.querySelector('.parked[aria-label=\"api.test:443\"]')";
+    let says = |words: &str| format!("{card}?.innerText.includes({words:?})");
+    stage.browser.until(&says("waiting "));
+    assert_eq!(
+        stage.browser.tells(&says("gave up")),
+        false,
+        "it still waits"
+    );
+    machine.requests.asked_as(parked.seq, 1);
+    machine.requests.gave_up(1);
+    stage.browser.until(&says(", gave up"));
+    stage
+        .browser
+        .reads("One that gave up is not sent: a longer answer decides the next.");
     // How long an answer holds is chosen on one line, whatever the width, and so is what it is for.
     stage.browser.sized(375, 820, false);
     stage

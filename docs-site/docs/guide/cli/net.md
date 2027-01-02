@@ -289,7 +289,9 @@ sbx net pending watch [-i|--interval <secs>] [-a|--app <name>]
 Under `[network] mode = "ask"`, a request no rule decides parks until answered. With no
 verb, lists what is parked (method, target, and id `<pid>.<seq>@<ticks>`, the tag naming the session incarnation the id
 belongs to, so a later session given the same pid cannot apply the answer; an older session's
-untagged `<pid>.<seq>` is still accepted; identical retries collapse to `×N`).
+untagged `<pid>.<seq>` is still accepted; identical retries collapse to `×N`). A line ends with
+[`gave up`](../networking/ask#the-workflow) once the program is seen to have stopped waiting,
+`gave_up` of its `count` in `--json`.
 `allow <id>`/`deny <id>` answer a request and its identical retries; `--all` drains; `--session`
 remembers its host and port for the live session, whatever the method, or with `--for` for a time;
 `--save` persists a rule that decides the same request in later launches;

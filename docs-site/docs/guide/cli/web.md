@@ -242,6 +242,10 @@ Each one says which session asks and what for, and is allowed or denied for as l
 | **This session** | the same thing asked again, until the session ends |
 | **Always** | the same, and then in later launches, once you save the [rule](#always) it shows |
 
+A request whose program is seen to have stopped waiting says it
+[gave up](../networking/ask#the-workflow): allowing it sends nothing, and the last three
+decide the next one.
+
 The last three decide a request by its host and port, whatever its method and path. A
 [WebSocket](../networking/ask#remembering-vs-persisting-an-answer) still needs a rule of its own.
 They decide a program by **This file**, the one at that path, or by **Any *name***, every program

@@ -77,10 +77,13 @@ need in `allow`.
 
 The tool sees the network appear (or a 403) the instant you answer. If it gave up first, on a
 timeout of its own, its line stays listed until you answer it or `ask_timeout` runs out, and an
-answer for that request alone comes too late: add `--session`, so that the retry passes. A request
+answer for that request alone comes too late: add `--session`, so that the retry passes. The line
+then ends with `gave up`, or with how many of its retries did. That is seen within a second of a
+`POST`, and minutes later of a request that is safe to repeat, as a `GET` is, so a line without the
+words does not promise that something still waits. A request
 nobody waits for any more is not sent when you allow it, so a `POST` the tool tried three times takes
 effect once at most: [`sbx net logs`](observability) records the others as `asked-abandoned`. One that is
-safe to repeat, as a `GET` is, may still be sent, and so may one whose body is large. A tool that
+safe to repeat may still be sent, and so may one whose body is large. A tool that
 closes its sending side once its request is written, and goes on reading, looks like one that gave
 up: its `POST` is answered with a `403` even when you allow it, and a rule is what lets it through.
 

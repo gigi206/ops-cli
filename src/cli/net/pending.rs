@@ -276,6 +276,7 @@ pub(super) fn net_pending_list(args: &[OsString]) -> ExitCode {
                             "method": g.request.method,
                             "path": g.request.path,
                             "count": g.count,
+                            "gave_up": g.gave_up,
                             "waiting_secs": g.waiting_secs,
                         })
                     })
@@ -402,12 +403,14 @@ pub(super) fn net_pending_watch(args: &[OsString]) -> ExitCode {
 }
 
 /// One collapsed group of identical pending requests (same verb, same URL): the representative id
-/// (the lowest seq — the id to answer, which wakes the whole group), how many were collapsed, and the
-/// longest wait (the oldest still parked).
+/// (the lowest seq — the id to answer, which wakes the whole group), how many were collapsed, how
+/// many of them are of a client seen to have stopped waiting, and the longest wait (the oldest
+/// still parked).
 pub(crate) struct PendingGroup<'a> {
     pub(crate) seq: u64,
     pub(crate) request: &'a sandbox::control::PendingRow,
     pub(crate) count: usize,
+    pub(crate) gave_up: usize,
     pub(crate) waiting_secs: u64,
 }
 
@@ -420,6 +423,7 @@ pub(crate) fn group_pending(rows: &[sandbox::control::PendingRow]) -> Vec<Pendin
         match groups.iter_mut().find(|g| g.request.is_retried_by(row)) {
             Some(g) => {
                 g.count += 1;
+                g.gave_up += usize::from(row.gave_up);
                 g.seq = g.seq.min(row.seq);
                 g.waiting_secs = g.waiting_secs.max(row.waiting_secs);
             }
@@ -427,6 +431,7 @@ pub(crate) fn group_pending(rows: &[sandbox::control::PendingRow]) -> Vec<Pendin
                 seq: row.seq,
                 request: row,
                 count: 1,
+                gave_up: usize::from(row.gave_up),
                 waiting_secs: row.waiting_secs,
             }),
         }
@@ -438,9 +443,10 @@ pub(crate) fn group_pending(rows: &[sandbox::control::PendingRow]) -> Vec<Pendin
 /// test): the parked requests grouped under a per-session header (the registry label + project, so
 /// several sessions are told apart; a session with nothing parked contributes no header), each
 /// request a `<pid>.<seq>` id, verb and target, and wait time. Identical retries collapse to a
-/// single `×N` line. An empty listing says so and points at how requests arrive (an `ask`-posture
-/// launch); under an `--app` filter it names the app, so an empty result is not mistaken for
-/// "nothing parked anywhere" when other apps do have requests.
+/// single `×N` line, which says how many of them no program waits for any more, as far as that can
+/// be told. An empty listing says so and points at how requests arrive (an `ask`-posture launch);
+/// under an `--app` filter it names the app, so an empty result is not mistaken for "nothing parked
+/// anywhere" when other apps do have requests.
 ///
 /// A session in `unread` was reached and did not answer in full. The `watch` frame names it below
 /// the parked requests, and while one is, the frame never says nothing is parked. The one-shot
@@ -485,6 +491,7 @@ fn render_pending(
         return o;
     }
     let _ = writeln!(o, "{h}pending egress requests:{r}");
+    let mut some_gave_up = false;
     for session in sessions {
         // Every reachable control socket answers `LIST`, including a session with nothing parked
         // (the control plane runs under every filtering posture, not only `ask`). A header claims
@@ -505,9 +512,15 @@ fn render_pending(
             } else {
                 String::new()
             };
+            let left = match group.gave_up {
+                0 => String::new(),
+                all if all == group.count => ", gave up".to_string(),
+                some => format!(", {some} gave up"),
+            };
+            some_gave_up |= group.gave_up > 0;
             let _ = writeln!(
                 o,
-                "    {n}{id}{r}  {}  {dim}({times}waiting {}s){r}",
+                "    {n}{id}{r}  {}  {dim}({times}waiting {}s{left}){r}",
                 group.request.target(),
                 group.waiting_secs
             );
@@ -528,6 +541,13 @@ fn render_pending(
         let _ = writeln!(
             o,
             "  {dim}        sbx net pending allow|deny --all  (drain every parked request at once){r}"
+        );
+    }
+    if some_gave_up {
+        let _ = writeln!(
+            o,
+            "  {dim}gave up: its program stopped waiting, so allowing it sends nothing; a rule kept \
+             with --session or --save decides the next one{r}"
         );
     }
     o
@@ -1801,6 +1821,7 @@ mod tests {
                 method: None,
                 path: "/v1".into(),
                 waiting_secs: 3,
+                gave_up: false,
             }],
         }];
         let both = render_pending(&parked, &unread(), &context, None, &p);
@@ -1833,6 +1854,7 @@ mod tests {
             method: Some("GET".into()),
             path: path.into(),
             waiting_secs: waiting,
+            gave_up: false,
         };
         let sessions = [
             SessionPending {
@@ -1901,6 +1923,50 @@ mod tests {
         assert!(out.contains("sbx net pending allow <id>"), "{out}");
         // The footer also advertises the bulk drain.
         assert!(out.contains("sbx net pending allow|deny --all"), "{out}");
+        assert!(!out.contains("gave up"), "{out}");
+    }
+
+    /// A line says how many of its requests no program waits for any more, and the listing then
+    /// says what that means, once.
+    #[test]
+    fn a_request_no_program_waits_for_any_more_says_so_on_its_line() {
+        use sandbox::control::{PendingRow, SessionPending};
+        let row = |seq, path: &str, gave_up| PendingRow {
+            seq,
+            host: "api.test".into(),
+            port: 443,
+            method: Some("POST".into()),
+            path: path.into(),
+            waiting_secs: 9,
+            gave_up,
+        };
+        let sessions = [SessionPending {
+            pid: 42,
+            incarnation: None,
+            rows: vec![
+                row(1, "/some", true),
+                row(2, "/some", false),
+                row(3, "/some", true),
+                row(4, "/alone", true),
+                row(5, "/all", true),
+                row(6, "/all", true),
+                row(7, "/none", false),
+            ],
+        }];
+        let out = render_pending(&sessions, &[], &[], None, &style::Palette::plain());
+        for line in [
+            "POST api.test:443/some  (×3, waiting 9s, 2 gave up)",
+            "POST api.test:443/alone  (waiting 9s, gave up)",
+            "POST api.test:443/all  (×2, waiting 9s, gave up)",
+            "POST api.test:443/none  (waiting 9s)",
+        ] {
+            assert!(out.contains(line), "{line}:\n{out}");
+        }
+        assert_eq!(
+            out.matches("so allowing it sends nothing").count(),
+            1,
+            "{out}"
+        );
     }
 
     /// A reachable session with nothing parked contributes no line at all. The session header means
@@ -1930,6 +1996,7 @@ mod tests {
                     method: None,
                     path: "/v1/x".into(),
                     waiting_secs: 12,
+                    gave_up: false,
                 }],
             },
         ];

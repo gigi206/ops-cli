@@ -72,7 +72,7 @@ use std::io;
 use std::net::TcpStream;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -307,6 +307,9 @@ enum ToSupervisor {
         method: String,
         path: String,
     },
+    /// The client of the request parked as `id` no longer waits for the answer. Sent once; the
+    /// answer still comes.
+    GaveUp { id: u64 },
     /// An injection target refused the credentials at these positions of the set in force:
     /// re-resolve, if the supervisor's bounds allow. Answered under the same `id`.
     Refresh { id: u64, refused: Vec<usize> },
@@ -430,16 +433,44 @@ impl Link {
     /// `method` and `path` arrive masked of the credentials the proxy knows, and they and `host` are sent
     /// cut to what the supervisor's queue shows of them ([`shown`]), so the cut never leaves part of a
     /// credential behind unmasked.
-    pub(crate) fn park(&self, host: &str, port: u16, method: &str, path: &str) -> Verdict {
-        match self.ask(|id| ToSupervisor::Park {
+    ///
+    /// Whether the client still waits is asked of `gave_up` every `each`, until it says no, and the
+    /// supervisor is then told, for whoever answers to read. The answer is waited for all the same.
+    pub(crate) fn park(
+        &self,
+        host: &str,
+        port: u16,
+        method: &str,
+        path: &str,
+        each: std::time::Duration,
+        gave_up: impl Fn() -> bool,
+    ) -> Verdict {
+        let asked = |id| ToSupervisor::Park {
             id,
             host: shown(host).to_string(),
             port,
             method: shown(method).to_string(),
             path: shown(path).to_string(),
-        }) {
-            Some(Reply::Verdict(verdict)) => verdict,
-            _ => Verdict::Deny,
+        };
+        let Some((id, answer)) = self.put(asked, None) else {
+            return Verdict::Deny;
+        };
+        let mut waits = true;
+        loop {
+            let answered = match waits {
+                true => answer.recv_timeout(each),
+                false => answer.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            };
+            match answered {
+                Ok(Reply::Verdict(verdict)) => return verdict,
+                Err(RecvTimeoutError::Timeout) => {
+                    if gave_up() {
+                        waits = false;
+                        let _ = self.side.say(&ToSupervisor::GaveUp { id }, None);
+                    }
+                }
+                _ => return Verdict::Deny,
+            }
         }
     }
 
@@ -528,14 +559,13 @@ impl Link {
         self.ask_within(message, fd, None)
     }
 
-    /// [`Self::ask_handing`], giving up after `wait` when one is given: the question is then
-    /// forgotten, and an answer arriving later finds nobody waiting for it.
-    fn ask_within(
+    /// Send the question `message` builds under a fresh id, handing over `fd` with it when there is
+    /// one: that id, and where its answer arrives. `None` when it cannot be sent.
+    fn put(
         &self,
         message: impl FnOnce(u64) -> ToSupervisor,
         fd: Option<&OwnedFd>,
-        wait: Option<std::time::Duration>,
-    ) -> Option<Reply> {
+    ) -> Option<(u64, Receiver<Reply>)> {
         let (id, reply) = {
             let mut waiting = locked(&self.side.waiting);
             waiting.next += 1;
@@ -549,6 +579,18 @@ impl Link {
             locked(&self.side.waiting).replies.remove(&id);
             return None;
         }
+        Some((id, reply))
+    }
+
+    /// [`Self::ask_handing`], giving up after `wait` when one is given: the question is then
+    /// forgotten, and an answer arriving later finds nobody waiting for it.
+    fn ask_within(
+        &self,
+        message: impl FnOnce(u64) -> ToSupervisor,
+        fd: Option<&OwnedFd>,
+        wait: Option<std::time::Duration>,
+    ) -> Option<Reply> {
+        let (id, reply) = self.put(message, fd)?;
         match wait {
             None => reply.recv().ok(),
             Some(wait) => {
@@ -1042,6 +1084,11 @@ fn read_proxy(side: &Arc<SupervisorSide>, socket: &wire::Socket) -> io::Result<(
                 method,
                 path,
             } => serve_park(side, id, &host, port, &method, &path),
+            ToSupervisor::GaveUp { id } => {
+                if let Some(parks) = &side.parks {
+                    parks.pending.gave_up(id);
+                }
+            }
             ToSupervisor::Refresh { id, refused } => serve_refresh(side, id, &refused),
             ToSupervisor::Flushed { id } => {
                 let mut heard = locked(&side.heard);
@@ -1162,6 +1209,7 @@ fn serve_park(
     let Some(parked) = parks.pending.enqueue(host, port, method, path, parks.cap) else {
         return answer(side, id, Verdict::Deny);
     };
+    parks.pending.asked_as(parked.seq, id);
     let (pending, timeout, notices) = (Arc::clone(&parks.pending), parks.timeout, parks.notices);
     let notifier = parks.notifier.clone();
     let waiter = Arc::clone(side);
@@ -1506,12 +1554,17 @@ mod tests {
         }
     }
 
+    /// Park `host` through `link`, for a client that goes on waiting.
+    fn park_here(link: &Link, host: &str, port: u16, path: &str) -> Verdict {
+        link.park(host, port, "GET", path, ANSWER_WAIT, || false)
+    }
+
     /// Park `host` through `link` from a thread of its own; the verdict arrives on the receiver.
     fn park_on(link: &Arc<Link>, host: &str) -> Receiver<Verdict> {
         let (tx, rx) = channel();
         let (link, host) = (Arc::clone(link), host.to_string());
         std::thread::spawn(move || {
-            let _ = tx.send(link.park(&host, 443, "GET", "/v1"));
+            let _ = tx.send(park_here(&link, &host, 443, "/v1"));
         });
         rx
     }
@@ -1555,6 +1608,44 @@ mod tests {
             assert_eq!(asking.recv_timeout(ANSWER_WAIT), Ok(verdict));
             assert!(pending.list().is_empty());
         }
+    }
+
+    /// A request whose client gives up while it waits is listed as such, once: the client is not
+    /// asked about again. The answer still reaches whoever parked it.
+    #[test]
+    fn a_client_that_gives_up_is_told_once_and_the_answer_still_arrives() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+        let pending = Arc::new(PendingState::new());
+        let link = Arc::new(joined(default_judge(), Some(parks(&pending, 4, None)), None).0);
+        let _other = park_on(&link, "other.test");
+        listed(&pending, 1);
+        let (left, said) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let (tx, verdict) = channel();
+        let (asking, leaves, counted) = (Arc::clone(&link), Arc::clone(&left), Arc::clone(&said));
+        std::thread::spawn(move || {
+            let gave_up = || leaves.load(SeqCst) && counted.fetch_add(1, SeqCst) < usize::MAX;
+            let each = Duration::from_millis(1);
+            let _ = tx.send(asking.park("api.test", 443, "POST", "/v1", each, gave_up));
+        });
+        let marks = |rows: Vec<crate::sandbox::control::PendingRow>| -> Vec<bool> {
+            rows.iter().map(|row| row.gave_up).collect()
+        };
+        assert_eq!(marks(listed(&pending, 2)), [false, false]);
+        left.store(true, SeqCst);
+        let deadline = Instant::now() + ANSWER_WAIT;
+        while marks(pending.list()) != [false, true] && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let rows = pending.list();
+        assert_eq!(marks(rows.clone()), [false, true]);
+        // Long enough for many more looks, were it still looked at.
+        assert!(verdict.recv_timeout(Duration::from_millis(50)).is_err());
+        assert_eq!(said.load(SeqCst), 1);
+        pending.answer_like(rows[1].seq, Verdict::Allow);
+        assert_eq!(verdict.recv_timeout(ANSWER_WAIT), Ok(Verdict::Allow));
     }
 
     /// The `ask_timeout` is the supervisor's: a request nobody answers is denied when the
@@ -2464,7 +2555,7 @@ mod tests {
             {
                 let (link, host, path) = (Arc::clone(&link), host.clone(), path.clone());
                 std::thread::spawn(move || {
-                    let _ = tx.send(link.park(&host, 443, "GET", &path));
+                    let _ = tx.send(park_here(&link, &host, 443, &path));
                 });
             }
             let rows = listed(&pending, 1);
@@ -2865,7 +2956,7 @@ mod tests {
                 let link = Arc::clone(&link);
                 let (tx, rx) = channel();
                 std::thread::spawn(move || {
-                    let _ = tx.send(link.park("api.test", port, "GET", "/v1"));
+                    let _ = tx.send(park_here(&link, "api.test", port, "/v1"));
                 });
                 rx
             };

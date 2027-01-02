@@ -159,6 +159,7 @@ pub(super) fn now(data_dir: Option<&Path>) -> Answer {
                         "method": group.request.method.as_deref().map(diag::visible),
                         "path": diag::visible(&group.request.path),
                         "count": group.count,
+                        "gave_up": group.gave_up,
                         "waiting": group.waiting_secs,
                     })
                 }));

@@ -1566,6 +1566,58 @@ fn a_listing_across_sessions_names_a_session_that_did_not_answer() {
     }
 }
 
+/// `sbx net pending` says of a request how many of its copies no program waits for any more, in its
+/// document as on its line.
+#[test]
+fn a_parked_request_says_how_many_of_its_copies_gave_up() {
+    let data = TmpDir::new("l");
+    let session = Standin::new();
+    let row = |seq: u32, gave_up: &str, path: &str| {
+        format!(
+            "pending seq={seq} inc=- port=443 waiting=9{gave_up} host=api.test method=POST path={path}\n"
+        )
+    };
+    let rows = [
+        row(1, " gave_up=1", "/v1"),
+        row(2, "", "/v1"),
+        row(3, " gave_up=1", "/v1"),
+        row(4, "", "/v2"),
+    ];
+    let listing = |args: &[&str]| {
+        let out = common::isolated_sbx("")
+            .args(["net", "pending"])
+            .args(args)
+            .env("XDG_DATA_HOME", data.path())
+            .output()
+            .expect("run the listing");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{args:?}: {stderr}");
+        out
+    };
+    let reply = format!("{}ok\n", rows.concat());
+    serve_script(
+        data.path(),
+        "egress",
+        session.pid(),
+        vec![reply.clone(), reply],
+    );
+
+    let told = common::stdout_of(&listing(&[]));
+    assert!(
+        told.contains("POST api.test:443/v1  (×3, waiting 9s, 2 gave up)")
+            && told.contains("POST api.test:443/v2  (waiting 9s)"),
+        "{told}"
+    );
+    let listed = common::json_of(&listing(&["--json"]));
+    let counts: Vec<_> = listed["pending"]
+        .as_array()
+        .expect("a list")
+        .iter()
+        .map(|row| (row["count"].as_u64(), row["gave_up"].as_u64()))
+        .collect();
+    assert_eq!(counts, [(Some(3), Some(2)), (Some(1), Some(0))], "{listed}");
+}
+
 /// `sbx proc pending` tells which agent waits, as `sbx net pending` does: each session's programs
 /// are under its app and its project, `-a` keeps those of one app, and a session with nothing
 /// parked has no line.

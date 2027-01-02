@@ -45,7 +45,7 @@ pub(crate) use capture::*;
 pub(crate) use client::*;
 // Exercised by a server-side round-trip unit test (the server formats, the client parses).
 #[cfg(test)]
-use client::parse_flow_line;
+use client::{parse_flow_line, parse_pending_line};
 
 /// A human's answer to a parked request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -66,6 +66,10 @@ struct Entry {
     method: String,
     path: String,
     since: Instant,
+    /// The number the proxy asked about it under, which is how the proxy names it afterwards.
+    asked_as: Option<u64>,
+    /// Whether the proxy saw that its client no longer waits ([`PendingState::gave_up`]).
+    gave_up: bool,
     answer: mpsc::Sender<Verdict>,
 }
 
@@ -79,6 +83,7 @@ impl Entry {
             method: Some(self.method.clone()),
             path: self.path.clone(),
             waiting_secs: self.since.elapsed().as_secs(),
+            gave_up: self.gave_up,
         }
     }
 }
@@ -93,6 +98,10 @@ pub(crate) struct PendingRow {
     pub(crate) method: Option<String>,
     pub(crate) path: String,
     pub(crate) waiting_secs: u64,
+    /// Whether its client was seen to have stopped waiting, so that allowing it sends nothing. That
+    /// it was not is no promise that it still waits: of a request that may be repeated, a `GET`, it
+    /// is seen only once the connection is closed both ways.
+    pub(crate) gave_up: bool,
 }
 
 impl PendingRow {
@@ -165,12 +174,12 @@ impl PendingState {
     /// connections that all park, the default `ask` wait being indefinite. It is checked under the
     /// same lock that inserts, so no burst gets past it.
     ///
-    /// Residual (a departed-client ghost): the wait is on the answer, not on socket I/O, so a cage
-    /// tool that hits its *own* client-side timeout and disconnects mid-park is not noticed — the
-    /// entry then sits in the queue (listed, and counting against `cap`) until answered or the
-    /// `ask_timeout` elapses. The proxy looks at the client's connection once the request is
-    /// allowed, and does not send what a client it can tell has left had asked for
-    /// (`Who::left` in [`super::proxy`]).
+    /// A cage tool that hits its *own* timeout and disconnects while its request waits leaves it
+    /// here, listed and counting against `cap`, until it is answered or the `ask_timeout` elapses:
+    /// an answer can still keep a rule for the next one. The proxy looks at the client's connection
+    /// while the request waits, and the entry then says what it saw ([`Self::gave_up`]); it looks
+    /// again once the request is allowed, and does not send what a client it can tell has left had
+    /// asked for (`Who::left` in [`super::proxy`]).
     pub(crate) fn enqueue(
         &self,
         host: &str,
@@ -227,6 +236,8 @@ impl PendingState {
                 method: method.clone(),
                 path: path.clone(),
                 since: Instant::now(),
+                asked_as: None,
+                gave_up: false,
                 answer: tx,
             },
         );
@@ -251,6 +262,24 @@ impl PendingState {
         };
         // An answered request is out of the queue: the control side takes it out before it answers.
         answered.unwrap_or_else(|| self.withdraw(parked))
+    }
+
+    /// Keep the number `id` the proxy asked about request `seq` under.
+    pub(crate) fn asked_as(&self, seq: u64, id: u64) {
+        if let Some(entry) = locked(&self.inner).entries.get_mut(&seq) {
+            entry.asked_as = Some(id);
+        }
+    }
+
+    /// The client of the request the proxy asked about as `id` no longer waits for the answer. It
+    /// stays in the queue, listed as such. Nothing happens for a request that is not parked: it was
+    /// answered in between, or the proxy names one it never asked about.
+    pub(crate) fn gave_up(&self, id: u64) {
+        let mut inner = locked(&self.inner);
+        let asked = |entry: &&mut Entry| entry.asked_as == Some(id);
+        if let Some(entry) = inner.entries.values_mut().find(asked) {
+            entry.gave_up = true;
+        }
     }
 
     /// Take request `seq` out of the queue without answering it. Idempotent: an answered request
@@ -2212,11 +2241,12 @@ fn dispatch(
                 // parked with no id to answer it by. `path` is last, so its value is everything past
                 // the first `=` and a query string's own `=` round-trips.
                 out.push_str(&format!(
-                    "pending seq={} inc={} port={} waiting={} host={} method={} path={}\n",
+                    "pending seq={} inc={} port={} waiting={}{} host={} method={} path={}\n",
                     row.seq,
                     incarnation_field(),
                     row.port,
                     row.waiting_secs,
+                    if row.gave_up { " gave_up=1" } else { "" },
                     head_field(&row.host),
                     head_field(row.method.as_deref().unwrap_or_default()),
                     trailing_field(&row.path)
@@ -3173,7 +3203,8 @@ mod tests {
         let flows = Arc::new(FlowRegistry::new());
         let park = |host: &'static str| {
             let link = link.clone();
-            thread::spawn(move || link.park(host, 443, "GET", "/"))
+            let waits = Duration::from_secs(30);
+            thread::spawn(move || link.park(host, 443, "GET", "/", waits, || false))
         };
         let first = park("api.test");
         let seq = wait_for_one(&state);
@@ -4950,7 +4981,7 @@ mod tests {
                 443,
                 "GET\u{a0}seq=7",
                 // A query string's `=` must survive; the whitespace around it must not.
-                "/x?a=1\u{a0}waiting=9",
+                "/x?a=1\u{a0}waiting=9\u{a0}gave_up=1",
                 256,
             )
             .expect("room in the queue");
@@ -4985,7 +5016,42 @@ mod tests {
         assert_eq!(fields.get("method"), Some(&"GET_seq_7"), "{line}");
         // The path is the line's last token, so its value is everything past the first `=` — the one
         // place a query string's `=` survives, and it has to, or the row would misreport the target.
-        assert_eq!(fields.get("path"), Some(&"/x?a=1_waiting=9"), "{line}");
+        assert_eq!(
+            fields.get("path"),
+            Some(&"/x?a=1_waiting=9_gave_up=1"),
+            "{line}"
+        );
+        assert_eq!(fields.get("gave_up"), None, "{line}");
+    }
+
+    /// The request whose client gave up is the one the proxy names, by the number it asked about it
+    /// under. It is listed as such and stays to be answered; naming one that is not parked marks
+    /// nothing, and neither does a request whose own text reads as the mark.
+    #[test]
+    fn a_request_whose_client_gave_up_is_listed_as_such_and_still_answered() {
+        let state = PendingState::new();
+        let park = |path, id| {
+            let parked = state.enqueue("api.test", 443, "POST", path, 256);
+            let parked = parked.expect("room in the queue");
+            state.asked_as(parked.seq, id);
+            parked
+        };
+        let (_first, second) = (park("/1 gave_up=1", 7), park("/2", 8));
+        let listed = || -> Vec<bool> {
+            let (manual, log) = (Arc::new(ManualRules::new()), LogRing::new(LOG_RING_CAP));
+            let flows = FlowRegistry::new();
+            let response = dispatch("LIST", &state, &manual, &log, &flows, None);
+            let rows = response.lines().filter_map(parse_pending_line);
+            rows.map(|(row, _)| row.gave_up).collect()
+        };
+        // The number of the queue, which is not the proxy's.
+        state.gave_up(second.seq);
+        assert_eq!(listed(), [false, false]);
+        state.gave_up(8);
+        assert_eq!(listed(), [false, true]);
+        state.answer_like(second.seq, Verdict::Allow);
+        assert_eq!(state.wait(second, None), Verdict::Allow);
+        assert_eq!(listed(), [false]);
     }
 
     #[test]

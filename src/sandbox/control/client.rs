@@ -203,7 +203,7 @@ fn query(socket: &Path, timeout: Duration) -> io::Result<(Vec<PendingRow>, Optio
 /// `inc` and `method` are optional: a session whose server predates one sends none. Its ids are then
 /// minted untagged, and its requests listed without a verb, rather than left out of a listing that
 /// is the only way to answer them.
-fn parse_pending_line(line: &str) -> Option<(PendingRow, Option<u64>)> {
+pub(super) fn parse_pending_line(line: &str) -> Option<(PendingRow, Option<u64>)> {
     let mut incarnation = None;
     let mut seq = None;
     let mut port = None;
@@ -211,6 +211,7 @@ fn parse_pending_line(line: &str) -> Option<(PendingRow, Option<u64>)> {
     let mut host = None;
     let mut method = None;
     let mut path = None;
+    let mut gave_up = false;
     let mut tokens = line.split_whitespace();
     if tokens.next()? != "pending" {
         return None;
@@ -222,6 +223,7 @@ fn parse_pending_line(line: &str) -> Option<(PendingRow, Option<u64>)> {
             "inc" => incarnation = value.parse().ok(),
             "port" => port = value.parse().ok(),
             "waiting" => waiting = value.parse().ok(),
+            "gave_up" => gave_up = value == "1",
             "host" => host = Some(value.to_string()),
             "method" => method = Some(value.to_string()),
             "path" => path = Some(value.to_string()),
@@ -236,6 +238,7 @@ fn parse_pending_line(line: &str) -> Option<(PendingRow, Option<u64>)> {
             method,
             path: path?,
             waiting_secs: waiting?,
+            gave_up,
         },
         incarnation,
     ))

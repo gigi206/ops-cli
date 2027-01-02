@@ -1047,7 +1047,14 @@ fn decide_https(
             // refused. Masked here because the needles live here: the supervisor that queues and
             // announces the request never sees the ones the proxy learned.
             let shown = |text| ctx.redact_logged(host, text);
-            match ctx.link.park(host, port, &shown(method), &shown(path)) {
+            match ctx.link.park(
+                host,
+                port,
+                &shown(method),
+                &shown(path),
+                STILL_THERE_EVERY,
+                || who.left(method),
+            ) {
                 // Logged and not counted: the policy refused nothing, and nothing was let out.
                 super::control::Verdict::Allow if who.left(method) => {
                     let refusal = PolicyRefusal::AskedAbandoned;
@@ -1068,6 +1075,10 @@ fn decide_https(
         }
     }
 }
+
+/// How often the proxy looks whether the client of a parked request still waits ([`Who::left`]),
+/// which a person reading the queue is then told.
+const STILL_THERE_EVERY: Duration = Duration::from_secs(1);
 
 /// What the policy says of the `GET` a WebSocket handshake is when no WebSocket comes of it, for a
 /// handshake admitted under `WS`: the rule that admits the `GET`, `None` under an allow-by-default

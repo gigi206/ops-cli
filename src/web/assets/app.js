@@ -2661,6 +2661,9 @@ function segments(label, options, picked, pick) {
   return group;
 }
 
+/** That nothing waits for the answer to `request` any more, or for how many of its copies. */
+const gaveUp = ({ count, gave_up: left }) => left > 0 && (left < count ? `, ${left} gave up` : ", gave up");
+
 /** What waits for an answer, as a card to give it on. */
 function parkedCard(first) {
   let parked = first;
@@ -2671,7 +2674,7 @@ function parkedCard(first) {
   const holds = [["once", "Once"], ...(!first.program || width ? [["hour", "One hour"], ["session", "This session"], ["always", "Always"]] : [])];
   const meaning = () => {
     if (hold === "once") {
-      if (!parked.program) return `Answers ${parked.requests.length === 1 ? "this request" : `these ${parked.requests.length} requests`} alone. The next one asks again.`;
+      if (!parked.program) return `Answers ${parked.requests.length === 1 ? "this request" : `these ${parked.requests.length} requests`} alone. The next one asks again.${parked.requests.some(gaveUp) ? " One that gave up is not sent: a longer answer decides the next." : ""}`;
       return width ? "Answers this start alone. The next one asks again." : "No rule names it alone, so it can only be answered this once.";
     }
     const until = {
@@ -2711,7 +2714,7 @@ function parkedCard(first) {
         ? [h("li", {}, h("code", {}, next.program.path), h("span", {}, `refused in ${next.program.left} s without an answer`))]
         : next.requests.map((request) => h("li", {},
             h("code", {}, request.method && `${request.method} `, request.path),
-            h("span", {}, request.count > 1 && `${request.count} times, `, `waiting ${span(request.waiting)}`)))));
+            h("span", {}, request.count > 1 && `${request.count} times, `, `waiting ${span(request.waiting)}`, gaveUp(request))))));
       means.textContent = visible(meaning());
       return grew;
     },

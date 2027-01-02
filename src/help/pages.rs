@@ -3713,7 +3713,12 @@ pub(super) const PAGES: &[Page] = &[
             identical retries (same method, same URL) collapse to a single `×N` line. `allow <id>`/\n\
             `deny <id>` answer that request and every retry of it at once; `allow|deny --all` drain\n\
             every parked request; `watch` redraws the listing live. `--app <name>` scopes the\n\
-            listing or the `--all` drain to one app's session(s). No launch, no nix, no network.",
+            listing or the `--all` drain to one app's session(s). No launch, no nix, no network.\n\
+            \n\
+            A line ends with `gave up` once the program is seen to have stopped waiting: allowing\n\
+            that request sends nothing, and a rule kept with the answer decides the next one. A\n\
+            request safe to repeat, as a `GET` is, may say so minutes later, so a line without the\n\
+            words is not a promise that something still waits.",
     },
     Page {
         path: &["net", "pending", "watch"],

@@ -9492,6 +9492,11 @@ fn a_request_allowed_after_its_client_left_is_not_sent() {
             }
         };
         drop(end);
+        // The queue says so before the answer. One plane is enough: both park in one place.
+        if tunneled && (method, wanted) == ("POST", ABANDONED) {
+            let listed = || state.list().iter().any(|row| row.gave_up);
+            assert!(comes(&listed), "{case}: not listed as given up");
+        }
         answer_when_parked(&state, Verdict::Allow);
         let response = reader.map(|mut stream| {
             let mut text = String::new();
