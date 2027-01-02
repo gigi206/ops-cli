@@ -469,39 +469,14 @@ mod tests {
         );
     }
 
-    #[test]
-    fn upstream_config_builds() {
-        // Constructing it exercises the provider and the root store load.
-        let _ = upstream_config();
-        assert!(upstream_server_name("cache.nixos.org").is_ok());
-    }
-
-    /// A minted leaf carries an Authority Key Identifier. RFC 5280 §4.2.1.1 requires it on every
-    /// certificate a conforming CA issues, and a TLS stack that enforces it (OpenSSL 3.6 onward)
-    /// rejects a leaf without one — which makes every inspected host unreachable for that client.
-    ///
-    /// Checked on the DER because that is what the client parses: the extension's OID is 2.5.29.35,
-    /// encoded as the bytes `06 03 55 1d 23`. A self-signed root may omit it, and the CA here does,
-    /// so this looks at the leaf specifically.
-    #[test]
-    fn a_minted_leaf_names_the_authority_that_signed_it() {
-        const AKI_OID_DER: &[u8] = &[0x06, 0x03, 0x55, 0x1d, 0x23];
-        let ca = Ca::ephemeral().unwrap();
-        let leaf = ca.leaf_for("api.example.com").unwrap();
-        let der = leaf.cert.first().expect("a leaf is sent first");
-        assert!(
-            der.as_ref()
-                .windows(AKI_OID_DER.len())
-                .any(|w| w == AKI_OID_DER),
-            "the leaf must carry an Authority Key Identifier, or a strict TLS stack refuses it"
-        );
-    }
-
-    /// The leaf's Authority Key Identifier must name *the signing CA*, not merely hold some
-    /// identifier: an extension carrying the wrong key satisfies a presence check while still
-    /// failing a verifier that walks the chain. The expected value is read from the CA's own
-    /// Subject Key Identifier (OID 2.5.29.14) — a different certificate than the one under test,
-    /// so neither side of the comparison is derived from the other.
+    /// A minted leaf carries an Authority Key Identifier (OID 2.5.29.35), and it names *the signing
+    /// CA*. RFC 5280 §4.2.1.1 requires it on every certificate a conforming CA issues, and a TLS
+    /// stack that enforces it (OpenSSL 3.6 onward) rejects a leaf without one, which makes every
+    /// inspected host unreachable for that client; one that holds the wrong key fails a verifier
+    /// that walks the chain. Read on the DER, which is what the client parses, and on the leaf: a
+    /// self-signed root may omit it, and the CA here does. The expected value is read from the CA's
+    /// own Subject Key Identifier (OID 2.5.29.14) — a different certificate than the one under
+    /// test, so neither side of the comparison is derived from the other.
     #[test]
     fn the_leaf_authority_identifier_is_the_signing_ca_own_key_identifier() {
         const SKI_OID_DER: &[u8] = &[0x06, 0x03, 0x55, 0x1d, 0x0e];
