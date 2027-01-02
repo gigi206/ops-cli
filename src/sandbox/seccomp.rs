@@ -1830,6 +1830,38 @@ mod tests {
         Some(stdout)
     }
 
+    /// What each of `calls`, a name, a system call and its arguments, answers in a real cage under
+    /// `policy`'s filters, as [`run_probe`] runs them: what it returned and the error number. The
+    /// probe also runs `also`, which tells its own outcomes in the same three words.
+    fn answers_in_a_cage(
+        policy: &SeccompPolicy,
+        calls: &[(&str, libc::c_long, &[libc::c_long])],
+        also: &str,
+    ) -> Option<BTreeMap<String, (i64, i32)>> {
+        let mut probe = "import ctypes,os,socket\n\
+             l=ctypes.CDLL(None,use_errno=True)\n\
+             def call(name,nr,*a):\n \
+              ctypes.set_errno(0)\n \
+              rv=l.syscall(nr,*[ctypes.c_long(x) for x in a])\n \
+              print(name,rv,ctypes.get_errno())\n"
+            .to_string();
+        for (name, nr, args) in calls {
+            probe.push_str(&format!("call('{name}',{nr},*{args:?})\n"));
+        }
+        probe.push_str(also);
+        let told = run_probe(policy, &probe)?;
+        let answers = told.lines().map(|line| {
+            let words: Vec<&str> = line.split(' ').collect();
+            let [name, gave, errno] = words[..] else {
+                panic!("not an answer: {line:?}");
+            };
+            let gave = gave.parse().expect("what the call returned");
+            let errno = errno.parse().expect("an error number");
+            (name.to_string(), (gave, errno))
+        });
+        Some(answers.collect())
+    }
+
     /// The `ioctl` request comparison must be the width the kernel uses, not the width of the
     /// register — and this proves it against the running kernel rather than against the emitted BPF.
     ///
@@ -2040,58 +2072,48 @@ mod tests {
         // `clone(CLONE_NEWUSER|SIGCHLD)` and `ioctl(TIOCSTI)` exercise the *argument-filtered*
         // rules; the EPERM action fires before the syscall runs, so the clone probe spawns no
         // child, and `fork()` (clone without namespace flags) must still succeed.
-        let probe = format!(
-            "import ctypes,os,socket\n\
-             l=ctypes.CDLL(None,use_errno=True)\n\
-             def e(nr,*a):\n \
-              ctypes.set_errno(0); l.syscall(nr,*[ctypes.c_long(x) for x in a]); return ctypes.get_errno()\n\
-             print('keyctl',e({keyctl},0,-3,0))\n\
-             print('clone3',e({clone3},0,0))\n\
-             print('unshare',e({unshare},{newuser}))\n\
-             print('clone_newuser',e({clone},{newuser}|{child},0,0,0,0))\n\
-             print('ioctl_tiocsti',e({ioctl},0,{tiocsti},0))\n\
-             pid=os.fork()\n\
+        let newuser = libc::c_long::from(libc::CLONE_NEWUSER);
+        let child = libc::c_long::from(libc::SIGCHLD);
+        let Some(answers) = answers_in_a_cage(
+            &SeccompPolicy::default(),
+            &[
+                ("keyctl", libc::SYS_keyctl, &[0, -3, 0]),
+                ("clone3", libc::SYS_clone3, &[0, 0]),
+                ("unshare", libc::SYS_unshare, &[newuser]),
+                (
+                    "clone_newuser",
+                    libc::SYS_clone,
+                    &[newuser | child, 0, 0, 0, 0],
+                ),
+                (
+                    "ioctl_tiocsti",
+                    libc::SYS_ioctl,
+                    &[0, libc::TIOCSTI as _, 0],
+                ),
+            ],
+            "pid=os.fork()\n\
              if pid==0: os._exit(0)\n\
-             os.waitpid(pid,0); print('fork','ok')\n\
-             s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM); print('afunix','ok'); s.close()\n",
-            keyctl = libc::SYS_keyctl,
-            clone3 = libc::SYS_clone3,
-            unshare = libc::SYS_unshare,
-            clone = libc::SYS_clone,
-            newuser = libc::CLONE_NEWUSER,
-            child = libc::SIGCHLD,
-            ioctl = libc::SYS_ioctl,
-            tiocsti = libc::TIOCSTI,
-        );
-
-        let Some(stdout) = run_probe(&SeccompPolicy::default(), &probe) else {
+             os.waitpid(pid,0); print('fork',0,0)\n\
+             s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM); print('afunix',0,0); s.close()\n",
+        ) else {
             return;
         };
-        assert!(stdout.contains("keyctl 1\n"), "keyctl not EPERM: {stdout}");
-        assert!(
-            stdout.contains("clone3 38\n"),
-            "clone3 not ENOSYS: {stdout}"
-        );
-        assert!(
-            stdout.contains("unshare 1\n"),
-            "unshare not EPERM: {stdout}"
-        );
-        assert!(
-            stdout.contains("clone_newuser 1\n"),
-            "clone(CLONE_NEWUSER) not EPERM — the userns escape path is open: {stdout}"
-        );
-        assert!(
-            stdout.contains("ioctl_tiocsti 1\n"),
-            "ioctl(TIOCSTI) not EPERM — terminal injection is open: {stdout}"
-        );
-        assert!(
-            stdout.contains("fork ok"),
-            "fork (clone without namespace flags) was wrongly denied: {stdout}"
-        );
-        assert!(
-            stdout.contains("afunix ok"),
-            "AF_UNIX carve-out broke: {stdout}"
-        );
+        let refused = (-1, libc::EPERM);
+        for (name, answer, otherwise) in [
+            ("keyctl", refused, "a denied call is let through"),
+            (
+                "clone3",
+                (-1, libc::ENOSYS),
+                "the other way to clone is open",
+            ),
+            ("unshare", refused, "a denied call is let through"),
+            ("clone_newuser", refused, "the userns escape path is open"),
+            ("ioctl_tiocsti", refused, "terminal injection is open"),
+            ("fork", (0, 0), "a clone without namespace flags is denied"),
+            ("afunix", (0, 0), "the AF_UNIX carve-out broke"),
+        ] {
+            assert_eq!(answers.get(name), Some(&answer), "{otherwise}: {answers:?}");
+        }
     }
 
     /// The guard-only filter is a program the kernel accepts, not just bytes that decode.
@@ -2106,15 +2128,6 @@ mod tests {
     /// address. It cannot be produced by a filter that quietly refused to load.
     #[test]
     fn a_fully_lifted_policy_loads_in_a_real_cage() {
-        let probe = format!(
-            "import ctypes\n\
-             l=ctypes.CDLL(None,use_errno=True)\n\
-             def e(nr,*a):\n \
-              ctypes.set_errno(0); l.syscall(nr,*[ctypes.c_long(x) for x in a]); return ctypes.get_errno()\n\
-             print('clone3',e({clone3},0,0))\n",
-            clone3 = libc::SYS_clone3,
-        );
-
         let mut policy = SeccompPolicy::default();
         for (name, _) in eperm_unconditional_named()
             .into_iter()
@@ -2127,13 +2140,15 @@ mod tests {
         }
         assert_eq!(programs(&policy).len(), 1, "one filter, the guard alone");
 
-        let Some(stdout) = run_probe(&policy, &probe) else {
+        let clone3: (&str, _, &[_]) = ("clone3", libc::SYS_clone3, &[0, 0]);
+        let Some(answers) = answers_in_a_cage(&policy, &[clone3], "") else {
             return;
         };
-        assert!(
-            stdout.contains("clone3 22\n"),
-            "a lifted clone3 must reach the kernel and be refused on its zero-sized argument \
-             (EINVAL), not answer the filter's own ENOSYS: {stdout}"
+        assert_eq!(
+            answers["clone3"],
+            (-1, libc::EINVAL),
+            "a lifted clone3 must reach the kernel and be refused on its zero-sized argument, not \
+             answer the filter's own ENOSYS"
         );
     }
 
@@ -2143,33 +2158,22 @@ mod tests {
     /// lift is surgical.
     #[test]
     fn a_bare_seccomp_allow_lifts_a_whole_syscall_in_a_real_cage() {
-        // `ptrace(PTRACE_TRACEME)`, which is request 0, returns 0 on success. `syscall` returns the
-        // raw result; the probe prints the errno so the assertion tells a lift from a block.
-        let probe = format!(
-            "import ctypes\n\
-             l=ctypes.CDLL(None,use_errno=True)\n\
-             def r(nr,*a):\n \
-              ctypes.set_errno(0); rv=l.syscall(nr,*[ctypes.c_long(x) for x in a]); return (rv,ctypes.get_errno())\n\
-             rv,er=r({ptrace},0,0,0,0); print('ptrace_traceme',rv,er)\n\
-             _,er=r({keyctl},0,-3,0); print('keyctl',er)\n",
-            ptrace = libc::SYS_ptrace,
-            keyctl = libc::SYS_keyctl,
-        );
-
         let mut policy = SeccompPolicy::default();
         policy.allow(resolve_allow("ptrace").unwrap().0);
-        let Some(stdout) = run_probe(&policy, &probe) else {
+        // `ptrace(PTRACE_TRACEME)`, which is request 0, returns 0 on success.
+        let calls: [(&str, _, &[_]); 2] = [
+            ("ptrace_traceme", libc::SYS_ptrace, &[0, 0, 0, 0]),
+            ("keyctl", libc::SYS_keyctl, &[0, -3, 0]),
+        ];
+        let Some(answers) = answers_in_a_cage(&policy, &calls, "") else {
             return;
         };
-        // ptrace lifted wholesale → PTRACE_TRACEME succeeds (return 0, errno 0).
-        assert!(
-            stdout.contains("ptrace_traceme 0 0\n"),
-            "ptrace not lifted (expected TRACEME to succeed): {stdout}"
-        );
+        assert_eq!(answers["ptrace_traceme"], (0, 0), "ptrace is not lifted");
         // An unrelated denial stays: the lift is surgical, not a blanket relaxation.
-        assert!(
-            stdout.contains("keyctl 1\n"),
-            "keyctl wrongly lifted — a bare `ptrace` must not touch it: {stdout}"
+        assert_eq!(
+            answers["keyctl"],
+            (-1, libc::EPERM),
+            "a bare `ptrace` must not touch keyctl"
         );
     }
 
@@ -2180,33 +2184,24 @@ mod tests {
     /// is the crux: the selector lifts one sub-rule, not the whole syscall.
     #[test]
     fn a_seccomp_selector_lifts_only_the_named_sub_rule_in_a_real_cage() {
-        // The probe prints each errno (0 on success).
-        let probe = format!(
-            "import ctypes\n\
-             l=ctypes.CDLL(None,use_errno=True)\n\
-             def r(nr,*a):\n \
-              ctypes.set_errno(0); l.syscall(nr,*[ctypes.c_long(x) for x in a]); return ctypes.get_errno()\n\
-             print('ioctl_tioclinux',r({ioctl},0,{tioclinux},0))\n\
-             print('ioctl_tiocsti',r({ioctl},0,{tiocsti},0))\n",
-            ioctl = libc::SYS_ioctl,
-            tioclinux = libc::TIOCLINUX,
-            tiocsti = libc::TIOCSTI,
-        );
-
         let mut policy = SeccompPolicy::default();
         policy.allow(resolve_allow("ioctl:tioclinux").unwrap().0);
-        let Some(stdout) = run_probe(&policy, &probe) else {
+        let calls: [(&str, _, &[_]); 2] = [
+            ("tioclinux", libc::SYS_ioctl, &[0, libc::TIOCLINUX as _, 0]),
+            ("tiocsti", libc::SYS_ioctl, &[0, libc::TIOCSTI as _, 0]),
+        ];
+        let Some(answers) = answers_in_a_cage(&policy, &calls, "") else {
             return;
         };
-        // ioctl:tioclinux lifted → the request reaches the kernel, so its errno is NOT EPERM.
-        assert!(
-            stdout.contains("ioctl_tioclinux ") && !stdout.contains("ioctl_tioclinux 1\n"),
-            "ioctl(TIOCLINUX) still blocked by seccomp — the selector did not lift it: {stdout}"
+        assert_ne!(
+            answers["tioclinux"].1,
+            libc::EPERM,
+            "the selector did not lift the request it names"
         );
-        // ioctl:tiocsti NOT lifted → the OTHER request of the same syscall stays EPERM.
-        assert!(
-            stdout.contains("ioctl_tiocsti 1\n"),
-            "ioctl(TIOCSTI) not EPERM — the selector lifted more than the named request: {stdout}"
+        assert_eq!(
+            answers["tiocsti"],
+            (-1, libc::EPERM),
+            "the selector lifted more than the request it names"
         );
     }
 }
