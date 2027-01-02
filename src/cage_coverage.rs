@@ -495,8 +495,10 @@ fn the_change_driven_selection_plays_what_a_change_reaches() {
             panic!("the script reads `{expression}`, which this test gives no value")
         };
         let script = step(&ci, "Select and run tests for the changed files", value);
-        // The runs asked for are those of this branch, whatever characters its name holds.
-        let asked = "case \"$*\" in *' -f branch=a&b#c '*) ;; *) exit 1 ;; esac";
+        // The runs asked for are those of this branch, whatever characters its name holds, and of
+        // a push: a pull request's names a commit it did not measure as it is.
+        let asked = "for of in 'branch=a&b#c' event=push; do\n\
+                     case \"$*\" in *\" -f $of \"*) ;; *) exit 1 ;; esac\ndone";
         write_script(&bin.join("gh"), &format!("{asked}\n{gh}"));
         let calls = tmp.join("calls");
         let _ = std::fs::remove_file(&calls);

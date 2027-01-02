@@ -153,9 +153,11 @@ jobs:
             # nothing ever measured: a change under `src/` would then read as "no core change" and
             # reach a green check having never met the suite. Standing on the last green instead
             # means a cancelled run leaves the base where it is, and its delta is picked up by
-            # whichever run follows.
+            # whichever run follows. The runs of a pull request are left out: each measures the
+            # merge of its branch against the branch it targets, and says nothing of the commit it
+            # names.
             BASE=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs" \
-              -f branch="$GITHUB_REF_NAME" -f status=success -F per_page=1 \
+              -f branch="$GITHUB_REF_NAME" -f event=push -f status=success -F per_page=1 \
               --jq '.workflow_runs[0].head_sha' 2>/dev/null || true)
           fi
 
