@@ -894,6 +894,13 @@ server serves one application, not every launch on the machine.
 allow_insecure_http = true
 ```
 
+Be clear about what you give up. Over plaintext, anyone on the network path can replace the artefact
+in flight, and the replacement is what gets pinned, unpacked and put on the cage's `PATH`. The
+content hash still does its job, and its job is narrower than it looks: it binds the pin to whatever
+arrived first, which is not the same as binding it to your publisher. `sbx config show` reports the
+effective value and the layer that set it, so a project that opened plaintext fetching is visible
+without reading three files.
+
 One path the switch deliberately does not reach: the asset URL a `deb:github:<owner>/<repo>` or
 `appimage:github:<owner>/<repo>` locator picks. That URL is a field in a release document `sbx`
 fetched from `api.github.com` over TLS, so it was chosen by GitHub and not by your config, and a
@@ -924,21 +931,14 @@ store (see [Signed apt indexes](#signed-apt-indexes) below). So does a `deb:gith
 publisher uploaded and gives it from `api.github.com`, which is not the server the asset comes from.
 It catches an asset altered on the way, and says nothing of who uploaded it. An asset whose release
 publishes none, as older releases do, pins on first sight like every other backend, and that first
-sight is the fetch this section is about: the pin then records what arrived, which is the same limit
-the paragraph below describes for a URL you wrote as plaintext yourself.
+sight is the fetch this section is about: the pin then records what arrived, which is the limit
+described above for a URL you wrote as plaintext yourself.
 
 Such a redirect is not a reason to distrust your lock. It takes a publisher whose own redirect chain
 leaves TLS, a misconfiguration on their side rather than something an attacker can introduce, and it
 costs nothing after the first fetch: every later build refuses anything that does not match the pin.
 Redirects are ordinary here and are not themselves the problem: a GitHub `latest/download` URL is
 one, and it stays on `https://`.
-
-Be clear about what you give up. Over plaintext, anyone on the network path can replace the artefact
-in flight, and the replacement is what gets pinned, unpacked and put on the cage's `PATH`. The
-content hash still does its job, and its job is narrower than it looks: it binds the pin to whatever
-arrived first, which is not the same as binding it to your publisher. `sbx config show` reports the
-effective value and the layer that set it, so a project that opened plaintext fetching is visible
-without reading three files.
 
 ### Signed apt indexes
 
