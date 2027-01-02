@@ -72,14 +72,14 @@ impl super::lens::Event for ExecEvent {
     }
 
     /// The fixed fields are `key=value` tokens; `cmd` is emitted **last** and taken verbatim by the
-    /// reader (the command carries spaces). Both free-form fields reach the ring already stripped of
-    /// control characters ([`ExecRing::push_verdict`]), so neither can inject a second line — the
-    /// stripping is the ring's, not each producer's, because the two that push here (the `/proc`
-    /// observer and the seccomp enforcer) are written apart and only one of them used to do it.
+    /// reader (the command carries spaces). Both free-form fields reach the ring already stripped
+    /// of control characters ([`ExecRing::push_verdict`]), so neither can inject a second line —
+    /// the stripping is the ring's, not each producer's, because the two that push here (the
+    /// `/proc` observer and the seccomp enforcer) are written apart.
     ///
-    /// `by=` appears only when a caller was read, which keeps every line a policy deciding by target
-    /// alone produces byte-for-byte what it produced before — and the reader ignores tokens it does
-    /// not know, so neither side has to be the newer one.
+    /// `by=` appears only when a caller was read, so a line a policy deciding by target alone
+    /// produces carries none — and the reader ignores tokens it does not know, so neither side has
+    /// to be the newer one.
     fn format_line(&self) -> String {
         let by = match self.caller.is_empty() {
             true => String::new(),

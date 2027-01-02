@@ -553,8 +553,8 @@ fn engine_probe(path: &Path) -> EngineProbe {
         {
             return EngineProbe::Absent;
         }
-        // Anything else is a binary this probe could not look at, which is not an absence: read
-        // as one, an override behind a directory sbx may not search was replaced by the next tier
+        // Anything else is a binary this probe could not look at, which is not an absence: read as
+        // one, an override behind a directory sbx may not search would be replaced by the next tier
         // in silence, the substitution an override is refused to prevent.
         Err(e) => {
             errln!(

@@ -3,11 +3,9 @@
 #
 # WHAT PROBLEM THIS SOLVES. A prebuilt package (`deb:`, `appimage:`, `tarball:`, `binary:`) is a
 # vendor's binary, autoPatchelf'd against a library set when it is built. A vendor that adds a
-# native module linking a library the set does not carry breaks the build, and nothing in this
-# repository notices until someone launches the app: Claude Desktop 4.23118.0 shipped a module
-# linking `libpipewire-0.3.so.0`, and its `.deb` stopped building the day `sbx upgrade` rolled it.
-# `catalogue.yml` asks whether each package can still be *found*; this asks whether it still
-# *builds*.
+# native module linking a library the set does not carry breaks the build, and nothing else in this
+# repository notices until someone launches the app. `catalogue.yml` asks whether each package can
+# still be *found*; this asks whether it still *builds*.
 #
 # HOW. A release-free build of sbx imports the shipped groups, bundles and apps into throwaway
 # homes, then launches each app whose resolved packages include a prebuilt one, without a display

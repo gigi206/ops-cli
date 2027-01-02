@@ -952,13 +952,10 @@ fn every_named_table_example_uses_real_keys() {
                         for key in row.keys() {
                             // A sub-table is a nested family of its own (`[task.x.secret]`,
                             // `[app.x.network]`) — and it is named by the parent struct's own
-                            // field, so it is already in `fields` and needs no exception. The
-                            // exception that used to stand here excused *every* key whose value
-                            // was a table, which is the shape a mistyped section takes:
-                            // `[task.db-query.bogus]` read as a nested family nobody had to
-                            // declare. Measured both ways on an injected one, it passed with the
-                            // exception and is caught without it, while the shipped pages stay
-                            // green either way.
+                            // field, so it is already in `fields` and needs no exception. One that
+                            // excused *every* key whose value is a table would excuse the shape a
+                            // mistyped section takes: `[task.db-query.bogus]` would read as a
+                            // nested family nobody has to declare.
                             if !fields.contains(key) {
                                 let at = path.display().to_string();
                                 offenders.push(format!("{at}: [{family}.{entry_name}] `{key}`"));
@@ -1378,11 +1375,11 @@ fn no_document_offers_an_upgrade_target_the_parser_refuses() {
 /// [`crate::help::subcommands_of`] rather than a literal kept here, so the code declares the set and
 /// the prose is checked against it — neither is written from the other.
 ///
-/// **Narrow on purpose.** The same check over every verb with subcommands was measured and refused:
-/// 13 verbs document a subcommand as a table row or a section heading instead of an enumeration
-/// (`sbx config get`, `sbx plugins install`, `sbx net deny` and 18 more), which is legitimate prose,
-/// not drift. `app` is the verb that carries an explicit ordered enumeration in both places, so it
-/// is the one that can be checked exactly rather than approximately.
+/// **Narrow on purpose.** The same check over every verb with subcommands would refuse legitimate
+/// prose: many document a subcommand as a table row or a section heading instead of an enumeration
+/// (`sbx config get`, `sbx plugins install`, `sbx net deny`), which is not drift. `app` is the verb
+/// that carries an explicit ordered enumeration in both places, so it is the one that can be
+/// checked exactly rather than approximately.
 ///
 /// **"Both places" means the two enumerations, not the whole page.** The reference page also opens
 /// with a synopsis block listing each subcommand's grammar, and this says nothing about it: deleting
@@ -2017,8 +2014,7 @@ fn each_literal_of_a_line_is_read_on_its_own() {
 /// at message text, so all three were found by reading a terminal rather than the tree.
 ///
 /// The rule has to separate prose from alignment, because a run of spaces is also how a report
-/// lines its columns up and that must go on working. Three conditions, each measured against this
-/// tree before being written down:
+/// lines its columns up and that must go on working. Three conditions tell them apart:
 ///
 /// * the literal carries no `\n`. One that renders several lines is aligning them, which is what
 ///   the help pages and the `sbx task` usage do.
@@ -2288,7 +2284,7 @@ fn a_brace_in_a_string_does_not_hold_a_skipped_region_open() {
 /// behind, the block silently becomes the *next* item's documentation — and the compiler, clippy
 /// and `mise run rustdoc` all stay green, because the block still parses and its intra-doc links
 /// still resolve. Only a reader notices, and only if they happen to read that item's prose against
-/// its code. Forty-seven such blocks had accumulated when this test was written.
+/// its code.
 ///
 /// What makes it catchable is the other half of the same event: the severed block leaves its
 /// rightful owner with no documentation at all. So this checks presence, in the spirit of the rest
@@ -2336,9 +2332,8 @@ fn every_module_level_item_carries_a_doc_comment() {
 ///
 /// A doc line that reaches the margin ended *because it wrapped*; a short one ended because its
 /// author ended the paragraph. Both can close a sentence, and only the second is a paragraph break,
-/// so the length is what tells one from the other. Measured rather than guessed: 283 adjacent pairs
-/// in `src/` close a sentence on a full-width line and continue in the same paragraph, against 110
-/// that closed it short. Without this bound the check would flag all 393 and be unusable.
+/// so the length is what tells one from the other. Without this bound the check would flag every
+/// sentence that happens to end on a full-width line.
 const DOC_WRAP: usize = 96;
 
 /// Sentence-ending abbreviations, which end in a period without ending a sentence.

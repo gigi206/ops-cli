@@ -9863,17 +9863,17 @@ fn a_dry_run_from_a_project_never_launched_creates_no_project() {
 
 #[test]
 fn a_flake_package_builds_host_side_into_the_shared_store_and_a_fresh_project_reuses_it() {
-    // The load-bearing proof of the `flake:` backend's host-side build: a `flake:` package is now
-    // built HOST-SIDE into the shared store — like a `nix:` attribute, not in-cage into the
-    // per-project store — so it lands ONCE and is seeded into every project (no per-project rebuild).
+    // The load-bearing proof of the `flake:` backend's host-side build: a `flake:` package is built
+    // HOST-SIDE into the shared store — like a `nix:` attribute, not in-cage into the per-project
+    // store — so it lands ONCE and is seeded into every project (no per-project rebuild).
     // Two teeth:
     //   * after a launch, the flake's output is in the SHARED store (`<data>/sbx/store/nix/store/
-    //     …hello…`), which the old in-cage build (into the per-project store only) never touched;
+    //     …hello…`), which an in-cage build (into the per-project store only) would never touch;
     //   * a SECOND, fresh project declaring the same flake runs `hello` too. The shared store is
     //     content-addressed, so what it runs is the build the first one left there.
     // The ref is rev-pinned in its URL, so nix evaluates it purely (no github round-trip). The build
-    // fetches over the HOST network (host-side, like `nix:`/`deb:`), so it needs no cage allowlist —
-    // which also removes the "a flake whose build self-fetches is blocked under the allowlist" wall.
+    // fetches over the HOST network (host-side, like `nix:`/`deb:`), so it needs no cage allowlist,
+    // and one that fetches for itself is not blocked by it.
     // Short tags keep the egress socket under `SUN_LEN`. Skips (never fails) without sandbox or network.
     let proj_a = TmpDir::prefixed("r", "flka-proj");
     let proj_b = TmpDir::prefixed("r", "flkb-proj");
@@ -9927,7 +9927,7 @@ fn a_flake_package_builds_host_side_into_the_shared_store_and_a_fresh_project_re
     );
 
     // Teeth 1: the flake output is in the SHARED store (host-side build), not only a per-project
-    // store — the old in-cage build never wrote the shared store, so its presence proves the swap.
+    // store, which is the only one an in-cage build would write.
     let shared_store = data
         .path()
         .join("sbx")
@@ -11188,8 +11188,9 @@ fn in_background(launch: &mut Command, data: &Path) -> (std::process::Child, Pat
 }
 
 /// Wait for the payload of the background session `agent` to satisfy `ready`, and fail once the
-/// session has ended without it or the deadline has passed: the host has just run a cage, so a session that does not come up is a
-/// defect of the launch. The failure quotes what the launch said and the processes it left.
+/// session has ended without it or the deadline has passed: the host has just run a cage, so a
+/// session that does not come up is a defect of the launch. The failure quotes what the launch said
+/// and the processes it left.
 fn wait_for_payload(
     what: &str,
     agent: &mut std::process::Child,

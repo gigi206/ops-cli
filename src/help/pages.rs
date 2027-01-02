@@ -22,8 +22,7 @@ const EGRESS_RULE_ARG: &str = "an egress rule. A bare host (or `https://host`) i
 ///
 /// Its `proc` twins read *enforcing* session(s) and are deliberately not this string: a proc rule
 /// only reaches a session under `[proc]`, and `proc allow` carries a caveat of its own. Those two
-/// differ from each other by exactly that caveat, which was measured rather than assumed before
-/// leaving them apart.
+/// differ from each other by exactly that caveat.
 const EGRESS_SESSION_OPT: &str = "load the rule into the live overlay of the running session(s) instead of a config file (writes nothing, no re-trust); the proxy folds it into its effective policy, so it takes effect immediately on any filtering-posture session (allowlist, denylist, ask). It dies with the session. Scopes to the current project by default";
 
 /// What `--for` does on a verb that loads a rule into running sessions, for the network and for

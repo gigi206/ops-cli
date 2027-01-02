@@ -545,12 +545,11 @@ const RECORD_TRUNCATED_NOTE: &[u8] = b"truncated=1\n";
 
 /// The largest record [`read_record_with`] will hold in memory.
 ///
-/// [`RECORD_MAX_BYTES`] bounds what the writer emits, and the reader used to take that for its own
-/// bound. It is not one: the writer's ceiling describes files sbx produced, while the reader opens
-/// whatever is at the path — a file another process on the host left there, or one an older sbx
-/// wrote to a directory since inherited. A ceiling the reader enforces itself holds for both, and a
-/// file past it is reported the way an outrun session already is, with its tail declared missing
-/// rather than read.
+/// [`RECORD_MAX_BYTES`] bounds what the writer emits, which is no bound for the reader: the
+/// writer's ceiling describes files sbx produced, while the reader opens whatever is at the path —
+/// a file another process on the host left there, or one another sbx wrote. A ceiling the reader
+/// enforces itself holds for both, and a file past it is reported the way an outrun session is,
+/// with its tail declared missing rather than read.
 const RECORD_READ_MAX: u64 = RECORD_MAX_BYTES + RECORD_TRUNCATED_NOTE.len() as u64;
 
 /// How many finished sessions' records one lens directory keeps.

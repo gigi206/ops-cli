@@ -397,12 +397,11 @@ fn capture_one_request(
         //
         // Not politeness: a body not read above — a `chunked` one, or bytes past the
         // `Content-Length` — is still sitting unread, and the head loop's `BufReader` is dropped
-        // with whatever it had read ahead. Closing a socket
-        // that holds unread received data makes Linux send an RST rather than a FIN, and an RST
-        // discards whatever this end had queued to send — including the response just written. It
-        // fires only when the response has not yet been delivered, which is why it surfaced as a
-        // test that failed once in tens of runs with the proxy reporting an upstream that closed
-        // without answering.
+        // with whatever it had read ahead. Closing a socket that holds unread received data makes
+        // Linux send an RST rather than a FIN, and an RST discards whatever this end had queued to
+        // send — including the response just written. It fires only when the response has not yet
+        // been delivered: a test would fail now and then, with the proxy reporting an upstream that
+        // closed without answering.
         let _ = tls.sock.set_read_timeout(Some(Duration::from_secs(30)));
         let mut rest = Vec::new();
         let _ = tls.read_to_end(&mut rest);
@@ -4280,11 +4279,11 @@ fn an_interim_1xx_is_relayed_and_the_real_response_is_framed_after_it() {
     );
 }
 
-/// The framing decides how long to read, never what to forward: a head this proxy cannot
-/// delimit falls back to relaying until the upstream closes — exactly what this path did before
-/// it framed anything. Teeth: the upstream declares BOTH framings (the classic desync
-/// ambiguity) and then closes, and the body still arrives whole rather than being cut or refused.
-/// The body is longer than the length beside it, so neither framing would have let it all through.
+/// The framing decides how long to read, never what to forward: a head this proxy cannot delimit
+/// falls back to relaying until the upstream closes. Teeth: the upstream declares BOTH framings
+/// (the classic desync ambiguity) and then closes, and the body still arrives whole rather than
+/// being cut or refused. The body is longer than the length beside it, so neither framing would
+/// have let it all through.
 #[test]
 fn an_ambiguously_framed_response_still_relays_whole() {
     let (addr, upstream_ca, up) = spawn_upstream(

@@ -340,12 +340,10 @@ fn limiter(limits: &Limits, layout: Option<&crate::store::Layout>) -> Result<Lim
             LimiterMiss::Absent
         });
     };
-    // `systemd-run --user` needs a *reachable* user manager, not merely a named
-    // runtime dir: a detached, cron, or post-logout context can inherit
-    // `XDG_RUNTIME_DIR` while the manager is gone. Require it to answer so a dead
-    // session degrades to no-limits rather than hard-failing the launch on a
-    // `systemd-run` that cannot register a scope — the launch must never regress
-    // where it previously worked.
+    // `systemd-run --user` needs a *reachable* user manager, not merely a named runtime dir: a
+    // detached, cron, or post-logout context can inherit `XDG_RUNTIME_DIR` while the manager is
+    // gone. Require it to answer so a dead session degrades to no-limits rather than hard-failing
+    // the launch on a `systemd-run` that cannot register a scope.
     let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") else {
         return Err(LimiterMiss::NoScope);
     };

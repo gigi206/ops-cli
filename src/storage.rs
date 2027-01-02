@@ -1132,10 +1132,9 @@ fn tally(entries: &[u8]) -> io::Result<Space> {
 /// the kernel's own queue ([`discard_queue`]) has listed a part of.
 ///
 /// The two counters are independent and agree only to within a few megabytes — btrfs's own
-/// per-block-group totals against the host's block accounting for the image — so the image can
-/// read *smaller* than the data inside it. Measured right after a successful `fstrim`: 5.3 MiB
-/// under, stably. What that shortfall means depends on the host filesystem, which is why it is
-/// passed in:
+/// per-block-group totals against the host's block accounting for the image — so the image can read
+/// *smaller* than the data inside it, right after a successful `fstrim` for one. What that
+/// shortfall means depends on the host filesystem, which is why it is passed in:
 ///
 /// - one that cannot compress: the counters simply crossed, and the honest reading is that there
 ///   is nothing left to reclaim — `Some(0)`, not a vanished line at the very moment the volume is
@@ -1150,11 +1149,10 @@ pub(crate) fn reclaimable_bytes(
     match host_bytes.checked_sub(used_on_device) {
         Some(gap) => Some(gap),
         None if host_may_compress => None,
-        // A crossing is two accountings of the same thing disagreeing at rounding scale — the
-        // measured one was 0.04% of the volume. Past a thousandth, the shortfall is not skew but
-        // something wrong (a miscount, a truncated image), and answering "nothing to reclaim"
-        // with confidence would be worse than answering nothing. Relative rather than a byte
-        // count, so the rule holds for a volume of any size.
+        // A crossing is two accountings of the same thing disagreeing at rounding scale. Past a
+        // thousandth, the shortfall is not skew but something wrong (a miscount, a truncated
+        // image), and answering "nothing to reclaim" with confidence would be worse than answering
+        // nothing. Relative rather than a byte count, so the rule holds for a volume of any size.
         None if used_on_device - host_bytes <= used_on_device / 1000 => Some(0),
         None => None,
     }
@@ -1240,9 +1238,7 @@ pub(crate) fn space(mount_point: &Path) -> io::Result<Space> {
 /// **Its figure is not what the host will get back**, which is why callers take it as a signal
 /// rather than an amount. It counts free space *eligible* for discard, including regions already
 /// punched out of the image — the kernel keeps the running total of those skipped in the sibling
-/// `discard_bytes_saved`. Measured live on a volume where 800 MiB had just been deleted: the queue
-/// read 1 178 042 368 and the host got 838 860 800 back. [`reclaimable_bytes`] is the figure that
-/// tracks the return.
+/// `discard_bytes_saved`. [`reclaimable_bytes`] is the figure that tracks the return.
 ///
 /// `None` where the kernel keeps no such list (mounted without async discard, or an older kernel)
 /// and where there is nothing queued, which are reported alike: both mean nothing is pending.

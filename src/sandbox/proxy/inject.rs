@@ -968,8 +968,8 @@ pub(crate) struct Credentials {
     /// How many times this launch's declared set has been replaced. Not a version of the values and
     /// never derived from them: it is a counter, so nothing about a credential can be read back out
     /// of it. It exists for the upstream pool, whose key is exact in *rules* — which injections a
-    /// request carries — and was therefore equal across a refresh: a connection parked while the old
-    /// value was in flight stayed on offer to a request carrying the new one. Counting the
+    /// request carries — and would be equal across a refresh: a connection parked while the old
+    /// value was in flight would stay on offer to a request carrying the new one. Counting the
     /// replacements makes the key exact in generations too, without putting a secret in it.
     generation: std::sync::atomic::AtomicU64,
     /// The launch's `[redact] min_len`. Held because [`Credentials::observe`] builds needles of its

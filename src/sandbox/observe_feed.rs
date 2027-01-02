@@ -13,14 +13,15 @@
 //! descendants in host pid-space (the same vantage point [`crate::observe`] and `sbx proc ls` use),
 //! so a `/proc` walk from that root sees the whole tree. No privilege, no cage cooperation.
 //!
-//! [`Observation`] assembles both lenses — each with its own ring, control socket + serve thread, and
-//! observer — and unlinks the sockets on drop; it is the observe analogue of the egress guard, and the
-//! same substrate the later seccomp user-notification enforcement will reuse. The two lenses degrade
-//! **independently**: a failure to stand one up warns and leaves the other running.
+//! [`Observation`] assembles both lenses — each with its own ring, control socket + serve thread,
+//! and observer — and unlinks the sockets on drop; it is the observe analogue of the egress guard,
+//! and enforcement stands on rings and sockets of the same kind, which it builds itself. The two
+//! lenses degrade **independently**: a failure to stand one up warns and leaves the other running.
 //!
-//! Honest limit: the exec poll only sees a process that outlives a tick, so very short-lived commands
-//! are missed. Precise, per-`execve` capture (and the blocking that rides on it) is the seccomp
-//! user-notification path, a later increment; these feeds are the cheap, unprivileged first cut.
+//! Honest limit: the exec poll only sees a process that outlives a tick, so very short-lived
+//! commands are missed. Precise, per-`execve` capture, and the blocking that rides on it, is the
+//! seccomp user-notification path's ([`super::proc_enforce`]); these feeds are the cheap,
+//! unprivileged ones.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::net::UnixListener;
@@ -120,9 +121,9 @@ pub(crate) fn blanked(c: char) -> bool {
 ///   tool pool's install cage (`taskpool`) and the cages that build an image (`distro::build`), which
 ///   write to the supervisor's terminal or session log without a parser in between.
 ///
-/// Each of those was, at some point, a place a caged process could write a line of its own. Narrowing
-/// what this replaces, or moving it somewhere a caller stops finding it, reopens all of them at once
-/// and nothing will fail to say so — a forged line is well-formed by construction.
+/// Each of those is a place where a caged process could otherwise write a line of its own:
+/// narrowing what this replaces, or moving it somewhere a caller stops finding it, opens all of
+/// them at once and nothing will fail to say so — a forged line is well-formed by construction.
 ///
 /// One more caller depends on the cut rather than on the cleaning: [`crate::notify::Block::key`]
 /// builds the notifier's repeat memory, kept for the whole session, from a refusal's subject and

@@ -713,11 +713,11 @@ pub(crate) struct SandboxGrant {
     /// resource behind it.
     ///
     /// The narrowest grant in this struct, and the only one that can take something away: a
-    /// resolver that reads a password store needs the gpg-agent to decrypt, and the way to reach
-    /// one used to be `allow_paths` on the agent's own socket — every operation the agent can
-    /// perform, signing included. Naming a broker here binds the *filtered* socket at that same
-    /// address instead, so the tool finds what it always looked for and the connection carries
-    /// only what `[broker.<name>] allow` admits.
+    /// resolver that reads a password store needs the gpg-agent to decrypt, and `allow_paths` on
+    /// the agent's own socket would grant every operation the agent can perform, signing included.
+    /// Naming a broker here binds the *filtered* socket at that same address instead, so the tool
+    /// finds what it always looked for and the connection carries only what `[broker.<name>] allow`
+    /// admits.
     ///
     /// Both sides consent: the manifest asks by name, and the grant is answered only where a
     /// **global** `[broker.<name>]` binds that name to a host resource. A name nothing binds is a
@@ -990,10 +990,10 @@ impl PluginRegistry {
         // handing each namespace a different plugin under one name.
         //
         // The sweep reads the conflict map as well as the two indexes, because `claim` *removes* an
-        // ambiguous key from its index: a name already ambiguous within one type is no longer there
-        // to be compared against the other, so the other type's claimant stayed live under a name
-        // every surface reports as ambiguous. Two brokers and one signer named `foo` left
-        // `sign = "foo"` resolving to that signer.
+        // ambiguous key from its index: a name already ambiguous within one type is not there to be
+        // compared against the other, whose claimant would stay live under a name every surface
+        // reports as ambiguous. Two brokers and one signer named `foo` would leave `sign = "foo"`
+        // resolving to that signer.
         // A resolver claims its **scheme**, so two of them are never ambiguous to the resolution
         // path. They are ambiguous everywhere a *name* is what a config writes: `[plugin.<name>]
         // env` is applied to every plugin whose `name` matches, and that table is where a token
@@ -1795,9 +1795,8 @@ impl Expansion {
 /// intentionally: this resolver allowlist rejects *any* stray `$`, whereas a `binds` source keeps
 /// a literal `$` past the head (a real mount path may contain one). Keep them separate.
 ///
-/// `field` is the manifest key the entry came from, because two of them come here: `allow_paths`
-/// and `mask_paths`. Every refusal used to say `allow_paths`, so a bad `mask_paths` entry sent its
-/// author to look at the wrong list.
+/// `field` is the manifest key the entry came from, because two of them come here, `allow_paths`
+/// and `mask_paths`: a refusal names the list its author has to look at.
 fn expand_allow_path(field: &str, raw: &str, exp: &Expansion) -> Result<Option<PathBuf>, String> {
     if raw.is_empty() {
         return Err(format!("an `{field}` entry is empty"));

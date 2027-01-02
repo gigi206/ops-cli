@@ -332,9 +332,8 @@ fn add_watch(inotify: BorrowedFd<'_>, dir: BorrowedFd<'_>) -> io::Result<i32> {
 /// one-time warning latches, and when it has to end.
 ///
 /// They travel together through every step of a watch — adding a subtree, resolving one event,
-/// walking a read buffer, running the loop — because they are one thing. Naming it is what retires
-/// the `#[allow(clippy::too_many_arguments)]` the event handler used to need, and all of them
-/// already moved into the watch thread together.
+/// walking a read buffer, running the loop — because they are one thing. Named, they are one
+/// argument of each step, and move into the watch thread together.
 struct Watcher {
     fd: OwnedFd,
     root: PathBuf,

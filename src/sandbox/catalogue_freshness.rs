@@ -3,7 +3,7 @@
 //! **The problem this exists for.** A shipped profile can name a package its vendor no longer
 //! publishes: a `deb:github:<owner>/<repo>` source resolves through the latest release's `.deb`
 //! asset for the host's architecture, and a vendor that stops attaching assets leaves the app
-//! impossible to launch or upgrade. Nothing else in this repository asks a vendor anything: the `every_shipped_*` guards
+//! impossible to launch or upgrade. The ordinary suite cannot tell: the `every_shipped_*` guards
 //! read files, and a file cannot say that the thing it points at is gone.
 //!
 //! **Why it cannot live in the ordinary suite.** Every check here is a network call to a third
@@ -27,20 +27,14 @@
 //! so are the locators that name no vendor to ask ([`Check::NotAsked`]). A locator of any other
 //! form fails the ordinary suite until it is given a check, or a reason to have none.
 //!
-//! **What calibrated it, and it was not a fabricated mutation.** The first armed run reported
-//! exactly two packages broken — `amp` and `deepseek-harness` — and nothing else, out of the
-//! catalogue's fifty-eight resolutions. Both were real, both had been found by hand hours earlier,
-//! and the run reproduced them from the profiles alone. It also exposed a fault of its own: it asked
-//! mise the bare question where the cage asks an exempted one, so it would have kept calling those
-//! two broken after they were fixed. The `mise:` arm now sets the same
-//! `accepts_fresh_releases` exemption the launch sets, and the run is green on all fifty-eight.
+//! **It asks mise the question the cage asks.** The `mise:` arm sets the same
+//! `accepts_fresh_releases` exemption the launch sets: a bare question would call a package broken
+//! whose only release is a fresh one, which the cage installs.
 //!
-//! **What it does not check, measured on the day it was written.** Three of the seven apps broken
-//! that day would have survived this module. `deepseek-harness`, `sigit` and `reasonix` resolved
-//! their version perfectly and failed at *install*; `junie` and `openfox` resolved and installed and
-//! failed at *launch*. Only launching an app catches those, and launching 71 of them is a different
-//! run with a different budget. This module answers one question, and the prose above is what keeps
-//! its green from being read as a wider one.
+//! **What it does not check.** An app can resolve its version perfectly and fail at *install*, or
+//! resolve and install and fail at *launch*. Only launching it catches those, and launching every
+//! app is a different run with a different budget. This module answers one question, and this
+//! paragraph is what keeps its green from being read as a wider one.
 
 use std::collections::BTreeMap;
 use std::process::Command;

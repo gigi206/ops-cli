@@ -32,11 +32,11 @@
 //! needs these messages to check it. Destination scoping therefore exists today, enforced by
 //! OpenSSH's agent, and sbx's job is to let it through intact.
 //!
-//! Measured, both directions, through this broker: toward the permitted host the constrained key is
+//! Both directions hold through this broker: toward the permitted host the constrained key is
 //! offered and signs; toward any other, the agent withholds it from the *bound* identities answer
 //! entirely, so it is never even offered. An **unbound** listing still shows it — which is what
-//! [`admission`] reads, so a constrained key is admitted at launch like any other and the constraint
-//! bites at use rather than at admission.
+//! [`admission`] reads, so a constrained key is admitted at launch like any other and the
+//! constraint bites at use rather than at admission.
 
 use super::binds::ExtraBind;
 use super::sshagent_control::{AgentKind, AgentRing};
@@ -188,9 +188,9 @@ const ASKPASS_PATHS: &[&str] = &[
 ///
 /// A separate value, and one that is *given* the helper rather than finding it, because the arm
 /// that matters most cannot otherwise be reached by a test: [`ASKPASS_PATHS`] is a fixed list no
-/// environment shadows, so a host that has a helper installed — every host these tests run on —
-/// can never exercise the refusal. Deciding here also means the search happens once, where the
-/// launch used to run it twice and could in principle get two answers.
+/// environment shadows, so a host that has a helper installed — every host these tests run on — can
+/// never exercise the refusal. Deciding here also means the search happens once, so a launch cannot
+/// get two answers from it.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Confirmation {
     /// `confirm` was not asked for. The broker runs, and signs without prompting.

@@ -1,9 +1,7 @@
 //! The fixture directory every integration suite creates its trees under.
 //!
-//! One definition rather than twenty. Each suite used to carry its own `struct TmpDir` — the same
-//! four-line type, differing only in the prefix it stamped on a directory name — and the copies had
-//! already drifted into eight shapes, only one of which capped the tag. A rule about where fixtures
-//! live is worth nothing if it has to be re-stated per suite to hold.
+//! One definition rather than one per suite: copies of the same four-line type drift, and a rule
+//! about where fixtures live is worth nothing if it has to be re-stated per suite to hold.
 //!
 //! The root itself comes from [`fixture_root`], included here rather than linked because an
 //! integration test is its own crate and cannot see into the binary. A suite that needs the root for

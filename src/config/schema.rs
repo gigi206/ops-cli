@@ -607,8 +607,8 @@ pub(crate) struct RawBundle {
     pub(crate) binary: BTreeMap<String, RawResolve>,
     /// Every key of this bundle sbx does not know, kept for the reason [`RawApp::rest`] gives and
     /// sharpened by this table's own doc: a bundle deliberately carries no `cmd` and no posture. A
-    /// `cmd` or a `gui` written here is exactly the mistake the design invites, and it used to be
-    /// indistinguishable from not writing one.
+    /// `cmd` or a `gui` written here is exactly the mistake the design invites, and unkept it could
+    /// not be told from not writing one.
     #[serde(flatten)]
     pub(crate) rest: BTreeMap<String, RawIgnored>,
 }
@@ -2289,15 +2289,14 @@ pub(crate) struct NetworkTable {
     pub(crate) dns_cache_ttl: Option<u64>,
     /// Whether the egress proxy may carry a request over an upstream connection an earlier request
     /// left behind, instead of opening and validating a new one every time. **On by default**; set
-    /// it to `false` to make every request open and validate its own. It changes nothing about which
-    /// requests are permitted: a reused connection is offered only to a request going to the same
-    /// host and port **and** carrying the same injected credentials, and only after a response that
-    /// ended exactly where its framing said it would. What it buys is the TLS handshake, which
-    /// dominates the cost of a small request: measured in a cage against a CDN, 7.4 ms per request
-    /// against 24.5 ms without it, over two thousand. The residual it accepts: an upstream may close
-    /// a reusable connection at any moment, and a request the proxy must not send a second time (a
-    /// `POST`, a `PATCH`) gets a `502` (`upstream-closed`) instead of a response, leaving the choice
-    /// to repeat it with the client. Trusted/global-only like the rest of the table.
+    /// it to `false` to make every request open and validate its own. It changes nothing about
+    /// which requests are permitted: a reused connection is offered only to a request going to the
+    /// same host and port **and** carrying the same injected credentials, and only after a response
+    /// that ended exactly where its framing said it would. What it buys is the TLS handshake, which
+    /// dominates the cost of a small request. The residual it accepts: an upstream may close a
+    /// reusable connection at any moment, and a request the proxy must not send a second time (a
+    /// `POST`, a `PATCH`) gets a `502` (`upstream-closed`) instead of a response, leaving the
+    /// choice to repeat it with the client. Trusted/global-only like the rest of the table.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) pool: Option<bool>,
     /// How long a connection may sit idle before the egress proxy lets it go, as a duration
@@ -2773,8 +2772,9 @@ fn node_of(item: &toml_edit::Item) -> Option<Node<'_>> {
 /// tables answers with its elements, as `[n]` steps.
 ///
 /// Descending into the array is what keeps one mistyped element from costing its siblings: in
-/// `[[secret."host"]]`, the search used to stop at the host, and the removal then took every
-/// credential declared for it, where the same mistake in a single `[secret."host"]` costs one field.
+/// `[[secret."host"]]`, a search that stopped at the host would have the removal take every
+/// credential declared for it, where the same mistake in a single `[secret."host"]` costs one
+/// field.
 fn keys_at(doc: &toml_edit::DocumentMut, path: &[String]) -> Option<Vec<String>> {
     let mut node = Node::Table(doc.as_table());
     for step in path {
@@ -2871,7 +2871,7 @@ fn with_location<T: serde::de::DeserializeOwned>(
 ///
 /// The offending key is found by the same elimination [`locate_type_error`] uses for the message,
 /// removed, and the document re-parsed. Each removal is reported through `dropped`, with the path
-/// and the line, so the field that went is named as loudly as the file used to be.
+/// and the line, so the field that goes is named as loudly as a refused file is.
 ///
 /// The limit is written rather than hidden: elimination can only name a culprit when removing
 /// **one** key makes the document parse. A file with two type errors is not recovered, and it
@@ -3504,7 +3504,7 @@ allow = \"github.com\"
     }
 
     /// A key that TOML must quote is named the way TOML quotes it, so the path in a notice reads
-    /// back as the keys it names: a quote inside a key used to close the quoting around it.
+    /// back as the keys it names, a quote inside one of them included.
     #[test]
     fn a_dropped_path_quotes_a_key_the_way_toml_does() {
         let text = "[env]\nA = \"1\"\n[secret.\"a\\\"b.c\"]\nfrom = 5\n";

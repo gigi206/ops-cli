@@ -529,12 +529,10 @@ pub(super) use crate::sandbox::deadline::Deadlined;
 
 /// How much the relay moves per read/write on the inspected path.
 ///
-/// Sized by measurement rather than by habit. On a loopback upstream the inspected relay moved
-/// ~1300 MiB/s at 8 KiB and ~1490 MiB/s at 64 KiB, while the raw L4 splice — which does not use this
-/// buffer — stayed flat across both, so the gain is the syscall count falling and not the machine
-/// drifting. Going larger buys little: what remains is the TLS record work either side of the copy,
-/// which no chunk size removes. Heap-held rather than a stack array, so a connection thread's frame
-/// does not grow with it.
+/// Larger than the 8 KiB of habit, because the inspected relay moves more per second as the syscall
+/// count falls. Going larger buys little: what remains is the TLS record work either side of the
+/// copy, which no chunk size removes. Heap-held rather than a stack array, so a connection thread's
+/// frame does not grow with it.
 pub(super) const RELAY_CHUNK: usize = 64 * 1024;
 
 /// Copy exactly `n` bytes from `r` to `w`; a short read is an error (a truncated body).
@@ -1066,9 +1064,9 @@ enum BodyState {
 /// unchanged, and so is what the cage receives; only the moment the proxy stops reading moves.
 ///
 /// Malformed framing discovered mid-body **degrades to [`BodyState::ToEof`]** rather than erroring:
-/// by then some bytes are already relayed, and cutting the response would turn an upstream's framing
-/// bug into a truncation the cage blames on sbx. The bytes that revealed the problem are relayed too,
-/// so the degraded path is byte-for-byte the close-delimited relay this code did before it framed.
+/// by then some bytes are already relayed, and cutting the response would turn an upstream's
+/// framing bug into a truncation the cage blames on sbx. The bytes that revealed the problem are
+/// relayed too, so the degraded path is byte for byte the relay of a body its close delimits.
 pub(super) struct FramedBody<R> {
     inner: R,
     state: BodyState,

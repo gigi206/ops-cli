@@ -144,11 +144,10 @@ enum Side {
 
 /// Every plane a **listing** should read: the one named, or all of them.
 ///
-/// A read-only listing across sessions is strictly better than the refusal it replaces. Ambiguity is
-/// only dangerous where it decides *what runs* — `run` and `stop` still make the caller name one,
-/// because guessing there would run a real command with a real credential, or end someone else's
-/// invocation. Reading answers no such question, and a reader with two sessions open was being told
-/// to go and pick one before being shown anything at all.
+/// A read-only listing across sessions is strictly better than a refusal. Ambiguity is only
+/// dangerous where it decides *what runs*: `run` and `stop` make the caller name one, because
+/// guessing there would run a real command with a real credential, or end someone else's
+/// invocation. Reading answers no such question, so a reader with two sessions open is shown both.
 fn planes_for(id: Option<&str>, verb: &str, side: Side) -> Result<Vec<Plane>, ExitCode> {
     refuse_host_side_in_a_cage(verb, side)?;
     if let Some(one) = env_plane(id, verb)? {
@@ -254,10 +253,9 @@ fn no_sessions(verb: &str) -> ExitCode {
 ///
 /// The socket the cage advertises is the crossing one, which offers the inventory and the
 /// invocations and nothing else: the log, what is running, and the stop are deliberately elsewhere
-/// (`task_control::serve_host` states why). Without this, [`env_plane`] handed those verbs the
-/// crossing socket anyway — `side` is not a thing it looks at — and the caller got `err unknown
-/// command` for a verb that is not missing but withheld. The listing verbs went that way while the
-/// acting ones were refused here, from one rule written twice.
+/// (`task_control::serve_host` states why). Without this, [`env_plane`] would hand those verbs the
+/// crossing socket anyway — `side` is not a thing it looks at — and the caller would get
+/// `err unknown command` for a verb that is not missing but withheld.
 ///
 /// It is the message that changes, not the boundary: the host socket is never bound into a cage, so
 /// nothing in there could reach these verbs however it asked.

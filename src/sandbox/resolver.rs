@@ -539,10 +539,10 @@ fn drain<R: io::Read + Send + 'static>(
 /// **What is bounded is the wait, not the process** — and the difference is the whole design.
 ///
 /// Killing what sbx spawned does not end the wait, because a pipe stays open as long as *anything*
-/// holds its write end: a shell that forks a helper, sops that forks gpg. Measured, not assumed —
-/// killing `sh -c 'sleep 30'` and then reading to EOF takes thirty seconds, because `sleep`
-/// inherited the descriptor and outlived its parent. So the process is killed *and* the readers
-/// are abandoned where they stand, and the call returns on time whatever still holds the pipe.
+/// holds its write end: a shell that forks a helper, sops that forks gpg. Killing
+/// `sh -c 'sleep 30'` and then reading to EOF takes thirty seconds, because `sleep` inherited the
+/// descriptor and outlives its parent. So the process is killed *and* the readers are abandoned
+/// where they stand, and the call returns on time whatever still holds the pipe.
 ///
 /// The kill goes through a **pidfd**. It pins one process, so it cannot land on whatever inherited
 /// a pid — and the resolver cage, whose `--die-with-parent` init is the process being signalled,
@@ -631,11 +631,10 @@ fn output_within_armed_by(
     if !exited {
         let _ = crate::session::send_signal(pidfd, libc::SIGKILL);
         if leads_group {
-            // The pidfd ends one process, and for some commands that is not the same as ending
-            // what they started. Measured on `git clone`: SIGKILL on git leaves the
-            // `git-remote-https` helper it forked running, still blocked on the connection that
-            // caused the timeout, with nothing left to notice its parent is gone. A caller that
-            // asked for its own group gets the group.
+            // The pidfd ends one process, and for some commands that is not the same as ending what
+            // they started: SIGKILL on a `git clone` leaves the `git-remote-https` helper it forked
+            // running, still blocked on the connection that caused the timeout, with nothing left
+            // to notice its parent is gone. A caller that asked for its own group gets the group.
             end_group();
         }
     }
@@ -1191,9 +1190,8 @@ type ClosureMemo = std::sync::Mutex<std::collections::BTreeMap<ClosureKey, Vec<P
 ///
 /// Every secret resolves in its own cage, and each cage composes its own grant, so a task naming
 /// several secrets of one scheme reaches this path once per secret asking the identical question.
-/// Measured on one host, `nix-store --query --requisites` on a nix `pass` costs 55 ms and returns
-/// 157 paths, against 5 ms for the whole bubblewrap cage around it: the query, not the sandbox, is
-/// what a second secret of the same scheme was paying for.
+/// Walking a closure costs more than the whole bubblewrap cage around it, and it is what a second
+/// secret of the same scheme would pay for again.
 ///
 /// What is kept is a list of store paths, and the distinction matters here in particular. The task
 /// plane holds no credential beyond one command on purpose, and that rule is not weakened by this:
@@ -1237,15 +1235,15 @@ fn nix_closure_once(
 /// Every store path a nix-installed program needs, itself included, or an error naming why the
 /// question could not be answered.
 ///
-/// A `pass` from nix is a wrapper script whose shebang is a store path and whose helpers are
-/// more of them; a `keepassxc-cli` from nix links against a Qt closure. Binding the resolved
-/// file alone leaves both unable to start, which is why manifests used to grant the **whole**
-/// store to run one program. `nix-store -qR` names exactly the paths that program needs, so the
-/// grant becomes the closure rather than the store.
+/// A `pass` from nix is a wrapper script whose shebang is a store path and whose helpers are more
+/// of them; a `keepassxc-cli` from nix links against a Qt closure. Binding the resolved file alone
+/// leaves both unable to start, and granting the **whole** store to run one program is far more
+/// than it needs. `nix-store -qR` names exactly the paths that program needs, so the grant is the
+/// closure rather than the store.
 ///
-/// Fails rather than falling back to binding nothing. A silent fallback would reproduce the trap
-/// this repository already paid for once: a binary that is present and executable and still dies
-/// at `execve`, surfacing as a bare exit 127 with nothing pointing at the cause.
+/// Fails rather than falling back to binding nothing. A silent fallback would give a binary that is
+/// present and executable and still dies at `execve`, surfacing as a bare exit 127 with nothing
+/// pointing at the cause.
 ///
 /// `nix_store` is the binary the query runs, `None` where none resolved. The caller resolves it,
 /// so a test can hand in one of its own.
@@ -1333,8 +1331,8 @@ fn is_store_entry(entry: &str) -> bool {
 /// file whose libraries stay outside, and the cage answers `cannot execute: required file not
 /// found`: an error from the dynamic loader that names neither the missing library nor the reason.
 ///
-/// Measured on this machine: Homebrew's `curl` needs 24 libraries under `/home/linuxbrew`, while
-/// `/usr/bin/curl` needs none outside the userland the cage already has.
+/// Homebrew's `curl` needs libraries under `/home/linuxbrew`, for one, while `/usr/bin/curl` needs
+/// none outside the userland the cage already has.
 fn cage_can_load(path: &Path) -> bool {
     ["/usr/", "/bin/", "/sbin/", NIX_STORE]
         .iter()
@@ -1532,11 +1530,10 @@ fn cage_spec(
     }
 
     // The store paths a nix-installed program needs, each at the location its own interpreter line
-    // and library references name, which is the only place they can be found. This is what a
-    // manifest used to buy by granting the entire store: the closure is what the program actually
-    // reads, and nothing else in the store comes with it. Source and destination differ for a
-    // program sbx provisioned, whose content lives under sbx's own store root while every reference
-    // inside it names `/nix/store` — see [`nix_closures`].
+    // and library references name, which is the only place they can be found: the closure is what
+    // the program actually reads, and nothing else in the store comes with it. Source and
+    // destination differ for a program sbx provisioned, whose content lives under sbx's own store
+    // root while every reference inside it names `/nix/store` — see [`nix_closures`].
     for (src, dest) in closure {
         mounts.push(Mount::RoBindTry {
             src: src.clone(),
@@ -2519,9 +2516,8 @@ mod tests {
             return;
         }
         // The case the closure exists for. A nix `pass` is a wrapper script whose shebang is a
-        // store path, so binding the resolved file alone leaves it unable to start — which is why
-        // the manifest used to grant the whole store. Nothing here grants /nix/store: if the
-        // closure were not bound, this exec would fail.
+        // store path, so binding the resolved file alone leaves it unable to start. Nothing here
+        // grants /nix/store: if the closure were not bound, this exec would fail.
         let (_dir, p) = fake_resolver_with(
             "pass --help >/dev/null 2>&1; echo started=$?",
             SandboxGrant {

@@ -898,8 +898,7 @@ fn install_step_notice(
 /// user actually has, and answering it should not require knowing which backend the app's profile
 /// declares.
 ///
-/// It used to roll two channels and merely *name* the rest, on the ground that the other backends
-/// rewrite a project-wide lock. That limit is gone: the roll takes a selector now, so a narrowed
+/// A backend that rewrites a project-wide lock rolls too: the roll takes a selector, so a narrowed
 /// run resolves only what the named app declares and leaves the lock's other entries — and its
 /// prune — alone.
 pub(crate) fn app_upgrade_cmd(args: &[OsString]) -> ExitCode {
@@ -939,8 +938,7 @@ fn declares_a_flake_package(cfg: &config::Resolved, name: &str) -> bool {
 /// The launchable apps whose bundles carry an install step, named once and in a stable order.
 ///
 /// One selector, so nothing that reasons about this set can disagree with anything else about which
-/// apps ride an install step. It served two notes until `all` began running the steps itself, which
-/// left the question "what did `all` leave out?" with no answer to give.
+/// apps ride an install step.
 fn apps_with_install_steps(cfg: &config::Resolved) -> Vec<&str> {
     let mut apps: Vec<&str> = cfg
         .apps

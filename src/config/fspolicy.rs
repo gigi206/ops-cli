@@ -63,11 +63,10 @@ impl FsPolicy {
     /// a layer said nothing about `[fs]`.
     ///
     /// It differs from [`FsPolicy::is_empty`] exactly on the fields that close a file without a
-    /// mount, and the difference is load-bearing. Measured on the shipped binary when the override
-    /// plane asked the mount question instead of this one: `--config 'fs.scan = [...]'` protected
-    /// nothing at all, while the same table written in a `.sbx.toml` refused the file, and adding an
-    /// unrelated `deny` to the same blob made the scan work again. The warnings fired on both
-    /// planes, so the table looked wired while the launch saw none of it.
+    /// mount, and the difference is load-bearing: an override plane that asked the mount question
+    /// instead of this one would have `--config 'fs.scan = [...]'` protect nothing at all, where
+    /// the same table in a `.sbx.toml` refuses the file, and the warnings would fire on both planes
+    /// all the same.
     ///
     /// The policy is destructured exhaustively rather than read field by field: a field added here
     /// and forgotten is a table dropped in silence, and on this table silence means the thing the

@@ -200,9 +200,9 @@ fn add_inner(
 /// Through [`read_store_file`], like the catalogue and the signature. This is a root file of a
 /// freshly cloned, entirely untrusted repository, and it is read **earlier than either of them** —
 /// before any signature exists to check — so it is the read that most needs the guard, not the one
-/// that can do without it. A plain `read_to_string` followed the leaf symlink and had no ceiling: a
-/// `pubkey -> /dev/zero` in a store repository read until the host ran out of memory, and a
-/// `pubkey -> /dev/urandom` never returned at all.
+/// that can do without it. A plain `read_to_string` would follow the leaf symlink with no ceiling:
+/// a `pubkey -> /dev/zero` in a store repository would be read until the host ran out of memory,
+/// and a `pubkey -> /dev/urandom` would never return at all.
 fn read_repo_pubkey(checkout: &Path) -> Result<[u8; 32], String> {
     let bytes = read_store_file(
         &checkout.join(REPO_PUBKEY),

@@ -3508,8 +3508,8 @@ mod tests {
         // the question `sbx test proc` exists to answer, so the set cannot be offered as the answer.
         "program",
         // A name that does not exist yet: the one an import is being given. Offering the installed
-        // apps would name exactly the values the parser refuses, which is what the plain `<name>`
-        // spelling used to do here.
+        // apps, as the plain `<name>` spelling does, would name exactly the values the parser
+        // refuses.
         "new-name",
         // A filesystem label, which names a mount point rather than anything sbx keeps a list of.
         "fs-label",

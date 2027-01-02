@@ -66,9 +66,9 @@ use std::time::{Duration, Instant};
 /// How many mounts `[fs]` may cost a launch before it says the cost is getting real.
 ///
 /// Each mask is one bind, as is each directory held in place above one ([`holding_dirs`]), and
-/// bubblewrap re-reads `/proc/self/mountinfo` per bind, so the launch
-/// cost grows with the *square* of the count — measured at 32 ms for 100 masks and 384 ms for 500.
-/// The cure is always the same and is in the message: name the directory instead of its files.
+/// bubblewrap re-reads `/proc/self/mountinfo` per bind, so the launch cost grows with the *square*
+/// of the count. The cure is always the same and is in the message: name the directory instead of
+/// its files.
 const MASK_WARN: usize = 64;
 
 /// How many mounts `[fs]` may cost a launch at all. Past this the wait is seconds and an argv

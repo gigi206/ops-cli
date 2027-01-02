@@ -181,9 +181,10 @@ pub(super) fn count_host_secrets(hosts: &BTreeMap<String, RawHostSecrets>) -> us
 ///
 /// The comparison is over **every** header each declaration writes, not the one it is named by. A
 /// signed declaration's `header` is only the first its plugin's manifest lists, so two signers for
-/// one host whose manifests differ in that first header and agree on a later one read as unrelated
-/// and both went on the wire — which is the exact collision this function exists to prevent, on the
-/// declarations most likely to produce it (a signer writes several headers by design).
+/// one host whose manifests differ in that first header and agree on a later one would read as
+/// unrelated and both go on the wire — which is the exact collision this function exists to
+/// prevent, on the declarations most likely to produce it (a signer writes several headers by
+/// design).
 ///
 /// One declaration can supersede several at once, and that is not an edge case: a signer writes a
 /// whole list of headers, so an entry writing `X` and an unrelated entry writing `Y` — which do

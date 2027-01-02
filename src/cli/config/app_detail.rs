@@ -809,9 +809,8 @@ pub(super) fn render_app_detail(
 ///
 /// `own` arrives already rendered (each entry carries its own spans), because what identifies an
 /// entry differs per collection — a variable's name, a bind's path and mode, a package's name and
-/// backend. Measured before choosing to join them on one line: across every shipped bundle and
-/// profile the widest of these is six packages and four variables, so they fit. The allowlist,
-/// whose rules run to seventy characters each, is listed one per line instead.
+/// backend. They are few and short, so they are joined on one line. The allowlist, whose rules run
+/// long, is listed one per line instead.
 ///
 /// The inherited tail is dim (those entries live in the baseline `sbx config show`) and is dropped
 /// when there are none: `· inherits 0 baseline` is a sentence about nothing.

@@ -89,12 +89,12 @@ pub(crate) fn wrap(
     // the persistent home's db holds exactly one. Each session's CA shares the same subject DN with
     // a different key, so several accumulated entries collide on NSS issuer lookup and Chromium
     // rejects the current MITM cert (`ERR_CERT_AUTHORITY_INVALID`) — the accumulation is NOT
-    // harmless. This purge is a delete-then-add, superseding the earlier content-keyed nickname that
-    // kept every session's CA to avoid a concurrency race: frequent total breakage in a persistent
-    // home outweighs that race. Residual (accepted): a concurrent SECOND launch of the same app can
-    // delete the CA of the first, still-running instance from the shared db; that instance may then
-    // fail *new* TLS validations until its next restart (Chromium plausibly caches trust at startup,
-    // so an already-running instance may be unaffected). Rare regardless, because these are
+    // harmless. A nickname keyed by the content would spare a concurrent launch and keep every
+    // session's CA, and that frequent total breakage in a persistent home outweighs the race.
+    // Residual (accepted): a concurrent SECOND launch of the same app can delete the CA of the
+    // first, still-running instance from the shared db; that instance may then fail *new* TLS
+    // validations until its next restart (Chromium plausibly caches trust at startup, so an
+    // already-running instance may be unaffected). Rare regardless, because these are
     // single-instance GUI apps (a second `sbx app <name>` hands off to the running one rather than
     // starting a second cage).
     let script = format!(
@@ -232,8 +232,8 @@ mod tests {
                 "{bare} is run by name, which the cage's PATH decides: {script}"
             );
         }
-        // `-N` only when the db is absent, and every certutil step reads /dev/null so an
-        // existing-db confirmation prompt can never hang a tty-less launch (the bug this guards).
+        // `-N` only when the db is absent, and every certutil step reads /dev/null, so an
+        // existing-db confirmation prompt can never hang a tty-less launch.
         assert!(script.contains("[ -f \"$sbx_db/cert9.db\" ] ||"));
         assert_eq!(script.matches("</dev/null").count(), 3);
         assert!(

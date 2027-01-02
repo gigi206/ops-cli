@@ -141,10 +141,9 @@ fn list_sessions(json: bool) -> ExitCode {
     // `detached` session has a log for `sbx session logs` to read.
     //
     // Rendered by the shared table renderer rather than by a local width calculation, because a
-    // listing that reads differently from verb to verb is one the reader has to re-learn each
-    // time — and because that renderer measures a cell in characters. This one measured bytes,
-    // on the assumption that cage slugs and app names are ASCII, so a non-ASCII app label
-    // mis-padded every following column.
+    // listing that reads differently from verb to verb is one the reader has to re-learn each time
+    // — and because that renderer measures a cell in characters. Cage slugs and app names need not
+    // be ASCII, and a width counted in bytes would mis-pad every column after one that is not.
     style::print_table(
         &["NAME", "KIND", "MODE", "PID", "AGE", "PROJECT"],
         &[
@@ -654,7 +653,7 @@ fn tail_start(path: &Path, n: usize, floor: u64, end: u64) -> std::io::Result<u6
 /// to the surface rather than to this function.
 ///
 /// `Err` is the line to print when the registry cannot be read. Whether the session runs is then
-/// not known, and is not answered as "exited": that ended a `--follow` at exit 0 with "nothing
+/// not known, and is not answered as "exited", which would end a `--follow` at exit 0 with "nothing
 /// further will be written" about a session that may still be writing.
 fn session_is_live(data_dir: &Path, id: u32) -> Result<bool, String> {
     crate::asked_sessions(data_dir).map(|sessions| sessions.iter().any(|s| s.pid == id))

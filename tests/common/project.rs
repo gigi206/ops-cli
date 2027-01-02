@@ -1,10 +1,9 @@
 //! One project under test, and the redirected homes a verb reads around it.
 //!
-//! Five suites (`app`, `config`, `net`, `path`, `projects`) each drove the host-side verbs the same
-//! way: a temporary working directory, the three XDG bases pointed away from the developer's own,
-//! and an `sbx` spawned with all four applied. Each carried its own `struct Fixture` for it, and
-//! the five had already drifted — one forgot to pin the locale, one built a `Command` where the
-//! next built an `Output`, and only one could run a verb from outside the project.
+//! The suites that drive the host-side verbs do it one way: a temporary working directory, the
+//! three XDG bases pointed away from the developer's own, the locale pinned, and an `sbx` spawned
+//! with all of them applied, from inside the project or outside it. One copy of that per suite
+//! would drift.
 //!
 //! The redirection is the point, not a convenience: a suite that misses one of the three bases
 //! reads the developer's real global config, trust store or app homes, and then passes or fails on

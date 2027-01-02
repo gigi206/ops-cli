@@ -313,9 +313,9 @@ pub(crate) fn wrap_command(
     // `nodelay` on every TCP address the forwarder owns. The cage's side of a request is loopback
     // TCP, and a proxy answers a request as a head and then a body — two writes. With Nagle on, the
     // second waits for the first to be acknowledged, which on a connection that stays open is a
-    // delayed ACK away. It cost tens of milliseconds per request, measured, and nothing at all to
-    // remove: these are localhost sockets carrying an agent's traffic, where latency is the whole
-    // budget and there is no congestion for Nagle to protect anyone from.
+    // delayed ACK away. Removing it costs nothing: these are localhost sockets carrying an agent's
+    // traffic, where latency is the whole budget and there is no congestion for Nagle to protect
+    // anyone from.
     let preamble = format!(
         "{socat} {HALF_CLOSED} TCP-LISTEN:{port},bind=127.0.0.1,fork,reuseaddr,nodelay \
          UNIX-CONNECT:{uds} </dev/null >/dev/null 2>&1 & {tcp_forwarders}{ready}",
@@ -404,10 +404,10 @@ fn await_listeners(patterns: &[String]) -> String {
         .iter()
         .map(|p| format!("case $sbx_t in *{p}*) sbx_n=$((sbx_n+1));; esac; "))
         .collect::<String>();
-    // `$(<file)` is bash's own read, so the wait costs no process. Measured rather than assumed:
-    // `$(<file 2>/dev/null)` reads *nothing* — the redirection defeats the builtin form — so the
-    // group carries the silencing instead, which keeps a missing `/proc/net/tcp` from writing to the
-    // cage's stderr on its way to the iteration cap.
+    // `$(<file)` is bash's own read, so the wait costs no process. `$(<file 2>/dev/null)` reads
+    // *nothing* — the redirection defeats the builtin form — so the group carries the silencing
+    // instead, which keeps a missing `/proc/net/tcp` from writing to the cage's stderr on its way
+    // to the iteration cap.
     format!(
         "{{ sbx_end=$((SECONDS+5)); while [ $SECONDS -lt $sbx_end ]; do sbx_t=$(</proc/net/tcp); sbx_n=0; \
          {cases}[ $sbx_n -ge {want} ] && break; done; }} 2>/dev/null; "
@@ -972,7 +972,7 @@ pub(crate) fn start(
         )?;
         // Applied before the proxy is built, so no request is ever served against the policy as it
         // stood while a credential was still expected to resolve. Empty under an aborting launch
-        // whose declarations are all required — the case that used to have its own branch here.
+        // whose declarations are all required.
         let withdrawn = kept.denied.clone();
         policy.deny_also(kept.denied);
         (kept.injections, kept.watched, kept.declarations, withdrawn)
@@ -1043,10 +1043,8 @@ pub(crate) fn start(
     // batch roll (`sbx upgrade`) stands up one cage per app in a single process, each with its own
     // proxy. The transient names above survive that on their own — a cage's socket is unlinked when
     // its guard drops, before the next cage opens one — but this file is written to be kept, so
-    // every cage after the first was overwriting the counters of the cage before it, and a
-    // fifty-app roll persisted the last app's alone. Measured: an `sbx upgrade all` left one file,
-    // tagged with the last app in the loop and holding no host at all, while the run's earlier
-    // cages had recorded real traffic.
+    // without the sequence every cage after the first would overwrite the counters of the cage
+    // before it, and the roll would persist the last app's alone.
     //
     // The start-time probe can fail (a launch with no `/proc`, or a restrictive mount over it), and
     // the fallback must not produce a name that reads as an incarnation it is not: `stats-<pid>` and
@@ -1312,11 +1310,10 @@ pub(crate) fn start(
     // cryptic (it accuses the bundle, not sbx) and it takes a whole tool down, so it is not a risk
     // to run silently on a cage whose contents sbx does not choose.
     //
-    // They are not free: appended, the file runs to ~460 KB and 120 certificates, and a client that
-    // loads its store per connection pays for all of it. Measured in a cage, `curl` spends ~13 ms in
-    // its TLS phase against ~1.4 ms on the MITM CA alone, and Python's default context takes ~25 ms
-    // on the full file. `[network] ca_roots = false` buys that back for a cage whose tools are known
-    // not to make the check — a preference the splice arm above still overrides.
+    // They are not free: appended, the file holds every public root beside the proxy's own, and a
+    // client that loads its store per connection reads all of it each time.
+    // `[network] ca_roots = false` buys that back for a cage whose tools are known not to make the
+    // check — a preference the splice arm above still overrides.
     let roots_needed = splices_any || wants_ca_roots;
     write_session_ca(
         &ca_file,
@@ -3150,7 +3147,7 @@ mod tests {
     /// The default is a full, ordinary bundle: with every rule inspected the public roots verify
     /// nothing, but a one-certificate CA store is unusual enough that a client which sanity-checks
     /// its shape rejects the file and fails to start. `[network] ca_roots = false` trades that
-    /// safety for the ~460 KB and 120 certificates a client re-reads on every connection.
+    /// safety for a file a client re-reads on every connection.
     ///
     /// The splice arm is not a preference. A `tcp://` rule hands the stream through untouched, the
     /// client authenticates the real server itself, and the roots are the only thing that lets it —

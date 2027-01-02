@@ -736,9 +736,9 @@ pub(super) fn validate_notify(
 /// omitted `mode` is inherited, and a setting the layer below carried is named in a warning rather
 /// than kept. [`Layering::Amend`] is the one exception the repository intends, for a *mode-less*
 /// `[app.<name>.network]` project overlay: with no posture of its own such a table is not a policy
-/// but an addition to one, and replacing would silently drop the profile's rules — measured as
-/// three rules becoming one on a single `sbx net allow --app`. [`Layering::OneShot`] amends where it
-/// does, for a table a one-shot override carries.
+/// but an addition to one, and replacing would silently drop the profile's rules, on a single
+/// `sbx net allow --app`. [`Layering::OneShot`] amends where it does, for a table a one-shot
+/// override carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Layering {
     /// Rebuild from this table alone; warn about what the layer below carried and it does not.
@@ -1664,8 +1664,8 @@ pub(super) fn validate_open(
             }
         };
         // An absent `cmd` lands here rather than at the parse layer (see
-        // [`schema::RawOpenTable::cmd`]), so the entry that names no program is dropped alone —
-        // the whole layer used to go with it.
+        // [`schema::RawOpenTable::cmd`]), so the entry that names no program is dropped alone, and
+        // not the whole layer with it.
         let argv = cmd.map(schema::RawCmd::into_argv).unwrap_or_default();
         if argv.is_empty() {
             warnings.push(format!(
@@ -1768,8 +1768,8 @@ pub(super) fn validate_service(
             schema::RawService::Detailed(table) => (table.cmd, table.enable, table.ready),
         };
         // An absent `cmd` lands here rather than at the parse layer (see
-        // [`schema::RawServiceTable::cmd`]), so the entry that names no program is dropped alone —
-        // the whole layer used to go with it.
+        // [`schema::RawServiceTable::cmd`]), so the entry that names no program is dropped alone,
+        // and not the whole layer with it.
         let argv = cmd.map(schema::RawCmd::into_argv).unwrap_or_default();
         if argv.is_empty() {
             warnings.push(format!(

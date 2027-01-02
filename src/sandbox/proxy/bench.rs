@@ -1323,7 +1323,7 @@ fn h2_stream_cost() {
 }
 
 /// What a **refused** request costs the host, and whether that cost depends on the refusals before
-/// it. Nothing measured a refusal: every figure here prices a request that was forwarded.
+/// it. Every other figure here prices a request that was forwarded.
 ///
 /// It matters because a refusal is the cheapest thing an in-cage caller can ask for. A denied
 /// `http://` request is one plaintext line on a Unix socket: no TLS, no DNS, no upstream. So if the

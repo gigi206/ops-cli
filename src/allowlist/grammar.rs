@@ -839,10 +839,10 @@ fn parse_path_rule(
              concrete host or IP; use `re:` for a wildcard host)"
         ));
     }
-    // A query written into a path rule is silently dropped on the request side and kept on the
-    // rule's, so the rule matches the path alone while displaying a form that describes something
-    // narrower. `allow = ["files.test/exec?cmd=ls"]`, written to open one call, opened every query
-    // on `/exec` — and `sbx test net` printed the rule back with the query still on it. Refused
+    // A query written into a path rule is dropped on the request side, so a rule that kept it would
+    // match the path alone while displaying a form that describes something narrower:
+    // `allow = ["files.test/exec?cmd=ls"]`, written to open one call, would open every query on
+    // `/exec`, and `sbx test net` would print the rule back with the query still on it. Refused
     // here, beside the wildcard-host refusal above and for the same reason: a rule that cannot mean
     // what it says is an error its author should see, not a silent widening.
     if path.contains('?') {
@@ -933,10 +933,10 @@ fn parse_path_rule(
         ));
     }
     let subtree = path.ends_with("/*");
-    // A `*` anywhere but the trailing `/*` is a literal segment, and silently so: `deny =
-    // ["api.test/*/secrets"]`, written to close that page for every organisation, matched only the
-    // path that literally contains a star and refused nothing. That is a `deny` that reads as
-    // narrower than it is, which is the direction this grammar refuses everywhere else -- a
+    // A `*` anywhere but the trailing `/*` would be a literal segment, and silently so:
+    // `deny = ["api.test/*/secrets"]`, written to close that page for every organisation, would
+    // match only the path that literally contains a star and refuse nothing. That is a `deny`
+    // narrower than it reads, which is the direction this grammar refuses everywhere else -- a
     // wildcard host, an invalid port, an unsupported scheme and a query string are all errors their
     // author is shown. Refused here for the same reason, naming the two forms that do work.
     let literal = if subtree {
@@ -971,9 +971,8 @@ fn is_valid_hostname(h: &str) -> bool {
 /// allowed in a label as well.
 ///
 /// A rule cannot write the underscore, but a TLS server name may carry one, and the supervisor
-/// keeps it in a request host for that reason ([`is_request_host`]). So a CONNECT to `h_t.test`
-/// was taken to the policy while `http://h_t.test/` was refused as malformed, and
-/// `sbx test net` refused what the tunnel took.
+/// keeps it in a request host for that reason ([`is_request_host`]). A CONNECT to `h_t.test` is
+/// taken to the policy, so `http://h_t.test/` and `sbx test net` take it there too.
 fn is_valid_target_name(h: &str) -> bool {
     is_name_of(h, true)
 }

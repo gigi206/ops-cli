@@ -719,11 +719,10 @@ pub(crate) fn prepare(
     let nix_dir = super::cagedir::hold_under(&store_dir, "nix", DIR_MODE)?;
     load_db(engine, &shared_store, &store_dir, &nix_dir, &closure)?;
 
-    // Root the seeded paths so a later `nix-store --gc` against this store keeps the
-    // base userland and the project's tools while collecting only orphaned paths (a
-    // rolled-away flake build, an abandoned in-cage install). Without a root, gc would
-    // see the whole seed as dead and delete it; this also protects the base from an
-    // in-cage `nix-collect-garbage`, which previously could remove the unrooted seed.
+    // Root the seeded paths so a later `nix-store --gc` against this store keeps the base userland
+    // and the project's tools while collecting only orphaned paths (a rolled-away flake build, an
+    // abandoned in-cage install). Without a root, gc would see the whole seed as dead and delete
+    // it, and so would an in-cage `nix-collect-garbage`.
     gcroot_roots(&store_dir, roots)?;
 
     Ok(ProjectStore { store_dir })

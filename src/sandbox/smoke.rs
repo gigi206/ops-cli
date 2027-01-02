@@ -1,16 +1,15 @@
 //! A live preflight: launch a minimal sandbox through the real argv builder and
 //! ask the kernel whether the result is actually hardened.
 //!
-//! `doctor` used to decide the security boundary from a stand-in — a raw
-//! `unshare` in a forked child (still kept, as a launch's first answer and a
-//! failure classifier). A launch whose stand-in says no runs this probe before it
-//! refuses, since a path-profiled `bwrap` can keep capabilities that sbx's own
-//! process is denied. The decisive test is the one sbx itself performs at launch: feed
-//! [`super::argv::to_argv`] to the real `bwrap` and read `/proc/self/status` from
-//! inside. A successful launch reporting `CapEff=0` and `NoNewPrivs=1` proves the
-//! user namespace is capability-bearing more conclusively than the stand-in can —
-//! bubblewrap cannot nest the mount and pid namespaces on a cap-stripped userns,
-//! so reaching a hardened process at all means every layer worked.
+//! `doctor` decides the security boundary from this probe, and not from a stand-in, a raw `unshare`
+//! in a forked child, which is a launch's first answer and a failure classifier. A launch whose
+//! stand-in says no runs this probe before it refuses, since a path-profiled `bwrap` can keep
+//! capabilities that sbx's own process is denied. The decisive test is the one sbx itself performs
+//! at launch: feed [`super::argv::to_argv`] to the real `bwrap` and read `/proc/self/status` from
+//! inside. A successful launch reporting `CapEff=0` and `NoNewPrivs=1` proves the user namespace is
+//! capability-bearing more conclusively than the stand-in can — bubblewrap cannot nest the mount
+//! and pid namespaces on a cap-stripped userns, so reaching a hardened process at all means every
+//! layer worked.
 //!
 //! The probe binds host `/usr` only to give itself a userland to run in, and, where the host's
 //! `/bin/sh` resolves outside `/usr` (NixOS, or a cage running sbx), the store directory that shell

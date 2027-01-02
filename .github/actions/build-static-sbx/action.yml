@@ -5,12 +5,11 @@ description: >
 
 # WHY THIS IS AN ACTION AND NOT THREE COPIES.
 #
-# `release`, `nightly` and `latest` publish different things — a tagged asset, and two rolling
-# tags that are force-moved — but they build the SAME artifact, and they used to say so three
-# times. That is not a tidiness complaint: the toolchain versions live in these steps, and three
-# copies is how they drift. One of them once carried a zig three major versions from the one the
-# repository resolved locally, and nothing failed to report it, because a differently built binary
-# is still a binary. The build is written once here; what each workflow keeps is its own publish.
+# `release`, `nightly` and `latest` publish different things — a tagged asset, and two rolling tags
+# that are force-moved — but they build the SAME artifact. The toolchain versions live in these
+# steps, and a copy per workflow would drift with nothing to report it, because a differently built
+# binary is still a binary. The build is written once here; what each workflow keeps is its own
+# publish.
 #
 # The contract with the caller is the three files named by `asset`, left in the workspace: the
 # binary, `<asset>.sha256`, and `<asset>.cdx.json`, which lists what the binary is made of. The caller
@@ -161,8 +160,8 @@ runs:
 
     # Sanity gate: the default-feature unit suite must pass before minutes are spent bundling
     # engines. The sandbox e2e skip on a hosted runner, so this proves the unit surface only.
-    # `-D warnings` here matches what `ci.yml` compiles under: the three publish paths previously
-    # disagreed about it, and the loosest of them decided what shipped.
+    # `-D warnings` here matches what `ci.yml` compiles under, so what ships is held to what is
+    # tested.
     #
     # This runs for the runner's own architecture, which is why the caller pairs runner and target.
     # `ci.yml` is x86_64 only, so on an ARM runner this is the sole gate that compiles and runs the

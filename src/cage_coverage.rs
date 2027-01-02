@@ -150,12 +150,9 @@ fn a_test_path_is_read_through_any_test_module() {
 /// A CI filter that names a test which does not exist silences nothing, and says so to no one.
 ///
 /// `cargo test -- --skip <path>` treats a path matching no test as satisfied, so a filter keeps
-/// reading as though it still excludes something while the run it guards has quietly changed. That
-/// is not hypothetical here: the systemd dollar test was renamed in 358bd4b, five places were
-/// realigned in c0136ad, and the composite build action kept the old name because it had been
-/// written days earlier and nobody was looking at it. The filter had stopped excluding anything,
-/// and the only reason nothing broke is that the test also refuses itself on a host without a user
-/// session, which is a second mechanism doing the first one's job by accident.
+/// reading as though it still excludes something once the test it names has another name. The
+/// workflows and the composite actions that carry such filters are nowhere near the test, so
+/// nothing else says which of them a rename leaves behind.
 ///
 /// **The limit.** This reads fully qualified paths, which is what a live filter is written as. A
 /// bare function name in prose is not matched, because an unqualified identifier cannot be told

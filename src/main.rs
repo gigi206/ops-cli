@@ -36,19 +36,19 @@
         clippy::unreachable
     )
 )]
-// Rust ignores `SIGPIPE`, so a `print!` or `println!` whose write fails panics: `sbx version` into a
-// pipe whose reader had gone ended in `failed printing to stdout` and exit 101, and so did eight
-// other verbs measured the same way, on a pipeline the shell reports as having worked. Standard
-// output goes through [`out!`] and [`outln!`], which hold the discipline `cli::print_document`
-// states. Warned here, which `-D warnings` turns into the gate, so a bare one is a red build
-// wherever it is written. It replaces a source scan that held only the verbs rendering a whole
-// document (`config show` is 63 KiB on an ordinary project), while the line-by-line renderers, 365
-// calls, went unchecked. Scoped to `not(test)`: a test prints to its own captured output.
+// Rust ignores `SIGPIPE`, so a `print!` or `println!` whose write fails panics: `sbx version` into
+// a pipe whose reader has gone would end in `failed printing to stdout` and exit 101, on a pipeline
+// the shell reports as having worked. Standard output goes through [`out!`] and [`outln!`], which
+// hold the discipline `cli::print_document` states. Warned here, which `-D warnings` turns into the
+// gate, so a bare one is a red build wherever it is written, in a renderer that prints line by line
+// as in one that prints a whole document. Scoped to `not(test)`: a test prints to its own captured
+// output.
 #![cfg_attr(not(test), warn(clippy::print_stdout))]
 // The same gate for standard error. An `eprint!` whose write fails panics like a `print!`: with
-// stderr on `/dev/full` or a closed pipe, `sbx app show nope` exited 101 instead of the refusal's 2,
-// and a verb that only warned on its way to a success exited 101 too. Diagnostics go through
-// [`err!`] and [`errln!`], which drop a write that failed and leave the exit code to the verb.
+// stderr on `/dev/full` or a closed pipe, `sbx app show nope` would exit 101 instead of the
+// refusal's 2, and a verb that only warned on its way to a success would exit 101 too. Diagnostics
+// go through [`err!`] and [`errln!`], which drop a write that failed and leave the exit code to the
+// verb.
 #![cfg_attr(not(test), warn(clippy::print_stderr))]
 
 // Declared before every other module, and only for that reason: `macro_rules!` are textually
@@ -652,11 +652,10 @@ fn live_sessions(data_dir: &Path) -> Result<Vec<session::Session>, ExitCode> {
 /// stays with the caller: a verb that renders a *refusal* as a document still exits non-zero on it.
 ///
 /// Written through [`cli::print_document`] for the reason that function states: Rust ignores
-/// `SIGPIPE`, so a bare `println!` into a downstream that has gone away panics rather than ending.
-/// `sbx config show --json | head -1` reached `failed printing to stdout` and exit 101 on a
+/// `SIGPIPE`, so a bare `println!` into a downstream that has gone away panics rather than ending,
+/// and `sbx config show --json | head -1` would reach `failed printing to stdout` and exit 101 on a
 /// pipeline the shell reports as having worked. This is the one printer every `--json` verb ends
-/// with, so the discipline the human documents already carried belongs here rather than at each of
-/// them.
+/// with, so the discipline belongs here rather than at each of them.
 fn print_json<T: serde::Serialize>(verb: &str, view: &T) -> Result<(), ExitCode> {
     match serde_json::to_string_pretty(view) {
         Ok(doc) => {
@@ -3087,7 +3086,7 @@ mod tests {
 
     /// `sbx doctor` asks nix its version through the one bounded wait host-side steps share: a
     /// `nix` that hangs is killed at the deadline and reported as no version, rather than holding
-    /// the whole report. A `nix` that answers is read as before.
+    /// the whole report. A `nix` that answers is read.
     #[test]
     fn a_nix_that_does_not_answer_its_version_is_given_up_on() {
         use crate::testutil::{TmpDir, result_past_etxtbsy, write_script};

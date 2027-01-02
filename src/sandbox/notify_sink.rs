@@ -546,10 +546,9 @@ impl Toaster {
 struct WslToastSink {
     context: String,
     /// Whether the session check below has been made. It costs two interop round-trips, so it is
-    /// made once, and **after** the first announcement has already been delivered: made at
-    /// construction it sat in front of the delivery loop, and a launch short enough to finish
-    /// inside it lost its refusal entirely. Measured — a cage that refused a request and exited
-    /// announced nothing at all.
+    /// made once, and **after** the first announcement has been delivered: made at construction it
+    /// would sit in front of the delivery loop, and a launch short enough to finish inside it would
+    /// lose its refusal entirely.
     diagnosed: bool,
     toaster: Toaster,
 }

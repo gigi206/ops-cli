@@ -3207,9 +3207,7 @@ fn a_skip_printed_by_hand_is_read_in_each_way_it_is_written() {
 /// explaining where fixtures used to live is not a fixture.
 ///
 /// A third refusal points the other way, at this test rather than at the tree: an exception that no
-/// longer excuses anything fails too. The list is empty today because the last entry on it was
-/// measured rather than assumed — the reason it carried had gone stale, and the suite it named
-/// takes the shared root with every one of its tests still green.
+/// longer excuses anything fails too, so the list holds none whose reason has gone stale.
 #[test]
 fn every_fixture_root_is_the_shared_one() {
     // Empty, and meant to stay so. A suite that must root its fixtures in the workspace is named

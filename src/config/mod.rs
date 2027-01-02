@@ -2855,8 +2855,8 @@ fn resolve(
                     }
                     // `secret` is global-only for a sharper version of the same reason, so it is
                     // named for the same reason: the two fields are dropped side by side, and
-                    // saying so for one and not the other left a project author watching a
-                    // credential they had declared never reach the wire, with nothing said.
+                    // saying so for one and not the other would leave a project author watching a
+                    // credential they declared never reach the wire, with nothing said.
                     if table.secret.is_some() {
                         warnings.push(project_broker_secret_ignored(PROJECT_CONFIG, &name));
                     }
@@ -6719,9 +6719,9 @@ mod a_layer_replaces_only_what_it_declares {
     fn a_project_broker_table_that_sets_no_policy_leaves_the_global_one_standing() {
         // The split this table exists for: the global config says which host resource is exposed, a
         // trusted project says only what may be done with it. So a project table written for its
-        // `socket` — dropped, and named — declares nothing sbx reads, and as a bare list that was
-        // indistinguishable from `allow = []`: the global policy was replaced by an empty one and
-        // `sbx config` put the project's name against it.
+        // `socket` — dropped, and named — declares nothing sbx reads, and as a bare list it could
+        // not be told from `allow = []`: the global policy would be replaced by an empty one, with
+        // the project's name against it in `sbx config`.
         let r = layered(
             "[broker.gpg]\nsocket = \"/tmp/gpg.sock\"\nallow = [\"sign\"]\n",
             "[broker.gpg]\nsocket = \"/tmp/mine.sock\"\n",

@@ -392,10 +392,9 @@ fn load_layers(cwd: &Path, source: Source, layer: ProjectLayer<'_>) -> Resolved 
 /// without that check. A component replaced in between refuses the launch. On a bubblewrap with no
 /// `--bind-fd` the source goes by path and the window stays open, which the launch warns about.
 ///
-/// The launch writes the same about the project root, which it canonicalises too
-/// (`sandbox::binds`) and still mounts by path. The two used to disagree, one side claiming a pin
-/// and the other naming the race: one rule, one description of it, or a reader believes whichever
-/// they happen to open.
+/// The launch writes the same about the project root, which it canonicalises too (`sandbox::binds`)
+/// and still mounts by path: one rule, one description of it, or a reader believes whichever they
+/// happen to open.
 fn canonicalize_one(p: &Path, warnings: &mut Vec<String>) -> Option<PathBuf> {
     match p.canonicalize() {
         Ok(canon) => Some(canon),
@@ -1124,10 +1123,9 @@ pub(super) fn net_groups_with(coming: &BTreeMap<String, Vec<String>>) -> super::
 pub(crate) fn bundles() -> (BTreeMap<String, RawBundle>, Vec<String>) {
     let mut warnings = Vec::new();
     let (global, _refused) = read_global(&mut warnings);
-    // The unknown keys, named here rather than only where an app pulls the bundle in. That fold is
-    // the only place they were reported, so a bundle nobody references — one just written, which is
-    // when a misspelling is likeliest — was never read by it: `sbx bundle` listed the stray key as
-    // "a section" and said nothing was wrong with it.
+    // The unknown keys, named here too and not only where an app pulls the bundle in: that fold
+    // never reads a bundle nobody references, and one just written is when a misspelling is
+    // likeliest.
     for (name, bundle) in &global.bundle {
         warnings.extend(super::unknown_bundle_key_notes(bundle, name));
     }
@@ -3687,12 +3685,12 @@ pub(crate) fn is_valid_bundle_name(name: &str) -> bool {
 }
 
 /// Make the imported profile apps the sole source of the global app layer. A global app lives only
-/// as a profile file under `apps/<name>.toml` — an inline `[app.<name>]` in `sbx.toml` is forbidden
-/// (it used to shadow an entire imported profile: `cmd`/`packages`/`binds`/`env` and the profile's
-/// `[network]` all dropped, bricking the app). Any inline app present in the global config is
-/// therefore dropped inert with a warning of its own, and the profiles take its place
-/// unconditionally — there is exactly one declaration site, so no collision is possible. `load`
-/// stays infallible: a bad state reachable only by manual editing never wedges the sandbox.
+/// as a profile file under `apps/<name>.toml` — an inline `[app.<name>]` in `sbx.toml` is
+/// forbidden, since it would shadow an entire imported profile: its `cmd`/`packages`/`binds`/`env`
+/// and its `[network]`, all dropped. Any inline app present in the global config is therefore
+/// dropped inert with a warning of its own, and the profiles take its place unconditionally — there
+/// is exactly one declaration site, so no collision is possible. `load` stays infallible: a bad
+/// state reachable only by manual editing never wedges the sandbox.
 pub(super) fn merge_profile_apps(
     global: &mut RawConfig,
     profiles: BTreeMap<String, RawApp>,
@@ -4587,9 +4585,8 @@ mod tests {
     #[test]
     fn a_key_a_bundle_cannot_carry_is_named_against_the_app_that_used_it() {
         // A bundle deliberately holds no `cmd` and no posture, so writing one there is the mistake
-        // its own design invites — and it used to change nothing and say nothing. The warning lands
-        // on the app, because the app's author is who reads it and who is short of what they
-        // believed the bundle gave them.
+        // its own design invites, and it changes nothing. The warning lands on the app, because the
+        // app's author is who reads it and who is short of what they believed the bundle gave them.
         let mut b = bundle("a");
         b.rest = [
             ("cmd".to_string(), schema::RawIgnored),

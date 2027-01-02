@@ -691,9 +691,9 @@ fn a_log_head_or_dropped_count_that_does_not_parse_is_an_error() {
 
 /// A `LOG` is the verb alone, or with the one `after=<seq>` cursor its client sends.
 ///
-/// Anything else is refused. A verb that merely began `LOG` was read as one, and a cursor that did
-/// not read as none at all, which answered a follow read with the whole log: the egress plane
-/// refuses the same cursors for that reason.
+/// Anything else is refused. A verb that merely begins with `LOG` is another verb, and a cursor
+/// that does not read is not an absent one, which would answer a follow read with the whole log:
+/// the egress plane refuses the same cursors for that reason.
 #[test]
 fn a_log_request_that_is_not_one_is_refused() {
     let ask = |request: &str| {
@@ -1003,9 +1003,9 @@ fn a_started_plane_records_which_incarnation_owns_its_directory() {
 /// is creating.
 ///
 /// The session here reuses the pid of one that crashed: its directory is still there, stamped by
-/// the other incarnation (`u64::MAX`, as above). A sweep that read that stamp and then removed the
-/// directory did so in two steps, and a claim made between them lost its directory a moment after
-/// creating it.
+/// the other incarnation (`u64::MAX`, as above). A sweep reads that stamp and then removes the
+/// directory, in two steps: without the lock, a claim made between them would lose its directory a
+/// moment after creating it.
 #[test]
 fn a_sweep_waits_for_a_session_claiming_its_directory() {
     let data = TmpDir::new();
@@ -1039,8 +1039,8 @@ fn a_sweep_waits_for_a_session_claiming_its_directory() {
 
 /// A launch's own claim ([`claim_task_dir`]) holds against sweeps running beside it, round after
 /// round: every claim succeeds, and the directory it made is still there once it returns. Without
-/// the lock on both sides, some claims failed outright and some lost their directory to a sweep
-/// that had read the crashed incarnation's stamp just before.
+/// the lock on both sides, some claims would fail outright and some would lose their directory to a
+/// sweep that had read the crashed incarnation's stamp just before.
 #[test]
 fn a_claim_holds_against_sweeps_running_beside_it() {
     use std::sync::atomic::AtomicBool;

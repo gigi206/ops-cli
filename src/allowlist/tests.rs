@@ -1275,10 +1275,9 @@ fn the_catch_all_refusal_points_where_each_list_was_going() {
 
 #[test]
 fn the_catch_all_refusal_does_not_overclaim() {
-    // The message the `allow` slot once carried said a catch-all is something "an allowlist
-    // cannot express" — which `re:.*` disproves: it is accepted, and it does match every host.
-    // The refusal is a legibility guardrail, not a boundary, so the text must not claim a reach
-    // it has not got, and must name the escape hatch it leaves open.
+    // A catch-all is no thing an allowlist "cannot express": `re:.*` is accepted, and it does match
+    // every host. The refusal is a legibility guardrail, not a boundary, so the text must not claim
+    // a reach it has not got, and must name the escape hatch it leaves open.
     let err = classify("*").unwrap_err();
     assert!(
         !err.contains("cannot express"),
@@ -2117,7 +2116,7 @@ fn mute_covers_cleartext_port_80_and_is_transport_agnostic() {
     // and scheme, so a component-updater's cleartext `http://host:80` noise is muted by the same
     // `host` entry that mutes its `:443` traffic — the port is not load-bearing for `mute`.
     let policy = EgressPolicy::new(vec![], vec![]).with_mute(vec![rule("update.googleapis.com")]);
-    // :443 (TLS) — muted, as before.
+    // :443 (TLS) is muted.
     let p = Some("/service/update2/json");
     assert!(policy.muted("update.googleapis.com", 443, p, Some("POST")));
     // :80 (cleartext HTTP) is muted too.
@@ -2234,7 +2233,7 @@ fn display_round_trips_each_kind() {
         "https://internal.test:8000-8100"
     );
     assert_eq!(rule("github.com:*").to_string(), "https://github.com:*");
-    // {80,443} is no longer the default, so it now renders explicitly (sorted)
+    // {80,443} is not the default, so it renders explicitly (sorted)
     assert_eq!(
         rule("github.com:443,80").to_string(),
         "https://github.com:80,443"
@@ -2879,8 +2878,8 @@ fn port_zero_is_refused_wherever_a_port_is_read() {
 }
 
 /// A target names a host with an underscore as a CONNECT does: a rule cannot write one, but a TLS
-/// server name may carry one, so `h_t.test` was taken to the policy through a tunnel and refused
-/// as malformed in a URL. What no name can carry is still refused.
+/// server name may carry one, so `h_t.test` reaches the policy through a tunnel, and a URL that
+/// names it must reach it too. What no name can carry is refused.
 #[test]
 fn a_target_names_a_host_with_an_underscore_as_a_connect_does() {
     assert_eq!(parse_url_target("https://h_t.test/").unwrap().0, "h_t.test");

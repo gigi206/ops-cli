@@ -119,11 +119,11 @@ pub(super) const MAX_DETACHED: usize = 4;
 /// How many invocations may be live at once, detached or not.
 ///
 /// The reason this exists is that "an attached invocation is bounded by its caller waiting for it"
-/// counts callers, and the caller here is the *cage*: it reaches the plane over a socket it can open
-/// as many times as the plane will serve, and each connection blocks on an invocation of its own.
-/// So the wait bounds one invocation per connection and nothing at all per session, and what was
-/// left holding the line was the connection ceiling — a number sized for what a *connection* costs,
-/// standing in for a bound on what a *cage* costs.
+/// counts callers, and the caller here is the *cage*: it reaches the plane over a socket it can
+/// open as many times as the plane will serve, and each connection blocks on an invocation of its
+/// own. So the wait bounds one invocation per connection and nothing at all per session, and the
+/// connection ceiling is no bound either: it is sized for what a *connection* costs, not for what a
+/// *cage* costs.
 ///
 /// Twice [`MAX_DETACHED`]: an invocation costs the same whether or not anyone is waiting for it, so
 /// the number is of that order, and leaving room above the detached cap is what keeps a full

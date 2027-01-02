@@ -3123,9 +3123,9 @@ fn config_show_single_source_views_restrict_to_one_layer() {
 #[test]
 fn a_local_view_resolves_the_bundles_and_groups_a_project_names() {
     // `config show --local` reads no global config, but a project's `use` and `@<name>` name
-    // entries of the bundle and egress-group libraries, which live in directories of their own.
-    // The view called a reference the launch resolves undeclared, with a stop the launch does not
-    // make, and dropped the rules it expands to. A reference that names nothing is still named.
+    // entries of the bundle and egress-group libraries, which live in directories of their own. A
+    // reference the launch resolves is resolved here too, with the rules it expands to, and one
+    // that names nothing is still named.
     let fx = Project::new("cfg");
     fx.write_bundle("block", "deny = [\"tracker.example.com\"]\n");
     fx.write_group("ci", &["ci.example.com"]);
@@ -4625,9 +4625,9 @@ fn a_forced_bundle_import_names_what_it_dropped_and_keeps_the_bundle_it_replaced
         .path()
         .join("sbx/bundles/demo-agent.toml.replaced");
     assert!(kept.exists(), "the previous bundle must be kept");
-    // Owner-only, like the config it is a verbatim copy of. Written with `std::fs::write` it took
-    // the umask's mode instead, so the original stayed `0600` and its snapshot — carrying the same
-    // `[secret]` locators and per-machine rules — was readable by anyone with the directory.
+    // Owner-only, like the config it is a verbatim copy of: under the umask's mode the snapshot,
+    // which carries the same `[secret]` locators and per-machine rules, would be readable by anyone
+    // with the directory.
     {
         use std::os::unix::fs::PermissionsExt as _;
         let mode = std::fs::metadata(&kept).unwrap().permissions().mode() & 0o777;

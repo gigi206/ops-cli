@@ -290,12 +290,12 @@ fn observation_flags(cfg: &crate::config::Resolved, observe: bool) -> (bool, boo
 ///
 /// An [`Observation`](super::observe_feed::Observation) lives in host threads rooted on *this*
 /// process, so anything that starts one needs a live parent for the cage's lifetime — an `exec`
-/// would replace the supervisor out from under it and drop the socket, the ring and the poll
-/// thread on the floor. The decision used to be written against the `--observe` flag alone, which
-/// silently lost a config-declared `[proc] mode = "observe"`: the detached path started the
-/// observer and then exec'd it away (so `sbx proc logs` had nothing to read), and the foreground
-/// path never started one at all. Ask [`observation_flags`] — the same pair that decides whether
-/// to start the observer — so the two answers cannot disagree.
+/// would replace the supervisor out from under it and drop the socket, the ring and the poll thread
+/// on the floor. The `--observe` flag alone does not decide it: a config-declared
+/// `[proc] mode = "observe"` starts an observer too, which a detached path reading the flag alone
+/// would exec away (leaving `sbx proc logs` nothing to read) and a foreground one never start. Ask
+/// [`observation_flags`] — the same pair that decides whether to start the observer — so the two
+/// answers cannot disagree.
 ///
 /// `beside` is whether the launch does something else beside the cage or once it has exited, which
 /// needs this process alive just as an observer does: it looks at the project's git again

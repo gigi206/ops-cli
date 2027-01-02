@@ -80,12 +80,10 @@ const MAX_CONCURRENT_CONNS: usize = 512;
 /// parked before it notices and frees its port. Large enough that an idle port costs nothing —
 /// an idle listener wakes 50 times a second and does nothing else.
 ///
-/// It used to be a `thread::sleep` between non-blocking `accept()` calls, and then it bounded
-/// latency as well: nothing woke the loop when a connection arrived, so a peer that opened one
-/// just after a nap waited out the remainder before its first byte moved. Measured on the
-/// sequential arrivals an interactive caller makes — a browser, a `curl` — that was the whole
-/// interval on every connection rather than half of it on some, because the loop napped after
-/// serving each one and the next connection landed inside that nap.
+/// A nap between non-blocking `accept()` calls would bound latency as well: nothing would wake the
+/// loop when a connection arrives, so a peer that opened one just after a nap would wait out the
+/// remainder before its first byte moved, and the sequential arrivals an interactive caller makes —
+/// a browser, a `curl` — would each land inside the nap that follows the one before.
 const ACCEPT_POLL_MS: libc::c_int = 20;
 
 /// A running forward session's host-side resources: the per-launch directory (whose socket files
@@ -504,12 +502,12 @@ fn bridge(client: TcpStream, sock: &Path) -> io::Result<()> {
 /// (`proxy::splice::splice_copy`), and for the same reason.
 ///
 /// The half-close each direction sends on EOF is what a well-behaved peer needs, and it is not
-/// enough on its own: this used to spawn both copies and join both, so the bridge returned only
-/// when *both* directions had ended. A cage service that goes away (socat dies with the cage) EOFs
-/// the cage→host direction while a host client that is merely idle — a browser holding a keep-alive
-/// connection — sends nothing and closes nothing, so the host→cage copy stayed blocked in `read`
-/// forever, pinning its thread and, through the [`super::conncap::ConnSlot`] `accept_loop` holds
-/// for it, one of the [`MAX_CONCURRENT_CONNS`] slots for the life of the process.
+/// enough on its own: a bridge that joined both copies would return only when *both* directions had
+/// ended. A cage service that goes away (socat dies with the cage) EOFs the cage→host direction
+/// while a host client that is merely idle — a browser holding a keep-alive connection — sends
+/// nothing and closes nothing, so the host→cage copy would stay blocked in `read` forever, pinning
+/// its thread and, through the [`super::conncap::ConnSlot`] `accept_loop` holds for it, one of the
+/// [`MAX_CONCURRENT_CONNS`] slots for the life of the process.
 ///
 /// So the cage→host direction runs inline and decides: when it ends, both sockets are shut down
 /// `Both`, which returns the spawned copy's blocked read and makes the join always complete.

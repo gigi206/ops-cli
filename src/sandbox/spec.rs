@@ -184,11 +184,11 @@ pub(crate) struct SandboxSpec {
     /// rather than supervising it. bwrap then inherits the daemon's parent — the short-lived
     /// launcher that reports the session id and exits — so the flag names a process whose whole
     /// purpose is to go away, and `--detach` promises the cage outlives exactly that. Whether the
-    /// signal fires is a race between the launcher's exit and bwrap's `prctl`: measured on this
-    /// host, a launcher still alive at that instant kills the session the moment it exits, four
-    /// times out of four, while the ordinary ordering (launcher gone first, cage reparented to the
-    /// user's subreaper) leaves it running. The supervised branch keeps the flag, and must: there
-    /// the daemon is a real long-lived parent whose death should cascade.
+    /// signal fires is a race between the launcher's exit and bwrap's `prctl`: a launcher still
+    /// alive at that instant kills the session the moment it exits, while the ordinary ordering
+    /// (launcher gone first, cage reparented to the user's subreaper) leaves it running. The
+    /// supervised branch keeps the flag, and must: there the daemon is a real long-lived parent
+    /// whose death should cascade.
     pub(super) dies_with_launcher: bool,
     /// Whether the cage is mapped to uid 0 **inside its own user namespace** (`--uid 0 --gid 0`).
     ///

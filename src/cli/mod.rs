@@ -594,10 +594,9 @@ pub(crate) fn hint_at_as_name(args: &ImportArgs) {
 /// Written to a temp and renamed, so a crash mid-write cannot leave a truncated snapshot in place
 /// of the bytes it was meant to preserve — the snapshot is taken *because* the original is about to
 /// go. That staging is [`crate::sandbox::atomicfile::write_atomic_mode`]'s and not a second copy of
-/// it: this function once carried its own, which named the temp `.replaced-<pid>.tmp` and so gave
-/// every destination in a directory the same scratch file. The mode goes on before the rename for
-/// the reason that function states, and a snapshot left from an earlier overwrite keeps none of its
-/// permissions, because `rename` replaces the entry rather than the inode's bits.
+/// it. The mode goes on before the rename for the reason that function states, and a snapshot left
+/// from an earlier overwrite keeps none of its permissions, because `rename` replaces the entry
+/// rather than the inode's bits.
 pub(crate) fn keep_replaced_file(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
     crate::sandbox::atomicfile::write_atomic_mode(dest, bytes, Some(0o600))
 }

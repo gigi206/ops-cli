@@ -349,8 +349,7 @@ fn records_listing(verb: &str, records: &[crate::sandbox::lens::RecordEntry]) ->
     out
 }
 
-/// A running session: the retained ring, then optionally a poll past a cursor until it ends. This is
-/// the view as it always was.
+/// A running session: the retained ring, then optionally a poll past a cursor until it ends.
 fn live_view<E>(
     view: &LogView<E>,
     data_dir: &Path,

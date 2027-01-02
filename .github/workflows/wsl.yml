@@ -4,10 +4,9 @@
 # but it is not the shape the suites were written against: a distribution starts processes under
 # `/init.scope` rather than in the launching user's slice, systemd is opt-in per distribution, and
 # the Windows drive is mounted through a filesystem that synthesises permission bits. Each of those
-# has already changed how `sbx` behaves. The delegation root read for resource limits was derived
-# from the caller's own cgroup, which is empty of the user slice here, so the cage ran uncapped on a
-# host whose user manager would have enforced every property asked of it. Nothing in CI could have
-# reported that, because nothing in CI ran on WSL2.
+# changes what `sbx` has to do. A delegation root read from the caller's own cgroup, for one, is
+# empty of the user slice here, and the cage would run uncapped on a host whose user manager
+# enforces every property asked of it: no other run could report that.
 #
 # WHAT THIS RUN ASSERTS, AND WHY IT IS A MATRIX. `systemd` is the axis that decides whether resource
 # limits are available at all, and both settings are shapes a user really runs: a distribution
@@ -198,10 +197,9 @@ jobs:
             || { echo "doctor passed without proving capability-bearing namespaces"; exit 1; }
 
       - name: Resource limits must match what this shape can offer
-        # The regression this arm exists for. With a user manager reachable, the delegation root is
-        # readable even though the caller sits outside the user slice, and the cage is capped; the
-        # earlier behaviour reported the opposite and ran uncapped. Without one there is nothing to
-        # register a scope against, and degrading is correct rather than a failure.
+        # With a user manager reachable, the delegation root is readable even though the caller sits
+        # outside the user slice, and the cage is capped. Without one there is nothing to register a
+        # scope against, and degrading is correct rather than a failure.
         shell: wsl-bash {0}
         run: |
           set -uo pipefail

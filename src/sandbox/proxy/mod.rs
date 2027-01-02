@@ -2117,12 +2117,10 @@ struct RelayedBody {
 /// Relay a response body from `up` to `out`: counted, teed to the capture, and redacted when the
 /// host is one an injection targets.
 ///
-/// One definition rather than two, and the reason is the branch on `mask`. Both inspected
-/// planes wrote this block themselves — the counting reader, the tee, and the choice between
-/// `pump_redacting` and `pump_to_eof` — which put a **security decision** in two places. A fix
-/// landing on one of them is exactly the shape of defect this proxy's history is full of, and
-/// nothing about the block is plane-specific: what differs is the writer the bytes go to, which is
-/// a parameter.
+/// One definition rather than two, and the reason is the branch on `mask`. The counting reader, the
+/// tee, and the choice between `pump_redacting` and `pump_to_eof` hold a **security decision**, and
+/// written in each inspected plane, a fix could land on one of them alone. Nothing about the block
+/// is plane-specific: what differs is the writer the bytes go to, which is a parameter.
 ///
 /// The tee is ahead of the redaction on purpose: the capture masks its own buffers at filing time,
 /// over whole buffers, so what is stored is masked either way and what the *cage* receives is

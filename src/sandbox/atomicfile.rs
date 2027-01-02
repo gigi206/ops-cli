@@ -6,18 +6,16 @@
 //! own view rather than observing a later launch's overwrite.
 //!
 //! A leaf on purpose. Every file sbx stages this way answers the same three questions — where the
-//! temp goes, what happens to it on failure, and whether an unchanged file is rewritten — and the
-//! answers were once given eight times over, at which point they had already diverged. The callers
-//! are the per-project pin locks ([`super::flake`], [`super::nixhub`], [`super::prebuilt`]), the staged audio shim
-//! ([`super::audio`]), the desktop mark ([`super::notify_sink`]), the record of where a plugin came
-//! from ([`crate::plugins::origin`]), the mise config `sbx app prune` rewrites in a cage's home,
-//! through the descriptor of its directory ([`super::gc`](mod@super::gc)), the snapshot an
-//! overwrite keeps ([`crate::cli::keep_replaced_file`]), the profile an import writes
-//! ([`crate::cli::app`]) and the pointer to a storage volume ([`crate::storage::write_pointer`]).
-//! The last three arrived by deletion rather than by design: each had its own copy of this staging,
-//! and each named its temp from the pid alone. The layer fetch of a distro image
-//! ([`super::distro`]) takes its temp from here ([`create_temp_sibling`]) and nothing else: it
-//! streams the body and checks it as it lands, and the blob does not outlive the provision that
+//! temp goes, what happens to it on failure, and whether an unchanged file is rewritten — and they
+//! are answered once, here. The callers are the per-project pin locks ([`super::flake`],
+//! [`super::nixhub`], [`super::prebuilt`]), the staged audio shim ([`super::audio`]), the desktop
+//! mark ([`super::notify_sink`]), the record of where a plugin came from
+//! ([`crate::plugins::origin`]), the mise config `sbx app prune` rewrites in a cage's home, through
+//! the descriptor of its directory ([`super::gc`](mod@super::gc)), the snapshot an overwrite keeps
+//! ([`crate::cli::keep_replaced_file`]), the profile an import writes ([`crate::cli::app`]) and the
+//! pointer to a storage volume ([`crate::storage::write_pointer`]). The layer fetch of a distro
+//! image ([`super::distro`]) takes its temp from here ([`create_temp_sibling`]) and nothing else:
+//! it streams the body and checks it as it lands, and the blob does not outlive the provision that
 //! fetched it, which removes it once it is applied, so the flush is no use to it. A store's
 //! configuration, rewritten when its key is confirmed ([`crate::plugins::stores`]), is written into
 //! a directory that must already be there ([`write_atomic_into_existing_dir`]).
