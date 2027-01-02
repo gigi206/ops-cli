@@ -87,6 +87,64 @@ sbx secret check pass://work/github-token
 
 The value is read and dropped, so this is not the way to see what the plugin printed.
 
+## Write your own resolver
+
+A resolver is a directory with two files. This one answers `team://<name>` with the first line of
+the file `<name>` in a directory of yours. The manifest claims the scheme, and asks for the one path
+it reads, named by a variable:
+
+```toml
+# team/plugin.toml
+name = "team"
+type = "resolver"
+scheme = "team"
+exec = "resolve"
+
+[sandbox]
+allow_env_paths = ["TEAM_SECRETS"]
+```
+
+The script keeps the three outcomes apart. A reference it cannot read is a failure, a file that is
+not there is an absence, and only a value goes to stdout:
+
+```sh
+#!/bin/sh
+# team/resolve: team://<name> is the first line of $TEAM_SECRETS/<name>.
+name=${1#team://}
+case $name in
+  '' | .* | */*) echo "\`$name\` names no entry" >&2; exit 1 ;;
+esac
+if [ ! -d "$TEAM_SECRETS" ]; then
+  echo "TEAM_SECRETS names no directory" >&2
+  exit 1
+fi
+if [ ! -e "$TEAM_SECRETS/$name" ]; then
+  echo "no entry \`$name\`" >&2
+  exit 0
+fi
+head -n 1 "$TEAM_SECRETS/$name"
+```
+
+Three things of its sandbox surprise a script that worked in a terminal: it starts in `/tmp`, which
+is also its `HOME` and is empty; no language is set, so a tool that needs one is given `LANG` by
+[`allow_env`](manifest); and it finds the programs of the host's `/usr/bin` alone, any other being
+named in `programs`.
+
+Make the script executable, install the directory, say where the files are in
+[`[plugin.team]`](configuring) of the global config, and try a reference:
+
+```sh
+chmod 755 team/resolve
+sbx plugins install ./team
+sbx config set -g plugin.team.env.TEAM_SECRETS "$HOME/team-secrets"
+sbx secret check team://api-token
+```
+
+An entry then names it as any other source: `from = "team://api-token"`. An installed plugin is a
+copy: to change it, edit your directory, `sbx plugins rm team`, and install it again. To hand it to
+others, [publish a store](stores) that lists it, with [its tests](managing#running-a-plugins-tests)
+beside it.
+
 ## The reference plugins
 
 Ready-made resolvers are published in the signed
@@ -133,7 +191,7 @@ vault reader does not need: seeding the session once, and taking the application
 own copy away from it. Both are on [OAuth sessions](../secrets/oauth), which also carries the
 per-application traps.
 
-Each is also a worked example of [the manifest](manifest) and of the execution contract
+Each is also a longer example of [the manifest](manifest) and of the execution contract
 above:
 read its `plugin.toml`, its `resolve` script and its README when writing your own.
 They show what the structural cage forces on a resolver (declaring the host tools

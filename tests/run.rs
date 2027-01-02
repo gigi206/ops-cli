@@ -14405,6 +14405,99 @@ fn secret_check_answers_as_the_launch_does_through_a_plugin_and_its_broker() {
     }
 }
 
+/// The resolver the guide has its reader write installs as it is, and gives each of the three
+/// outcomes the page says it keeps apart.
+#[test]
+fn the_resolver_of_the_guide_keeps_its_three_outcomes_apart() {
+    use std::os::unix::fs::PermissionsExt;
+    let project = TmpDir::prefixed("r", "own");
+    let data = TmpDir::prefixed("r", "ownd");
+    let config = TmpDir::prefixed("r", "ownc");
+    probe_or_skip!(
+        "the guide's resolver",
+        run_in(project.path(), data.path(), &["true"])
+    );
+
+    let guide = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs-site/docs/guide");
+    let page = std::fs::read_to_string(guide.join("plugins/resolvers.md")).unwrap();
+    let section = page
+        .split_once("\n## Write your own resolver\n")
+        .and_then(|(_, rest)| rest.split_once("\n## "))
+        .expect("the page has the section")
+        .0;
+    let block = |opens: &str| {
+        let (_, rest) = section.split_once(opens).expect("the section has the file");
+        format!(
+            "{opens}{}\n",
+            rest.split_once("\n```").expect("it is closed").0
+        )
+    };
+    let team = project.path().join("team");
+    std::fs::create_dir(&team).unwrap();
+    std::fs::write(team.join("plugin.toml"), block("# team/plugin.toml\n")).unwrap();
+    std::fs::write(team.join("resolve"), block("#!/bin/sh\n")).unwrap();
+    std::fs::set_permissions(team.join("resolve"), std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    const PLAINTEXT: &str = "sbx-team-plaintext-51c7";
+    let secrets = config.path().join("team-secrets");
+    std::fs::create_dir(&secrets).unwrap();
+    std::fs::write(
+        secrets.join("api-token"),
+        format!("{PLAINTEXT}\nits second line\n"),
+    )
+    .unwrap();
+    let ask = |args: &[&str]| {
+        let out = sbx()
+            .args(args)
+            .current_dir(project.path())
+            .env("XDG_CONFIG_HOME", config.path())
+            .env("XDG_DATA_HOME", data.path())
+            .env_remove("TEAM_SECRETS")
+            .output()
+            .expect("spawn sbx");
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!said.contains(PLAINTEXT), "the value was printed: {said}");
+        (out.status.code(), said)
+    };
+    let place = secrets.to_str().expect("the fixture root is text");
+    for (args, code, says) in [
+        (&["plugins", "install", "./team"][..], 0, "team"),
+        (
+            &["secret", "check", "team://api-token"],
+            1,
+            "TEAM_SECRETS names no directory",
+        ),
+        (
+            &["config", "set", "-g", "plugin.team.env.TEAM_SECRETS", place],
+            0,
+            "",
+        ),
+        (&["secret", "check", "team://api-token"], 0, "team"),
+        (
+            &["secret", "check", "team://absent"],
+            1,
+            "no entry `absent`",
+        ),
+        (
+            &["secret", "check", "team://../api-token"],
+            1,
+            "names no entry",
+        ),
+    ] {
+        let (got, said) = ask(args);
+        assert_eq!(got, Some(code), "{args:?}: {said}");
+        assert!(said.contains(says), "{args:?}: {said}");
+        // An absence is no failure of the plugin.
+        let failed = said.contains("resolver plugin failed");
+        let fails = code == 1 && !args.contains(&"team://absent");
+        assert_eq!(failed, fails, "{args:?}: {said}");
+    }
+}
+
 /// The contract and its summary tell a cage of each service of the host it reaches through a socket
 /// of sbx's: the granted SSH agent and the broker that stands, each at the address its variable
 /// holds in that cage. A broker that could not be stood up is told of in neither.
