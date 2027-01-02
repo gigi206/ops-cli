@@ -75,7 +75,8 @@
 //! land only there.
 
 use crate::store::Layout;
-use std::ffi::OsStr;
+use std::collections::HashSet;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirBuilder};
 use std::io;
 use std::os::fd::OwnedFd;
@@ -650,10 +651,10 @@ pub(crate) fn write_marker(layout: &Layout, project_id: &str, canonical: &Path) 
 /// resolves to another path in the same set, so the seeded store is internally
 /// consistent (`nix-store --verify` passes).
 ///
-/// Both halves are idempotent: a path already present is skipped, and `--load-db`
-/// merges into the target database, so re-running tops up new closure paths
-/// without disturbing anything the project's own nix has since written. The shared
-/// store is only ever read.
+/// Both halves are idempotent: a path already present is skipped, unless it is what a
+/// collection cut short left of one ([`unregistered`]), and `--load-db` merges into the
+/// target database, so re-running tops up new closure paths without disturbing anything
+/// the project's own nix has since written. The shared store is only ever read.
 pub(crate) fn prepare(
     engine: &Engine<'_>,
     layout: &Layout,
@@ -704,19 +705,27 @@ pub(crate) fn prepare(
         .iter()
         .map(|path| store_path_name(path))
         .collect::<io::Result<Vec<_>>>()?;
+    // What opens the project's database does so through the `nix/` this holds rather than its path,
+    // for its cage to bind ([`load_cage`]).
+    let nix_dir = super::cagedir::hold_under(&store_dir, "nix", DIR_MODE)?;
+    // A collection takes nothing a root leads to, so a launch whose roots are all there has nothing
+    // to ask, which is every launch but the first after a change.
+    let unregistered = match all_rooted(&store_dir, roots)? {
+        true => HashSet::new(),
+        false => unregistered(engine, &nix_dir, &project_paths, &names)?,
+    };
     let all_cloned = reflink_ok
         & seed_paths(
             &shared_paths,
             &project_paths,
             &names,
+            &unregistered,
             reflink_ok,
             &sync_filesystem_holding,
         )?;
     record_seed_mode(&store_dir, all_cloned)?;
 
-    // Register exactly that closure in the project store's own database, through the `nix/` this
-    // holds rather than its path, for the registration's cage to bind ([`load_cage`]).
-    let nix_dir = super::cagedir::hold_under(&store_dir, "nix", DIR_MODE)?;
+    // Register exactly that closure in the project store's own database.
     load_db(engine, &shared_store, &store_dir, &nix_dir, &closure)?;
 
     // Root the seeded paths so a later `nix-store --gc` against this store keeps the base userland
@@ -806,6 +815,56 @@ fn store_path_name(path: &Path) -> io::Result<&OsStr> {
     }
 }
 
+/// Those of `names` that stand in the directory `project_paths` holds and that the project's
+/// database does not know for whole paths.
+///
+/// A collection of the project's store takes a path out of the database before its files, so one
+/// cut short leaves the path at its name with a part of them. Passed over for being there, and
+/// registered with the rest of the closure, it would be a whole path to nix from then on.
+///
+/// Not every one of these is cut: a seed that is between its copies and their registration, or that
+/// was stopped there, leaves whole ones. [`replace_atomically`] gives the same path for those.
+///
+/// The database is asked in the registration's cage, for the same reason ([`load_db`]). No answer
+/// is none of them: the registration that follows opens the same database, and says what is wrong
+/// with it.
+fn unregistered(
+    engine: &Engine<'_>,
+    nix_dir: &OwnedFd,
+    project_paths: &OwnedFd,
+    names: &[&OsStr],
+) -> io::Result<HashSet<OsString>> {
+    let mut args = ["--check-validity", "--print-invalid"]
+        .map(OsString::from)
+        .to_vec();
+    let asked = args.len();
+    for name in names {
+        if is_there(project_paths, name)? {
+            args.push(Path::new("/nix/store").join(name).into());
+        }
+    }
+    if args.len() == asked {
+        return Ok(HashSet::new());
+    }
+    let mut ask = store_command(engine, nix_dir, &args)?;
+    let what = "the project's store database";
+    let Ok(out) = super::resolver::output_within(&mut ask, LOAD_TIME.said, what) else {
+        return Ok(HashSet::new());
+    };
+    use std::os::unix::ffi::OsStrExt;
+    Ok(out
+        .stdout
+        .split(|&byte| byte == b'\n')
+        .filter_map(|line| store_path_name(Path::new(OsStr::from_bytes(line))).ok())
+        .map(OsStr::to_os_string)
+        .collect())
+}
+
+/// Whether the directory `dir` holds an entry `name`, whatever it is.
+fn is_there(dir: &OwnedFd, name: &OsStr) -> io::Result<bool> {
+    Ok(super::cagedir::entry(dir, name)?.symlink_metadata().is_ok())
+}
+
 /// How many store paths [`seed_paths`] copies before it flushes them and puts them in place. A flush
 /// costs a few milliseconds however little it writes, so one for each path would be felt on a
 /// closure of hundreds; one for all of them would leave an interrupted seed with nothing done, and
@@ -814,9 +873,10 @@ const SEED_BATCH: usize = 32;
 
 /// Place the store paths `names` from `shared_paths` into the store directory `project_paths` holds,
 /// each as a physically independent, atomically-placed copy. A path already present is left
-/// untouched (top-up only); otherwise it is copied into a unique temporary sibling and moved into
-/// place by [`place_atomically`], so a half-written tree only ever exists under the temporary name
-/// and a crash or a racing seed cannot leave a partial at the real store-path name.
+/// untouched (top-up only), unless it is one of `unregistered` ([`unregistered()`]); otherwise it
+/// is copied into a unique temporary sibling and moved into place by [`place_atomically`], so a
+/// half-written tree only ever exists under the temporary name and a crash or a racing seed cannot
+/// leave a partial at the real store-path name.
 ///
 /// A power cut is a crash too, and a rename may reach the disk before what it renames: the path
 /// would then be there with files that are empty, and every later seed would skip it for being
@@ -830,6 +890,7 @@ fn seed_paths(
     shared_paths: &Path,
     project_paths: &OwnedFd,
     names: &[&OsStr],
+    unregistered: &HashSet<OsString>,
     reflink_ok: bool,
     flush: &dyn Fn(&OwnedFd) -> io::Result<()>,
 ) -> io::Result<bool> {
@@ -842,10 +903,8 @@ fn seed_paths(
         };
         let mut cloned = true;
         for &name in batch {
-            if super::cagedir::entry(project_paths, name)?
-                .symlink_metadata()
-                .is_ok()
-            {
+            let replaces = is_there(project_paths, name)?;
+            if replaces && !unregistered.contains(name) {
                 continue;
             }
             if !swept {
@@ -855,7 +914,7 @@ fn seed_paths(
             let mut tmp = std::ffi::OsString::from(format!(".tmp-{}-", unique()));
             tmp.push(name);
             cloned &= stage(&shared_paths.join(name), project_paths, &tmp, reflink_ok)?;
-            staged.waiting.push((tmp, name));
+            staged.waiting.push((tmp, name, replaces));
         }
         if !cloned {
             flush(project_paths)?;
@@ -872,19 +931,23 @@ fn sync_filesystem_holding(dir: &OwnedFd) -> io::Result<()> {
     super::atomicfile::sync_filesystem_of(Path::new(&format!("/proc/self/fd/{}", dir.as_raw_fd())))
 }
 
-/// Store paths copied whole into the directory `dir` holds, each under its temporary name and with
-/// the one it is waiting for. What is still waiting when this goes is discarded: a seed that ran out
-/// of space would otherwise leave it taking that space until `sbx gc`.
+/// Store paths copied whole into the directory `dir` holds, each under its temporary name, with the
+/// one it is waiting for and whether something stood there. What is still waiting when this goes is
+/// discarded: a seed that ran out of space would otherwise leave it taking that space until
+/// `sbx gc`.
 struct Staged<'a> {
     dir: &'a OwnedFd,
-    waiting: Vec<(std::ffi::OsString, &'a OsStr)>,
+    waiting: Vec<(OsString, &'a OsStr, bool)>,
 }
 
 impl Staged<'_> {
-    /// Give each its name ([`place_atomically`]).
+    /// Give each its name ([`place_atomically`], [`replace_atomically`]).
     fn place(mut self) -> io::Result<()> {
-        while let Some((tmp, name)) = self.waiting.pop() {
-            place_atomically(self.dir, &tmp, name)?;
+        while let Some((tmp, name, replaces)) = self.waiting.pop() {
+            match replaces {
+                true => replace_atomically(self.dir, &tmp, name)?,
+                false => place_atomically(self.dir, &tmp, name)?,
+            }
         }
         Ok(())
     }
@@ -892,7 +955,7 @@ impl Staged<'_> {
 
 impl Drop for Staged<'_> {
     fn drop(&mut self) {
-        for (tmp, _) in &self.waiting {
+        for (tmp, ..) in &self.waiting {
             discard(self.dir, tmp);
         }
     }
@@ -956,6 +1019,20 @@ fn place_atomically(dir: &OwnedFd, tmp: &OsStr, dest: &OsStr) -> io::Result<()> 
             Err(e)
         }
     }
+}
+
+/// Put the fully-copied `tmp` tree in the place of what stands at the store-path name `dest`, and
+/// discard that. The two names are exchanged, so that `dest` names one or the other at every
+/// instant: a cage of the project may be running on it, where a seed that ran beside this one had
+/// not registered it yet. Where they cannot be, `dest` gone since or a filesystem with no such
+/// operation, `tmp` is placed as any other is.
+fn replace_atomically(dir: &OwnedFd, tmp: &OsStr, dest: &OsStr) -> io::Result<()> {
+    let entry = |name| super::cagedir::entry(dir, name);
+    if super::atomicfile::exchange(&entry(tmp)?, &entry(dest)?).is_err() {
+        return place_atomically(dir, tmp, dest);
+    }
+    discard(dir, tmp);
+    Ok(())
 }
 
 /// Recursively copy `from` to a fresh entry `name` of the directory `dir` holds: directories are
@@ -1375,7 +1452,7 @@ fn load_db_once(
         .args(closure);
     // Built before the dump starts, so a registration cage that cannot be built leaves nothing
     // running.
-    let load = load_command(engine, nix_dir)?;
+    let load = store_command(engine, nix_dir, &["--load-db".into()])?;
     let slow = || crate::diag::note(&long_load_note(store_dir));
     let (dump_status, load) =
         run_piped(dump, load, LOAD_TIME, &slow).map_err(|e| match e.kind() {
@@ -1505,18 +1582,22 @@ const LOAD_ROOT: &str = "/project";
 /// started under, so the destination keeps that name.
 const LOAD_ENGINE: &str = "/bin/nix-store";
 
-/// The registration's `nix-store --load-db` ready to start: the cage [`load_cage`] describes, with
-/// the mandatory syscall filters, in the launch's resource scope, and holding a copy of `nix_dir`
-/// for bwrap to bind. A copy per call, since a command gives up what it holds when it is spent and
-/// [`load_db`] may make several.
+/// A `nix-store` run of the seed's over the project's store, given `args`, ready to start: the cage
+/// [`load_cage`] describes, with the mandatory syscall filters, in the launch's resource scope, and
+/// holding a copy of `nix_dir` for bwrap to bind. A copy per call, since a command gives up what it
+/// holds when it is spent and [`load_db`] may make several.
 ///
 /// In the scope because what runs is nix and SQLite over a database a project's cage wrote, which
 /// is a program sbx did not write reading what a project chose, the way mise reads a project's
 /// files.
-fn load_command(engine: &Engine<'_>, nix_dir: &OwnedFd) -> io::Result<std::process::Command> {
+fn store_command(
+    engine: &Engine<'_>,
+    nix_dir: &OwnedFd,
+    args: &[OsString],
+) -> io::Result<std::process::Command> {
     use std::os::fd::AsRawFd;
     let held = fs::File::from(nix_dir.try_clone()?);
-    let spec = load_cage(engine.nix_store, held.as_raw_fd())?;
+    let spec = load_cage(engine.nix_store, held.as_raw_fd(), args)?;
     caged_command(engine, held, &spec)
 }
 
@@ -1539,8 +1620,8 @@ fn caged_command(
     Ok(cage.into_command())
 }
 
-/// The cage the registration into a project's store runs in ([`store_cage`]), with the store at
-/// [`LOAD_ROOT`].
+/// The cage the registration into a project's store runs in, and the question before it
+/// ([`unregistered`]): [`store_cage`], with the store at [`LOAD_ROOT`].
 ///
 /// What a link the project's cage planted in that tree can reach is decided by this mount
 /// namespace: an absolute target, or a relative one that climbs out of the tree, resolves in here,
@@ -1549,15 +1630,11 @@ fn caged_command(
 fn load_cage(
     nix_store: &Path,
     nix_dir: std::os::fd::RawFd,
+    args: &[OsString],
 ) -> io::Result<super::spec::SandboxSpec> {
-    store_cage(
-        nix_store,
-        nix_dir,
-        Path::new(LOAD_ROOT),
-        Vec::new(),
-        &[OsStr::new("--load-db")],
-    )
-    .map_err(|e| io::Error::other(format!("cannot build the store registration's cage: {e}")))
+    let args: Vec<&OsStr> = args.iter().map(OsString::as_os_str).collect();
+    store_cage(nix_store, nix_dir, Path::new(LOAD_ROOT), Vec::new(), &args)
+        .map_err(|e| io::Error::other(format!("cannot build the store registration's cage: {e}")))
 }
 
 /// A cage `nix_store` runs in against a project's store, given `args` after `--store`: no network,
@@ -2122,6 +2199,22 @@ fn refuse_unless_file(path: &Path) -> io::Result<()> {
     ))
 }
 
+/// Whether each of `roots` has its link in `store_dir`'s store already ([`gcroot_roots`]).
+fn all_rooted(store_dir: &Path, roots: &[PathBuf]) -> io::Result<bool> {
+    let dir = hold_dir_chain(store_dir, "var/nix/gcroots")?;
+    for root in roots {
+        if !is_rooted(&super::cagedir::entry(&dir, store_path_name(root)?)?, root) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether the entry `link` of the gc roots is the one that keeps `root`.
+fn is_rooted(link: &Path, root: &Path) -> bool {
+    fs::read_link(link).is_ok_and(|target| target == root)
+}
+
 /// Register each logical `roots` path (`/nix/store/<hash>-name`) as a direct gc root in
 /// `store_dir`'s store, so `nix-store --gc` keeps it and its closure. A root is a symlink
 /// `gcroots/<hash-name> -> /nix/store/<hash-name>` — the relocated store interprets that
@@ -2151,7 +2244,7 @@ fn gcroot_roots(store_dir: &Path, roots: &[PathBuf]) -> io::Result<()> {
         })?;
         let link = super::cagedir::entry(&dir, name)?;
         // Already the right root: nothing to do (the common warm re-seed).
-        if fs::read_link(&link).is_ok_and(|t| t == *root) {
+        if is_rooted(&link, root) {
             continue;
         }
         let mut tmp_name = std::ffi::OsString::from(format!(".tmp-{}-", unique()));
@@ -3103,7 +3196,7 @@ mod tests {
     #[test]
     fn the_registrations_cage_writes_only_the_project_store() {
         use super::super::spec::{Mount, NetPolicy};
-        let spec = load_cage(Path::new("/opt/engine/nix-store"), 7).unwrap();
+        let spec = load_cage(Path::new("/opt/engine/nix-store"), 7, &["--load-db".into()]).unwrap();
         let writable: Vec<&Mount> = spec
             .mounts
             .iter()
@@ -3163,6 +3256,16 @@ mod tests {
             before, after,
             "idempotent re-seed replaced an unchanged root"
         );
+
+        // The cage writes this directory too: a name it pointed at something else keeps nothing of
+        // the root, and is made to.
+        let link = dir.join(roots[0].file_name().unwrap());
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&roots[1], &link).unwrap();
+        assert!(!all_rooted(&store_dir, &roots).unwrap());
+        gcroot_roots(&store_dir, &roots).unwrap();
+        assert_eq!(std::fs::read_link(&link).unwrap(), roots[0]);
+        assert!(all_rooted(&store_dir, &roots).unwrap());
     }
 
     /// A root with no name to link it by is refused, not passed over while the seed reports its
@@ -3309,6 +3412,30 @@ mod tests {
         );
     }
 
+    /// The project's database is asked of the paths that are there. For a first seed, which finds
+    /// none of its closure, no cage is started.
+    #[test]
+    fn a_path_that_is_not_there_is_not_asked_of_the_database() {
+        let base = TmpDir::new();
+        let [project, nix] = ["project", "nix"].map(|name| base.join(name));
+        std::fs::create_dir_all(project.join("aaa-there")).unwrap();
+        std::fs::create_dir(&nix).unwrap();
+        let (ran, bwrap) = (base.join("ran"), base.join("bwrap"));
+        let record = format!("echo ran >> {}", crate::testutil::sh_word(&ran));
+        crate::testutil::write_script(&bwrap, &record);
+        let engine = Engine::for_tests(Path::new("/bin/sh"), &bwrap);
+        let asked = |names: &[&str]| {
+            let names: Vec<&OsStr> = names.iter().map(OsStr::new).collect();
+            unregistered(&engine, &hold(&nix), &hold(&project), &names).unwrap();
+            let runs = std::fs::read_to_string(&ran).unwrap_or_default();
+            runs.lines().count()
+        };
+        crate::testutil::once_forks_let_go(|| asked(&["aaa-there"]) > 0);
+        let runs = asked(&["aaa-there", "bbb-absent"]);
+        assert!(runs > 1, "a path that is there is asked about");
+        assert_eq!(asked(&["bbb-absent", "ccc-absent"]), runs);
+    }
+
     #[test]
     fn a_seed_skips_an_existing_path_and_tops_up_a_missing_one() {
         let base = TmpDir::new();
@@ -3325,9 +3452,25 @@ mod tests {
         std::fs::write(project.join("aaa-old/file"), b"project-wrote-this").unwrap();
         let pre = ino(&project.join("aaa-old/file"));
 
+        // and holds what a collection cut short left of a third, which its database does not know
+        std::fs::create_dir_all(shared.join("ccc-cut/lib")).unwrap();
+        std::fs::write(shared.join("ccc-cut/file"), b"whole").unwrap();
+        std::fs::write(shared.join("ccc-cut/lib/second"), b"whole").unwrap();
+        std::fs::create_dir_all(project.join("ccc-cut")).unwrap();
+        std::fs::write(project.join("ccc-cut/file"), b"wh").unwrap();
+        // one the database does not know and that is not there is placed as any other is
+        let unregistered = ["ccc-cut", "bbb-new"].map(OsString::from).into();
+
         let held = hold(&project);
-        let names = ["aaa-old", "bbb-new"].map(OsStr::new);
-        seed_paths(&shared, &held, &names, true, &|_| Ok(())).unwrap();
+        let names = ["aaa-old", "bbb-new", "ccc-cut"].map(OsStr::new);
+        seed_paths(&shared, &held, &names, &unregistered, true, &|_| Ok(())).unwrap();
+        for file in ["file", "lib/second"] {
+            assert_eq!(
+                std::fs::read(project.join("ccc-cut").join(file)).unwrap(),
+                b"whole",
+                "{file}"
+            );
+        }
 
         // the pre-existing path was left untouched (same inode, same content),
         // never overwritten — protecting whatever the project's nix has written
@@ -3508,6 +3651,26 @@ mod tests {
         );
     }
 
+    /// What stood at the name is gone with its temporary one, and where the two cannot be
+    /// exchanged, since nothing stands there any more, the copy is placed.
+    #[test]
+    fn a_replaced_path_leaves_nothing_of_what_it_replaces() {
+        for stood in [true, false] {
+            let base = TmpDir::new();
+            let (dest, tmp) = (base.join("aaa-pkg"), base.join(".tmp-1-aaa-pkg"));
+            std::fs::create_dir(&tmp).unwrap();
+            std::fs::write(tmp.join("file"), b"whole").unwrap();
+            if stood {
+                std::fs::create_dir(&dest).unwrap();
+                std::fs::write(dest.join("left"), b"cut").unwrap();
+            }
+            let (from, to) = (OsStr::new(".tmp-1-aaa-pkg"), OsStr::new("aaa-pkg"));
+            replace_atomically(&hold(base.path()), from, to).unwrap();
+            assert_eq!(std::fs::read(dest.join("file")).unwrap(), b"whole");
+            assert!(!dest.join("left").exists() && !tmp.exists(), "{stood}");
+        }
+    }
+
     #[test]
     fn place_atomically_propagates_a_non_race_failure_and_discards_the_temp() {
         // A failure that is *not* a lost race — the destination is still absent — must
@@ -3641,18 +3804,18 @@ mod tests {
             seen.borrow_mut().push(there());
             Ok(())
         };
-        seed_paths(&shared, &held, &named, false, &flush).unwrap();
+        seed_paths(&shared, &held, &named, &HashSet::new(), false, &flush).unwrap();
         assert_eq!(seen.take(), [(SEED_BATCH, 0), (1, SEED_BATCH)]);
         assert_eq!(there(), (0, names.len()));
 
-        seed_paths(&shared, &held, &named, false, &flush).unwrap();
+        seed_paths(&shared, &held, &named, &HashSet::new(), false, &flush).unwrap();
         assert!(seen.take().is_empty(), "nothing was copied");
 
         // A flush that fails names nothing, and leaves no copy behind.
         std::fs::create_dir_all(shared.join("late-pkg")).unwrap();
         std::fs::write(shared.join("late-pkg/file"), "late").unwrap();
         let late = [OsStr::new("late-pkg")];
-        seed_paths(&shared, &held, &late, false, &|_| {
+        seed_paths(&shared, &held, &late, &HashSet::new(), false, &|_| {
             Err(io::Error::other("the disk is gone"))
         })
         .expect_err("a copy that is not on the disk is not placed");
@@ -3677,7 +3840,8 @@ mod tests {
         }
         std::fs::set_permissions(&abandoned, std::fs::Permissions::from_mode(0o555)).unwrap();
         let names = [OsStr::new("aaa-pkg")];
-        seed_paths(&shared, &hold(&project), &names, false, &|_| Ok(())).unwrap();
+        let none = HashSet::new();
+        seed_paths(&shared, &hold(&project), &names, &none, false, &|_| Ok(())).unwrap();
         assert!(project.join("aaa-pkg").is_dir());
         assert!(!abandoned.exists(), "a dead seed's copy was left");
         assert!(running.exists(), "a running seed lost its copy");
@@ -3708,6 +3872,7 @@ mod tests {
             &shared,
             &held,
             &[OsStr::new("aaa-pkg")],
+            &HashSet::new(),
             false,
             &sync_filesystem_holding,
         )
@@ -4630,6 +4795,87 @@ mod smoke {
         );
     }
 
+    /// A collection cut short leaves a path at its name, without a part of its files and out of the
+    /// database. Needed again, it is copied anew, by seeds that run at once too, and it is there at
+    /// every instant. One a root of the project's keeps is not asked about, since no collection
+    /// takes it: each launch would pay for the question.
+    #[test]
+    fn a_path_a_cut_collection_left_is_copied_anew() {
+        use std::sync::atomic::AtomicBool;
+        let Some((_, nix_store, bwrap)) = prerequisites() else {
+            skip_incapable!("skipping a cut collection: need nix, nix-store, bwrap and userns");
+            return;
+        };
+        let data = TmpDir::new();
+        let layout = Layout::under(data.path());
+        let ask = |store: &Path, args: &[&OsStr]| {
+            let mut cmd = Command::new(&nix_store);
+            cmd.env("NIX_REMOTE", "").arg("--store").arg(store);
+            let out = cmd.args(args).output().expect("spawn nix-store");
+            let said = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert!(out.status.success(), "{args:?}: {said}");
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        // Made here, so that nothing is downloaded.
+        let source = data.path().join("package");
+        std::fs::create_dir_all(source.join("lib")).unwrap();
+        for file in ["first", "lib/second"] {
+            std::fs::write(source.join(file), "whole\n").unwrap();
+        }
+        let added = ask(&layout.store_dir(), &["--add".as_ref(), source.as_os_str()]);
+        let roots = [PathBuf::from(added)];
+        let engine = Engine::for_tests(&nix_store, &bwrap);
+        let seed = || prepare(&engine, &layout, "cut", &roots).map(drop);
+        seed().expect("the first seed");
+
+        let store_dir = store_dir_for(&layout, "cut");
+        let name = roots[0].file_name().unwrap();
+        let at = store_dir.join("nix/store").join(name);
+        let link = gcroots_dir(&store_dir).join(name);
+        let cut = || {
+            std::fs::remove_file(&link).unwrap();
+            ask(&store_dir, &["--delete".as_ref(), roots[0].as_os_str()]);
+            assert!(!at.exists(), "calibration: the path is collected");
+            std::fs::create_dir_all(at.join("lib")).unwrap();
+            std::fs::write(at.join("first"), "whole\n").unwrap();
+        };
+        let second = || std::fs::read_to_string(at.join("lib/second")).ok();
+
+        cut();
+        let (ended, absent) = (AtomicBool::new(false), AtomicBool::new(false));
+        std::thread::scope(|scope| {
+            let looking = scope.spawn(|| {
+                while !ended.load(Ordering::SeqCst) {
+                    absent.fetch_or(at.symlink_metadata().is_err(), Ordering::SeqCst);
+                }
+            });
+            let seeds: Vec<_> = (0..4).map(|_| scope.spawn(seed)).collect();
+            let seeded: Vec<_> = seeds.into_iter().map(|seed| seed.join()).collect();
+            ended.store(true, Ordering::SeqCst);
+            looking.join().unwrap();
+            for seed in seeded {
+                seed.expect("a seed panicked").expect("a seed failed");
+            }
+        });
+        assert_eq!(second().as_deref(), Some("whole\n"));
+        assert!(!absent.load(Ordering::SeqCst), "the path was missing");
+        ask(
+            &store_dir,
+            &["--verify".as_ref(), "--check-contents".as_ref()],
+        );
+
+        // One the database knows for whole keeps its files, its root made again or not.
+        let before = ino(&at.join("first"));
+        std::fs::remove_file(&link).unwrap();
+        seed().expect("a seed over a registered path");
+        assert_eq!(ino(&at.join("first")), before);
+
+        cut();
+        std::os::unix::fs::symlink(&roots[0], &link).unwrap();
+        seed().expect("a seed over a rooted path");
+        assert_eq!(second(), None, "a rooted path was asked about");
+    }
+
     #[test]
     fn concurrent_same_project_seeds_converge_to_a_consistent_registered_store() {
         use std::collections::BTreeSet;
@@ -4749,7 +4995,7 @@ mod smoke {
         };
         let engine = Engine::for_tests(&nix_store, &bwrap);
         let caged = |nix_dir: &OwnedFd| {
-            load_command(&engine, nix_dir)
+            store_command(&engine, nix_dir, &["--load-db".into()])
                 .unwrap()
                 .stdin(Stdio::null())
                 .output()
