@@ -1761,6 +1761,84 @@ fn proc_allow_with_no_posture_is_refused_and_writes_nothing() {
     );
 }
 
+/// A rule refused for the mode it would stand under is refused with the command that sets one, in
+/// the file the rule was for and under the key that file holds it by: run as it is written, it lets
+/// the same rule through. An unapproved project is approved again between the two, as the refusal
+/// says.
+#[test]
+fn a_refused_exec_rule_names_the_command_that_lets_it_through() {
+    let profile = "cmd = \"true\"\n";
+    for (list, scope, body, key) in [
+        ("allow", &["-g"][..], "gpu = false\n", "proc ask -g"),
+        ("allow", &["-g"], "proc = \"enforce\"\n", "proc ask -g"),
+        (
+            "allow",
+            &["-g"],
+            "[proc]\nmode = \"off\"\n",
+            "proc.mode ask -g",
+        ),
+        (
+            "allow",
+            &["-g"],
+            "proc = { deny = [\"ssh\"] }\n",
+            "proc.mode ask -g",
+        ),
+        ("deny", &["-g"], "proc = \"observe\"\n", "proc enforce -g"),
+        (
+            "deny",
+            &["-g"],
+            "[proc]\ndeny = [\"ssh\"]\n",
+            "proc.mode enforce -g",
+        ),
+        (
+            "allow",
+            &["-a", "my", "-g"],
+            profile,
+            "proc ask --app my -g",
+        ),
+        ("allow", &["-l"], "gpu = false\n", "proc ask"),
+        (
+            "deny",
+            &["-l"],
+            "[proc]\nmode = \"off\"\n",
+            "proc.mode enforce",
+        ),
+        (
+            "allow",
+            &["-a", "my", "-l"],
+            "[app.my]\ncmd = [\"x\"]\n",
+            "app.my.proc ask",
+        ),
+    ] {
+        let fx = Project::new("proc");
+        let project = scope.contains(&"-l");
+        match (project, scope.contains(&"-a")) {
+            (true, _) => fx.write_project(body),
+            (false, true) => fx.write_profile("my", body),
+            (false, false) => fx.write_global(body),
+        }
+        let approve = || {
+            if project {
+                fx.run_ok(&["trust", "--yes"]);
+            }
+        };
+        approve();
+        let write = [&["proc", list, "curl"][..], scope].concat();
+        let refused = fx.run(&write);
+        let err = String::from_utf8_lossy(&refused.stderr);
+        assert_eq!(refused.status.code(), Some(2), "{write:?} {body:?}: {err}");
+        let command = format!("config set {key}");
+        assert!(
+            err.contains(&format!("`sbx {command}`")),
+            "{write:?} {body:?}: {err}"
+        );
+        assert_eq!(err.contains("then `sbx trust"), project, "{write:?}: {err}");
+        fx.run_ok(&command.split(' ').collect::<Vec<_>>());
+        approve();
+        fx.run_ok(&write);
+    }
+}
+
 #[test]
 fn proc_deny_session_with_a_config_scope_flag_is_refused() {
     // `--session` writes no file, so a file-scope flag does not apply — refuse rather than silently

@@ -121,7 +121,8 @@ impl NotTable {
 /// the file the rule was written to spells it, and the file as `sbx trust` takes it where its
 /// security fields wait on trust. An inline app's key is named whole, under `app.<name>`, since the
 /// bare one would set the posture of the layer and leave the app's as it was; and a posture a
-/// `[network]` table holds is its `mode`, which a value for the table itself does not replace.
+/// `[network]` or `[proc]` table holds is its `mode`, which a value for the table itself does not
+/// replace.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PostureAt {
     key: String,
@@ -129,12 +130,12 @@ pub(crate) struct PostureAt {
 }
 
 impl PostureAt {
-    /// The posture of `app`'s `[network]`, or of the layer's own, in the file at `path`, held as a
-    /// `table` or to be written as a bare string.
-    fn of(path: &Path, app: Option<&str>, table: bool) -> Self {
+    /// The posture of `app`'s `field`, `network` or `proc`, or of the layer's own, in the file at
+    /// `path`, held as a `table` or to be written as a bare string.
+    fn of(path: &Path, app: Option<&str>, field: &str, table: bool) -> Self {
         let mut key = match app {
-            Some(name) => vec!["app", name, "network"],
-            None => vec!["network"],
+            Some(name) => vec!["app", name, field],
+            None => vec![field],
         };
         if table {
             key.push("mode");
@@ -172,11 +173,11 @@ pub(crate) enum Promoter {
 
 impl Promoter {
     /// Whether the verb adds a rule to a bare posture in `mode`, by the guard it runs itself
-    /// ([`filtering_mode`], [`guard_proc_mode`] for a deny).
+    /// ([`filtering_mode`], [`proc_mode_takes`] for a deny).
     fn takes(self, mode: &str) -> bool {
         match self {
             Self::Egress => matches!(filtering_mode(Some(mode)), Ok(None)),
-            Self::Exec => guard_proc_mode(Some(mode), ProcList::Deny).is_ok(),
+            Self::Exec => proc_mode_takes(mode, ProcList::Deny),
         }
     }
 
@@ -328,16 +329,16 @@ pub(crate) enum ManageError {
     /// An `allow` proc rule was added but the `[proc]` mode is not `ask` — an allow rule only takes
     /// effect under `ask` (under `enforce` everything not denied already runs, so the rule would be
     /// inert). Refuse rather than write a rule that does nothing.
-    ProcAllowNeedsPosture,
+    ProcAllowNeedsPosture(PostureAt),
     /// A proc rule was added but the `[proc]` mode is `off`/`observe` — a non-enforcing mode ignores
     /// the allow/deny lists, so the rule would be inert; set an enforcing mode first.
-    ProcNonEnforcingPosture(String),
+    ProcNonEnforcingPosture(String, PostureAt),
     /// A `deny` proc rule was added to an existing `[proc]` table that carries no `mode` — its
     /// effective mode is ambiguous to a file writer (it may inherit a baseline), so refuse and let
     /// the user set one explicitly.
-    ProcNeedsMode,
-    /// A `deny` proc rule was added to a file that holds no `[proc]`, over a layer whose posture the
-    /// new table would replace, not add to. Carries what would no longer apply
+    ProcNeedsMode(PostureAt),
+    /// A proc rule was added to a file that holds no `[proc]`, over a layer whose posture the new
+    /// table would replace, not add to. Carries what would no longer apply
     /// ([`proc_replaced`]).
     ProcReplacesPosture(String),
     /// The `proc` field is neither a mode string nor a table (a malformed config) — refuse rather
@@ -960,22 +961,29 @@ impl std::fmt::Display for ManageError {
                     s = crate::diag::visible(s)
                 )
             }
-            ManageError::ProcAllowNeedsPosture => write!(
+            ManageError::ProcAllowNeedsPosture(at) => write!(
                 f,
                 "an `allow` rule only takes effect under `[proc] mode = \"ask\"` (under `enforce` \
-                 everything not denied already runs) — set `mode = \"ask\"` first with \
-                 `sbx config edit`, or use `deny`"
+                 everything not denied already runs) — use `deny`, or set that mode first: {}{}",
+                at.command("ask"),
+                at.then_retry()
             ),
-            ManageError::ProcNonEnforcingPosture(m) => write!(
+            ManageError::ProcNonEnforcingPosture(m, at) => write!(
                 f,
-                "the `[proc]` mode is `{m}`, which ignores allow/deny rules — set `mode = \"enforce\"` \
-                 (or `\"ask\"`) first with `sbx config edit`",
+                "the `[proc]` mode is `{m}`, which ignores allow/deny rules — set one that reads \
+                 them first: {} or {}{}",
+                at.command("enforce"),
+                at.command("ask"),
+                at.then_retry(),
                 m = crate::diag::visible(m)
             ),
-            ManageError::ProcNeedsMode => write!(
+            ManageError::ProcNeedsMode(at) => write!(
                 f,
-                "the `[proc]` table has no `mode` — set `mode = \"enforce\"` (or `\"ask\"`) first with \
-                 `sbx config edit` so the rule takes effect"
+                "the `[proc]` table has no `mode`, so the rule would decide nothing — set one \
+                 first: {} or {}{}",
+                at.command("enforce"),
+                at.command("ask"),
+                at.then_retry()
             ),
             ManageError::ProcReplacesPosture(lost) => write!(
                 f,
@@ -4576,7 +4584,7 @@ pub(crate) fn lay_egress_rule(
         Malformed(String),
     }
 
-    let at = |table| PostureAt::of(path, app, table);
+    let at = |table| PostureAt::of(path, app, "network", table);
     let before = doc.to_string();
     let parent = layer_parent(doc, app, "network")?;
     let case = match parent.get("network") {
@@ -4729,6 +4737,7 @@ pub(crate) fn lay_proc_rule(
         Malformed(String),
     }
 
+    let at = |table| PostureAt::of(path, app, "proc", table);
     let before = doc.to_string();
     let parent = layer_parent(doc, app, "proc")?;
     let case = match parent.get("proc") {
@@ -4742,24 +4751,27 @@ pub(crate) fn lay_proc_rule(
     };
 
     let outcome = match case {
+        // Whichever the list: the table a `deny` would write here replaces that posture, and so
+        // does the one a refused `allow` would have the user write.
+        ProcCase::Absent if proc_replaced(below).is_some() => {
+            let lost = proc_replaced(below).unwrap_or_default();
+            return Err(ManageError::ProcReplacesPosture(lost));
+        }
         ProcCase::Absent => match list {
             // A `deny` bootstraps the denylist posture (`enforce`) so the rule takes effect at once;
             // an `allow` is inert without `mode = "ask"`, so refuse rather than write a no-op.
             ProcList::Deny => {
-                if let Some(lost) = proc_replaced(below) {
-                    return Err(ManageError::ProcReplacesPosture(lost));
-                }
                 parent.insert("proc", Item::Table(new_proc_table("enforce", list, rule)));
                 AddOutcome::Added {
                     created_mode: Some("enforce".into()),
                 }
             }
-            ProcList::Allow => return Err(ManageError::ProcAllowNeedsPosture),
+            ProcList::Allow => return Err(ManageError::ProcAllowNeedsPosture(at(false))),
         },
         ProcCase::BareMode(mode) => {
             // Promote the bare-string mode to the table form keeping its mode, with the rule — but
             // only if that mode makes the rule live (the guard refuses an inert allow/deny).
-            guard_proc_mode(Some(&mode), list)?;
+            guard_proc_mode(Some(&mode), list, at(false))?;
             let table = new_proc_table(&mode, list, rule);
             promote(parent, app.is_none(), "proc", table);
             AddOutcome::Added { created_mode: None }
@@ -4770,7 +4782,7 @@ pub(crate) fn lay_proc_rule(
                 .get_mut("proc")
                 .and_then(Item::as_table_mut)
                 .expect("inspected as a regular table");
-            guard_proc_mode(t.get("mode").and_then(Item::as_str), list)?;
+            guard_proc_mode(t.get("mode").and_then(Item::as_str), list, at(true))?;
             let arr = t
                 .entry(list.key())
                 .or_insert_with(|| value(Array::new()))
@@ -4786,7 +4798,7 @@ pub(crate) fn lay_proc_rule(
                 .and_then(Item::as_value_mut)
                 .and_then(Value::as_inline_table_mut)
                 .expect("inspected as an inline table");
-            guard_proc_mode(it.get("mode").and_then(Value::as_str), list)?;
+            guard_proc_mode(it.get("mode").and_then(Value::as_str), list, at(true))?;
             let arr = it
                 .entry(list.key())
                 .or_insert_with(|| Value::Array(Array::new()))
@@ -5043,24 +5055,31 @@ fn proc_replaced(below: &ProcPolicy) -> Option<String> {
     }
 }
 
-/// Guard the `mode` of a `[proc]` table/bare-string before appending an allow/deny rule to it. A
-/// `deny` is live under an enforcing mode (`enforce`/`ask`) and inert under `off`/`observe`; an
-/// `allow` is live **only** under `ask` (under `enforce` everything not denied already runs, so an
-/// allow changes nothing). A mode-less table is ambiguous to a writer (it may inherit a baseline),
-/// and an unknown mode is dropped at resolution — both are refused rather than accept an inert rule.
-fn guard_proc_mode(mode: Option<&str>, list: ProcList) -> Result<(), ManageError> {
+/// Whether a rule of `list` decides something under `mode`. A `deny` is live under an enforcing
+/// mode (`enforce`/`ask`) and inert under `off`/`observe`; an `allow` is live **only** under `ask`
+/// (under `enforce` everything not denied already runs, so an allow changes nothing).
+fn proc_mode_takes(mode: &str, list: ProcList) -> bool {
+    match list {
+        ProcList::Deny => matches!(mode, "enforce" | "ask"),
+        ProcList::Allow => mode == "ask",
+    }
+}
+
+/// Guard the `mode` of a `[proc]` table/bare-string before appending an allow/deny rule to it: one
+/// the rule would be inert under ([`proc_mode_takes`]) is refused, naming the mode to set and where
+/// (`at`). A mode-less table is ambiguous to a writer (it may inherit a baseline), and an unknown
+/// mode is dropped at resolution — both are refused rather than accept an inert rule.
+fn guard_proc_mode(mode: Option<&str>, list: ProcList, at: PostureAt) -> Result<(), ManageError> {
     match (list, mode) {
-        (ProcList::Deny, Some("enforce" | "ask")) => Ok(()),
+        (_, Some(mode)) if proc_mode_takes(mode, list) => Ok(()),
         (ProcList::Deny, Some(m @ ("off" | "observe"))) => {
-            Err(ManageError::ProcNonEnforcingPosture(m.to_string()))
-        }
-        (ProcList::Allow, Some("ask")) => Ok(()),
-        (ProcList::Allow, Some("enforce" | "off" | "observe")) => {
-            Err(ManageError::ProcAllowNeedsPosture)
+            Err(ManageError::ProcNonEnforcingPosture(m.to_string(), at))
         }
         // A mode-less field: an allow needs `ask` specifically; a deny is ambiguous (it may inherit).
-        (ProcList::Allow, None) => Err(ManageError::ProcAllowNeedsPosture),
-        (ProcList::Deny, None) => Err(ManageError::ProcNeedsMode),
+        (ProcList::Allow, None | Some("enforce" | "off" | "observe")) => {
+            Err(ManageError::ProcAllowNeedsPosture(at))
+        }
+        (ProcList::Deny, None) => Err(ManageError::ProcNeedsMode(at)),
         (_, Some(other)) => Err(ManageError::MalformedProc(format!(
             "unknown mode {other:?}"
         ))),
@@ -16390,6 +16409,9 @@ mod tests {
             let refused = super::add_proc_rule(&p, app, ProcList::Deny, "curl", &below);
             let said = refused.expect_err(lost).to_string();
             assert!(said.contains(lost), "{lost}: {said}");
+            // An `allow` is told the same, not to write the mode that would lift it.
+            let refused = super::add_proc_rule(&p, app, ProcList::Allow, "curl", &below);
+            assert_eq!(refused.expect_err(lost).to_string(), said);
             assert_eq!(std::fs::read_to_string(&p).unwrap(), "gpu = false\n");
         }
 
@@ -16418,7 +16440,7 @@ mod tests {
         let p = tmp.path().join(".sbx.toml");
         assert!(matches!(
             add_proc_rule(&p, None, ProcList::Allow, "git"),
-            Err(ManageError::ProcAllowNeedsPosture)
+            Err(ManageError::ProcAllowNeedsPosture(_))
         ));
         assert!(!p.exists(), "a refused write creates no file");
     }
@@ -16434,7 +16456,7 @@ mod tests {
         );
         assert!(matches!(
             add_proc_rule(&p, None, ProcList::Allow, "git"),
-            Err(ManageError::ProcAllowNeedsPosture)
+            Err(ManageError::ProcAllowNeedsPosture(_))
         ));
         // The deny still appends fine under enforce.
         assert_eq!(
@@ -16470,7 +16492,7 @@ mod tests {
             assert!(
                 matches!(
                     add_proc_rule(&p, None, ProcList::Deny, "curl"),
-                    Err(ManageError::ProcNonEnforcingPosture(_))
+                    Err(ManageError::ProcNonEnforcingPosture(..))
                 ),
                 "a deny into a `{mode}` table must be refused"
             );
@@ -16520,7 +16542,7 @@ mod tests {
         let p = doc_at(tmp.path(), "[proc]\nallow = [\"git\"]\n");
         assert!(matches!(
             add_proc_rule(&p, None, ProcList::Deny, "curl"),
-            Err(ManageError::ProcNeedsMode)
+            Err(ManageError::ProcNeedsMode(_))
         ));
     }
 
@@ -17541,7 +17563,9 @@ mod tests {
             ManageError::NonFilteringPosture(odd(), at()),
             ManageError::NoNetworkBelow(at()),
             ManageError::MalformedNetwork(odd()),
-            ManageError::ProcNonEnforcingPosture(odd()),
+            ManageError::ProcAllowNeedsPosture(at()),
+            ManageError::ProcNonEnforcingPosture(odd(), at()),
+            ManageError::ProcNeedsMode(at()),
             ManageError::MalformedProc(odd()),
             ManageError::MalformedFs(odd()),
             ManageError::UnusableProfileName(odd()),

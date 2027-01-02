@@ -266,11 +266,12 @@ The posture guard matches `[proc]`'s denylist-by-default. On a fresh project a `
 `mode = "enforce"` (a denylist) so it takes effect at once; an `allow` requires `mode = "ask"`: under
 `enforce` everything not denied already runs, so an allow there is inert and is refused. A rule added
 to an `off`/`observe` mode is likewise refused (it would do nothing). So is one added to a `[proc]`
-table that names no `mode`: write the mode first, with [`sbx config edit`](config).
+table that names no `mode`. Each refusal gives the command that sets the mode in the file the rule
+was for, `sbx config set proc ask` say, to run before you retry.
 
-A `[proc]` table replaces the one below it, lists included. So a first `deny` is refused, exit
+A `[proc]` table replaces the one below it, lists included. So a first rule is refused, exit
 code 2, where the file holds no `[proc]` and the layer below parks an exec or denies one: writing
-`mode = "enforce"` there would lift that `ask`, or those `deny` rules, while adding yours. The
+a `mode` there would lift that `ask`, or those `deny` rules, while adding yours. The
 refusal names them. Add the rule in the layer that declares the posture (`sbx proc deny <rule>
 --global`, say), or write the whole table with [`sbx config edit`](config).
 
