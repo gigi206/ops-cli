@@ -8,7 +8,7 @@ description: "Observe, and under `[proc]` enforcement block, what a running sand
 sbx proc ls [<id>] [--json]
 sbx proc live [<id>] [-i|--interval <secs>] [--json]
 sbx proc logs [<id>] [-n|--lines <N>] [-f|--follow] [--json]
-sbx proc pending [--json]
+sbx proc pending [-a|--app <name>] [--json]
 sbx proc pending allow <id>
 sbx proc pending deny <id>
 sbx proc allow <rule> [-l|--local|-g|--global] [-a|--app <name>] [--session [--for <duration>] [--all]]
@@ -188,14 +188,15 @@ that stopped something.
 ## `pending`
 
 ```
-sbx proc pending [--json]
+sbx proc pending [-a|--app <name>] [--json]
 sbx proc pending allow <id>
 sbx proc pending deny <id>
 ```
 
 `--json` on the listing emits each parked `execve` as an object carrying the `id` that
 `pending allow|deny` takes, already assembled: a consumer joining the two numbers itself would be
-re-deriving a format this command owns.
+re-deriving a format this command owns. Beside it are the `project` and the `label` of the session
+that waits, as [`sbx net pending --json`](net#sbx-net-pending) gives them.
 
 Under [`[proc] mode = "ask"`](../configuration/proc), an `execve` that matches neither the
 `allow` nor the `deny` list is **parked**, the process is blocked in the syscall, awaiting your
@@ -209,7 +210,8 @@ that holds it, and not about each `PATH` entry tried before it.
 
 | Operand | Meaning |
 |---|---|
-| *(none)* | list every parked `execve`, `<session-pid>.<notif-id>`, the cage pid, how long parked, and the exec path |
+| *(none)* | list every parked `execve` under the app and the project of its session: `<session-pid>.<notif-id>`, the cage pid, how long parked, and the exec path |
+| `-a`, `--app <name>` | list those of one app's session(s) |
 | `allow <id>` / `deny <id>` | decide one parked `execve` by its `<session-pid>.<notif-id>` id |
 | `allow <pid>.*` / `deny <pid>.*` | decide **every** parked `execve` in session `<pid>` at once |
 
@@ -229,7 +231,8 @@ answer in full. In the last case the `execve` may have been decided before the a
 ```sh
 sbx proc pending
 # parked exec — awaiting a decision
-#   12345.4211  pid 12400 · 3s  /nix/store/…/bin/ssh
+#   session 12345 [app:codex] /home/you/project
+#     12345.4211  pid 12400 · 3s  /nix/store/…/bin/ssh
 sbx proc pending deny 12345.4211      # refuse it (EPERM)
 ```
 

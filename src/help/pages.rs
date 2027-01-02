@@ -595,21 +595,27 @@ pub(super) const PAGES: &[Page] = &[
     },
     Page {
         path: &["proc", "pending"],
-        synopsis: "sbx proc pending [--json] | sbx proc pending allow|deny <id>",
+        synopsis: "sbx proc pending [-a <app>] [--json] | sbx proc pending allow|deny <id>",
         summary: "list and decide the execs an ask-mode session has parked",
-        options: &[(
-            "--json",
-            "emit the parked execs as JSON, each with the id `pending allow|deny` takes",
-        )],
+        options: &[
+            (
+                "-a, --app <name>",
+                "limit the listing to one app's session(s)",
+            ),
+            (
+                "--json",
+                "emit the parked execs as JSON, each with the id `pending allow|deny` takes",
+            ),
+        ],
         details: "Under `[proc] mode = \"ask\"`, an exec matching neither the `allow` nor `deny`\n\
             list is parked — the process blocks in the syscall — awaiting a decision. With no\n\
-            verb, lists the parked execs across the live sessions, each with its\n\
-            `<session-pid>.<notif-id>` id, the cage pid, how long it has waited, and its path;\n\
-            `allow <id>` lets one run, `deny <id>` refuses it (EPERM, never running). A parked\n\
-            exec not decided within two minutes is auto-denied (fail-closed), so a process tree\n\
-            never hangs on a stalled decision. A session holds at most 256 of them, and refuses the\n\
-            next one at once. A program that is not there is not parked: the exec fails as it would\n\
-            with no policy.",
+            verb, lists the parked execs across the live sessions, under the app and the project\n\
+            of each, each with its `<session-pid>.<notif-id>` id, the cage pid, how long it has\n\
+            waited, and its path; `allow <id>` lets one run, `deny <id>` refuses it (EPERM, never\n\
+            running). A parked exec not decided within two minutes is auto-denied (fail-closed), so\n\
+            a process tree never hangs on a stalled decision. A session holds at most 256 of them,\n\
+            and refuses the next one at once. A program that is not there is not parked: the exec\n\
+            fails as it would with no policy.",
     },
     Page {
         path: &["proc", "pending", "allow"],

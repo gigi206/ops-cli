@@ -1552,6 +1552,7 @@ fn a_listing_across_sessions_names_a_session_that_did_not_answer() {
     for args in [
         &["net", "pending", "-a", "elsewhere"][..],
         &["net", "logs", "-a", "elsewhere"][..],
+        &["proc", "pending", "-a", "elsewhere"][..],
     ] {
         let out = common::isolated_sbx("")
             .args(args)
@@ -1563,6 +1564,88 @@ fn a_listing_across_sessions_names_a_session_that_did_not_answer() {
         assert_eq!(out.status.code(), Some(0), "{args:?}: {stderr}");
         assert!(!stderr.contains(&named), "{args:?}: {stderr}");
     }
+}
+
+/// `sbx proc pending` tells which agent waits, as `sbx net pending` does: each session's programs
+/// are under its app and its project, `-a` keeps those of one app, and a session with nothing
+/// parked has no line.
+#[test]
+fn a_parked_program_is_listed_under_the_app_and_the_project_that_wait_for_it() {
+    let (data, project) = (TmpDir::new("l"), TmpDir::new("l"));
+    let (agent, plain, idle) = (Standin::new(), Standin::new(), Standin::new());
+    let sessions = [
+        (
+            &agent,
+            "global-app:demo",
+            "pending id=7 pid=40 waiting=3 path=/bin/ssh\n",
+        ),
+        (
+            &plain,
+            "project",
+            "pending id=9 pid=41 waiting=5 path=/bin/nc\n",
+        ),
+        (&idle, "global-app:demo", ""),
+    ];
+    for (session, runtime, rows) in sessions {
+        common::write_session_record(data.path(), session.pid(), runtime, project.path());
+        serve_reply(data.path(), "proc", session.pid(), format!("{rows}ok\n"));
+    }
+    let listing = |args: &[&str]| {
+        let out = common::isolated_sbx("")
+            .args(["proc", "pending"])
+            .args(args)
+            .current_dir(project.path())
+            .env("XDG_DATA_HOME", data.path())
+            .output()
+            .expect("run the listing");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{args:?}: {stderr}");
+        out
+    };
+    let (agent, plain) = (agent.pid(), plain.pid());
+    let place = project.path().display();
+    let of_the_agent =
+        format!("  session {agent} [app:demo] {place}\n    {agent}.7  pid 40 · 3s  /bin/ssh\n");
+    let of_the_shell =
+        format!("  session {plain} [run] {place}\n    {plain}.9  pid 41 · 5s  /bin/nc\n");
+
+    let all = common::stdout_of(&listing(&[]));
+    assert!(
+        all.contains(&of_the_agent) && all.contains(&of_the_shell),
+        "{all}"
+    );
+    assert_eq!(
+        all.lines().count(),
+        5,
+        "a head, two lines for each session that waits, and none for the other: {all}"
+    );
+    for flag in ["-a", "--app"] {
+        let one = common::stdout_of(&listing(&[flag, "demo"]));
+        assert_eq!(
+            one,
+            format!("parked exec — awaiting a decision\n{of_the_agent}"),
+            "{flag}"
+        );
+    }
+    assert_eq!(
+        common::stdout_of(&listing(&["-a", "other"])),
+        "no exec is parked awaiting a decision in a session of app `other`.\n"
+    );
+
+    let listed = common::json_of(&listing(&["--json", "-a", "demo"]));
+    assert_eq!(
+        listed,
+        serde_json::json!({ "parked": [{
+            "id": format!("{agent}.7"),
+            "session_pid": agent,
+            "project": place.to_string(),
+            "label": "app:demo",
+            "notif_id": 7,
+            "pid": 40,
+            "waiting_seconds": 3,
+            "path": "/bin/ssh",
+        }] })
+    );
 }
 
 /// The redrawn view's `--json` snapshot names a session that did not answer in full, within its

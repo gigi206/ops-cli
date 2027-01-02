@@ -1384,6 +1384,7 @@ const OPTION_READERS: &[(&str, &str, &[&[&str]])] = &[
     ),
     ("cli/proc.rs", "parse_proc_live_args", &[&["proc", "live"]]),
     ("cli/proc.rs", "proc_ls", &[&["proc", "ls"]]),
+    ("cli/proc.rs", "proc_pending_list", &[&["proc", "pending"]]),
     ("cli/proc.rs", "proc_rules", &[&["proc", "rules"]]),
     ("cli/projects.rs", "parse_rm_args", &[&["projects", "rm"]]),
     (

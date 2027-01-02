@@ -498,30 +498,52 @@ fn proc_pending(args: &[OsString]) -> ExitCode {
     }
 }
 
-/// List every parked `execve` across the live observed sessions.
+/// List every parked `execve` across the live observed sessions, or those of one app's with `-a`.
 fn proc_pending_list(args: &[OsString]) -> ExitCode {
-    let (json, rest) = crate::split_json_flag(args);
-    // Every argument, not just the flag-shaped ones: a stray positional was silently dropped, so
-    // `proc pending <something>` printed the full list and read as if it had been filtered by it.
-    if let Err(code) = crate::cli::reject_extra(&["proc", "pending"], &rest) {
+    let mut json = false;
+    let mut app: Option<&str> = None;
+    let mut extra: Vec<OsString> = Vec::new();
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.to_str() {
+            Some("--json") => json = true,
+            Some("-a" | "--app") => {
+                match crate::cli::option_value(it.next(), "proc pending", "--app", "an app name") {
+                    Ok(name) => app = Some(name),
+                    Err(message) => {
+                        diag::error(&message);
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            _ => extra.push(arg.clone()),
+        }
+    }
+    // Every argument, not just the flag-shaped ones: with a stray positional dropped in silence,
+    // `proc pending <something>` would print the full list and read as filtered by it.
+    if let Err(code) = crate::cli::reject_extra(&["proc", "pending"], &extra) {
         return code;
     }
     let layout = match layout_or_fail() {
         Ok(l) => l,
         Err(code) => return code,
     };
-    let sessions = match live_sessions(layout.data_dir()) {
+    let mut sessions = match live_sessions(layout.data_dir()) {
         Ok(s) => s,
         Err(code) => return code,
     };
+    if let Some(name) = app {
+        sessions.retain(|s| s.app() == Some(name));
+    }
     // Read once, for both renderings. A session that decides no exec parks nothing; one that could
     // not be read may hold parked execs, so it is named rather than read as holding none.
-    let mut parked: Vec<(u32, sandbox::proc_control::ParkedView)> = Vec::new();
+    let mut parked: Vec<Parked> = Vec::new();
     let mut unread = false;
     for s in &sessions {
         let socket = sandbox::proc_control::proc_control_socket(layout.data_dir(), s.pid);
         match sandbox::proc_control::read_pending(&socket) {
-            Ok(rows) => parked.extend(rows.into_iter().map(|p| (s.pid, p))),
+            Ok(rows) if rows.is_empty() => {}
+            Ok(rows) => parked.push((s, rows)),
             Err(e) if sandbox::proc_control::decides_nothing(&e) => {}
             Err(e) => {
                 let missing = "what it has parked is not listed";
@@ -536,22 +558,7 @@ fn proc_pending_list(args: &[OsString]) -> ExitCode {
         ExitCode::SUCCESS
     };
     if json {
-        let out: Vec<serde_json::Value> = parked
-            .iter()
-            .map(|(session_pid, p)| {
-                serde_json::json!({
-                    // The id a `sbx proc pending allow|deny` takes, pre-assembled: a consumer that
-                    // had to join the two numbers itself would be re-deriving a format this
-                    // command owns.
-                    "id": format!("{session_pid}.{}", p.id),
-                    "session_pid": session_pid,
-                    "notif_id": p.id,
-                    "pid": p.pid,
-                    "waiting_seconds": p.waiting_secs,
-                    "path": p.path,
-                })
-            })
-            .collect();
+        let out: Vec<_> = parked.iter().flat_map(parked_json).collect();
         if let Err(code) = crate::print_json("proc pending", &serde_json::json!({ "parked": out }))
         {
             return code;
@@ -559,26 +566,66 @@ fn proc_pending_list(args: &[OsString]) -> ExitCode {
         return listed;
     }
     let pal = style::Palette::for_stream(std::io::stdout().is_terminal());
-    let (h, dim, r) = (pal.head, pal.dim, pal.reset);
-    if parked.is_empty() {
+    if !parked.is_empty() {
+        out!("{}", render_parked(&parked, &pal));
+    } else if !unread {
         // Said only when every session in reach answered: with one unread, "nothing is parked" is
         // a claim this listing cannot make, and the warning above says why.
-        if !unread {
-            outln!("{dim}no exec is parked awaiting a decision.{r}");
-        }
-        return listed;
-    }
-    outln!("{h}parked exec — awaiting a decision{r}");
-    for (session_pid, p) in &parked {
-        outln!(
-            "  {session_pid}.{}  {dim}pid {} · {}s{r}  {}",
-            p.id,
-            p.pid,
-            p.waiting_secs,
-            p.path
-        );
+        let (dim, r) = (pal.dim, pal.reset);
+        let whose = app.map_or_else(String::new, |name| {
+            format!(" in a session of app `{}`", diag::visible(name))
+        });
+        outln!("{dim}no exec is parked awaiting a decision{whose}.{r}");
     }
     listed
+}
+
+/// A session and what it has parked.
+type Parked<'a> = (
+    &'a crate::session::Session,
+    Vec<sandbox::proc_control::ParkedView>,
+);
+
+/// What a session has parked as `sbx proc pending --json` lists it. `project` and `label` say which
+/// agent waits, under the names `sbx net pending --json` gives them.
+fn parked_json((session, rows): &Parked) -> Vec<serde_json::Value> {
+    let (project, label) = (session.project.display().to_string(), session.label());
+    rows.iter()
+        .map(|p| {
+            serde_json::json!({
+                // The id a `sbx proc pending allow|deny` takes, pre-assembled: a consumer that
+                // had to join the two numbers itself would be re-deriving a format this command
+                // owns.
+                "id": format!("{}.{}", session.pid, p.id),
+                "session_pid": session.pid,
+                "project": project,
+                "label": label,
+                "notif_id": p.id,
+                "pid": p.pid,
+                "waiting_seconds": p.waiting_secs,
+                "path": p.path,
+            })
+        })
+        .collect()
+}
+
+/// The parked execs under a header for each session, as `sbx net pending` lists its requests.
+fn render_parked(parked: &[Parked], pal: &style::Palette) -> String {
+    use std::fmt::Write as _;
+    let (h, dim, r) = (pal.head, pal.dim, pal.reset);
+    let mut o = format!("{h}parked exec — awaiting a decision{r}\n");
+    for (session, rows) in parked {
+        let context = [(session.pid, session.project.clone(), session.label())];
+        super::net::write_session_header(&mut o, session.pid, &context, pal);
+        for p in rows {
+            let _ = writeln!(
+                o,
+                "    {}.{}  {dim}pid {} · {}s{r}  {}",
+                session.pid, p.id, p.pid, p.waiting_secs, p.path
+            );
+        }
+    }
+    o
 }
 
 /// Decide one (or, with `*`, all) parked `execve` by id `<session-pid>.<notif-id>`.

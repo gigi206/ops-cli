@@ -404,6 +404,7 @@ fn an_option_is_never_taken_as_another_options_value() {
         &["net", "rules", "--filter", "--json"],
         &["net", "pending", "--app", "--json"],
         &["net", "pending", "watch", "--app", "--json"],
+        &["proc", "pending", "--app", "--json"],
         &["task", "list", "--session", "--json"],
         // The scope parser behind the writing verbs, where a swallowed flag costs the most:
         // `net allow --app --global` would write the rule under an app named `--global` in the

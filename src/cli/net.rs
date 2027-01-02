@@ -115,10 +115,11 @@ type Gathered<T> = (sandbox::control::Swept<T>, Vec<(u32, PathBuf, String)>);
 /// One session's header line: `session <pid> [<agent>] <project>`, or `session <pid>
 /// (unregistered)` when the registry does not know it.
 ///
-/// Every `sbx net` listing that spans sessions prints this line, and it must read the same in all
-/// of them — it is what tells the user which agent a flow, a parked request or a grant belongs to,
-/// which is the literal reason the control plane is multi-session. Written once so the six listings
-/// cannot come to disagree about the shape of the identifier they share.
+/// Every `sbx net` listing that spans sessions prints this line, and so does `sbx proc pending`. It
+/// must read the same in all of them — it is what tells the user which agent a flow, a parked
+/// request or a grant belongs to, which is the literal reason the control plane is multi-session.
+/// Written once so the listings cannot come to disagree about the shape of the identifier they
+/// share.
 ///
 /// The project is a directory name, which is any bytes, so it is written escaped
 /// ([`crate::diag::visible`]), as `sbx projects list` writes the same path; the label is escaped
