@@ -1090,20 +1090,45 @@ fn delta(before: &Resolved, after: &Resolved, folded: Option<&Folded>, out: &mut
     let declared = first_by(&before.tasks, |task| task.name.as_str());
     for task in tasks {
         if declared.get(task.name.as_str()) != Some(&task) {
-            let open: Vec<String> = super::tasks::interpreters_of(task)
-                .iter()
-                .map(|name| format!("`{name}`"))
-                .collect();
-            let mut why = "a declared operation".to_string();
-            if let Some(program) = task.project_program() {
-                why += &format!(", runs a file of the project (`{program}`)");
-            }
-            if !open.is_empty() {
-                why += &format!(", may run an interpreter ({})", open.join(", "));
-            }
-            push("task", task.name.clone(), Risk::Notable, &why);
+            push(
+                "task",
+                task.name.clone(),
+                Risk::Notable,
+                &what_it_does(task),
+            );
         }
     }
+}
+
+/// What the review says of a declared operation: the program it starts, the credentials that go
+/// with it, those its command reads and those its own proxy writes, and the interpreters it may
+/// run.
+fn what_it_does(task: &super::TaskSpec) -> String {
+    let named = |names: Vec<String>| crate::diag::first_named(&names, OPTIONS_NAMED);
+    let mut said = "a declared operation".to_string();
+    match (task.project_program(), task.cmd.first()) {
+        (Some(program), _) => said += &format!(", runs a file of the project (`{program}`)"),
+        (None, Some(program)) => said += &format!(", runs `{program}`"),
+        (None, None) => {}
+    }
+    if !task.secrets.is_empty() {
+        let read = task.secrets.iter().map(|held| format!("`{}`", held.var));
+        said += &format!(", reads a credential in {}", named(read.collect()));
+    }
+    if !task.injections.is_empty() {
+        let mut to: Vec<String> = task.injections.iter().map(|s| s.to.to_string()).collect();
+        to.sort();
+        to.dedup();
+        said += &format!(", sends a credential to {}", named(to));
+    }
+    let open: Vec<String> = super::tasks::interpreters_of(task)
+        .iter()
+        .map(|name| format!("`{name}`"))
+        .collect();
+    if !open.is_empty() {
+        said += &format!(", may run an interpreter ({})", open.join(", "));
+    }
+    said
 }
 
 /// Why a credential no layer declared before is named.
@@ -2132,8 +2157,8 @@ mod tests {
              on one of them travels to the others"
                 .into(),
             "Notable proc deny n-go — may now run".into(),
-            "Notable task come — a declared operation".into(),
-            "Notable task move — a declared operation".into(),
+            "Notable task come — a declared operation, runs `x`".into(),
+            "Notable task move — a declared operation, runs `y`".into(),
             "Info env COME — set in the cage's environment".into(),
             "Info env MOVE — set in the cage's environment".into(),
             "Info network allow https://come.test — ".into(),
@@ -2685,14 +2710,14 @@ mod tests {
                 .collect()
         };
         let plain = task("spawn = [\"ls\"]\n");
-        assert_eq!(why("", &plain), ["a declared operation"]);
+        assert_eq!(why("", &plain), ["a declared operation, runs `make`"]);
         let open = task(
             "spawn = [\"ls\", \"/bin/bash\", \"perl\"]\n[task.t.exec.ls]\nspawn = [\"bash\"]\n",
         );
         for before in ["", plain.as_str()] {
             assert_eq!(
                 why(before, &open),
-                ["a declared operation, may run an interpreter (`bash`, `perl`)"]
+                ["a declared operation, runs `make`, may run an interpreter (`bash`, `perl`)"]
             );
         }
         assert!(why(&open, &open).is_empty());
@@ -2726,8 +2751,48 @@ mod tests {
             "../release.sh",
             "a/../../release.sh",
         ] {
-            assert_eq!(why(program), ["a declared operation"], "{program}");
+            let said = format!("a declared operation, runs `{program}`");
+            assert_eq!(why(program), [said], "{program}");
         }
+    }
+
+    /// A task that is given credentials is shown with them: the variables its command reads them
+    /// in, and the destinations its own proxy writes them for, each once however it is spelled.
+    #[test]
+    fn a_task_that_holds_credentials_is_shown_with_them() {
+        let why = |held: &str| -> Vec<String> {
+            let after = format!("[task.t]\ncmd = [\"gh\"]\n{held}");
+            let granted = over("", &after).into_iter();
+            granted.map(|g| g.why).collect()
+        };
+        let read = "[task.t.secret.GH_TOKEN]\nfrom = \"env://GH\"\n\
+                    [task.t.secret.OTHER]\nfrom = \"env://OTHER\"\n";
+        assert_eq!(
+            why(read),
+            ["a declared operation, runs `gh`, reads a credential in `GH_TOKEN` and `OTHER`"]
+        );
+        let sent = "network = [\"api.github.com\"]\n[task.t.inject.\"api.github.com\"]\n\
+                    from = \"env://GH\"\nheader = \"Authorization\"\ntype = \"bearer\"\n";
+        assert_eq!(
+            why(sent),
+            ["a declared operation, runs `gh`, sends a credential to https://api.github.com"]
+        );
+        let twice = "network = [\"api.github.com\", \"ghcr.io\"]\n\
+                     [[task.t.inject.\"api.github.com\"]]\n\
+                     from = \"env://GH\"\nheader = \"Authorization\"\ntype = \"bearer\"\n\
+                     [[task.t.inject.\"api.github.com\"]]\n\
+                     from = \"env://KEY\"\nheader = \"X-Key\"\ntype = \"raw\"\n\
+                     [task.t.inject.\"https://api.github.com\"]\n\
+                     from = \"env://KEY\"\nheader = \"X-Other\"\ntype = \"raw\"\n\
+                     [task.t.inject.\"ghcr.io\"]\n\
+                     from = \"env://GH\"\nheader = \"Authorization\"\ntype = \"bearer\"\n";
+        assert_eq!(
+            why(twice),
+            [
+                "a declared operation, runs `gh`, sends a credential to https://api.github.com and \
+                 https://ghcr.io"
+            ]
+        );
     }
 
     /// The app a grant is of, where the fixture gives it to one at most.

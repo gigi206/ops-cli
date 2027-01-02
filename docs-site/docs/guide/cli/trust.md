@@ -104,8 +104,9 @@ new destination or able to do more where it already goes, a writable host path, 
 unfiltered host network, a network that lets through whatever it does not deny, a rule that matches
 every host, a reservation lifted from a destination the cage still reaches, a syscall back, an ssh
 key. One marked `!` opens a named hole whose cost is written beside it, such as a host path the cage
-can read, `git_writable`, a declared operation (its line says when its program is a file of the
-project, or when it may run an interpreter), a filtered network where there was none, a wildcard,
+can read, `git_writable`, a declared operation (its line gives the program it runs, and says when
+that is a file of the project, which credentials go with it, and when it may run an interpreter), a
+filtered network where there was none, a wildcard,
 a raw `tcp://` splice, cleartext `http://`, a private address, a port a database or cache
 listens on, a lifted `deny`, a content scan that reads less of each file, a changed or removed
 limit, a display, a device, an app whose home every project now shares, a file added to
