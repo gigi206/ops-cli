@@ -460,6 +460,23 @@ impl LimiterMiss {
             }
         }
     }
+
+    /// What the reader can do about it, when it is the host that lacks something: the setting a
+    /// distribution under `wsl` starts systemd with, and the page that lists what a scope needs
+    /// elsewhere. A refused launcher is told by the lookup, and one that did not answer in time has
+    /// nothing to set up.
+    fn remedy(&self, wsl: bool) -> Option<&'static str> {
+        match self {
+            LimiterMiss::NoScope if wsl => Some(
+                "under WSL, `systemd=true` under `[boot]` in /etc/wsl.conf gives the distribution \
+                 a user session, once it is restarted",
+            ),
+            LimiterMiss::Absent | LimiterMiss::NoScope => {
+                Some("the guide's page on `[limits]` says what the host has to provide")
+            }
+            LimiterMiss::Refused | LimiterMiss::Unanswered => None,
+        }
+    }
 }
 
 /// How many transient scopes this process has asked for, which is the second half of what makes
@@ -1106,6 +1123,8 @@ pub(crate) struct LimitReport {
     /// Why limits are unavailable or unverified, when they are; or, with `verified`, why the cage
     /// would run in the scope's own cgroup rather than below it (see [`cgroup_leaf_step`]).
     pub(crate) note: Option<String>,
+    /// What would make limits available, when the host lacks what they need.
+    pub(crate) remedy: Option<&'static str>,
 }
 
 /// Probe resource limiting by actually launching a trivial transient scope with
@@ -1127,6 +1146,7 @@ pub(crate) fn probe(limits: &Limits, layout: Option<&crate::store::Layout>) -> L
                 properties: Vec::new(),
                 verified: false,
                 note: Some(miss.note().into()),
+                remedy: miss.remedy(super::host_is_wsl()),
             };
         }
     };
@@ -1183,6 +1203,7 @@ fn live_scope_report(
                 properties,
                 verified: true,
                 note,
+                remedy: None,
             }
         }
         Ok(out) => {
@@ -1195,12 +1216,14 @@ fn live_scope_report(
                 } else {
                     format!("systemd-run could not create a limited scope: {said}")
                 }),
+                remedy: None,
             }
         }
         Err(e) => LimitReport {
             properties,
             verified: false,
             note: Some(format!("systemd-run failed to run: {e}")),
+            remedy: None,
         },
     }
 }
@@ -2547,6 +2570,38 @@ mod tests {
         for ok in ["2G", "512M", "1.5G", "8T", "1E", "infinity", "50%"] {
             assert!(is_valid_memory_value(ok), "{ok} is a value systemd takes");
         }
+    }
+
+    /// A host that lacks what a scope needs is told what to do about it: the setting that starts
+    /// systemd where the kernel is a WSL one, the guide's page elsewhere. A distribution without
+    /// `systemd-run` is not told to turn on a systemd it may not have.
+    #[test]
+    fn a_host_that_lacks_a_session_is_told_what_gives_it_one() {
+        let told = |miss: LimiterMiss, wsl| miss.remedy(wsl).unwrap_or("-");
+        let page = "the guide's page on `[limits]` says what the host has to provide";
+        assert!(told(LimiterMiss::NoScope, true).contains("`systemd=true` under `[boot]`"));
+        assert_eq!(told(LimiterMiss::NoScope, false), page);
+        for wsl in [true, false] {
+            assert_eq!(told(LimiterMiss::Absent, wsl), page);
+            assert_eq!(told(LimiterMiss::Refused, wsl), "-");
+            assert_eq!(told(LimiterMiss::Unanswered, wsl), "-");
+        }
+
+        // The report carries it: a process without a runtime directory reaches no user manager.
+        let _env = crate::testutil::env_lock();
+        let _runtime = crate::testutil::EnvVar::unset("XDG_RUNTIME_DIR");
+        let report = probe(&Limits::default(), None);
+        assert!(!report.verified);
+        let note = report.note.expect("a host without limits says why");
+        let of = [
+            LimiterMiss::Absent,
+            LimiterMiss::Refused,
+            LimiterMiss::NoScope,
+        ]
+        .into_iter()
+        .find(|miss| miss.note() == note)
+        .unwrap_or_else(|| panic!("no miss says {note:?}"));
+        assert_eq!(report.remedy, of.remedy(crate::sandbox::host_is_wsl()));
     }
 
     /// The ways `limiter` declines are different things for the reader to do, so the

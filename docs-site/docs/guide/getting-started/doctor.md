@@ -86,7 +86,10 @@ differently, and the store moves into it:
 - **Best-effort resource limiting.** Whether the cage can run inside a transient
   systemd user scope carrying cgroup v2 limits. This is *not* the boundary, so a
   host that cannot provide it gets a warning, not a failure: the launch still runs,
-  just without the anti-DoS limits. See [Enforcement stack](../concepts/enforcement).
+  just without the anti-DoS limits. A line under the warning says what would change
+  it where the host lacks a user session or `systemd-run`: under WSL, the setting that
+  starts systemd; elsewhere, [what limits need](../configuration/limits#how-limits-are-enforced).
+  See [Enforcement stack](../concepts/enforcement).
 
   Availability is decided by the user manager's delegation root, where a transient
   scope is actually registered, and not by where the calling process itself sits in

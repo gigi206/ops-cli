@@ -581,7 +581,11 @@ fn report_resource_limits(
     // Reflect the *global* config's limits — they apply to every launch regardless of project,
     // and the live probe validates them, so a bad global value surfaces here. A trusted project
     // may further tune them per project; `sbx config` is the project-aware view.
-    let report: sandbox::LimitReport = sandbox::resource_limits(limits, layout);
+    limit_lines(rep, sandbox::resource_limits(limits, layout));
+}
+
+/// The `resource limits` line of `report`, and what follows it.
+fn limit_lines(rep: &mut Report<'_>, report: sandbox::LimitReport) {
     if report.verified {
         rep.check(
             "ok",
@@ -598,6 +602,9 @@ fn report_resource_limits(
         }
     } else if let Some(note) = report.note {
         rep.check("warn", "resource limits", &note);
+        if let Some(remedy) = report.remedy {
+            rep.note(remedy);
+        }
     }
 }
 
@@ -1071,6 +1078,29 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// A host where no limit can be applied is warned, and told what would change it. It stays a
+    /// warning: limits are not what the cage rests on.
+    #[test]
+    fn a_host_without_limits_is_told_what_would_give_them() {
+        for remedy in [Some("do this"), None] {
+            let pal = style::Palette::plain();
+            let mut rep = Report::new(true, &pal);
+            let report = sandbox::LimitReport {
+                properties: Vec::new(),
+                verified: false,
+                note: Some("no session".to_string()),
+                remedy,
+            };
+            limit_lines(&mut rep, report);
+            let check = rep.checks.last().expect("the limits line");
+            assert_eq!(
+                (check.status, check.detail.as_str()),
+                ("warn", "no session")
+            );
+            assert_eq!(check.notes, Vec::from_iter(remedy), "{remedy:?}");
+        }
     }
 
     /// Under WSL the plain directory is what sbx keeps, whether the host could mount a volume or
