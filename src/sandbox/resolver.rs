@@ -163,7 +163,8 @@ pub(super) struct CagedPlugin {
     pub(super) reader_side: std::os::unix::net::UnixStream,
 }
 
-/// Spawn a plugin in its cage on a socket pair, with `deadline` on both directions of our end.
+/// Spawn a plugin in its cage on a socket pair, with `deadline` on both directions of our end, and
+/// with `stderr` for what it writes there.
 ///
 /// One definition rather than one per plugin type, and the reason is the ordering rather than the
 /// line count. The clone of our end is taken **before** the spawn, because after it a `?` would drop
@@ -174,15 +175,16 @@ pub(super) struct CagedPlugin {
 /// rather than documents.
 ///
 /// The same socket serves stdin and stdout: a plugin reads its asks from one and writes answers to
-/// the other, and both ends of that are this one connection. `stderr` is discarded rather than
-/// piped, and the choice is about liveness — nothing reads a plugin's stderr while it runs, and a
-/// pipe nobody drains fills and blocks the very process sbx is waiting on. A plugin's channel for
-/// saying why it would not answer is a field on that answer, which the caller's refusal names.
+/// the other, and both ends of that are this one connection. A caller that gives a pipe for
+/// `stderr` drains it for as long as the plugin runs: one nobody reads fills, and blocks the very
+/// process sbx is waiting on. A plugin's channel for saying why it would not answer is a field on
+/// that answer, which the caller's refusal names.
 pub(super) fn spawn_caged_plugin(
     bwrap: &Path,
     plan: &CagePlan<'_>,
     deadline: std::time::Duration,
     limits: &super::cgroup::Limits,
+    stderr: std::process::Stdio,
 ) -> io::Result<CagedPlugin> {
     use std::os::unix::net::UnixStream;
     use std::process::Stdio;
@@ -196,7 +198,7 @@ pub(super) fn spawn_caged_plugin(
     command
         .stdin(Stdio::from(std::os::fd::OwnedFd::from(theirs.try_clone()?)))
         .stdout(Stdio::from(std::os::fd::OwnedFd::from(theirs)))
-        .stderr(Stdio::null());
+        .stderr(stderr);
     let child = command.spawn().map_err(|e| {
         io::Error::other(format!(
             "could not start the `{}` plugin: {e}",
@@ -1746,6 +1748,7 @@ mod tests {
             &plan_for(&p, "test://x"),
             std::time::Duration::from_secs(5),
             &limits,
+            std::process::Stdio::null(),
         )
         .expect("the recorded cage starts");
         caged.child.wait().expect("the recorded cage exits");

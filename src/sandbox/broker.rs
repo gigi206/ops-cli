@@ -1156,6 +1156,57 @@ pub(super) fn read_bounded_line(reader: &mut impl io::BufRead, max: u64) -> io::
     Ok(line)
 }
 
+/// What a broker plugin writes on its stderr, read on a thread of its own for as long as the plugin
+/// runs, and of which only the end is kept.
+///
+/// It is shown to the person when the plugin is gone without an answer, which is when nothing else
+/// says why. The plugin is told a marker and never the credential behind it ([`SecretMarker`]), so
+/// its diagnostics may be repeated on the host's side; the cage is given none of it.
+struct Diagnostics(std::sync::mpsc::Receiver<Vec<u8>>);
+
+impl Diagnostics {
+    /// How much of the end of the stream is kept: enough for the last line of a stack trace.
+    const KEPT: usize = 4 * 1024;
+
+    /// The longest wait for the end of the stream once the plugin is stopped.
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+    fn of(mut pipe: std::process::ChildStderr) -> io::Result<Self> {
+        let (told, end) = std::sync::mpsc::sync_channel(1);
+        std::thread::Builder::new().spawn(move || {
+            let _ = told.send(end_of(&mut pipe, Self::KEPT));
+        })?;
+        Ok(Self(end))
+    }
+
+    /// The last line of the stream that says something, as one line to show, once its plugin was
+    /// stopped. Empty where it wrote nothing, or where a process it left still holds the stream.
+    fn last_line(self) -> String {
+        let end = self.0.recv_timeout(Self::WAIT).unwrap_or_default();
+        end.split(|&byte| byte == b'\n')
+            .map(super::resolver::one_line_detail)
+            .rfind(|line| !line.is_empty())
+            .unwrap_or_default()
+    }
+}
+
+/// Read `pipe` to its end and give its last `keep` bytes.
+fn end_of(pipe: &mut impl Read, keep: usize) -> Vec<u8> {
+    let (mut end, mut buf) = (Vec::new(), [0u8; 4096]);
+    loop {
+        match pipe.read(&mut buf) {
+            Ok(0) => return end,
+            Ok(n) => {
+                end.extend_from_slice(&buf[..n]);
+                let over = end.len().saturating_sub(keep);
+                end.drain(..over);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return end,
+        }
+    }
+}
+
 /// A broker plugin running in its own host-side cage, spoken to over a socket pair.
 ///
 /// A socket rather than a pipe for one reason: a socket takes a read deadline, and a pipe does
@@ -1173,6 +1224,8 @@ pub(crate) struct PluginProcess {
     writer: std::os::unix::net::UnixStream,
     /// The budget of one line either way: [`PLUGIN_DEADLINE`], a field so a test can shorten it.
     budget: std::time::Duration,
+    /// What it writes on its stderr, until it is asked for ([`Self::gone`]).
+    said: Option<Diagnostics>,
 }
 
 impl PluginProcess {
@@ -1202,7 +1255,7 @@ impl PluginProcess {
         // `spawn_caged_plugin`'s, shared with the signer: they were the same lines twice, including
         // the comment explaining why the clone comes first.
         let super::resolver::CagedPlugin {
-            child,
+            mut child,
             writer,
             reader_side,
         } = super::resolver::spawn_caged_plugin(
@@ -1210,7 +1263,9 @@ impl PluginProcess {
             &plan,
             PLUGIN_DEADLINE,
             &super::resolver::plugin_cage_limits(),
+            std::process::Stdio::piped(),
         )?;
+        let stderr = child.stderr.take();
 
         let mut me = Self {
             child,
@@ -1219,7 +1274,11 @@ impl PluginProcess {
             reader: io::BufReader::new(reader_side),
             writer,
             budget: PLUGIN_DEADLINE,
+            said: None,
         };
+        // Once `me` holds the child, whose `Drop` stops it: a host with no thread left to give
+        // fails the start rather than leave the stream undrained.
+        me.said = stderr.map(Diagnostics::of).transpose()?;
         me.handshake(plugin, allow, marker)?;
         Ok(me)
     }
@@ -1255,14 +1314,40 @@ impl PluginProcess {
             &mut super::deadline::Deadlined::new(&mut self.reader, deadline),
             MAX_ANSWER_LINE,
         )
+        .map_err(|e| self.gone(e))
     }
 
     /// One line to the plugin, or an error when it does not take all of it in time.
     fn write_line(&mut self, line: &str) -> io::Result<()> {
         let deadline = std::time::Instant::now() + self.budget;
         let mut writer = super::deadline::Deadlined::new(&mut self.writer, deadline);
-        writer.write_all(line.as_bytes())?;
-        writer.flush()
+        let written = writer
+            .write_all(line.as_bytes())
+            .and_then(|()| writer.flush());
+        written.map_err(|e| self.gone(e))
+    }
+
+    /// `e`, with the last thing the plugin wrote on its stderr where `e` says it closed its side:
+    /// what it would have answered with is not coming, and that line is where a program that died
+    /// says why. It is stopped first, so the stream ends. Any other error is returned as it is,
+    /// from a plugin that may still be running.
+    fn gone(&mut self, e: io::Error) -> io::Error {
+        use io::ErrorKind::{BrokenPipe, ConnectionReset, UnexpectedEof};
+        if !matches!(e.kind(), BrokenPipe | ConnectionReset | UnexpectedEof) {
+            return e;
+        }
+        let Some(said) = self.said.take() else {
+            return e;
+        };
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        match said.last_line().as_str() {
+            "" => e,
+            line => io::Error::new(
+                e.kind(),
+                format!("{e}, after writing on its stderr: {line}"),
+            ),
+        }
     }
 }
 
@@ -3110,6 +3195,77 @@ printf '{"ok":false,"error":"this build brokers nothing"}\n'"#,
         }
     }
 
+    /// A plugin that goes without answering is told with the last line of its stderr, at the
+    /// handshake or later, and however much it wrote before: the stream is read while it runs, so a
+    /// talkative plugin is not held on a full pipe. One that wrote nothing is told as it was.
+    #[test]
+    fn a_plugin_that_dies_is_told_with_the_last_line_of_its_stderr() {
+        let Some(bwrap) = crate::pathfind::find_on_path("bwrap")
+            .filter(|_| matches!(crate::probe_userns(), crate::Userns::Ok))
+        else {
+            skip_incapable!("skipping broker plugin run: no bwrap or no capability-bearing userns");
+            return;
+        };
+        let chatter = "i=0\nwhile [ $i -lt 200 ]; do printf '%01024d\\n' 0 >&2; i=$((i+1)); done\n";
+        let accepts = "printf '{\"ok\":true}\\n'\nread -r line\n";
+        let closed = "the peer closed its side";
+        let last = "printf 'no module\\033[31m named x\\n\\n' >&2\nexit 3";
+        let told = format!("{closed}, after writing on its stderr: no module");
+        for (script, at_start, said) in [
+            (format!("read -r hello\n{last}"), true, told.clone()),
+            (
+                format!("read -r hello\n{chatter}{accepts}{last}"),
+                false,
+                told,
+            ),
+            (
+                format!("read -r hello\n{accepts}exit 3"),
+                false,
+                closed.to_string(),
+            ),
+        ] {
+            let (_root, plugin) = staged_broker(&script);
+            let started = PluginProcess::start(&bwrap, &plugin, &[], None);
+            let why = match started {
+                Err(why) => {
+                    assert!(at_start, "{why}");
+                    why.to_string()
+                }
+                Ok(mut proc) => {
+                    assert!(!at_start, "it accepted");
+                    let ask = Ask {
+                        seq: 1,
+                        dir: Direction::Up,
+                        data: &[0x0b],
+                    };
+                    let why = proc.ask(&ask).expect_err("no answer comes");
+                    let lead = "no verdict from the plugin: ";
+                    why.strip_prefix(lead).expect(lead).to_string()
+                }
+            };
+            assert!(why.starts_with(&said), "{why}");
+            assert_eq!(why.len() > closed.len(), said != closed, "{why}");
+            assert!(!why.contains('\u{1b}') && why.len() < 300, "{why}");
+        }
+    }
+
+    /// Of a stream of any length only the end is kept, and a line with nothing to show is passed
+    /// over for the one before it.
+    #[test]
+    fn the_end_of_a_plugins_stderr_is_what_is_kept() {
+        let end = |text: &[u8], keep| end_of(&mut io::Cursor::new(text.to_vec()), keep);
+        assert_eq!(end(b"abcdef", 4), b"cdef");
+        assert_eq!(end(b"ab", 4), b"ab");
+        assert_eq!(end(&[b'x'; 10_000], 4096).len(), 4096);
+        let last = |text: &[u8]| {
+            let (told, rest) = std::sync::mpsc::sync_channel(1);
+            told.send(text.to_vec()).unwrap();
+            Diagnostics(rest).last_line()
+        };
+        assert_eq!(last(b"first\nsecond\n\n  \n"), "second");
+        assert_eq!(last(b""), "");
+    }
+
     fn marker_for(secret: &str) -> SecretMarker {
         SecretMarker::new(secret, 4).expect("a marker is drawn")
     }
@@ -4137,6 +4293,7 @@ printf '{"ok":false,"error":"this build brokers nothing"}\n'"#,
             reader: io::BufReader::new(ours.try_clone().expect("a second handle")),
             writer: ours,
             budget: std::time::Duration::from_millis(300),
+            said: None,
         };
         let trickle = std::thread::spawn(move || {
             let mut theirs = theirs;
@@ -4168,6 +4325,57 @@ printf '{"ok":false,"error":"this build brokers nothing"}\n'"#,
         );
     }
 
+    /// A plugin that dies is told with what it wrote wherever the question finds it: gone already,
+    /// having read a part of it, or having read it all. The socket gives another error for each.
+    #[test]
+    fn a_plugin_is_told_with_its_last_line_wherever_the_question_finds_it_gone() {
+        use std::os::unix::net::UnixStream;
+        let ask = Ask {
+            seq: 1,
+            dir: Direction::Up,
+            data: b"hi",
+        };
+        for (reads, lead) in [
+            (0, "cannot reach the plugin: "),
+            (1, "no verdict from the plugin: "),
+            (ask.line().len(), "no verdict from the plugin: "),
+        ] {
+            let (ours, theirs) = UnixStream::pair().expect("a socket pair");
+            ours.set_read_timeout(Some(std::time::Duration::from_secs(20)))
+                .expect("a read timeout");
+            let (told, rest) = std::sync::mpsc::sync_channel(1);
+            told.send(b"no module\n".to_vec()).unwrap();
+            let mut plugin = PluginProcess {
+                child: crate::testutil::waiting_with(&[]),
+                max_frame: 64,
+                framing: Framing::Line,
+                reader: io::BufReader::new(ours.try_clone().expect("a second handle")),
+                writer: ours,
+                budget: std::time::Duration::from_secs(20),
+                said: Some(Diagnostics(rest)),
+            };
+            let goes = move || {
+                let mut theirs = theirs;
+                theirs
+                    .read_exact(&mut vec![0; reads])
+                    .expect("the question comes");
+            };
+            let going = match reads {
+                0 => {
+                    goes();
+                    None
+                }
+                _ => Some(std::thread::spawn(goes)),
+            };
+            let err = plugin.ask(&ask).expect_err("no verdict");
+            going.map(crate::testutil::joined);
+            assert!(
+                err.starts_with(lead) && err.ends_with(", after writing on its stderr: no module"),
+                "having read {reads}: {err}"
+            );
+        }
+    }
+
     /// A plugin that takes its question slowly, each wait well inside the socket's send timeout, is
     /// given up on at the budget for the whole line: the question is written under the same budget
     /// the verdict is read under.
@@ -4190,6 +4398,7 @@ printf '{"ok":false,"error":"this build brokers nothing"}\n'"#,
             reader: io::BufReader::new(ours.try_clone().expect("a second handle")),
             writer: ours,
             budget: std::time::Duration::from_millis(300),
+            said: None,
         };
         let drain = std::thread::spawn(move || {
             let mut buf = vec![0u8; 64 * 1024];

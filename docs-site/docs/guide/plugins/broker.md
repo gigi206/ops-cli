@@ -161,6 +161,11 @@ The handshake comes first, before `sbx` contacts the host resource:
 The plugin accepts with `{"ok": true}`, or declines with
 `{"ok": false, "error": "<why>"}`, which refuses the connection.
 
+A plugin that ends without answering, at the handshake or later, is reported with the last line of
+its **stderr**, in the warning `sbx` prints on your terminal and in the
+[`broker` feed](../cli/logs#the-two-plugin-feeds). The sandbox is given none of it. Nothing else
+of that stream is shown, so print there why the program stops, and never what it relays.
+
 Then `sbx` asks about one frame at a time, and waits for its verdict:
 
 ```json

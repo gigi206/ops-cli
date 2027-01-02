@@ -139,6 +139,9 @@ The handshake comes once, at launch:
 The plugin accepts with `{"ok": true}`, or declines with `{"ok": false, "error": "<why>"}`, which
 fails the launch.
 
+What a signer writes on its **stderr** is discarded, since it may hold the credential in plaintext:
+the `error` of an answer is the one way it says why, and `sbx` masks the credential there.
+
 Then `sbx` asks once per request:
 
 ```json

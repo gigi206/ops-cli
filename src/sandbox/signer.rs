@@ -504,6 +504,9 @@ impl SignerProcess {
             &plan,
             SIGN_DEADLINE,
             &super::resolver::plugin_cage_limits(),
+            // Discarded: a signer may hold the credential, and what it logs of its own is not
+            // something sbx could vouch for before repeating it.
+            std::process::Stdio::null(),
         )?;
 
         // Held by `me` before anything can fail, so its `Drop` kills and reaps the child.
