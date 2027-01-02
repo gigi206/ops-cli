@@ -3110,12 +3110,12 @@ pub(super) const PAGES: &[Page] = &[
     },
     Page {
         path: &["test", "fs"],
-        synopsis: "sbx test fs [--app <name>] [--json] <path>",
+        synopsis: "sbx test fs [--app <name>] [--json] [--] <path>",
         summary: "test a project path against the resolved [fs] masks",
         options: &[
             (
                 "<path>",
-                "the project path to ask about, absolute or relative to the project. It need not exist: a denied directory closes the names that appear inside it later, and that is the answer this reports; an entry that will close it from the next launch on is named. A path in a read-write bind is answered too, for the files the project's git reads there",
+                "the project path to ask about, absolute or relative to the project. It need not exist: a denied directory closes the names that appear inside it later, and that is the answer this reports; an entry that will close it from the next launch on is named. A path in a read-write bind is answered too, for the files the project's git reads there. Write `--` before one that opens with a dash",
             ),
             (
                 "-a, --app <name>",

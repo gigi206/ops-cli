@@ -1615,7 +1615,7 @@ impl ToCome<'_> {
 }
 
 /// Parse `sbx test fs`'s arguments: an optional `--app/-a <name>`, `--json`, and the positional
-/// path.
+/// path, which a `--` lets open with a dash as the other `sbx` verbs that take a name do.
 ///
 /// The target stays an [`OsStr`] rather than becoming a `&str`. A mask compares *paths*, so a file
 /// whose name is not valid UTF-8 is closed by a literal `deny` entry naming it — refusing to ask
@@ -1627,9 +1627,14 @@ fn parse_fs_test_args(args: &[OsString]) -> Result<FsTestArgs<'_>, Vec<String>> 
     let mut app: Option<String> = None;
     let mut json = false;
     let mut target: Option<&OsStr> = None;
+    let mut only_path = false;
     let mut i = 0;
     while i < args.len() {
-        match args[i].to_str() {
+        match args[i].to_str().filter(|_| !only_path) {
+            Some("--") => {
+                only_path = true;
+                i += 1;
+            }
             Some("-a") | Some("--app") => {
                 match crate::cli::option_value(args.get(i + 1), "test fs", "--app", "an app name") {
                     Ok(name) if !name.is_empty() => {
@@ -2069,6 +2074,34 @@ mod tests {
             two[0],
             r#"sbx: test fs: at most one path, and "b" is a second one"#
         );
+    }
+
+    /// What follows `--` is the path, whatever it opens with: an entry can close a file named as an
+    /// option is, and the tester answers for it. One path is all there is there too.
+    #[test]
+    fn fs_test_takes_what_follows_the_separator_for_the_path() {
+        for name in ["--all", "-a", "--json", "--", "plain"] {
+            let args = os(&["--json", "--app", "demo", "--", name]);
+            let parsed = parse_fs_test_args(&args).expect(name);
+            assert_eq!(parsed.target, OsStr::new(name));
+            assert!(
+                parsed.json && parsed.app.as_deref() == Some("demo"),
+                "{name}"
+            );
+        }
+        let args = os(&["--", "--json"]);
+        assert!(
+            !parse_fs_test_args(&args).unwrap().json,
+            "not an option there"
+        );
+        for (args, said) in [
+            (&["--"][..], "a path is required"),
+            (&["--", "--all", "-a"], "\"-a\" is a second one"),
+            (&["a", "--", "b"], "\"b\" is a second one"),
+        ] {
+            let err = parse_fs_test_args(&os(args)).unwrap_err();
+            assert!(err[0].contains(said), "{args:?}: {err:?}");
+        }
     }
 
     /// A path argument that is not valid UTF-8 is still asked about.

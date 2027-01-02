@@ -6,7 +6,7 @@ description: "Report whether an access would be allowed, and why, without launch
 
 ```
 sbx test net [--app <name>] [-X|--method <verb>] [--json] <url|tcp://host:port>
-sbx test fs [--app <name>] [--json] <path>
+sbx test fs [--app <name>] [--json] [--] <path>
 sbx test proc [--app <name>] [--caller <path>]... [--json] <program>
 ```
 
@@ -71,7 +71,7 @@ the covering path is named too, because the pattern alone does not say why that 
 
 | Option | Meaning |
 |---|---|
-| `<path>` | the project path to ask about, absolute or relative to the project; a path in a read-write bind is answered too, for the files the project's git reads there ([where the cage writes](../configuration/fs#where-the-cage-writes)) |
+| `<path>` | the project path to ask about, absolute or relative to the project; a path in a read-write bind is answered too, for the files the project's git reads there ([where the cage writes](../configuration/fs#where-the-cage-writes)). Write `--` before one that opens with a dash |
 | `-a, --app <name>` | test against that app's effective policy (baseline + overlay) |
 | `--json` | print the verdict as [a JSON document](#the-verdict-as-json) |
 
@@ -79,6 +79,7 @@ the covering path is named too, because the pattern alone does not say why that 
 sbx test fs secrets/token               # is this closed?
 sbx test fs certs/client.pem            # read-only, or open?
 sbx test fs -a claude-code prod.key     # under that app's overlay
+sbx test fs -- --all                    # a file whose name opens with a dash
 ```
 
 ```

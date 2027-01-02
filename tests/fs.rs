@@ -2629,6 +2629,25 @@ fn test_fs_json_prints_the_verdict_and_nothing_beside_it() {
     assert!(out.stdout.is_empty(), "{out:?}");
 }
 
+/// An entry may close a file named as an option is, and `--` is how the tester is asked about it,
+/// as it is how `sbx fs deny` is given the entry.
+#[test]
+fn test_fs_answers_for_a_file_named_as_an_option_is() {
+    let p = masked_project();
+    std::fs::write(p.proj.path().join("--all"), b"TOKEN").unwrap();
+    p.run_ok(&["trust", "--yes"]);
+    p.run_ok(&["fs", "deny", "--", "--all"]);
+    let out = p.run_ok(&["test", "fs", "--json", "--", "--all"]);
+    let answer = common::json_of(&out);
+    assert_eq!(
+        (&answer["verdict"], &answer["entry"]),
+        (&"denied".into(), &"--all".into()),
+        "{answer}"
+    );
+    let refused = p.run(&["test", "fs", "--all"]);
+    assert_eq!(refused.status.code(), Some(2), "{refused:?}");
+}
+
 /// The verdict quotes the start of the entry it comes from, whether it names the path itself or a
 /// directory above it: a project's config holds an entry of any length.
 #[test]
