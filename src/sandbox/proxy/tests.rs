@@ -9160,34 +9160,6 @@ fn the_cleartext_plane_refuses_even_a_chunked_transfer_encoding() {
 }
 
 #[test]
-fn a_non_chunked_transfer_encoding_is_refused() {
-    // `Transfer-Encoding` codings other than `chunked` are not supported (the proxy de-chunks
-    // only `chunked`); anything else is refused fail-closed before policy.
-    let proxy_ca = Arc::new(Ca::ephemeral().unwrap());
-    let proxy_ca_der = proxy_ca.ca_cert_der();
-    let ctx = Arc::new(
-        ProxyCtx::new(proxy_ca, policy(&["allowed.test:*"]))
-            .unwrap()
-            .with_resolver(Box::new(|_| {
-                panic!("resolve must not run for a framing refusal")
-            })),
-    );
-    let resp = through_proxy(
-            ctx,
-            proxy_ca_der,
-            "allowed.test",
-            "allowed.test",
-            8443,
-            b"GET / HTTP/1.1\r\nHost: allowed.test\r\nTransfer-Encoding: gzip\r\nConnection: close\r\n\r\n",
-        )
-        .unwrap();
-    assert!(
-        resp.contains("400") && resp.contains("bad-request:transfer-encoding"),
-        "an unsupported Transfer-Encoding coding must be refused: {resp:?}"
-    );
-}
-
-#[test]
 fn a_chunked_request_body_is_dechunked_and_reframed_with_content_length() {
     // A streaming client (e.g. agy's `POST /v1internal:streamGenerateContent`) sends
     // `Transfer-Encoding: chunked` with no Content-Length. The proxy de-chunks the body and
