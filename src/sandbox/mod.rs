@@ -299,6 +299,7 @@ pub(crate) use tarball::{
     TarballUpgrade, pinned_hashes as tarball_pinned_hashes, upgrade_project as upgrade_tarball,
     withheld as withheld_tarball_packages,
 };
+pub(crate) use wsl::host_is_wsl;
 
 /// The cage variables sbx sets itself to point a client at a channel it stands up: the ssh-agent
 /// socket, the audio socket, the session bus, and the Wayland socket with the directory it is

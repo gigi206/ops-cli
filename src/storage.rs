@@ -2831,8 +2831,9 @@ fn kernel_supports_btrfs() -> bool {
 ///
 /// The fields separate the reliably-detectable hard requirements (a loop device and the udisks
 /// daemon) from the advisory ones (kernel btrfs, which autoloads; the session kind, which only
-/// bears on whether udisks mounts without a password). That split is deliberate: the hard set
-/// gates `up`, while the advisory set only steers a recommendation.
+/// bears on whether udisks mounts without a password; a WSL kernel, where sbx counts on no such
+/// mount). That split is deliberate: the hard set gates `up`, while the advisory set only steers a
+/// recommendation.
 #[derive(Debug, Clone)]
 pub(crate) struct Preflight {
     /// The kernel can mount btrfs (built in, loaded, or a loadable module).
@@ -2851,6 +2852,9 @@ pub(crate) struct Preflight {
     /// A remote session (`$SSH_CONNECTION`/`$SSH_TTY` set), under which udisks' polkit rule
     /// asks for administrator authentication and so cannot mount unattended.
     pub(crate) remote_session: bool,
+    /// The kernel is a WSL one, where sbx counts on no mount without administrator authentication,
+    /// and neither adopts a volume by itself nor advises one.
+    pub(crate) wsl: bool,
 }
 
 /// Whether this is a remote session, under which udisks' polkit rule demands administrator
@@ -2925,6 +2929,7 @@ impl Preflight {
                 .then(|| base.and_then(crate::sandbox::reflink_verdict))
                 .flatten(),
             remote_session: in_remote_session(),
+            wsl: crate::sandbox::host_is_wsl(),
         }
     }
 
@@ -2946,13 +2951,14 @@ impl Preflight {
     }
 
     /// Whether an encapsulated volume is worth *recommending*: it can be mounted, the kernel
-    /// supports btrfs, the session is local (so udisks mounts without a password), and the volume
-    /// would actually add something. A "no" is advisory — it decides whether to suggest one,
-    /// never whether `sbx storage` works when asked.
+    /// supports btrfs, the session is local (so udisks mounts without a password) and not under
+    /// WSL, and the volume would actually add something. A "no" is advisory — it decides whether to
+    /// suggest one, never whether `sbx storage` works when asked.
     pub(crate) fn recommends_volume(&self) -> bool {
         self.can_mount()
             && self.kernel_btrfs
             && !self.remote_session
+            && !self.wsl
             && volume_adds_anything(self.host_fs, self.shares_blocks)
     }
 }
@@ -6154,6 +6160,7 @@ this line has no separator at all
             // Only an unrecognized filesystem is ever measured, and these cases name theirs.
             shares_blocks: None,
             remote_session,
+            wsl: false,
         }
     }
 
@@ -6178,6 +6185,11 @@ this line has no separator at all
         let remote = preflight(true, true, true, Some(FsKind::Ext), true);
         assert!(remote.can_mount());
         assert!(!remote.recommends_volume());
+
+        // WSL: it can be mounted on request, and is not advised.
+        let wsl = Preflight { wsl: true, ..ideal };
+        assert!(wsl.can_mount());
+        assert!(!wsl.recommends_volume());
 
         // Kernel btrfs not detected but the hardware is there: not recommended (conservative),
         // yet not blocked — a mount would try to autoload the module.

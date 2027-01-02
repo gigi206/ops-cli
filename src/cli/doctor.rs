@@ -738,9 +738,12 @@ fn report_storage_in(rep: &mut Report<'_>, default_dir: &Path) {
         return;
     }
 
-    // No volume: the data directory sits directly on a host filesystem — type `local (<fs>)` —
-    // and the note says whether an encapsulated volume is worth adopting.
-    let pre = storage::Preflight::probe(default_dir);
+    plain_directory_lines(rep, &storage::Preflight::probe(default_dir));
+}
+
+/// Report a data directory that no volume holds: it sits directly on a host filesystem — type
+/// `local (<fs>)` — and the note says whether an encapsulated volume is worth adopting.
+fn plain_directory_lines(rep: &mut Report<'_>, pre: &storage::Preflight) {
     let fs = pre
         .host_fs
         .map(|k| k.name())
@@ -766,6 +769,13 @@ fn report_storage_in(rep: &mut Report<'_>, default_dir: &Path) {
             &format!("{ty} — a compressed btrfs volume is available"),
         );
         rep.note("adopt one with `sbx storage init`");
+    } else if pre.wsl {
+        // Before what a volume lacks here, which is nothing to put right.
+        rep.check(
+            "ok",
+            "storage",
+            &format!("{ty} — a plain directory, as sbx keeps it under WSL"),
+        );
     } else if let Some(blocker) = pre.mount_blocker() {
         rep.check(
             "warn",
@@ -1061,6 +1071,35 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// Under WSL the plain directory is what sbx keeps, whether the host could mount a volume or
+    /// not: it is neither advised to adopt one nor warned about what one lacks.
+    #[test]
+    fn a_plain_directory_is_what_wsl_is_expected_to_have() {
+        for udisks in [true, false] {
+            for (wsl, status, said) in [
+                (true, "ok", "a plain directory, as sbx keeps it under WSL"),
+                (false, if udisks { "ok" } else { "warn" }, "volume"),
+            ] {
+                let pal = style::Palette::plain();
+                let mut rep = Report::new(true, &pal);
+                let pre = storage::Preflight {
+                    kernel_btrfs: true,
+                    loop_control: true,
+                    udisks,
+                    host_fs: Some(storage::FsKind::Ext),
+                    shares_blocks: None,
+                    remote_session: false,
+                    wsl,
+                };
+                plain_directory_lines(&mut rep, &pre);
+                let check = rep.checks.last().expect("the storage line");
+                assert_eq!(check.status, status, "{}", check.detail);
+                assert!(check.detail.ends_with(said) || !wsl, "{}", check.detail);
+                assert!(check.detail.contains(said), "{}", check.detail);
+            }
+        }
     }
 
     /// A volume that takes no write is a warning, with the way back, and any other a good line.

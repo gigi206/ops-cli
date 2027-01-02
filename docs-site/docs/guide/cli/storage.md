@@ -60,7 +60,8 @@ The whole chain runs **without root**, for two reasons:
 That second point is the boundary. In a **remote (SSH), headless, CI or inactive** session,
 the same policy requires administrator authentication, so the mount cannot happen unattended.
 This is why a volume is never a prerequisite: sbx adopts one by itself only from a terminal on a
-host that can mount it, and keeps a plain directory everywhere else.
+host that can mount it, and keeps a plain directory everywhere else. Under WSL it adopts none by
+itself either, and `sbx storage init` makes one there as anywhere.
 
 The one requirement is **`udisks2`**, and it is unavoidable: it is a system daemon, and the
 privilege lives with it rather than with any binary sbx could ship.
