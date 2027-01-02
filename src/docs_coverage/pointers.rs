@@ -166,6 +166,38 @@ fn every_variable_the_code_reads_is_on_its_page() {
     );
 }
 
+/// The reason a page quotes for a refused request is one sbx gives: a filter written after it finds
+/// what it looks for.
+#[test]
+fn every_refusal_a_page_quotes_is_one_sbx_gives() {
+    use crate::sandbox::reason_in_words;
+    let word = r"([a-z0-9]+(?:-[a-z0-9]+)+(?::[a-z-]+)?)";
+    // A line of a log, and a status with its reason.
+    let quoted = regex::Regex::new(&format!(
+        r"\b(?:deny|blocked)\b[^()\n]*\({word}\)|\b403\b[ `(]+{word}"
+    ))
+    .expect("compiles");
+    let unknown = reason_in_words("no-such-reason");
+    let (mut read, mut offenders) = (0, Vec::new());
+    let guide = guide_pages()
+        .into_iter()
+        .map(|(page, text)| (page.display().to_string(), text));
+    for (page, text) in guide.chain([("the front page".to_string(), front_page())]) {
+        for quote in quoted.captures_iter(&text) {
+            let reason = quote.get(1).or(quote.get(2)).expect("one of the two");
+            read += 1;
+            if reason_in_words(reason.as_str()) == unknown {
+                offenders.push(format!("{page}: {}", reason.as_str()));
+            }
+        }
+    }
+    assert!(read > 8, "{read} refusal(s) read");
+    assert!(
+        offenders.is_empty(),
+        "sbx gives none of these: {offenders:#?}"
+    );
+}
+
 /// The front page sorts the fields as the page on trust does: what it says any project may set is
 /// what that page says, and what it says waits for trust holds every field that page names there.
 #[test]
