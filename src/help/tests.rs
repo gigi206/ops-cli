@@ -209,6 +209,19 @@ fn code_spans_of(page: &Page) -> Vec<&'static str> {
         .collect()
 }
 
+/// The options the rows of a page name, in each of their spellings.
+fn flags_of(page: &Page) -> Vec<String> {
+    page.options
+        .iter()
+        .flat_map(|(names, _)| names.split(&[',', ' ', '|', '='][..]))
+        .filter(|t| t.starts_with('-'))
+        .map(|t| {
+            t.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+                .to_string()
+        })
+        .collect()
+}
+
 /// Whether a quoted word is shaped like a command name. The table writes them lowercase, so
 /// a flag, a metavariable, a dotted key or an example value is not one and is left alone.
 fn is_command_word(tok: &str) -> bool {
@@ -485,6 +498,274 @@ fn no_source_names_a_command_the_binary_does_not_have() {
     );
     // A sweep that read no span at all would pass while guarding nothing.
     assert!(checked > 150, "only {checked} quoted commands swept");
+}
+
+/// The words of a command that are its own, `sbx` left out: those before what joins it to another
+/// command, a redirection, a comment, or the `--` that gives the rest to a program.
+fn own_words(command: &str) -> Vec<&str> {
+    let mut words = Vec::new();
+    for word in command.split_whitespace().skip(1) {
+        if matches!(word, "|" | "||" | "&&" | "&" | "--") || word.starts_with(['#', '>']) {
+            break;
+        }
+        let bare = word.trim_end_matches(';');
+        words.extend((!bare.is_empty()).then_some(bare));
+        if bare != word {
+            break;
+        }
+    }
+    words
+}
+
+/// Why `command` is none the binary takes, or `None`: a verb it does not have, or an option that no
+/// page of that verb lists. Several names with `|` between them are each read in turn.
+fn misquoted(command: &str) -> Option<String> {
+    let mut words = own_words(command).into_iter().peekable();
+    // `help` is a real verb, and the one with no page of its own.
+    words.next_if_eq(&"help");
+    let mut paths: Vec<Vec<&str>> = vec![Vec::new()];
+    while let [path] = paths.as_slice()
+        && !children(path).is_empty()
+        && let Some(names) = words.next_if(|word| word.split('|').all(is_command_word))
+    {
+        let named: Vec<Vec<&str>> = names
+            .split('|')
+            .map(|name| [path.as_slice(), &[canonical(path, name)]].concat())
+            .collect();
+        if let Some(missing) = named.iter().find(|path| find(path).is_none()) {
+            // What a verb takes beside its subcommands is an operand of its own.
+            let operand = find(path).is_some_and(|page| !page.options.is_empty());
+            return (!operand).then(|| format!("there is no `sbx {}`", missing.join(" ")));
+        }
+        paths = named;
+    }
+    // What follows `mise` is given to it as it is.
+    if matches!(paths[0].as_slice(), [] | ["mise"]) {
+        return None;
+    }
+    let listed: Vec<String> = PAGES
+        .iter()
+        .filter(|page| {
+            paths
+                .iter()
+                .any(|path| path.starts_with(page.path) || page.path.starts_with(path))
+        })
+        .flat_map(flags_of)
+        .collect();
+    words
+        .flat_map(|word| word.split(['|', '/']))
+        .map(|word| {
+            let name = word.split('=').next().unwrap_or(word);
+            name.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+        })
+        .find(|name| {
+            name.trim_start_matches('-')
+                .starts_with(|c: char| c.is_ascii_lowercase())
+                && name.starts_with('-')
+                && !matches!(*name, "-h" | "--help")
+                && !listed.iter().any(|flag| flag == name)
+        })
+        .map(|flag| format!("`sbx {}` takes no `{flag}`", paths[0].join(" ")))
+}
+
+/// Each way a command is misquoted is told, and what is well quoted is not.
+#[test]
+fn a_quoted_command_is_read_to_its_options() {
+    for (command, wrong) in [
+        ("sbx stop", Some("there is no \u{60}sbx stop`")),
+        ("sbx help stop", Some("there is no \u{60}sbx stop`")),
+        ("sbx session halt", Some("there is no `sbx session halt`")),
+        (
+            "sbx net allow|refuse <rule>",
+            Some("there is no `sbx net refuse`"),
+        ),
+        (
+            "sbx gc --everything",
+            Some("`sbx gc` takes no `--everything`"),
+        ),
+        ("sbx gc [-p|--prune]", Some("`sbx gc` takes no `-p`")),
+        (
+            "sbx net allow a.test -x",
+            Some("`sbx net allow` takes no `-x`"),
+        ),
+        ("sbx gc --prune; sort --reverse log", None),
+        ("sbx gc --prune | tee -a log", None),
+        ("sbx gc # --everything", None),
+        ("sbx run --detach -- npm test --watch", None),
+        ("sbx mise use -g aqua:jq", None),
+        ("sbx projects ls --json", None),
+        ("sbx upgrade nix --dry-run", None),
+        ("sbx help net allow", None),
+        ("sbx <command> --help", None),
+    ] {
+        assert_eq!(misquoted(command).as_deref(), wrong, "{command}");
+    }
+}
+
+/// The commands a guide page or a README quotes, each with the line its paragraph ends on or its
+/// own starts on: the code spans of its prose, and the lines of its blocks that are typed, which a
+/// `console` one writes after a `$`.
+fn commands_of_a_page(page: &str) -> Vec<(usize, String)> {
+    let mut commands = Vec::new();
+    let mut prose = String::new();
+    let mut fence: Option<&str> = None;
+    let mut typed: Option<(usize, String)> = None;
+    let lines = page.lines().chain([""]).enumerate();
+    for (at, line) in lines.map(|(at, line)| (at + 1, line.trim())) {
+        if let Some(language) = line.strip_prefix("```") {
+            fence = fence.is_none().then_some(language);
+        }
+        if line.is_empty() || line.starts_with("```") {
+            commands.extend(sbx_spans(&prose).map(|span| (at, span.to_string())));
+            prose.clear();
+            continue;
+        }
+        let Some(language) = fence else {
+            prose.extend([line, " "]);
+            continue;
+        };
+        let (start, before) = typed.take().unwrap_or((at, String::new()));
+        let whole = before + line;
+        if let Some(begun) = whole.strip_suffix('\\') {
+            typed = Some((start, begun.to_string()));
+            continue;
+        }
+        let command = match language {
+            "toml" | "json" | "mermaid" | "markdown" => None,
+            "console" => whole.strip_prefix("$ "),
+            _ => Some(whole.strip_prefix("$ ").unwrap_or(&whole)),
+        };
+        // A variable set for the command stands before it.
+        let command = command.map(|command| {
+            command.trim_start_matches(|c: char| c.is_ascii_uppercase() || c == '_')
+        });
+        commands.extend(
+            command
+                .and_then(|command| match command.strip_prefix('=') {
+                    Some(value) => value.split_once(' ').map(|(_, command)| command),
+                    None => Some(command),
+                })
+                .filter(|command| command.starts_with("sbx "))
+                .map(|command| (start, command.to_string())),
+        );
+    }
+    commands
+}
+
+/// The commands the comments of a shipped file quote, each with its line: their code spans, and the
+/// lines set in by three spaces or more.
+fn commands_of_comments(file: &str) -> Vec<(usize, String)> {
+    let mut commands = Vec::new();
+    let mut prose = String::new();
+    for (at, line) in file.lines().chain([""]).enumerate() {
+        let comment = line.trim_start().strip_prefix('#').unwrap_or("");
+        let said = comment.trim();
+        if comment.starts_with("   ") && said.starts_with("sbx ") {
+            commands.push((at + 1, said.to_string()));
+        }
+        if said.is_empty() {
+            commands.extend(sbx_spans(&prose).map(|span| (at, span.to_string())));
+            prose.clear();
+        } else {
+            prose.extend([said, " "]);
+        }
+    }
+    commands
+}
+
+/// A command is found wherever a page or a comment writes one, and the output beside it is not
+/// taken for one.
+#[test]
+fn the_commands_of_a_document_are_found_in_each_of_its_places() {
+    let page = "Run `sbx gc\n--all` then `git gc`.\n\n```sh\nX=1 sbx run \\\n  -- true\n```\n\
+        ```console\n$ sbx path\nsbx on-disk locations\n```\n```\nsbx gc [--prune]\n```\n\
+        ```toml\nsbx = \"no command\"\n```\nLast, `sbx web`.";
+    let found = commands_of_a_page(page);
+    let found: Vec<_> = found.iter().map(|(at, c)| (*at, c.as_str())).collect();
+    assert_eq!(
+        found,
+        [
+            (3, "sbx gc --all"),
+            (5, "sbx run -- true"),
+            (9, "sbx path"),
+            (13, "sbx gc [--prune]"),
+            (19, "sbx web"),
+        ]
+    );
+    let file =
+        "# sbx runs it. See `sbx net\n# rules`:\n#\n#     sbx app run x\nname = \"x\"\n# `sbx gc`";
+    let found = commands_of_comments(file);
+    let found: Vec<_> = found.iter().map(|(at, c)| (*at, c.as_str())).collect();
+    assert_eq!(
+        found,
+        [(2, "sbx net rules"), (4, "sbx app run x"), (6, "sbx gc")]
+    );
+}
+
+/// What a page quotes that is no command it offers: a refusal it shows, or words sbx prints.
+const QUOTED_TO_BE_REFUSED: &[(&str, &str)] = &[
+    ("cli/storage.md", "sbx storage use --size"),
+    ("configuration/fs.md", "sbx fs rules"),
+    (".md", "sbx egress refused this request"),
+];
+
+/// The guide, the READMEs and the files an app is imported from offer no command the binary would
+/// refuse: each verb they write has a page, and each option is on it.
+///
+/// The help pages and the sources are held to the same by
+/// [`no_page_names_a_command_the_binary_does_not_have`] and
+/// [`no_source_names_a_command_the_binary_does_not_have`]. A reader takes a command from here to a
+/// shell as it is written.
+#[test]
+fn no_document_offers_a_command_the_binary_does_not_have() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = crate::testutil::files_under(&root.join("docs-site/docs/guide"), &["md"]);
+    files.extend(crate::testutil::files_under(
+        &root.join("examples"),
+        &["md", "toml"],
+    ));
+    files.push(root.join("README.md"));
+    let mut broken: Vec<String> = Vec::new();
+    let mut excused = std::collections::BTreeSet::new();
+    let mut checked = [0usize; 2];
+    for path in files {
+        let Some(text) = crate::testutil::read_listed(&path) else {
+            continue;
+        };
+        let shown = path.display().to_string();
+        let page = shown.ends_with(".md");
+        let commands = if page {
+            commands_of_a_page(&text)
+        } else {
+            commands_of_comments(&text)
+        };
+        checked[usize::from(page)] += commands.len();
+        for (at, command) in commands {
+            let Some(why) = misquoted(&command) else {
+                continue;
+            };
+            match QUOTED_TO_BE_REFUSED
+                .iter()
+                .find(|(file, text)| shown.ends_with(file) && command.starts_with(text))
+            {
+                Some(known) => _ = excused.insert(known),
+                None => broken.push(format!("{shown}:{at}: `{command}`: {why}")),
+            }
+        }
+    }
+    assert!(
+        broken.is_empty(),
+        "these documents offer a command the binary would refuse:\n{}",
+        broken.join("\n")
+    );
+    assert_eq!(
+        excused.len(),
+        QUOTED_TO_BE_REFUSED.len(),
+        "a quotation left aside is no longer there, or is a command now: {excused:?}"
+    );
+    // A sweep that read no command at all would pass while guarding nothing.
+    assert!(checked[0] > 900, "only {checked:?} quoted commands swept");
+    assert!(checked[1] > 1500, "only {checked:?} quoted commands swept");
 }
 
 /// The `config add` page redirects a rule *write* to the verb that owns it, and the same paragraph
@@ -997,17 +1278,6 @@ fn only_its_own_sentence_saying_no_denies_a_run() {
 /// since a namespace page describes what its subcommands take.
 #[test]
 fn no_page_offers_a_run_of_flags_one_of_which_it_does_not_take() {
-    let flags_of = |page: &Page| -> Vec<String> {
-        page.options
-            .iter()
-            .flat_map(|(names, _)| names.split(&[',', ' ', '|', '='][..]))
-            .filter(|t| t.starts_with('-'))
-            .map(|t| {
-                t.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-')
-                    .to_string()
-            })
-            .collect()
-    };
     let mut wrong: Vec<String> = Vec::new();
     for page in PAGES {
         let mut allowed: Vec<String> = Vec::new();
