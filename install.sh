@@ -84,9 +84,12 @@ release_arch() {
 }
 
 # Fetch $1 into the file $2. Plain http is refused, and so is a redirect to anything but https.
-# The caller says what failed, since only it knows what the file was for.
+# A server that does not answer is given up after twenty seconds, and one that stops sending after
+# a minute; either is asked again three times, as one that says it is busy is. The caller says what
+# failed, since only it knows what the file was for.
 fetch() {
-    curl -fsSL --proto '=https,file' --proto-redir '=https' -o "$2" "$1"
+    curl -fsSL --proto '=https,file' --proto-redir '=https' --connect-timeout 20 \
+        --speed-limit 1 --speed-time 60 --retry 3 -o "$2" "$1"
 }
 
 # The tag of the newest stable release, as the releases API names it. A pre-release is never

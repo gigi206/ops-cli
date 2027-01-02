@@ -896,6 +896,33 @@ fn nothing_is_fetched_over_plain_http() {
     }
 }
 
+/// No download waits for ever: each call bounds the wait for an answer and the wait for the next
+/// byte, and asks again where the bound was met. The system's `curl` runs them, so one that did not
+/// know an option would fail the installation.
+#[test]
+fn a_server_that_does_not_answer_is_given_up_and_asked_again() {
+    let fx = Release::new();
+    fx.announce("v2.0.0");
+    fx.publish("v2.0.0", "sbx-linux-x86_64", FAKE_SBX, None);
+    let run = fx.run(
+        &script(),
+        &[],
+        &[&fx.recording_curl(), &fx.fake_uname("Linux", "x86_64")],
+    );
+    assert_eq!(run.code, Some(0), "{}", run.text);
+    let calls = fx.curl_calls();
+    assert_eq!(calls.len(), 3, "the tag, the binary, its sum: {calls:?}");
+    for call in &calls {
+        for bound in [
+            "--connect-timeout 20 ",
+            "--speed-limit 1 --speed-time 60 ",
+            "--retry 3 ",
+        ] {
+            assert!(call.contains(bound), "{bound}: {call}");
+        }
+    }
+}
+
 #[test]
 fn a_relative_directory_and_a_malformed_repository_are_refused() {
     let fx = Release::new();
