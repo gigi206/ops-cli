@@ -7406,11 +7406,15 @@ fn a_head_that_never_ends_is_refused_at_the_deadline_of_the_launch() {
         if inside {
             let tunnel = open_tunnel(&path, proxy_ca_der, "host.test", "host.test", 443).unwrap();
             tunnel.sock.set_read_timeout(between).unwrap();
-            drips(tunnel)
+            drips(tunnel, left_in_the_tunnel)
         } else {
             let sock = connect_to(&path);
             sock.set_read_timeout(between).unwrap();
-            drips(sock)
+            drips(sock, |mut sock| {
+                let mut left = Vec::new();
+                let _ = sock.read_to_end(&mut left);
+                left
+            })
         }
     };
     let (outside, inside) = thread::scope(|s| {
@@ -7425,13 +7429,24 @@ fn a_head_that_never_ends_is_refused_at_the_deadline_of_the_launch() {
     }
 }
 
-/// What a client that sends a byte at every read of `stream` that ends with nothing is answered.
-fn drips(mut stream: impl Read + Write) -> String {
+/// What a client that sends a byte at every read of `stream` that ends with nothing is answered,
+/// `left` being how it reads what the proxy said before it closed.
+fn drips<S: Read + Write>(mut stream: S, left: impl FnOnce(S) -> Vec<u8>) -> String {
     let mut answer = Vec::new();
     let give_up = Instant::now() + UPSTREAM_WAIT / 2;
     while Instant::now() < give_up {
         // A write is refused once the proxy has closed, and what it said before is still to read.
-        let _ = stream.write_all(b"x").and_then(|()| stream.flush());
+        // Any other error is a handshake that is not over.
+        let sent = stream.write_all(b"x").and_then(|()| stream.flush());
+        if sent.is_err_and(|e| {
+            matches!(
+                e.kind(),
+                io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+            )
+        }) {
+            answer.extend(left(stream));
+            break;
+        }
         let mut said = [0; 1024];
         match stream.read(&mut said) {
             Ok(0) => break,
@@ -7447,6 +7462,21 @@ fn drips(mut stream: impl Read + Write) -> String {
         }
     }
     String::from_utf8_lossy(&answer).into_owned()
+}
+
+/// What a client inside a tunnel has still to read once a write of its is refused. A read of the
+/// stream begins by sending again what was refused, and ends there, so its records are read beneath
+/// it.
+fn left_in_the_tunnel(mut tunnel: StreamOwned<ClientConnection, UnixStream>) -> Vec<u8> {
+    let mut left = Vec::new();
+    while tunnel
+        .conn
+        .read_tls(&mut tunnel.sock)
+        .is_ok_and(|read| read > 0)
+        && tunnel.conn.process_new_packets().is_ok()
+    {}
+    let _ = tunnel.conn.reader().read_to_end(&mut left);
+    left
 }
 
 /// Every spelling of the blank line that ends a head ends one on the byte-wise reader the entrance
