@@ -15262,6 +15262,18 @@ fn a_signer_refusal_answered_into_the_cage_carries_no_credential() {
     assert!(plain.contains("wJalrXUtnFEMI-the-secret-key"), "{plain}");
 }
 
+/// A refusal leaves whole: a caller whose next write finds the connection closed is not left with
+/// the start of one.
+#[test]
+fn a_refusal_leaves_in_one_write() {
+    let mut sent = PerWrite::default();
+    super::write_refusal(&mut sent, "403 Forbidden", "denied-by-rule", "a reason").unwrap();
+    let [whole] = &sent.0[..] else {
+        panic!("{} writes", sent.0.len());
+    };
+    assert!(whole.starts_with(b"HTTP/1.1 403 ") && whole.ends_with(b": a reason\n"));
+}
+
 /// Both planes answer a refusal with the same sentence.
 ///
 /// The HTTP/1.1 planes serialize the body themselves and the HTTP/2 plane sends it as a DATA

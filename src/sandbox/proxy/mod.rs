@@ -2716,6 +2716,10 @@ pub(super) fn refusal_body(detail: &str) -> String {
 /// token, so it is safe in a header; the detail is sbx-authored and only ever echoes what the
 /// agent already sent (its own host/port) or a category — never the injected credential, any
 /// host-side secret, or the policy's internal rule text (for which `sbx test net` is the tool).
+///
+/// It goes in one write, which is one record inside a tunnel. The connection closes behind it, and
+/// a caller that is still sending then finds its own write refused: one that stops reading there
+/// has the whole answer if it has any of it.
 fn write_refusal<W: Write>(
     w: &mut W,
     status: &str,
@@ -2723,15 +2727,15 @@ fn write_refusal<W: Write>(
     detail: &str,
 ) -> io::Result<()> {
     let body = refusal_body(detail);
-    write!(
-        w,
+    let refusal = format!(
         "HTTP/1.1 {status}\r\n\
          X-Sbx-Egress-Reason: {category}\r\n\
          Content-Type: text/plain\r\n\
          Content-Length: {len}\r\n\
          Connection: close\r\n\r\n{body}",
         len = body.len(),
-    )?;
+    );
+    w.write_all(refusal.as_bytes())?;
     w.flush()
 }
 
