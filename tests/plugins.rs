@@ -626,6 +626,60 @@ fn upgrading_follows_the_digest_and_keeps_what_is_installed_when_it_cannot() {
     }
 }
 
+/// An update names what the listing gained, what it lists as another build, and what it dropped of
+/// what is installed from it. One that changes nothing names nothing, and so does the one that
+/// replaces a listing that could not be read.
+#[test]
+fn an_update_names_what_its_listing_gained_changed_and_dropped() {
+    if !common::git_works() {
+        skip_incapable!("skipping: no working git on PATH");
+        return;
+    }
+    let home = TmpDir::new("plugins");
+    let repo = TmpDir::new("plugins");
+    let plugins = repo.path().join("plugins");
+    let lists = |name: &str, body: &str| versioned_plugin(&plugins, name, name, "1.0.0", body);
+    for name in ["kp", "same", "spare", "gone", "unused"] {
+        lists(name, "one");
+    }
+    let key = home.path().join("signing-key");
+    let (url, pubkey) = signed_store(home.path(), repo.path(), &key, None);
+    let add = [
+        "plugins", "store", "add", "--name", "mine", "--url", &url, "--key", &pubkey,
+    ];
+    run(&add, home.path());
+    let update = || run(&["plugins", "store", "update", "mine"], home.path());
+    let told = |out: &str| out.lines().skip(1).map(str::to_string).collect::<Vec<_>>();
+    assert_eq!(told(&update()), [""; 0]);
+
+    // Nothing of the store is installed: there is nothing to bring up to date, nor to remove.
+    lists("spare", "two");
+    std::fs::remove_dir_all(plugins.join("unused")).unwrap();
+    signed_store(home.path(), repo.path(), &key, Some("2"));
+    assert_eq!(told(&update()), ["  changed: spare"]);
+
+    for name in ["kp", "same", "gone"] {
+        run(&["plugins", "store", "install", "mine", name], home.path());
+    }
+    lists("kp", "two");
+    lists("fresh", "one");
+    std::fs::remove_dir_all(plugins.join("gone")).unwrap();
+    signed_store(home.path(), repo.path(), &key, Some("3"));
+    assert_eq!(
+        told(&update()),
+        [
+            "  new: fresh",
+            "  changed: kp — bring an installed one up to date with: sbx plugins upgrade",
+            "  no longer listed: gone — installed from this store and still in place; \
+             remove one with: sbx plugins rm <name>",
+        ]
+    );
+
+    let listing = home.path().join("sbx/stores/mine/checkout/catalogue.toml");
+    std::fs::write(&listing, "not a catalogue").expect("the cached catalogue is there");
+    assert_eq!(told(&update()), [""; 0]);
+}
+
 /// A tree changed in place is not the build its store lists, whatever the record says it was
 /// installed as. An upgrade puts the build back, by name or not, says that it replaces what was
 /// changed, and leaves the state the plugin kept; a dry run says so and touches nothing.

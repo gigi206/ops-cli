@@ -198,7 +198,7 @@ sbx plugins store publish <dir> --key <key-file> [--rev <n>]
 |---|---|
 | `list [--installed]` (alias `ls`) | every configured store, expanded to the plugins it lists; `--installed` keeps only what is already in place |
 | `add` | configure and fetch a store; exactly one of `--key` (pin out-of-band) or `--trust` (accept the shipped key on first use) is required. With neither, sbx shows the key the store ships and stops without configuring anything |
-| `update [name]` | re-fetch and re-verify one or all stores (refuses a rollback) |
+| `update [name]` | re-fetch and re-verify one or all stores (refuses a rollback), and name what each listing gained, what it lists as another build, and what it dropped that is installed here |
 | `install <store> <plugin>` | install a plugin the store lists (pinned by content hash) |
 | `verify <name> --key <hex\|@file>` | confirm a store's pinned key against one obtained from a source the store does not control |
 | `rekey <name> (--key \| --trust) [--yes]` | replace the pinned key when a store rotated its signing key: prints a security alert and asks a terminal to confirm |

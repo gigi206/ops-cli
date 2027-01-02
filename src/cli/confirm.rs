@@ -510,10 +510,80 @@ pub(crate) fn render_store_updated(
     }
 }
 
+/// How many plugins of one kind of change an update names before it counts the others.
+const MOVED_NAMED: usize = 5;
+
+/// What an update changed in a store's listing, a line for each kind of change and none for a kind
+/// there is none of: the plugins it gained, the ones it lists as another build, and those of the
+/// machine it no longer lists. `upgrades` says that one of the changed ones is installed from it.
+/// A pure presenter.
+pub(crate) fn render_store_moves(
+    added: &[String],
+    changed: &[String],
+    upgrades: bool,
+    withdrawn: &[String],
+    pal: &style::Palette,
+) -> String {
+    let (n, dim, r) = (pal.name, pal.dim, pal.reset);
+    let lines = [
+        ("new", added, ""),
+        (
+            "changed",
+            changed,
+            if upgrades {
+                " — bring an installed one up to date with: sbx plugins upgrade"
+            } else {
+                ""
+            },
+        ),
+        (
+            "no longer listed",
+            withdrawn,
+            " — installed from this store and still in place; remove one with: \
+             sbx plugins rm <name>",
+        ),
+    ];
+    let told = lines.iter().filter(|(_, names, _)| !names.is_empty());
+    told.map(|(what, names, then)| {
+        let names: Vec<String> = (names.iter())
+            .map(|name| format!("{n}{}{r}", diag::visible(name)))
+            .collect();
+        let names = diag::first_named(&names, MOVED_NAMED);
+        format!("  {dim}{what}:{r} {names}{dim}{then}{r}")
+    })
+    .collect::<Vec<_>>()
+    .join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::plugins::PluginKind as Kind;
+
+    /// Each kind of change has its line, in one order, and a kind there is none of has none. What
+    /// to do about a changed one is said where one is installed, and a long list is counted.
+    #[test]
+    fn what_an_update_changed_is_told_by_kind() {
+        let p = style::Palette::plain();
+        let named = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let none = named(&[]);
+        assert_eq!(render_store_moves(&none, &none, false, &none, &p), "");
+        assert_eq!(
+            render_store_moves(&named(&["a", "b"]), &named(&["kp"]), false, &none, &p),
+            "  new: a and b\n  changed: kp"
+        );
+        assert_eq!(
+            render_store_moves(&none, &named(&["kp"]), true, &named(&["old"]), &p),
+            "  changed: kp — bring an installed one up to date with: sbx plugins upgrade\n  \
+             no longer listed: old — installed from this store and still in place; remove one \
+             with: sbx plugins rm <name>"
+        );
+        let many = named(&["a", "b", "c", "d", "e", "f", "g"]);
+        assert_eq!(
+            render_store_moves(&many, &none, false, &none, &p),
+            "  new: a, b, c, d, e and 2 more"
+        );
+    }
 
     /// An update that does not advance the revision is not an update that did nothing.
     ///
@@ -754,6 +824,10 @@ mod tests {
             (
                 "store refetched: name",
                 Box::new(|v| render_store_updated(v, 5, 5, 2, &p)),
+            ),
+            (
+                "store moves: name",
+                Box::new(|v| render_store_moves(&[v.to_string()], &[], false, &[], &p)),
             ),
         ];
         let raw = |c: char| {

@@ -13,7 +13,7 @@ use std::process::ExitCode;
 
 use crate::cli::confirm::{
     render_plugin_installed, render_publish_key_warning, render_published, render_removed,
-    render_store_configured, render_store_needs_key, render_store_rekey_alert,
+    render_store_configured, render_store_moves, render_store_needs_key, render_store_rekey_alert,
     render_store_rekeyed, render_store_tofu, render_store_updated, render_store_verified,
 };
 use crate::plugins::{catalogue, stores};
@@ -1810,6 +1810,10 @@ fn plugins_store_update(args: &[OsString]) -> ExitCode {
                         &pal
                     )
                 );
+                let moves = told_moves(&layout, &u, &pal);
+                if !moves.is_empty() {
+                    outln!("{moves}");
+                }
             }
             Err(why) => {
                 diag::error(&format!(
@@ -1833,6 +1837,30 @@ fn plugins_store_update(args: &[OsString]) -> ExitCode {
     } else {
         ExitCode::SUCCESS
     }
+}
+
+/// The lines that say what `updated` changed in its store's listing. Of the plugins it dropped, the
+/// ones installed from it are named: a store cannot remove what it has handed out, and nothing else
+/// says that one is no longer looked after.
+fn told_moves(
+    layout: &crate::store::Layout,
+    updated: &stores::Updated,
+    pal: &style::Palette,
+) -> String {
+    let stores::Moves {
+        added,
+        changed,
+        gone,
+    } = &updated.moves;
+    let (mut upgrades, mut withdrawn) = (false, Vec::new());
+    // The plugins directory is read for what it answers alone: reading it says what it cannot read.
+    if !(changed.is_empty() && gone.is_empty()) {
+        let installed = InstalledIndex::scan(layout);
+        let held = |name: &String| installed.installed_from(name, &updated.name);
+        upgrades = changed.iter().any(held);
+        withdrawn.extend(gone.iter().filter(|name| held(name)).cloned());
+    }
+    render_store_moves(added, changed, upgrades, &withdrawn, pal)
 }
 
 /// The exit for a store operation that failed on `name`: a name no store is configured under is a

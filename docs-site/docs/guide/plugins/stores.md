@@ -72,8 +72,8 @@ not claim:
 - It protects the **catalogue**, not the plugins already in place. Dropping an
   entry stops it being installed again and leaves `plugins upgrade` unable to
   compare it, but the copy under `<data>/plugins/` keeps resolving. A store has
-  no way to revoke what it has distributed: remove it with `sbx plugins rm
-  <name>`.
+  no way to revoke what it has distributed: `store update` names the installed
+  plugins its store has dropped, and `sbx plugins rm <name>` removes one.
 
 ## Managing stores
 

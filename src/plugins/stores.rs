@@ -1523,6 +1523,37 @@ pub(crate) fn rekey(
     })
 }
 
+/// The entries of a store's listing that differ from the one it replaces, by name.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Moves {
+    /// Listed now, and not before.
+    pub(crate) added: Vec<String>,
+    /// Listed with another digest: another build, whatever the version says.
+    pub(crate) changed: Vec<String>,
+    /// Listed before, and not now.
+    pub(crate) gone: Vec<String>,
+}
+
+impl Moves {
+    /// From `was` to `now`.
+    fn between(
+        was: &crate::plugins::catalogue::Catalogue,
+        now: &crate::plugins::catalogue::Catalogue,
+    ) -> Self {
+        let mut moves = Moves::default();
+        for (name, entry) in &now.plugins {
+            match was.plugins.get(name) {
+                None => moves.added.push(name.clone()),
+                Some(held) if held.sha256 != entry.sha256 => moves.changed.push(name.clone()),
+                Some(_) => {}
+            }
+        }
+        let dropped = was.plugins.keys().filter(|n| !now.plugins.contains_key(*n));
+        moves.gone.extend(dropped.cloned());
+        moves
+    }
+}
+
 /// What a successful [`update`] changed: a revision moves forward only, so the report names the
 /// old and new floor and carries the freshly verified catalogue.
 #[derive(Debug)]
@@ -1531,6 +1562,9 @@ pub(crate) struct Updated {
     pub(crate) old_rev: u64,
     pub(crate) new_rev: u64,
     pub(crate) catalogue: crate::plugins::catalogue::Catalogue,
+    /// What the listing gained, changed and lost. Empty when the one it replaces could not be read,
+    /// which an update is a way out of.
+    pub(crate) moves: Moves,
 }
 
 /// Re-fetch a configured store and atomically replace its cache, enforcing two invariants the
@@ -1588,12 +1622,14 @@ pub(crate) fn update(
     })?;
 
     seal_stage(&stage, &cfg.url, &cfg.pubkey, cfg.tofu, catalogue.rev)?;
+    let was = cached_catalogue(layout, name);
     replace_store(layout, &stage, &cfg, catalogue.rev)?;
 
     Ok(Updated {
         name: name.to_string(),
         old_rev: cfg.locked_rev,
         new_rev: catalogue.rev,
+        moves: was.map_or_else(|_| Moves::default(), |was| Moves::between(&was, &catalogue)),
         catalogue,
     })
 }

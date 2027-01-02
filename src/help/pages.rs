@@ -4309,7 +4309,11 @@ pub(super) const PAGES: &[Page] = &[
             "a configured store to update (default: every one)",
         )],
         details: "Each re-fetch re-verifies the catalogue against the store's pinned key and refuses\n\
-            a revision that would roll back, replacing the cache atomically.",
+            a revision that would roll back, replacing the cache atomically.\n\
+            \n\
+            It then names the plugins the store lists for the first time, those it lists as another\n\
+            build, and those installed from it that it no longer lists. Nothing installed moves:\n\
+            `sbx plugins upgrade` does that, and `sbx plugins rm` removes one.",
     },
     Page {
         path: &["plugins", "store", "install"],
