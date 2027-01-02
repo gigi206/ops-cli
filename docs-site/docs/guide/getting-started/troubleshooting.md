@@ -85,6 +85,21 @@ sbx: trusted .sbx.toml
 
 See [Trust](../concepts/trust) and [Networking overview](../networking/).
 
+## A launch stops on a project that changed
+
+A project you approved and that changed since stops the launch, where one never approved only
+loses its security fields:
+
+```text
+sbx: .sbx.toml, or a file its trust covers, changed since it was trusted, so its security fields are held back: review what changed and re-approve it with `sbx trust`
+       a launch is refused rather than run without what the configuration says: fix or move aside a file that cannot be read, re-approve one that changed.
+```
+
+What changed may be the `.sbx.toml`, or a mise or sops file the approval covers, and an agent may
+have written it. [`sbx trust`](../cli/trust) shows the difference with what you approved and asks
+before it approves it again. `sbx untrust` takes the approval back instead: the next launch then
+goes on without the security fields.
+
 ## A network request is denied inside the sandbox
 
 Once a project is trusted with `mode = "deny"`, only listed hosts reach the network.
@@ -122,6 +137,20 @@ sbx: warning: .sbx.toml: ignoring secret for `api.github.com` — unknown secret
 says of every other credential whether it resolves. Either the built-in scheme is mistyped (`env://`, `file://`, `sops://`) or a resolver
 plugin that provides the scheme is not installed. See
 [Resolvers](../secrets/resolvers) and [Plugins](../plugins/).
+
+## A launch stops on a credential that does not resolve
+
+When the scheme is known and no source holds the value, the launch stops before the command starts,
+rather than send its requests without the credential they were declared with:
+
+```text
+sbx: cannot start the egress filtering proxy: the credential for `api.github.com` did not resolve (no source resolved the secret for `Authorization` (tried: env GH_TOKEN)) — `sbx config show` lists the declaration, and `optional = true` on it denies this destination for the run instead of refusing the launch
+```
+
+The usual cause is a variable exported in another terminal. `sbx secret check` names every
+credential in this case at once, with the sources it tried. A launch that can do without one says so
+with [`optional = true`](../configuration/secret#a-secret-entrys-fields) on its entry: it then goes
+on, and the requests to that destination are refused.
 
 ## A program will not run / exec is blocked
 

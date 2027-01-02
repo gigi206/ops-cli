@@ -115,6 +115,52 @@ replaces the binary the same way, writing beside it and renaming over it.
 whose `sbx --version` shows no release in parentheses predates the release stamp, or was
 built from source. It has nothing to follow, so the script is how to replace it, once.
 
+### Removing it
+
+Everything `sbx` keeps is in three directories, which [`sbx path`](../cli/path) names, and in the
+image of a [volume](../cli/storage) when it uses one. Your projects are left as they are, each with
+its `.sbx.toml`. What goes for good is what the apps kept in [their homes](../apps/home), logins
+and conversations included: copy what you want to keep first.
+
+1. Stop what runs:
+
+   ```sh
+   sbx session stop --all
+   sbx storage status
+   ```
+
+   `status` gives the path of the volume's image, and names the data an earlier `migrate` set aside.
+   Where it says the image is absent there is no volume. Otherwise, leave it and unmount it, with
+   `--image <path>` when the image is not at its usual place:
+
+   ```sh
+   sbx storage unuse
+   sbx storage down
+   ```
+
+2. Delete the three directories. Those of a store are read-only, and `rm` empties none of them
+   before they are opened:
+
+   ```sh
+   chmod -R u+rwX ~/.local/share/sbx
+   rm -rf ~/.local/share/sbx ~/.config/sbx ~/.local/state/sbx
+   ```
+
+3. Delete the image, the program and its completion, wherever you put them:
+
+   ```sh
+   rm -f ~/.local/share/sbx-storage.btrfs ~/.local/bin/sbx
+   rm -f ~/.local/share/bash-completion/completions/sbx
+   ```
+
+   For zsh the completion is the `_sbx` file in the directory of your `$fpath` you chose. A line
+   that loads it from `~/.bashrc` or `~/.zshrc` goes too.
+
+On macOS, the sandboxes and all they kept are in the Lima guest: `limactl stop sbx`, then
+`limactl delete sbx`, removes them. On the Mac itself, unload the two agents and delete their files
+as [Running under Lima](#running-under-lima-macos) says, then delete `~/.local/share/sbx`,
+`~/.local/state/sbx` and `~/.local/bin/sbx`.
+
 ## Runtime prerequisites
 
 Before `sbx` can launch anything it needs:
