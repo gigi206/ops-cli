@@ -16,11 +16,12 @@ mod common;
 use common::fixture::TmpDir;
 use common::procs::{
     FingerprintCleanup, any_sleeping_for, becomes_the_cage, comm_of, egress_socket_exists,
-    kill_sleeping_for, lists_pid, parse_detach_pid, pids_sleeping_for, wait_until,
+    kill_sleeping_for, lists_pid, parse_detach_pid, pids_sleeping_for, wait_for_session,
+    wait_until,
 };
 use common::pty::{Pty, Reaped, controlled_through};
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
@@ -528,32 +529,6 @@ fn sbx_run(project: &Path, data: &Path, state: &Path, args: &[&str]) -> std::pro
 /// promptly, and seeds the project store once).
 fn sandbox_probe(project: &Path, data: &Path, state: &Path) -> Output {
     sbx_run(project, data, state, &["run", "--", "true"])
-}
-
-/// The session record file for `pid`, once it appears under `<data>/sbx/sessions/`. `None` if it
-/// does not show up before the deadline.
-///
-/// A directory not created yet is waited on; any other failure to read it panics with its cause.
-/// Read as "not there", a host fault would be reported as a session that never registered.
-fn wait_for_session(data: &Path, pid: u32, deadline: Instant) -> Option<PathBuf> {
-    let dir = data.join("sbx").join("sessions");
-    let prefix = format!("{pid}-");
-    while Instant::now() < deadline {
-        match std::fs::read_dir(&dir) {
-            Ok(entries) => {
-                for entry in entries {
-                    let entry = entry.unwrap_or_else(|e| panic!("reading {}: {e}", dir.display()));
-                    if entry.file_name().to_string_lossy().starts_with(&prefix) {
-                        return Some(entry.path());
-                    }
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => panic!("reading {}: {e}", dir.display()),
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-    None
 }
 
 /// A supervisor killed outright, which puts nothing away and signals nobody, takes its cage with

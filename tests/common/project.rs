@@ -16,6 +16,7 @@
 
 use super::fixture::TmpDir;
 
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::OnceLock;
@@ -140,6 +141,19 @@ impl Project {
     /// Write the project's `.sbx.toml`.
     pub fn write_project(&self, body: &str) {
         std::fs::write(self.proj.path().join(".sbx.toml"), body).unwrap();
+    }
+
+    /// Say that the tree `id` of the data directory is this project's, as a launch in it does, and
+    /// hand that tree back.
+    pub fn own_tree(&self, id: &str) -> PathBuf {
+        let tree = self.data_home.path().join("sbx/projects").join(id);
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::write(
+            tree.join("project"),
+            self.proj.path().as_os_str().as_bytes(),
+        )
+        .unwrap();
+        tree
     }
 
     /// Write an imported app profile at [`Project::profile_path`] — the artifact `sbx app import`

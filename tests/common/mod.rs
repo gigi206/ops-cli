@@ -161,6 +161,21 @@ pub fn probe_with(mut launch: impl FnMut() -> Output, fault: fn(&[u8]) -> Option
     }
 }
 
+/// A launch that does nothing, run only to find out whether this host can build a cage at all: what
+/// [`probe_or_skip!`] is handed. On a capable host it also warms the userland cache under `data`
+/// and creates the project's own tree there, so the launch a test is about starts promptly.
+///
+/// Hands back the launch's own [`Output`] rather than a verdict, so the gate can quote what the
+/// refusal said: "host cannot sandbox" on its own names no cause, and the cause is the only part a
+/// reader of a skipped run does not already know.
+pub fn sandbox_probe(project: &std::path::Path, data: &std::path::Path) -> Output {
+    sbx_command(&["run", "--", "true"])
+        .current_dir(project)
+        .env("XDG_DATA_HOME", data)
+        .output()
+        .expect("spawn sbx run")
+}
+
 /// nix's word for a closure it could not fetch: one of the paths it needed came from no cache.
 const NO_SUBSTITUTER: &str = "there is no substituter that can build it";
 

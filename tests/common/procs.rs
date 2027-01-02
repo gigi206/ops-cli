@@ -6,7 +6,7 @@
 //! `sleep <secs>` with an unusual `secs`, unique across the suites cargo runs side by side.
 
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::time::{Duration, Instant};
 
@@ -286,6 +286,32 @@ pub fn parse_detach_pid(stderr: &[u8]) -> Option<u32> {
     let after = text.split("detached session ").nth(1)?;
     let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
     digits.parse().ok()
+}
+
+/// The session record file for `pid`, once it appears under `<data>/sbx/sessions/`. `None` if it
+/// does not show up before the deadline.
+///
+/// A directory not created yet is waited on; any other failure to read it panics with its cause.
+/// Read as "not there", a host fault would be reported as a session that never registered.
+pub fn wait_for_session(data: &Path, pid: u32, deadline: Instant) -> Option<PathBuf> {
+    let dir = data.join("sbx").join("sessions");
+    let prefix = format!("{pid}-");
+    while Instant::now() < deadline {
+        match std::fs::read_dir(&dir) {
+            Ok(entries) => {
+                for entry in entries {
+                    let entry = entry.unwrap_or_else(|e| panic!("reading {}: {e}", dir.display()));
+                    if entry.file_name().to_string_lossy().starts_with(&prefix) {
+                        return Some(entry.path());
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => panic!("reading {}: {e}", dir.display()),
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    None
 }
 
 /// Whether one of `listing`'s rows carries `pid` as a column of its own. A substring test would

@@ -8,7 +8,9 @@
 #[macro_use]
 mod common;
 use common::fixture::TmpDir;
+use common::procs::wait_for_session;
 use common::pty::{Pty, Reaped};
+use common::sandbox_probe;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -48,41 +50,6 @@ fn attach_to_an_unknown_id_reports_and_exits_two() {
             String::from_utf8_lossy(&out.stderr)
         );
     }
-}
-
-/// Whether the host can launch a sandbox (also warms the userland cache so later launches start
-/// promptly, and creates the project's default home).
-fn sandbox_probe(project: &Path, data: &Path) -> Output {
-    sbx()
-        .arg("run")
-        .arg("--")
-        .arg("true")
-        .current_dir(project)
-        .env("XDG_DATA_HOME", data)
-        .output()
-        .expect("spawn sbx run")
-}
-
-/// The session record file for `pid`, once it appears under `<data>/sbx/sessions/` (the launch
-/// registers it after seeding). `None` if it does not show up before the deadline.
-fn wait_for_session(data: &Path, pid: u32, deadline: Instant) -> Option<PathBuf> {
-    let dir = data.join("sbx").join("sessions");
-    let prefix = format!("{pid}-");
-    while Instant::now() < deadline {
-        // Absent until the first session registers; once there, an entry that cannot be read is an
-        // error to report rather than a reason to keep waiting.
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            for entry in entries {
-                let entry =
-                    entry.unwrap_or_else(|e| panic!("{} cannot be read: {e}", dir.display()));
-                if entry.file_name().to_string_lossy().starts_with(&prefix) {
-                    return Some(entry.path());
-                }
-            }
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-    None
 }
 
 /// Drive an interactive `sbx session attach <pid>` through a pty: wait for the shell's prompt, send

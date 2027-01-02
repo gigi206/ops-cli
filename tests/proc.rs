@@ -7,6 +7,7 @@
 #[macro_use]
 mod common;
 use common::fixture::TmpDir;
+use common::sandbox_probe;
 
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
@@ -479,21 +480,6 @@ fn proc_live_that_cannot_write_fails_once_and_a_reader_gone_does_not() {
 /// `XDG_DATA_HOME` a test sets, and a verb given `--all` then acts on their live sessions.
 fn sbx_isolated() -> Command {
     common::isolated_sbx("proc-")
-}
-
-/// A launch that does nothing, run only to find out whether this host can build a cage at all. On
-/// a capable host it also warms the userland cache, so the real launch below starts promptly.
-///
-/// Hands back the launch's own [`Output`] rather than a verdict, so `probe_or_skip!` can quote
-/// what the refusal said: "host cannot sandbox" on its own names no cause, and the cause is the
-/// only part a reader of a skipped run does not already know.
-fn sandbox_probe(project: &Path, data: &Path) -> Output {
-    sbx_isolated()
-        .args(["run", "--", "true"])
-        .current_dir(project)
-        .env("XDG_DATA_HOME", data)
-        .output()
-        .expect("spawn sbx run")
 }
 
 #[test]

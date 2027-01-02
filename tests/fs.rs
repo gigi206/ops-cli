@@ -7,6 +7,7 @@
 mod common;
 use common::fixture::TmpDir;
 use common::pty::{Pty, Reaped, controlled_through};
+use common::sandbox_probe;
 
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
@@ -103,21 +104,6 @@ fn fs_logs_reports_an_unobserved_session() {
 /// and its `sbx trust` calls write the one they name, so the shared directories are race-free.
 fn sbx_isolated() -> Command {
     common::isolated_sbx("fs-")
-}
-
-/// A launch that does nothing, run only to find out whether this host can build a cage at all. On
-/// a capable host it also warms the userland cache, so the real launch below starts promptly.
-///
-/// Hands back the launch's own [`Output`] rather than a verdict, so `probe_or_skip!` can quote
-/// what the refusal said: "host cannot sandbox" on its own names no cause, and the cause is the
-/// only part a reader of a skipped run does not already know.
-fn sandbox_probe(project: &Path, data: &Path) -> Output {
-    sbx_isolated()
-        .args(["run", "--", "true"])
-        .current_dir(project)
-        .env("XDG_DATA_HOME", data)
-        .output()
-        .expect("spawn sbx run")
 }
 
 /// Extract the pid from the detached-launch line `sbx: started `run` as detached session <pid> …`.

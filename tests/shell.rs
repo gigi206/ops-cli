@@ -13,9 +13,9 @@
 mod common;
 use common::fixture::TmpDir;
 use common::pty::{Pty, Reaped, controlled_through};
+use common::sandbox_probe;
 
-use std::path::Path;
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 fn sbx() -> Command {
@@ -24,23 +24,6 @@ fn sbx() -> Command {
     // developer's `~/.config/sbx` nor looks its trust marker up in their store. No test here writes
     // either, so the shared directories are race-free.
     common::isolated_sbx("")
-}
-
-/// A launch that does nothing, run only to find out whether this host can build a cage at all. On
-/// a capable host it also warms the userland cache, so the shell starts promptly.
-///
-/// Hands back the launch's own [`Output`] rather than a verdict, so `probe_or_skip!` can quote
-/// what the refusal said: "host cannot sandbox" on its own names no cause, and the cause is the
-/// only part a reader of a skipped run does not already know.
-fn sandbox_probe(project: &Path, data: &Path) -> Output {
-    sbx()
-        .arg("run")
-        .arg("--")
-        .arg("true")
-        .current_dir(project)
-        .env("XDG_DATA_HOME", data)
-        .output()
-        .expect("spawn sbx run")
 }
 
 /// The terminal's end is reported when its own process ends, though another process was started

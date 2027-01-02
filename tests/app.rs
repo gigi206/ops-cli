@@ -1823,8 +1823,7 @@ fn prune_stale_drops_a_pool_version_no_activation_asks_for() {
     let in_home = fx.installs_dir("demo-app").join("aqua-demo-keep");
     // The tree has to name a project that exists, or the pool is skipped: what that project's mise
     // file asks for is part of the answer, and it cannot be read once the directory is gone.
-    let marker = fx.data_home.path().join("sbx/projects/testproj/project");
-    std::fs::write(&marker, fx.proj.path().as_os_str().as_bytes()).unwrap();
+    fx.own_tree("testproj");
 
     let preview = fx.run(&["app", "prune", "demo-app", "--stale"]);
     assert!(preview.status.success(), "{}", text(&preview));
@@ -1909,7 +1908,7 @@ fn a_prune_preview_says_what_the_applied_run_takes() {
         ] {
             blob(&fx.installs_dir("demo-app").join(version));
         }
-        let project = fx.data_home.path().join("sbx/projects/testproj");
+        let project = fx.own_tree("testproj");
         for version in [
             "demo-app/mise/installs/aqua-demo-keep/1.0.0",
             "demo-app/mise/installs/aqua-demo-keep/0.5.0",
@@ -1919,11 +1918,6 @@ fn a_prune_preview_says_what_the_applied_run_takes() {
         ] {
             blob(&project.join("apps").join(version));
         }
-        std::fs::write(
-            project.join("project"),
-            fx.proj.path().as_os_str().as_bytes(),
-        )
-        .unwrap();
         fx.write_profile("next-app", "cmd = \"demo\"\n");
         fx.write_home_mise_config("next-app", "[tools]\n\"pipx:orphan\" = \"0.7.0\"\n");
         fx
@@ -2066,8 +2060,7 @@ fn prune_stale_leaves_a_pool_alone_when_a_file_that_says_what_to_keep_is_refused
     let fx = fixture_with_a_leftover();
     fx.write_home_mise_config("demo-app", "[tools]\n\"aqua:demo/keep\" = \"2.0.0\"\n");
     fx.install_pool_tool("demo-app", "testproj", "aqua-demo-keep", "1.0.0");
-    let marker = fx.data_home.path().join("sbx/projects/testproj/project");
-    std::fs::write(&marker, fx.proj.path().as_os_str().as_bytes()).unwrap();
+    fx.own_tree("testproj");
     // The project asks for 1.0.0, in a file past the bound its mise files are read within.
     let mut asks = String::from("[tools]\n\"aqua:demo/keep\" = \"1.0.0\"\n#");
     asks.push_str(&"#".repeat(1024 * 1024));
@@ -2223,8 +2216,7 @@ fn prune_stale_reads_the_specs_of_a_tool_whose_directory_mise_named_from_capital
         "[tools]\n\"github:vinhnx/VTCode\" = \"2.0.0\"\n",
     );
     fx.install_pool_tool("demo-app", "testproj", "github-vinhnx-vt-code", "1.0.0");
-    let marker = fx.data_home.path().join("sbx/projects/testproj/project");
-    std::fs::write(&marker, fx.proj.path().as_os_str().as_bytes()).unwrap();
+    fx.own_tree("testproj");
 
     let out = fx.run(&["app", "prune", "demo-app", "--stale", "--yes"]);
     assert!(out.status.success(), "{}", text(&out));
@@ -2247,8 +2239,7 @@ fn prune_stale_keeps_what_a_neighbour_with_nothing_installed_asks_for() {
     let fx = fixture_with_a_leftover();
     fx.write_home_mise_config("demo-app", "[tools]\n\"aqua:demo/keep\" = \"2.0.0\"\n");
     fx.install_pool_tool("demo-app", "testproj", "aqua-demo-keep", "1.0.0");
-    let marker = fx.data_home.path().join("sbx/projects/testproj/project");
-    std::fs::write(&marker, fx.proj.path().as_os_str().as_bytes()).unwrap();
+    fx.own_tree("testproj");
     // The neighbour ran in the project and installed nothing of its own there.
     std::fs::create_dir_all(
         fx.data_home
@@ -2273,17 +2264,14 @@ fn prune_stale_keeps_what_a_neighbour_with_nothing_installed_asks_for() {
 /// The home of `demo-app` after a launch in the project of `fx`: its global one, or that of the
 /// project.
 fn home_after_a_launch(fx: &Project, global: bool) -> std::path::PathBuf {
-    let tree = fx.data_home.path().join("sbx/projects/testproj");
-    let home = if global {
+    let tree = fx.own_tree("testproj");
+    if global {
         // What says the app was launched in the project: its pool there.
         std::fs::create_dir_all(tree.join("apps/demo-app/mise/plugins")).unwrap();
         fx.app_home("demo-app")
     } else {
-        std::fs::create_dir_all(&tree).unwrap();
         tree.join("apps/demo-app/home")
-    };
-    std::fs::write(tree.join("project"), fx.proj.path().as_os_str().as_bytes()).unwrap();
-    home
+    }
 }
 
 /// A tool the project's mise file asks for is no leftover of a home that serves the project, though
@@ -2424,8 +2412,7 @@ fn a_prune_names_what_it_could_not_remove_and_fails() {
         let fx = fixture_with_a_leftover();
         fx.write_home_mise_config("demo-app", "[tools]\n\"aqua:demo/keep\" = \"2.0.0\"\n");
         fx.install_pool_tool("demo-app", "testproj", "aqua-demo-keep", "1.0.0");
-        let marker = fx.data_home.path().join("sbx/projects/testproj/project");
-        std::fs::write(&marker, fx.proj.path().as_os_str().as_bytes()).unwrap();
+        fx.own_tree("testproj");
         let closed = fx.data_home.path().join(closed);
         mode(&closed, 0o500);
         if std::fs::write(closed.join("probe"), "").is_ok() {
@@ -2457,8 +2444,7 @@ fn prune_stale_leaves_a_pool_alone_when_the_projects_apps_cannot_be_listed() {
     fx.write_home_mise_config("demo-app", "[tools]\n\"aqua:demo/keep\" = \"2.0.0\"\n");
     fx.install_pool_tool("demo-app", "testproj", "aqua-demo-keep", "1.0.0");
     fx.install_pool_tool("other-app", "testproj", "aqua-demo-keep", "1.0.0");
-    let marker = fx.data_home.path().join("sbx/projects/testproj/project");
-    std::fs::write(&marker, fx.proj.path().as_os_str().as_bytes()).unwrap();
+    fx.own_tree("testproj");
     fx.write_home_mise_config("other-app", "[tools]\n\"aqua:demo/keep\" = \"1.0.0\"\n");
     // Searchable, so each app's pool is still reached by its name, but not readable.
     let apps = fx.data_home.path().join("sbx/projects/testproj/apps");
@@ -2558,8 +2544,7 @@ fn prune_stale_lists_a_version_under_the_project_home_it_is_in() {
         "{}",
         text(&out)
     );
-    let marker = fx.data_home.path().join("sbx/projects/testproj/project");
-    std::fs::write(&marker, fx.proj.path().as_os_str().as_bytes()).unwrap();
+    fx.own_tree("testproj");
 
     let out = fx.run(&["app", "prune", "demo-app", "--stale"]);
     assert!(out.status.success(), "{}", text(&out));
@@ -2581,8 +2566,7 @@ fn prune_leaves_a_stale_pool_version_alone_unless_asked() {
     let fx = fixture_with_a_leftover();
     fx.write_home_mise_config("demo-app", "[tools]\n\"aqua:demo/keep\" = \"2.0.0\"\n");
     fx.install_pool_tool("demo-app", "testproj", "aqua-demo-keep", "1.0.0");
-    let marker = fx.data_home.path().join("sbx/projects/testproj/project");
-    std::fs::write(&marker, fx.proj.path().as_os_str().as_bytes()).unwrap();
+    fx.own_tree("testproj");
 
     let out = fx.run(&["app", "prune", "demo-app", "--yes"]);
     assert!(out.status.success(), "{}", text(&out));
@@ -5177,8 +5161,7 @@ fn the_app_an_all_prune_names_is_written_out() {
         std::fs::create_dir_all(&config).unwrap();
         std::fs::write(config.join("config.toml"), "[tools]\nt = \"2.0\"\n").unwrap();
         fx.install_pool_tool(&odd, "testproj", "t", "1.0");
-        let marker = sbx.join("projects/testproj/project");
-        std::fs::write(marker, fx.proj.path().as_os_str().as_bytes()).unwrap();
+        fx.own_tree("testproj");
         let mut args = vec!["app", "prune", "--all"];
         args.extend_from_slice(flags);
         let out = fx.run(&args);
@@ -5436,9 +5419,7 @@ fn what_a_prune_of_every_app_names_is_written_out() {
 
     // So does one that governs a project's pool, which is named by the project.
     let fx = Project::new("app");
-    let tree = data(&fx).join("projects").join(&odd);
-    std::fs::create_dir_all(tree.join("apps/demo/mise")).unwrap();
-    std::fs::write(tree.join("project"), fx.proj.path().as_os_str().as_bytes()).unwrap();
+    std::fs::create_dir_all(fx.own_tree(&odd).join("apps/demo/mise")).unwrap();
     std::fs::create_dir_all(data(&fx).join("apps/demo/home/.config/mise/config.toml")).unwrap();
     let out = fx.run(&["app", "prune", "--all", "--stale"]);
     rows.push(("mise pool: ", stderr(out)));
