@@ -27,7 +27,7 @@
 //! is what lets one copy serve every project on that digest.
 
 use super::reference::{self, ImageRef, Reference};
-use super::{layers, registry};
+use super::registry;
 use crate::store::Layout;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -120,6 +120,14 @@ fn already_unpacked(layout: &Layout, rootfs: &Path) -> io::Result<bool> {
     Ok(true)
 }
 
+/// How a registry is asked for the manifest of an image: [`registry::resolve`], or a test's
+/// stand-in.
+type Resolve<'a> = &'a dyn Fn(
+    &ImageRef,
+    Option<&registry::Credential>,
+    &mut std::time::Duration,
+) -> io::Result<registry::Image>;
+
 /// Provision the root filesystem `locator` names, and return the directory to bind at `/`.
 ///
 /// `lock_path` is where this launch's pin is recorded — the project's own lock under a project
@@ -154,6 +162,31 @@ pub(crate) fn provision(
     credential: &dyn Fn() -> io::Result<Option<String>>,
     build: Option<&super::build::Context<'_>>,
 ) -> io::Result<PathBuf> {
+    provision_with(
+        layout,
+        bwrap,
+        locator,
+        lock_path,
+        holder,
+        credential,
+        build,
+        &registry::resolve,
+    )
+}
+
+/// [`provision`], asking the registry through `resolve`. At most once: what a tag was resolved to
+/// is what is unpacked, since a registry counts the manifests a host reads and may refuse the next.
+#[allow(clippy::too_many_arguments)]
+fn provision_with(
+    layout: &Layout,
+    bwrap: &Path,
+    locator: &str,
+    lock_path: &Path,
+    holder: &str,
+    credential: &dyn Fn() -> io::Result<Option<String>>,
+    build: Option<&super::build::Context<'_>>,
+    resolve: Resolve<'_>,
+) -> io::Result<PathBuf> {
     // Resolved once however many times it is asked for: a resolver may prompt.
     let resolved = std::cell::OnceCell::new();
     let credential = || -> io::Result<Option<&registry::Credential>> {
@@ -172,6 +205,10 @@ pub(crate) fn provision(
 
     // What the lock said before anything else happens, compared again before it is written.
     let read = crate::store::read_lock_lines(lock_path)?;
+    // One time to fetch the image in, its manifests and its layers together, spent only by the
+    // fetches: the unpack of a layer between two of them has a time of its own.
+    let mut fetch_left = registry::FETCH_TIME_PER_IMAGE;
+    let mut manifest = None;
     let digest = match &image.reference {
         // A digest names the image itself, so there is nothing to resolve and nothing a registry
         // could answer differently.
@@ -179,8 +216,8 @@ pub(crate) fn provision(
         Reference::Tag(_) => match locked_base(layout, lock_path, locator)? {
             Some(digest) => digest,
             None => {
-                let mut fetch_left = registry::FETCH_TIME_PER_IMAGE;
-                registry::resolve(&image, credential()?, &mut fetch_left)?.digest
+                let resolved = resolve(&image, credential()?, &mut fetch_left)?;
+                manifest.insert(resolved).digest.clone()
             }
         },
     };
@@ -195,14 +232,16 @@ pub(crate) fn provision(
     let dir = image_dir(layout, &key);
     let rootfs = dir.join("rootfs");
     if !already_unpacked(layout, &rootfs)? {
-        unpack_into(
-            bwrap,
-            &image.pinned(&digest),
-            &digest,
-            &dir,
-            credential()?,
-            build,
-        )?;
+        let credential = credential()?;
+        let pinned = image.pinned(&digest);
+        let manifest = match manifest {
+            Some(manifest) => manifest,
+            None => resolve(&pinned, credential, &mut fetch_left)?,
+        };
+        let fetch = |layer: &registry::Layer, blobs: &Path| {
+            registry::fetch_layer(&pinned, layer, blobs, credential, &mut fetch_left)
+        };
+        unpack_into(bwrap, &manifest.layers, fetch, &digest, &dir, build)?;
     }
     // Checked on every launch rather than once at unpack: the list of paths a distribution has to
     // supply is sbx's, so a tree unpacked by an earlier version is held to the current one.
@@ -599,7 +638,8 @@ fn place(partial: &Path, dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Fetch every layer of `image` and apply it, then move the result into place.
+/// Apply each of `layers`, the image's in order, as `fetch` brings it into the directory it is
+/// given, then move the result into place.
 ///
 /// Each layer is applied by [`super::unpack::apply`], in a cage `bwrap` starts whose only writable
 /// path is the tree being assembled: the fetch happens here, the parsing of the layer there.
@@ -619,10 +659,10 @@ fn place(partial: &Path, dir: &Path) -> io::Result<()> {
 /// `[distro] run` write it from a cage, as deep as they like.
 fn unpack_into(
     bwrap: &Path,
-    image: &ImageRef,
+    layers: &[registry::Layer],
+    mut fetch: impl FnMut(&registry::Layer, &Path) -> io::Result<PathBuf>,
     digest: &str,
     dir: &Path,
-    credential: Option<&registry::Credential>,
     build: Option<&super::build::Context<'_>>,
 ) -> io::Result<()> {
     let parent = dir
@@ -635,18 +675,14 @@ fn unpack_into(
     let outcome = (|| -> io::Result<()> {
         let blobs = partial.join("blobs");
         std::fs::create_dir_all(&blobs)?;
-        // One time to fetch the image in, its manifests and its layers together, spent only by the
-        // fetches: the unpack of a layer between two of them has a time of its own.
-        let mut fetch_left = registry::FETCH_TIME_PER_IMAGE;
-        let manifest = registry::resolve(image, credential, &mut fetch_left)?;
         let rootfs = partial.join("rootfs");
         // One budget for the image, not one per layer, and one time to unpack it in: the layers are
         // applied over the same tree, so a per-layer ceiling would multiply by however many the
         // manifest lists.
-        let mut budget = layers::Budget::new();
+        let mut budget = super::layers::Budget::new();
         let mut time_left = super::unpack::TIME_PER_IMAGE;
-        for layer in &manifest.layers {
-            let blob = registry::fetch_layer(image, layer, &blobs, credential, &mut fetch_left)?;
+        for layer in layers {
+            let blob = fetch(layer, &blobs)?;
             super::unpack::apply(
                 bwrap,
                 &blob,

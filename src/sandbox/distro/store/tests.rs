@@ -224,15 +224,69 @@ fn the_registry_credential_is_resolved_only_to_ask_the_registry() {
     assert_eq!(asked.get(), 2);
 }
 
-/// A provision that fails once its staging directory is made leaves none: a registry nothing
-/// answers for is asked for the manifest from inside it.
+/// The manifest of an image is asked for once a provision, whichever way the image is named: what a
+/// tag was resolved to is what is unpacked, and not asked for again by its digest. An image
+/// unpacked already has nothing to ask for.
+#[test]
+fn a_provision_reads_the_manifest_of_an_image_once() {
+    let tmp = crate::testutil::TmpDir::new();
+    let layout = layout_under(&tmp.join("data"));
+    let asked = std::cell::RefCell::new(Vec::new());
+    let digest = format!("sha256:{}", "a".repeat(64));
+    let resolve = |image: &ImageRef, _: Option<&registry::Credential>, _: &mut _| {
+        asked.borrow_mut().push(image.locator());
+        Ok(registry::Image {
+            digest: digest.clone(),
+            layers: Vec::new(),
+        })
+    };
+    let launch = |locator: &str| {
+        let launched = provision_with(
+            &layout,
+            Path::new("bwrap"),
+            locator,
+            &tmp.join("distro.lock"),
+            "proj0001",
+            &|| Ok(None),
+            None,
+            &resolve,
+        );
+        // No layer, so a tree that carries nothing: refused once it is unpacked.
+        let said = launched.expect_err("an empty image").to_string();
+        assert!(said.contains("does not carry"), "{said}");
+        std::mem::take(&mut *asked.borrow_mut())
+    };
+    let tag = "oci:registry.example.test/base:1";
+    let pinned = format!("oci:registry.example.test/base@{digest}");
+    std::fs::create_dir_all(layout.distro_dir()).unwrap();
+    assert_eq!(launch(tag), [tag]);
+    let tree = image_dir(&layout, &digest);
+    assert!(tree.is_dir(), "the image was unpacked");
+    assert!(launch(&pinned).is_empty(), "its tree is there");
+    std::fs::remove_dir_all(&tree).unwrap();
+    assert_eq!(launch(&pinned), [pinned.as_str()]);
+}
+
+/// A provision that fails once its staging directory is made leaves none: a layer that cannot be
+/// fetched is asked for from inside it.
 #[test]
 fn a_provision_that_fails_leaves_no_staging_behind() {
     let tmp = crate::testutil::TmpDir::new();
     let layout = layout_under(&tmp.join("data"));
-    let locator = format!("oci:127.0.0.1:1/x/y@sha256:{}", "a".repeat(64));
+    let digest = format!("sha256:{}", "a".repeat(64));
+    let locator = format!("oci:127.0.0.1:1/x/y@{digest}");
     let lock = tmp.join("distro.lock");
-    let err = provision(
+    let resolve = |_: &ImageRef, _: Option<&registry::Credential>, _: &mut _| {
+        Ok(registry::Image {
+            digest: digest.clone(),
+            layers: vec![registry::Layer {
+                digest: format!("sha256:{}", "b".repeat(64)),
+                media_type: String::new(),
+                size: 1,
+            }],
+        })
+    };
+    let err = provision_with(
         &layout,
         Path::new("bwrap"),
         &locator,
@@ -240,6 +294,7 @@ fn a_provision_that_fails_leaves_no_staging_behind() {
         "proj0001",
         &|| Ok(None),
         None,
+        &resolve,
     )
     .expect_err("nothing listens there");
     assert!(
