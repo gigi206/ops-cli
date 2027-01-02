@@ -132,6 +132,21 @@ fn holder_output(cmd: &mut Command) -> std::process::Output {
         .unwrap_or_else(|| panic!("the holder did not end within 60 s: {cmd:?}"))
 }
 
+/// What a command printed is kept when something it started still holds its two streams: it is the
+/// diagnosis of a run that went wrong, and the wait for the streams ends without them.
+#[test]
+fn what_a_command_printed_is_kept_while_a_program_it_started_holds_its_streams() {
+    let _sweep = common::procs::FingerprintCleanup(vec!["300.627"]);
+    let script = "echo said; echo heard >&2; sleep 300.627 & exit 3";
+    let out = holder_output(Command::new("sh").args(["-c", script]));
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    assert_eq!(
+        (&*out.stdout, &*out.stderr),
+        (&b"said\n"[..], &b"heard\n"[..]),
+        "{out:?}"
+    );
+}
+
 /// Run the holder with a shell checker that dumps the two per-netns proc files, returning `[dev,
 /// route, route6]` — the contents of `/proc/net/dev`, `/proc/net/route` and `/proc/net/ipv6_route`
 /// as seen *inside* the configured namespace. `None` means skip, and every one is recorded as one:

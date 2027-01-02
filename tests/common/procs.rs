@@ -207,9 +207,9 @@ pub fn closed_pipe() -> Stdio {
 ///
 /// For a command that ends on its own and could, through a regression, wait for good — a verb
 /// that misreads its arguments as a request to watch — so that the caller fails naming it rather
-/// than holding the suite until its job times out. Each stream is read on a thread of its own and
-/// handed over by channel, and waited for only briefly once the command has ended: something it
-/// started can hold a pipe open after it, and a join would wait on that instead.
+/// than holding the suite until its job times out. Once the command has ended its streams are
+/// waited for only briefly ([`Drained`]): something it started can hold one open after it, and what
+/// came until then is what it printed.
 pub fn output_within(cmd: &mut Command, limit: Duration) -> Option<Output> {
     let mut child = cmd
         .stdin(Stdio::null())
@@ -222,18 +222,8 @@ pub fn output_within(cmd: &mut Command, limit: Duration) -> Option<Output> {
 
 /// [`output_within`] for a `child` already running, both its streams piped and neither read yet.
 pub fn ended_within(child: &mut Child, limit: Duration) -> Option<Output> {
-    use std::io::Read as _;
-    let drain = |mut pipe: Box<dyn std::io::Read + Send>| {
-        let (sent, received) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let mut bytes = Vec::new();
-            let _ = pipe.read_to_end(&mut bytes);
-            let _ = sent.send(bytes);
-        });
-        received
-    };
-    let stdout = drain(Box::new(child.stdout.take().expect("stdout is piped")));
-    let stderr = drain(Box::new(child.stderr.take().expect("stderr is piped")));
+    let stdout = Drained::of(child.stdout.take().expect("stdout is piped"));
+    let stderr = Drained::of(child.stderr.take().expect("stderr is piped"));
     let deadline = Instant::now() + limit;
     let status = loop {
         match child.try_wait() {
@@ -246,12 +236,47 @@ pub fn ended_within(child: &mut Child, limit: Duration) -> Option<Output> {
             }
         }
     };
-    let grace = Duration::from_secs(5);
+    let grace = Instant::now() + Duration::from_secs(5);
     Some(Output {
         status,
-        stdout: stdout.recv_timeout(grace).unwrap_or_default(),
-        stderr: stderr.recv_timeout(grace).unwrap_or_default(),
+        stdout: stdout.by(grace),
+        stderr: stderr.by(grace),
     })
+}
+
+/// A stream read on a thread of its own, into a buffer that can be taken before the stream ends.
+struct Drained {
+    read: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    ended: std::sync::mpsc::Receiver<()>,
+}
+
+impl Drained {
+    fn of(mut pipe: impl std::io::Read + Send + 'static) -> Drained {
+        let read = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (open, ended) = std::sync::mpsc::channel();
+        let into = read.clone();
+        std::thread::spawn(move || {
+            // Let go of with the thread, which is how the other end learns the stream has ended.
+            let _open: std::sync::mpsc::Sender<()> = open;
+            let mut chunk = [0; 8192];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => into.lock().unwrap().extend_from_slice(&chunk[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+        });
+        Drained { read, ended }
+    }
+
+    /// Everything the stream gave, or what it has given at `deadline` when it is still open then.
+    fn by(self, deadline: Instant) -> Vec<u8> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let _ = self.ended.recv_timeout(left);
+        std::mem::take(&mut *self.read.lock().unwrap())
+    }
 }
 
 /// The detached session's id, out of the line `sbx` prints as it detaches
