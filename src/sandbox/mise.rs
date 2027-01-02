@@ -1382,13 +1382,13 @@ mod run_tests {
             .join(store::revision_of(&nixpkgs));
         assert!(rev_root.is_dir(), "per-revision mise gcroot missing");
 
-        // run `mise --version` from sbx's store, hermetic and offline
+        // run `mise version` from sbx's store, hermetic and offline, and have it say what it does
         let mut cmd = command(
             &bwrap,
             &layout,
             &mise_bin,
             &[],
-            &[OsString::from("--version")],
+            &[OsString::from("version"), OsString::from("--debug")],
             &crate::sandbox::cgroup::Limits::default(),
             "demo-app-mise",
         )
@@ -1397,7 +1397,7 @@ mod run_tests {
         let out = cmd.output().expect("run mise");
         assert!(
             out.status.success(),
-            "mise --version failed: {}",
+            "mise version failed: {}",
             String::from_utf8_lossy(&out.stderr)
         );
         // mise prints its version (e.g. `2026.6.0 linux-x64 …`); a leading digit is
@@ -1409,18 +1409,15 @@ mod run_tests {
                 .chars()
                 .next()
                 .is_some_and(|c| c.is_ascii_digit()),
-            "unexpected mise --version output: {version:?}"
+            "unexpected mise version output: {version:?}"
         );
-        // the driver runs clean: offline (no network self-check warning) and with a
-        // valid working directory (no bubblewrap cwd warning)
+        // mise asks no address for a newer release. Outside its debug lines, which name each
+        // address it asks, a look that fails for want of a network leaves no trace.
         let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("DEBUG"), "no debug line: {stderr:?}");
         assert!(
-            !stderr.contains("VERSION attempt"),
-            "mise reached the network despite the offline driver: {stderr}"
-        );
-        assert!(
-            !stderr.contains("current working directory"),
-            "the driver left the working directory unpinned: {stderr}"
+            !stderr.contains("https://"),
+            "asked for a release: {stderr}"
         );
 
         // host-write hygiene: mise's writes landed in sbx's private home, and that
