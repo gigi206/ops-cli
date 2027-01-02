@@ -785,6 +785,8 @@ fn a_tab_leaves_the_line_the_verb_reads() {
         ("sbx run --limit=memory_h", "sbx run --limit=memory_high="),
         ("sbx net unallow *.on", "sbx net unallow \\*.one.test "),
         ("sbx net unallow \\*.on", "sbx net unallow \\*.one.test "),
+        ("sbx net unallow '*.on", "sbx net unallow '*.on"),
+        ("sbx app run \"ou", "sbx app run \"ou"),
         (
             "sbx net unallow api.test:4",
             "sbx net unallow api.test:443 ",
