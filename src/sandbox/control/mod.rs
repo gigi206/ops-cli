@@ -157,14 +157,23 @@ struct Inner {
     entries: BTreeMap<u64, Entry>,
 }
 
+impl Inner {
+    /// Drop the requests whose client gave up, which gives their places back. Each thread waiting
+    /// for one then hears that no answer can come, which is a deny ([`PendingState::wait`]).
+    fn let_the_gone_go(&mut self) {
+        self.entries.retain(|_, entry| !entry.gave_up);
+    }
+}
+
 impl PendingState {
     pub(crate) fn new() -> Self {
         Self::default()
     }
 
-    /// Let a request into the queue, or `None` when `cap` requests are already parked: the caller
-    /// then denies it without waiting on anything. The returned [`Parked`] is how the caller waits
-    /// for its answer ([`Self::wait`]), and names the request in the forms the queue lists it under.
+    /// Let a request into the queue, or `None` when `cap` requests whose client may still wait are
+    /// already parked: the caller then denies it without waiting on anything. The returned
+    /// [`Parked`] is how the caller waits for its answer ([`Self::wait`]), and names the request in
+    /// the forms the queue lists it under.
     ///
     /// `host`, `method` and `path` are chosen by the cage and stored filtered ([`super::sanitize`]), the one
     /// door into a queue every reader of which reports it to an operator. The verdict is unaffected:
@@ -175,8 +184,9 @@ impl PendingState {
     /// same lock that inserts, so no burst gets past it.
     ///
     /// A cage tool that hits its *own* timeout and disconnects while its request waits leaves it
-    /// here, listed and counting against `cap`, until it is answered or the `ask_timeout` elapses:
-    /// an answer can still keep a rule for the next one. The proxy looks at the client's connection
+    /// here, listed until it is answered or the `ask_timeout` elapses: an answer can still keep a
+    /// rule for the next one. A full queue denies it to make room for a request something may still
+    /// wait for. The proxy looks at the client's connection
     /// while the request waits, and the entry then says what it saw ([`Self::gave_up`]); it looks
     /// again once the request is allowed, and does not send what a client it can tell has left had
     /// asked for (`Who::left` in [`super::proxy`]).
@@ -222,6 +232,9 @@ impl PendingState {
             super::sanitize(path),
         );
         let mut inner = locked(&self.inner);
+        if inner.entries.len() >= cap {
+            inner.let_the_gone_go();
+        }
         if inner.entries.len() >= cap {
             return None;
         }
@@ -2936,6 +2949,29 @@ mod tests {
         let seq = state.list()[0].seq;
         state.answer_like(seq, Verdict::Allow);
         assert_eq!(parked.join().unwrap(), Verdict::Allow);
+    }
+
+    /// A full queue makes room by denying the requests whose client gave up, each of which hears
+    /// it, and only when it is full: until then they stay listed, for an answer to keep a rule.
+    #[test]
+    fn a_full_queue_lets_go_of_the_requests_nobody_waits_for() {
+        let state = PendingState::new();
+        let enter = |path, id| {
+            let parked = state.enqueue("api.test", 443, "POST", path, 3)?;
+            state.asked_as(parked.seq, id);
+            Some(parked)
+        };
+        let paths = || Vec::from_iter(state.list().into_iter().map(|row| row.path));
+        let gone = enter("/gone", 1).expect("room in the queue");
+        let _waits = enter("/waits", 2).expect("room in the queue");
+        state.gave_up(1);
+        let _third = enter("/third", 3).expect("room in the queue");
+        assert_eq!(paths(), ["/gone", "/waits", "/third"], "there was room");
+        let _fourth = enter("/fourth", 4).expect("the place of the one that gave up");
+        assert_eq!(paths(), ["/waits", "/third", "/fourth"]);
+        assert_eq!(state.wait(gone, None), Verdict::Deny);
+        assert!(enter("/fifth", 5).is_none(), "every one of them may wait");
+        assert_eq!(paths(), ["/waits", "/third", "/fourth"]);
     }
 
     #[test]
