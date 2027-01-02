@@ -1890,6 +1890,20 @@ mod tests {
         );
     }
 
+    /// The command line's own way in carries every field too: a `--config` blob reaches the launch
+    /// as it was written, but for the egress groups, which an override does not define.
+    #[test]
+    fn a_config_blob_reaches_the_launch_with_every_field_it_sets() {
+        let ov = collect_cli(Cli {
+            config: &[FULLY_POPULATED_BLOB],
+            ..Default::default()
+        })
+        .unwrap();
+        let mut written = parse_blob(FULLY_POPULATED_BLOB).unwrap();
+        assert!(drop_net_groups(&mut written), "the blob declares groups");
+        assert_eq!(ov.raw, written);
+    }
+
     #[test]
     fn a_populated_base_keeps_every_field_when_the_higher_side_is_empty() {
         // The mirror case, and the one that catches an assignment written the wrong way round: an
@@ -2517,50 +2531,6 @@ mod tests {
             "binds should union: {:?}",
             ov.raw.binds
         );
-    }
-
-    #[test]
-    fn every_launch_field_survives_the_merge_into_the_overlay() {
-        // The fold must copy *every* launch field into the merged overlay. A field dropped here, in
-        // the fold or in the repeated-blob merge, would silently defeat its validation and
-        // application downstream.
-        let ov = collect_cli(Cli {
-            config: &[r#"
-                nixpkgs = "nixos-23.11"
-                network = "none"
-                gui = "wayland"
-                forward = [1455]
-                binds = ["/opt/data"]
-                [env]
-                E = "1"
-                [packages]
-                p = "nix:hello"
-                [limits]
-                tasks_max = 4096
-                [secret."api.example.com"]
-                from = "env://K"
-                header = "X"
-                type = "raw"
-            "#],
-            ..Default::default()
-        })
-        .unwrap();
-        assert_eq!(ov.raw.nixpkgs.as_deref(), Some("nixos-23.11"));
-        assert!(ov.raw.network.is_some(), "network dropped in merge");
-        assert_eq!(ov.raw.gui.as_deref(), Some("wayland"));
-        assert_eq!(
-            ov.raw.forward.as_deref(),
-            Some(&[schema::RawForward::Port(1455)][..]),
-            "forward dropped in merge"
-        );
-        assert!(!ov.raw.binds.is_empty(), "binds dropped in merge");
-        assert_eq!(ov.raw.env.get("E").map(String::as_str), Some("1"));
-        assert!(
-            ov.raw.packages.contains_key("p"),
-            "packages dropped in merge"
-        );
-        assert!(ov.raw.limits.is_some(), "limits dropped in merge");
-        assert!(ov.raw.secret.is_some(), "secret dropped in merge");
     }
 
     /// `[secret]` is keyed by destination host, exactly as `env`, `packages`, `open` and `service`
@@ -3399,39 +3369,11 @@ mod tests {
     }
 
     #[test]
-    fn a_config_blob_seccomp_devices_and_ssh_agent_survive_the_fold() {
-        // `overlay_into` merges field by field, and a table it binds without folding both sides is
-        // dropped in *silence* — a --config blob's grant simply never reaches apply. Every
-        // `allow`-shaped security table belongs here, and a new one must be added the day it is
-        // written.
-        let ov = collect_cli(Cli {
-            config: &["[seccomp]\nallow = [\"ptrace\"]\n\
-                 [devices]\nallow = [\"/dev/kvm\"]\n\
-                 [ssh_agent]\nallow = [\"deploy-key\"]"],
-            ..Default::default()
-        })
-        .unwrap();
-        assert_eq!(
-            ov.raw.seccomp.as_ref().map(|s| s.allow.as_slice()),
-            Some(&["ptrace".to_string()][..])
-        );
-        assert_eq!(
-            ov.raw.devices.as_ref().map(|d| d.allow.as_slice()),
-            Some(&["/dev/kvm".to_string()][..])
-        );
-        assert_eq!(
-            ov.raw.ssh_agent.as_ref().map(|s| s.allow.as_slice()),
-            Some(&["deploy-key".to_string()][..])
-        );
-    }
-
-    #[test]
     fn a_config_blob_fs_mask_survives_every_side_of_the_fold() {
-        // `[fs]` is not `allow`-shaped, so the test above does not hold it. A `--config` mask
-        // absent from `overlay_into` would be dropped in silence, and silence on this table means
-        // the path the invoker asked to close stays READABLE. One blob alone cannot catch it (an
-        // empty base takes the higher side wholesale); it takes a second blob, or the ambient side,
-        // to expose which position is thrown away. Both are pinned here.
+        // A `--config` mask absent from `overlay_into` would be dropped in silence, and silence on
+        // this table means the path the invoker asked to close stays READABLE. One blob alone
+        // cannot catch it (an empty base takes the higher side wholesale); it takes a second blob,
+        // or the ambient side, to expose which position is thrown away. Both are pinned here.
         let repeated = collect_cli(Cli {
             config: &[
                 "[fs]\ndeny = [\".env\"]\nreadonly = [\"Cargo.lock\"]",
