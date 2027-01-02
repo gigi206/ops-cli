@@ -2564,7 +2564,8 @@ fn test_fs_json_prints_the_verdict_and_nothing_beside_it() {
     let at = |path: &str| root.join(path).to_str().unwrap().to_string();
     let open = json!({
         "app": null, "denied": 2, "readonly": 2, "verdict": "open", "by": null, "entry": null,
-        "covering": null, "in_bind": false, "to_come": null, "scan": 1,
+        "covering": null, "in_bind": false, "created_at_launch": false, "to_come": null,
+        "scan": 1,
     });
     for (args, path, fields) in [
         (&["main.rs"][..], "main.rs", json!({})),
@@ -2646,6 +2647,42 @@ fn test_fs_answers_for_a_file_named_as_an_option_is() {
     );
     let refused = p.run(&["test", "fs", "--all"]);
     assert_eq!(refused.status.code(), Some(2), "{refused:?}");
+}
+
+/// A directory sbx holds for git is answered before it exists, and the answer says a launch creates
+/// it, for the directory and for a name in it alike. Nothing is said once it is there, nor of a
+/// file sbx holds, nor of an entry of the config, which a launch creates nothing for.
+#[test]
+fn test_fs_says_a_launch_creates_the_directory_it_holds_for_git() {
+    let p = masked_project();
+    let root = p.proj.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join(".git")).unwrap();
+    std::fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::write(root.join(".git/config"), "[core]\n\tbare = false\n").unwrap();
+    for dir in ["objects", "refs"] {
+        std::fs::create_dir(root.join(".git").join(dir)).unwrap();
+    }
+    let said = format!(
+        "`{}` is not there yet: a launch creates it, empty, and stops when it cannot",
+        root.join(".git/hooks").display()
+    );
+    let asked = |path: &str| {
+        let text = p.run_ok(&["test", "fs", path]);
+        let answer = common::json_of(&p.run_ok(&["test", "fs", "--json", path]));
+        let told = common::stdout_of(&text).contains(&said);
+        assert_eq!(answer["created_at_launch"], told, "{path}: {answer}");
+        (answer["verdict"].as_str().unwrap().to_string(), told)
+    };
+    let held = |told: bool| ("read-only".to_string(), told);
+    for path in [".git/hooks", ".git/hooks/pre-commit"] {
+        assert_eq!(asked(path), held(true), "{path}");
+    }
+    assert!(!root.join(".git/hooks").exists(), "asking creates nothing");
+    std::fs::create_dir(root.join(".git/hooks")).unwrap();
+    for path in [".git/hooks", ".git/hooks/pre-commit", ".git/config"] {
+        assert_eq!(asked(path), held(false), "{path}, there");
+    }
+    assert_eq!(asked("certs/new.pem"), held(false), "an entry's directory");
 }
 
 /// The verdict quotes the start of the entry it comes from, whether it names the path itself or a

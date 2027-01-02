@@ -93,7 +93,9 @@ appears there later in the session is unreachable too, and that is the answer th
 nothing bears yet reads as `DENIED` under such a directory. Anywhere else it reads as `OPEN`, since
 the masks are laid on what the launch finds. When an entry names it, as `*.key` does `new.key`, the
 answer says so: the file is open for the session that creates it, and closed from the next launch
-on. Symlinks are followed, since a mask names a link's
+on. A directory sbx holds for git, such as `.git/hooks`, is held before it exists: a launch creates
+it, empty, and stops when it cannot, and the answer says that it is not there yet. Symlinks are
+followed, since a mask names a link's
 target rather than the link, except on the way to the files git reads, where a link refuses the
 launch and so this report too ([the git files](../configuration/fs#read-only-without-an-entry-the-project-config-and-git)).
 
@@ -267,6 +269,7 @@ $ sbx test net --json https://api.github.com/user | jq '{verdict, reason, rule}'
 | `entry` | the entry of that list |
 | `covering` | the path that is covered, when it is one above `path` |
 | `in_bind` | the path is in a read-write bind, which no `[fs]` entry names |
+| `created_at_launch` | what covers the path is a directory that is not there yet, which a launch creates, empty |
 | `to_come` | for a path where nothing is yet, the entry that covers it from the next launch on: `by`, `entry`, and `directory` when it covers a directory alone |
 | `scan` | how many shapes `[fs] scan` looks for as a file is opened, which this verb does not answer |
 

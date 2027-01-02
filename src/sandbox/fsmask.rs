@@ -165,6 +165,12 @@ impl Masked {
     pub(crate) fn shown_entry(&self) -> String {
         shown_entry(&self.pattern)
     }
+
+    /// Whether a launch makes the directory this mask names when nothing is there
+    /// ([`create_absent_dirs`]). An entry of a config only ever names what is there.
+    pub(crate) fn made_when_absent(&self) -> bool {
+        self.builtin && self.is_dir
+    }
 }
 
 /// The project paths a launch will close, expanded from a policy against the project on disk.
@@ -5463,7 +5469,7 @@ pub(crate) fn create_absent_dirs(expanded: &Expanded) -> io::Result<()> {
         std::ffi::CString::new(name.as_bytes())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a name holding a NUL"))
     };
-    for m in expanded.readonly.iter().filter(|m| m.builtin && m.is_dir) {
+    for m in expanded.readonly.iter().filter(|m| m.made_when_absent()) {
         let Some(root) = expanded.reach.root_of(&m.path) else {
             continue;
         };
@@ -8851,6 +8857,34 @@ mod tests {
             !elsewhere.join("sub").exists(),
             "nothing made through the link"
         );
+    }
+
+    /// A launch makes the directories sbx itself holds, and nothing else of the list: an entry of a
+    /// config that is gone since it was read stays gone, and a file is never made as a directory.
+    #[test]
+    fn nothing_but_a_directory_sbx_holds_is_made_at_launch() {
+        let tmp = TmpDir::new();
+        let root = project(&tmp);
+        let gone = [
+            ("generated", true, false),
+            (".git/config", false, true),
+            ("keys", false, false),
+        ];
+        let readonly = gone.map(|(path, is_dir, builtin)| Masked {
+            path: root.join(path),
+            is_dir,
+            pattern: String::new(),
+            builtin,
+        });
+        let listed = Expanded {
+            readonly: readonly.to_vec(),
+            reach: Reach::of(&root, &[], None),
+            ..Expanded::default()
+        };
+        create_absent_dirs(&listed).unwrap();
+        for (path, ..) in gone {
+            assert!(!root.join(path).exists(), "{path}");
+        }
     }
 
     /// The component in the way of a directory mask the launch makes is named the way

@@ -1577,6 +1577,8 @@ struct FsAnswer<'a> {
     covering: Option<String>,
     /// The path is in a read-write bind, which no `[fs]` entry names.
     in_bind: bool,
+    /// What covers the path is a directory nothing bears yet, which a launch creates.
+    created_at_launch: bool,
     /// The entry that names the path once something is there, for one where nothing is yet.
     to_come: Option<ToCome<'a>>,
     /// How many shapes `[fs] scan` looks for in a file as it is opened, which is not answered here.
@@ -1749,6 +1751,11 @@ fn resolve_under_project(project: &Path, target: &OsStr) -> Result<PathBuf, Stri
     Ok(out)
 }
 
+/// Whether nothing is at `at`, a link that leads nowhere being something.
+fn nothing_at(at: &Path) -> bool {
+    std::fs::symlink_metadata(at).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
 /// The entry of `policy` that names `path`, or a directory above it, when nothing is there yet.
 /// `root` is the canonical project and `path` is as [`resolve_under_project`] gives it.
 ///
@@ -1758,10 +1765,7 @@ fn once_it_is_there<'a>(
     policy: &'a config::fspolicy::FsPolicy,
     path: &Path,
 ) -> Option<ToCome<'a>> {
-    let absent = |at: &&Path| {
-        std::fs::symlink_metadata(at).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-    };
-    let to_come: Vec<&Path> = path.ancestors().take_while(absent).collect();
+    let to_come: Vec<&Path> = (path.ancestors()).take_while(|at| nothing_at(at)).collect();
     let named_by = |entry: &str| {
         let body = entry.trim_end_matches('/');
         let (dir, last) = body.rsplit_once('/').unwrap_or(("", body));
@@ -1894,6 +1898,10 @@ fn fs_test(args: &[OsString]) -> ExitCode {
         true => once_it_is_there(&root, policy, &path),
         false => None,
     };
+    // The launch makes such a directory before it lays the mask, and stops when it cannot.
+    let to_create = why
+        .map(|(_, m)| m)
+        .filter(|m| m.made_when_absent() && nothing_at(&m.path));
     if json {
         let (by, entry) = match why {
             Some((_, m)) if m.builtin => (Some("sbx"), None),
@@ -1912,6 +1920,7 @@ fn fs_test(args: &[OsString]) -> ExitCode {
             entry,
             covering: covering.map(|above| above.display().to_string()),
             in_bind,
+            created_at_launch: to_create.is_some(),
             to_come,
             scan: policy.scan.len(),
         };
@@ -1975,6 +1984,13 @@ fn fs_test(args: &[OsString]) -> ExitCode {
             };
             outln!("  {dim}{why}{r}", dim = pal.dim);
         }
+    }
+    if let Some(m) = to_create {
+        outln!(
+            "  {dim}`{}` is not there yet: a launch creates it, empty, and stops when it cannot{r}",
+            shown(&m.path),
+            dim = pal.dim
+        );
     }
 
     // The content lens is the part of the same table this verb cannot answer: it decides at each
