@@ -284,6 +284,31 @@ fn each_storage_verb_completes_its_own_flags() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// Each kind of `sbx test` offers the flags it reads, and no other's.
+#[test]
+fn each_kind_of_test_completes_its_own_flags() {
+    let mut wrong = Vec::new();
+    for (kind, want) in [
+        (
+            "net",
+            &["--app", "--help", "--json", "--method", "-X", "-a"][..],
+        ),
+        ("fs", &["--app", "--help", "--json", "-a"]),
+        ("proc", &["--app", "--caller", "--help", "--json", "-a"]),
+    ] {
+        let listed = stdout_of(&sbx(&["__complete", "--", "test", kind, "-"]));
+        let mut offered: Vec<&str> = listed
+            .lines()
+            .filter_map(|line| line.split('\t').next())
+            .collect();
+        offered.sort();
+        if offered != want {
+            wrong.push(format!("behind `test {kind}`: {offered:?}, not {want:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// `proc pending` offers its two verbs beside its own flag, and behind either verb the listing's
 /// `--json` is not offered: the verb takes an id and refuses every other word.
 #[test]

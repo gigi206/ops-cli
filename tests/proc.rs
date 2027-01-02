@@ -2035,6 +2035,44 @@ fn test_proc_reports_the_verdict_the_policy_would_reach() {
     assert!(allowed.contains("ALLOWED"), "{allowed}");
 }
 
+/// `--json` prints one document and no line beside it, warnings on the verdict included: they are
+/// fields of it. It is given under a mode that decides nothing as well.
+#[test]
+fn test_proc_json_prints_the_verdict_and_nothing_beside_it() {
+    use serde_json::json;
+    let p = Project::new("tproc");
+    p.write_global("[proc]\nmode = \"enforce\"\ndeny = [\"curl\", \"/usr/bin/git\"]\n");
+    p.write_profile("quiet", "cmd = [\"sh\"]\n[proc]\nmode = \"observe\"\n");
+    for (args, want) in [
+        (
+            &["curl", "--caller", "/bin/sh"][..],
+            json!({
+                "app": null, "mode": "enforce", "program": "curl", "caller": ["/bin/sh"],
+                "verdict": "denied", "caller_needed": false, "path_needed": [],
+            }),
+        ),
+        (
+            &["git"],
+            json!({
+                "app": null, "mode": "enforce", "program": "git", "caller": [],
+                "verdict": "allowed", "caller_needed": false, "path_needed": ["/usr/bin/git"],
+            }),
+        ),
+        (
+            &["curl", "--app", "quiet"],
+            json!({
+                "app": "quiet", "mode": "observe", "program": "curl", "caller": [],
+                "verdict": "allowed", "caller_needed": false, "path_needed": [],
+            }),
+        ),
+    ] {
+        let mut line = vec!["test", "proc", "--json"];
+        line.extend_from_slice(args);
+        let out = p.run_ok(&line);
+        assert_eq!(common::json_of(&out), want, "{args:?}: {out:?}");
+    }
+}
+
 /// A rule written as a path is not compared with a name typed alone, so the verdict on the name
 /// says which one was left out, and the verdict on the path has nothing to add.
 #[test]

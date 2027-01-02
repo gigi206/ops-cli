@@ -2547,6 +2547,88 @@ fn test_fs_names_the_entry_a_path_will_meet_once_it_is_there() {
     assert!(told.contains("no `[fs]` entry names it"), "a file: {told}");
 }
 
+/// `--json` prints one document and no line beside it. It says by its fields what the lines say:
+/// which list and entry decide, the path that is covered when it is one above, what sbx holds
+/// itself, and the entry a path that is not there yet will meet. A path the table could never reach
+/// has no verdict, and nothing is printed on standard output for it.
+#[test]
+fn test_fs_json_prints_the_verdict_and_nothing_beside_it() {
+    use serde_json::json;
+    let p = masked_project();
+    p.write_project(
+        "[fs]\ndeny = [\"secrets/\", \"certs/server.pem\", \"*.key\"]\n\
+         readonly = [\"certs/\", \"kept/\"]\nscan = [\"github-token\"]\n\
+         [app.demo]\ncmd = [\"sh\"]\n[app.demo.fs]\ndeny = [\"main.rs\"]\n",
+    );
+    let root = p.proj.path().canonicalize().unwrap();
+    let at = |path: &str| root.join(path).to_str().unwrap().to_string();
+    let open = json!({
+        "app": null, "denied": 2, "readonly": 2, "verdict": "open", "by": null, "entry": null,
+        "covering": null, "in_bind": false, "to_come": null, "scan": 1,
+    });
+    for (args, path, fields) in [
+        (&["main.rs"][..], "main.rs", json!({})),
+        (
+            &["certs/server.pem"],
+            "certs/server.pem",
+            json!({"verdict": "denied", "by": "deny", "entry": "certs/server.pem"}),
+        ),
+        (
+            &["secrets/token"],
+            "secrets/token",
+            json!({
+                "verdict": "denied", "by": "deny", "entry": "secrets/",
+                "covering": at("secrets"),
+            }),
+        ),
+        (
+            &["certs/client.pem"],
+            "certs/client.pem",
+            json!({
+                "verdict": "read-only", "by": "readonly", "entry": "certs/",
+                "covering": at("certs"),
+            }),
+        ),
+        (
+            &[".sbx.toml"],
+            ".sbx.toml",
+            json!({"verdict": "read-only", "by": "sbx"}),
+        ),
+        (
+            &["new.key"],
+            "new.key",
+            json!({"to_come": {"by": "deny", "entry": "*.key", "directory": false}}),
+        ),
+        (
+            &["kept"],
+            "kept",
+            json!({"to_come": {"by": "readonly", "entry": "kept/", "directory": true}}),
+        ),
+        (
+            &["main.rs", "--app", "demo"],
+            "main.rs",
+            json!({
+                "app": "demo", "denied": 3, "verdict": "denied", "by": "deny",
+                "entry": "main.rs",
+            }),
+        ),
+    ] {
+        let mut line = vec!["test", "fs", "--json"];
+        line.extend_from_slice(args);
+        let out = p.run_ok(&line);
+        let mut whole = open.clone();
+        whole["path"] = json!(at(path));
+        for (key, value) in fields.as_object().unwrap() {
+            whole[key] = value.clone();
+        }
+        assert_eq!(common::json_of(&out), whole, "{args:?}: {out:?}");
+    }
+
+    let out = p.run(&["test", "fs", "--json", "/etc/hostname"]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+}
+
 /// The verdict quotes the start of the entry it comes from, whether it names the path itself or a
 /// directory above it: a project's config holds an entry of any length.
 #[test]
@@ -2614,6 +2696,14 @@ fn test_fs_answers_read_only_where_sbx_keeps_its_own_files() {
             "{path} in {}: {said}",
             place.display()
         );
+        let answer = common::json_of(&fx.run_in(place, &["test", "fs", "--json", path]));
+        let (verdict, by) = match word {
+            "READ-ONLY" => ("read-only", "sbx".into()),
+            "DENIED" => ("denied", "deny".into()),
+            _ => ("open", serde_json::Value::Null),
+        };
+        assert_eq!(answer["verdict"], verdict, "{path}: {answer}");
+        assert_eq!(answer["by"], by, "{path}: {answer}");
     }
 
     // A read-write bind stays one. The cage mounts its own `/tmp` after the binds, so the row is
@@ -2633,6 +2723,10 @@ fn test_fs_answers_read_only_where_sbx_keeps_its_own_files() {
         said.contains("  OPEN  ") && said.contains("read-write bind"),
         "{out:?}"
     );
+    let out = fx.run_in(&own, &["test", "fs", "--json", note.to_str().unwrap()]);
+    let answer = common::json_of(&out);
+    assert_eq!(answer["verdict"], "open", "{answer}");
+    assert_eq!(answer["in_bind"], true, "{answer}");
 }
 
 #[test]

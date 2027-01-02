@@ -5,16 +5,17 @@ description: "Report whether an access would be allowed, and why, without launch
 # `sbx test`
 
 ```
-sbx test net [--app <name>] [-X|--method <verb>] <url|tcp://host:port>
-sbx test fs [--app <name>] <path>
-sbx test proc [--app <name>] [--caller <path>]... <program>
+sbx test net [--app <name>] [-X|--method <verb>] [--json] <url|tcp://host:port>
+sbx test fs [--app <name>] [--json] <path>
+sbx test proc [--app <name>] [--caller <path>]... [--json] <program>
 ```
 
 A diagnostic surface that reports whether an access would be allowed, and why. No
 launch, no nix, no network: it reports a verdict against the resolved policy.
 
 The verdict is in the output, never in the exit code: a DENIED exits 0 like an ALLOWED, for all
-three kinds. A non-zero code means that no verdict was given.
+three kinds. A non-zero code means that no verdict was given. A script reads it with
+[`--json`](#the-verdict-as-json).
 
 Each kind answers by calling the **same** decision the enforcing path calls, rather than
 re-deriving a verdict of its own. A tester carrying its own copy of the rule would eventually
@@ -57,6 +58,7 @@ character, a character that reorders a line or a line separator is written out a
 | `tcp://host:port` | test a raw L4 splice instead: reports **SPLICED / NOT SPLICED**, and, where a `deny` suppressed the splice, what a `GET` over HTTPS gets instead |
 | `-a, --app <name>` | test against that app's effective policy (baseline + overlay) |
 | `-X, --method <verb>` | the HTTP method to test (default `GET`); a `{GET}` rule only matches that verb (ignored for `tcp://`) |
+| `--json` | print the verdict as [a JSON document](#the-verdict-as-json) |
 
 Under a `shared` or `none` network posture there is no policy to test a URL against: one line
 says so (every URL reachable, or none) and the command exits 0 without a verdict.
@@ -71,6 +73,7 @@ the covering path is named too, because the pattern alone does not say why that 
 |---|---|
 | `<path>` | the project path to ask about, absolute or relative to the project; a path in a read-write bind is answered too, for the files the project's git reads there ([where the cage writes](../configuration/fs#where-the-cage-writes)) |
 | `-a, --app <name>` | test against that app's effective policy (baseline + overlay) |
+| `--json` | print the verdict as [a JSON document](#the-verdict-as-json) |
 
 ```sh
 sbx test fs secrets/token               # is this closed?
@@ -134,6 +137,7 @@ without a verdict: nothing is refused there, a program a `deny` rule names inclu
 | `<program>` | the exec target to test: a full in-cage path (`/nix/store/…/bin/git`), as the supervisor sees it, or a name alone (`curl`), which only the rules without a `/` are compared with |
 | `-a, --app <name>` | test against that app's effective policy (baseline + overlay) |
 | `--caller <path>` | one link of the chain leading to the exec, outermost first; repeatable |
+| `--json` | print the verdict as [a JSON document](#the-verdict-as-json) |
 
 ```sh
 sbx test proc curl                      # would this be blocked?
@@ -212,6 +216,69 @@ state the condition:
 
 A link-local address (the cloud metadata one among them), a multicast, or the
 unspecified address is refused however the policy is written, exact rule included.
+
+## The verdict as JSON
+
+With `--json` each kind prints one document on standard output, in place of its lines. The
+warnings of the configuration stay on standard error, and where no verdict can be given nothing is
+printed on standard output. A field that does not apply is `null`, `false` or an empty list, never
+left out. The texts are raw: what the lines write as an escape is the character itself here.
+
+```
+$ sbx test net --json https://api.github.com/user | jq '{verdict, reason, rule}'
+{
+  "verdict": "denied",
+  "reason": "denied-default",
+  "rule": null
+}
+```
+
+`sbx test net`:
+
+| Key | Value |
+|---|---|
+| `app` | the app whose overlay the answer is for |
+| `mode` | what an unmatched request meets: `deny`, `allow` or `ask`; or `shared` (every request is `allowed`) or `none` (every one is `denied`), under which no rule is read |
+| `target` | what was tested, as a client sends it |
+| `plane` | `https`, `http` or `tcp` |
+| `method` | the method tested, `null` for `tcp://` |
+| `verdict` | `allowed`, `denied` or `ask`; for `tcp://`, `spliced`, `not-spliced` or `denied` |
+| `reason` | why it is denied, in the words of [`sbx net logs`](net#sbx-net-logs): `denied-default`, `denied-by-rule`, `denied-method`, `ip-literal`, `bad-request` or `ssrf-blocked` |
+| `rule`, `source` | the rule that decides, and `config` or `builtin` for where it is from. For `ssrf-blocked` it is the rule that allows an address the proxy refuses all the same |
+| `any_host` | that rule allows every host, so the answer says nothing of this one |
+| `fragment` | the part of the URL after `#`, which was left out of the test |
+| `reserved` | the [reservations](../configuration/network#destinations-reserved-for-named-programs-reserve) that hold the destination, each with its `rule` and the programs it is held for (`by`): each of them has to name a program |
+| `refused_if_private` | the host is a name, and the proxy refuses it if it resolves to a private or loopback address |
+| `exempt_from_proxy` | the cage reaches this host without the proxy, so the verdict does not open it |
+| `reached_without_tunnel` | with `ip-literal`: a client that sends the request without a `CONNECT` is let through |
+| `injected` | the credentials the proxy would add: the `headers` each writes, its `sources`, and the programs it is held for (`by`, empty for all). Never a value |
+| `over_https` | for a splice a `deny` suppressed, the same document for a `GET` over HTTPS |
+
+`sbx test fs`:
+
+| Key | Value |
+|---|---|
+| `app` | the app whose overlay the answer is for |
+| `denied`, `readonly` | how many paths the masks close, and how many they hold read-only |
+| `path` | the path asked about, with the links on the way to it followed |
+| `verdict` | `denied`, `read-only` or `open` |
+| `by` | the list that decides, `deny` or `readonly`, or `sbx` for what sbx protects itself; `null` for an open path |
+| `entry` | the entry of that list |
+| `covering` | the path that is covered, when it is one above `path` |
+| `in_bind` | the path is in a read-write bind, which no `[fs]` entry names |
+| `to_come` | for a path where nothing is yet, the entry that covers it from the next launch on: `by`, `entry`, and `directory` when it covers a directory alone |
+| `scan` | how many shapes `[fs] scan` looks for as a file is opened, which this verb does not answer |
+
+`sbx test proc`:
+
+| Key | Value |
+|---|---|
+| `app` | the app whose overlay the answer is for |
+| `mode` | the `[proc] mode`. Under `off` and `observe` every program is `allowed` |
+| `program`, `caller` | the program, and the chain `--caller` gave |
+| `verdict` | `allowed`, `denied`, or `ask` for one that is parked |
+| `caller_needed` | what may run depends on who runs it, and no `--caller` was given |
+| `path_needed` | the rules that hold a path and could change the verdict of a program given as a name |
 
 ## Examples
 

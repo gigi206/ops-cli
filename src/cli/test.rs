@@ -41,12 +41,13 @@ pub(crate) fn test_cmd(args: &[OsString]) -> ExitCode {
     }
 }
 
-/// The parsed form of `sbx test net`: which app's overlay to fold in, the HTTP method to test, and
-/// the positional target.
+/// The parsed form of `sbx test net`: which app's overlay to fold in, the HTTP method to test,
+/// whether the answer is a document, and the positional target.
 #[derive(Debug)]
 struct NetTestArgs<'a> {
     app: Option<String>,
     method: String,
+    json: bool,
     target: &'a str,
 }
 
@@ -144,6 +145,7 @@ fn parse_net_test_args(args: &[OsString]) -> Result<NetTestArgs<'_>, Vec<String>
     let usage = || format!("sbx: usage: {}", help::synopsis_of(&["test", "net"]));
     let mut app: Option<String> = None;
     let mut method: String = "GET".to_string();
+    let mut json = false;
     let mut target: Option<&str> = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -159,6 +161,7 @@ fn parse_net_test_args(args: &[OsString]) -> Result<NetTestArgs<'_>, Vec<String>
                     .map_err(|why| vec![why])?
                     .to_ascii_uppercase();
             }
+            Some("--json") => json = true,
             Some(flag) if flag.starts_with('-') => {
                 return Err(vec![
                     format!("sbx: test net: unknown flag `{}`", diag::visible(flag)),
@@ -185,14 +188,15 @@ fn parse_net_test_args(args: &[OsString]) -> Result<NetTestArgs<'_>, Vec<String>
     Ok(NetTestArgs {
         app,
         method,
+        json,
         target,
     })
 }
 
-/// `sbx test net [--app <name>] <url>`: test a URL against the egress policy a launch serves and
-/// report the rule that decides it. A diagnostic for the egress allowlist — it reflects the trust
-/// gate (an untrusted project's policy is dropped, so the *effective* posture is shown), folds in a
-/// named app's overlay when `--app` is given, includes the built-in allow-set the proxy
+/// `sbx test net [--app <name>] [--json] <url>`: test a URL against the egress policy a launch
+/// serves and report the rule that decides it. A diagnostic for the egress allowlist — it reflects
+/// the trust gate (an untrusted project's policy is dropped, so the *effective* posture is shown),
+/// folds in a named app's overlay when `--app` is given, includes the built-in allow-set the proxy
 /// always unions, and notes a credential the proxy would inject (by header and source, never its
 /// value). A bare host with no scheme is completed to `https://`. No launch, no nix, no network.
 /// Exit status is informational only (success), since "the URL would be denied" is a valid answer.
@@ -200,6 +204,7 @@ fn net_test(args: &[OsString]) -> ExitCode {
     let NetTestArgs {
         app,
         method,
+        json,
         target,
     } = match parse_net_test_args(args) {
         Ok(parsed) => parsed,
@@ -234,7 +239,26 @@ fn net_test(args: &[OsString]) -> ExitCode {
         Some(name) => format!(" (app {name})"),
         None => String::new(),
     };
+    let document = |mode: &str, answer: NetAnswer| {
+        let doc = NetDocument {
+            app: app.as_deref(),
+            mode,
+            answer,
+        };
+        print_answer("test net", &doc)
+    };
+    // Under a posture that reads no rule, every request has the same answer.
+    let untested = |verdict| {
+        let (sent, fragment) = without_fragment(&url);
+        NetAnswer {
+            verdict,
+            fragment: fragment.map(str::to_string),
+            ..NetAnswer::of(sent, &method)
+        }
+    };
     match &resolved.network {
+        config::NetworkPolicy::Shared if json => document("shared", untested("allowed")),
+        config::NetworkPolicy::Isolated if json => document("none", untested("denied")),
         config::NetworkPolicy::Shared => {
             outln!(
                 "{h}network{scope}:{r} shared (host network) — every URL is reachable; no allowlist to test"
@@ -250,20 +274,25 @@ fn net_test(args: &[OsString]) -> ExitCode {
             // allow-set the proxy always unions — the single source of truth, so the verdict here
             // matches the wire (e.g. a cache host reads as allowed, not deny-default).
             let effective = sandbox::union_with_builtin((**policy).clone());
+            let secrets = &resolved.secrets;
             // A one-line header so an ALLOWED/DENIED verdict on an arbitrary URL is
             // self-explanatory — it names the default the policy applies to an unmatched request.
-            let mode = match effective.default_action() {
+            let (mode, means) = match effective.default_action() {
                 allowlist::DefaultAction::Deny => {
-                    "deny (allowlist — only listed and built-in hosts reach)"
+                    ("deny", "allowlist — only listed and built-in hosts reach")
                 }
-                allowlist::DefaultAction::Allow => {
-                    "allow (denylist — every public host reaches except the deny rules)"
-                }
-                allowlist::DefaultAction::Ask => {
-                    "ask (an unmatched host parks for a live `sbx net pending` decision)"
-                }
+                allowlist::DefaultAction::Allow => (
+                    "allow",
+                    "denylist — every public host reaches except the deny rules",
+                ),
+                allowlist::DefaultAction::Ask => (
+                    "ask",
+                    "an unmatched host parks for a live `sbx net pending` decision",
+                ),
             };
-            outln!("{h}network{scope}:{r} {mode}");
+            if !json {
+                outln!("{h}network{scope}:{r} {mode} ({means})");
+            }
             // A `tcp://` target is a raw-splice question, decided on host:port alone through the same
             // `l4_decision` the proxy uses (so the tester cannot drift from the wire). The L7 default
             // action above does not apply to it — a raw splice is strictly opt-in via a `tcp://` rule.
@@ -275,54 +304,28 @@ fn net_test(args: &[OsString]) -> ExitCode {
                         return ExitCode::from(2);
                     }
                 };
-                let l4 = effective.l4_decision(&host, port);
-                // A spliced connection meets the same post-resolution address guard as an inspected
-                // one, so replay it on an IP literal (no resolution needed) rather than report a
-                // splice the proxy would refuse. The rule that allows the splice goes with it: a
-                // private address is reachable only under one that names it exactly, and a
-                // never-reachable one (a link-local, the cloud metadata one, multicast) under none.
-                if let allowlist::L4Decision::Splice(rule) = &l4
-                    && let Some(refusal) = literal_addr_refusal(&host, Some(rule))
-                {
-                    out!(
-                        "{}",
-                        render_addr_refusal(
-                            target,
-                            &format!("a tcp:// rule allows the splice ({})", shown_rule(rule)),
-                            &refusal,
-                            &pal
-                        )
-                    );
-                    return ExitCode::SUCCESS;
-                }
-                let mut verdict = render_l4_decision(target, &l4, &pal);
-                match l4 {
-                    allowlist::L4Decision::Splice(_) => {
-                        verdict.push_str(&render_reservations(&effective, &host, port, &pal));
-                    }
-                    // Where the connection goes instead has rules of its own, so it is asked rather
-                    // than told from the deny that suppressed the splice.
-                    allowlist::L4Decision::Suppressed(_) => {
-                        let secrets = &resolved.secrets;
-                        match render_inspected(&host, port, &effective, policy, secrets, &pal) {
-                            Ok(inspected) => verdict.push_str(&inspected),
-                            Err(e) => {
-                                diag::error(&format!("sbx: {}", diag::visible(&e)));
-                                return ExitCode::from(2);
-                            }
+                // Where a connection whose splice a deny suppressed goes instead has rules of its
+                // own, so it is asked rather than told from that deny.
+                let inspected = inspected_url(&host, port);
+                let verdict =
+                    match judge_splice(&host, port, &inspected, &effective, policy, secrets) {
+                        Ok(verdict) => verdict,
+                        Err(e) => {
+                            diag::error(&format!("sbx: {}", diag::visible(&e)));
+                            return ExitCode::from(2);
                         }
-                    }
-                    allowlist::L4Decision::NoMatch => {}
+                    };
+                if json {
+                    return document(mode, verdict.answer(target));
                 }
-                crate::cli::print_document(&verdict);
+                crate::cli::print_document(&verdict.render(target, &pal));
                 return ExitCode::SUCCESS;
             }
-            // The whole verdict is assembled by one presenter, so what this command prints for a
-            // URL — and the order its checks run in, which *is* the answer — is asserted in a test
-            // rather than only the pieces it is built from.
-            match render_url_verdict(&url, &effective, policy, &method, &resolved.secrets, &pal) {
-                Ok(out) => {
-                    out!("{out}");
+            // Decided once, whichever way it is then written.
+            match judge_url(&url, &effective, policy, &method, secrets) {
+                Ok(verdict) if json => document(mode, verdict.answer()),
+                Ok(verdict) => {
+                    out!("{}", verdict.render(&pal));
                     ExitCode::SUCCESS
                 }
                 Err(e) => {
@@ -334,83 +337,341 @@ fn net_test(args: &[OsString]) -> ExitCode {
     }
 }
 
-/// The verdict of the inspected path for a `GET` of the root of `host` and `port`, the plane a
-/// connection takes once a deny suppressed its splice, set under the answer about the splice.
-fn render_inspected(
-    host: &str,
-    port: u16,
-    effective: &allowlist::EgressPolicy,
-    user: &allowlist::EgressPolicy,
-    secrets: &[config::HeaderSecret],
-    pal: &style::Palette,
-) -> Result<String, String> {
+/// Print `answer` as the document of `verb`. The verdict is in it and never in the exit code, which
+/// tells only whether it was written.
+fn print_answer(verb: &str, answer: &impl serde::Serialize) -> ExitCode {
+    match crate::print_json(verb, answer) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(code) => code,
+    }
+}
+
+/// What `sbx test net --json` prints: the posture in view, and the answer for the target.
+#[derive(serde::Serialize)]
+struct NetDocument<'a> {
+    /// The app whose overlay the answer is for, or `null` for the project alone.
+    app: Option<&'a str>,
+    /// What an unmatched request meets: `deny`, `allow` or `ask`, or the posture that decides no
+    /// request at all, `shared` or `none`.
+    mode: &'a str,
+    #[serde(flatten)]
+    answer: NetAnswer,
+}
+
+/// The answer for one target as a machine reads it: everything the lines say around the verdict, as
+/// fields.
+#[derive(Debug, PartialEq, serde::Serialize)]
+struct NetAnswer {
+    /// What was tested, as a client sends it.
+    target: String,
+    /// How the connection is carried: `https`, `http` or `tcp`.
+    plane: &'static str,
+    /// The method tested, or `null` for a raw connection, which has none.
+    method: Option<String>,
+    /// `allowed`, `denied` or `ask`, or for a raw connection `spliced`, `not-spliced` or `denied`.
+    verdict: &'static str,
+    /// Why a request is refused, in the word `sbx net logs` gives one refused so.
+    reason: Option<&'static str>,
+    /// The rule that decides, or `null` where the mode or the proxy itself does.
+    rule: Option<String>,
+    /// Where that rule is from: `config`, or `builtin` for one sbx brings.
+    source: Option<&'static str>,
+    /// Whether that rule allows every host, so the answer says nothing of this one.
+    any_host: bool,
+    /// The part of the URL a client keeps to itself, which was left out of the test.
+    fragment: Option<String>,
+    /// Who may have the destination, when `[network.reserve]` holds it: a program is refused unless
+    /// each of these names it.
+    reserved: Vec<NetReservation>,
+    /// The proxy refuses it if the name turns out to be a private or a loopback address.
+    refused_if_private: bool,
+    /// Nothing in the cage asks the proxy for it: the host is exempt from it.
+    exempt_from_proxy: bool,
+    /// The address is refused to a client that opens a tunnel, and a rule reaches it for one that
+    /// does not.
+    reached_without_tunnel: bool,
+    /// The credentials the proxy would add, by header and source, never by value.
+    injected: Vec<NetInjection>,
+    /// What the connection meets instead, when a deny rule took its splice away.
+    over_https: Option<Box<NetAnswer>>,
+}
+
+/// One reservation that holds a destination.
+#[derive(Debug, PartialEq, serde::Serialize)]
+struct NetReservation {
+    rule: String,
+    by: Vec<String>,
+}
+
+/// One credential a request would receive.
+#[derive(Debug, PartialEq, serde::Serialize)]
+struct NetInjection {
+    headers: Vec<String>,
+    sources: Vec<String>,
+    /// The programs it is held for, every one when this is empty.
+    by: Vec<String>,
+}
+
+impl NetAnswer {
+    /// The answer for `target` with nothing decided yet.
+    fn of(target: &str, method: &str) -> Self {
+        let plane = match target.split_once("://") {
+            Some(("tcp", _)) => "tcp",
+            Some(("http", _)) => "http",
+            _ => "https",
+        };
+        NetAnswer {
+            target: target.to_string(),
+            plane,
+            method: (plane != "tcp").then(|| method.to_string()),
+            verdict: "denied",
+            reason: None,
+            rule: None,
+            source: None,
+            any_host: false,
+            fragment: None,
+            reserved: Vec::new(),
+            refused_if_private: false,
+            exempt_from_proxy: false,
+            reached_without_tunnel: false,
+            injected: Vec::new(),
+            over_https: None,
+        }
+    }
+
+    /// The same, decided by `rule`.
+    fn by(self, rule: &allowlist::Rule, builtin: bool) -> Self {
+        NetAnswer {
+            rule: Some(rule.to_string()),
+            source: Some(if builtin { "builtin" } else { "config" }),
+            ..self
+        }
+    }
+}
+
+/// The reservations of `held` as the document lists them.
+fn reservations_listed(held: &[&allowlist::Reservation]) -> Vec<NetReservation> {
+    held.iter()
+        .map(|held| NetReservation {
+            rule: held.rule().to_string(),
+            by: held.by().to_vec(),
+        })
+        .collect()
+}
+
+/// The URL of the root of `host` and `port` on the inspected path.
+fn inspected_url(host: &str, port: u16) -> String {
     let host = allowlist::display_host(host);
-    let url = match port {
+    match port {
         443 => format!("https://{host}/"),
         port => format!("https://{host}:{port}/"),
-    };
-    let verdict = render_sent_url_verdict(&url, effective, user, "GET", secrets, pal)?;
-    let (dim, r) = (pal.dim, pal.reset);
-    Ok(format!(
-        "  {dim}over HTTPS, a GET:{r} {}\n",
-        verdict.trim_end().replace('\n', "\n  ")
-    ))
+    }
 }
 
-/// [`render_sent_url_verdict`] for the URL a client would send: one carrying a `#fragment` is
-/// tested without it, since a client keeps the fragment to itself, and a line after the verdict
-/// says what was left out. Read with it, the policy would answer for a request no client makes, and
-/// one the proxy's planes refuse outright.
-fn render_url_verdict(
-    url: &str,
-    effective: &allowlist::EgressPolicy,
+/// What the proxy makes of a raw connection, which the lines and the document are both written
+/// from.
+struct SpliceVerdict<'a> {
+    l4: allowlist::L4Decision<'a>,
+    /// Why the address is refused all the same, for a splice a rule allows.
+    refused: Option<sandbox::AddrRefusal>,
+    reserved: Vec<&'a allowlist::Reservation>,
+    /// The verdict of the inspected path for a `GET` of the root, the plane a connection takes once
+    /// a deny suppressed its splice.
+    instead: Option<UrlVerdict<'a>>,
+}
+
+/// Decide a raw connection to `host` and `port`. `inspected` is its URL on the inspected path
+/// ([`inspected_url`]).
+fn judge_splice<'a>(
+    host: &'a str,
+    port: u16,
+    inspected: &'a str,
+    effective: &'a allowlist::EgressPolicy,
     user: &allowlist::EgressPolicy,
-    method: &str,
-    secrets: &[config::HeaderSecret],
-    pal: &style::Palette,
-) -> Result<String, String> {
-    let Some((sent, fragment)) = url.split_once('#') else {
-        return render_sent_url_verdict(url, effective, user, method, secrets, pal);
+    secrets: &'a [config::HeaderSecret],
+) -> Result<SpliceVerdict<'a>, String> {
+    let l4 = effective.l4_decision(host, port);
+    // A spliced connection meets the same post-resolution address guard as an inspected one, so
+    // replay it on an IP literal (no resolution needed) rather than report a splice the proxy would
+    // refuse. The rule that allows the splice goes with it: a private address is reachable only
+    // under one that names it exactly, and a never-reachable one (a link-local, the cloud metadata
+    // one, multicast) under none.
+    let refused = match &l4 {
+        allowlist::L4Decision::Splice(rule) => literal_addr_refusal(host, Some(rule)),
+        _ => None,
     };
-    let mut o = render_sent_url_verdict(sent, effective, user, method, secrets, pal)?;
-    let (dim, r) = (pal.dim, pal.reset);
-    o.push_str(&format!(
-        "  {dim}note: the fragment `#{}` stays with the client and is not sent, so this is the \
-         verdict for `{}`{r}\n",
-        crate::diag::visible(fragment),
-        crate::diag::visible(sent)
-    ));
-    Ok(o)
+    let reserved = match &l4 {
+        allowlist::L4Decision::Splice(_) if refused.is_none() => {
+            effective.reserved_for(host, port).collect()
+        }
+        _ => Vec::new(),
+    };
+    let instead = match &l4 {
+        allowlist::L4Decision::Suppressed(_) => {
+            Some(judge_sent_url(inspected, effective, user, "GET", secrets)?)
+        }
+        _ => None,
+    };
+    Ok(SpliceVerdict {
+        l4,
+        refused,
+        reserved,
+        instead,
+    })
 }
 
-/// Render every line `sbx test net` prints for an `https://`/`http://` target: the verdict, the
-/// notes that qualify it, and any credential the proxy would inject.
+impl SpliceVerdict<'_> {
+    /// Every line printed for the `tcp://` target `target`.
+    fn render(&self, target: &str, pal: &style::Palette) -> String {
+        if let (allowlist::L4Decision::Splice(rule), Some(refusal)) = (&self.l4, &self.refused) {
+            let by = format!("a tcp:// rule allows the splice ({})", shown_rule(rule));
+            return render_addr_refusal(target, &by, refusal, pal);
+        }
+        let mut o = render_l4_decision(target, &self.l4, pal);
+        o.push_str(&render_reservations(&self.reserved, pal));
+        if let Some(instead) = &self.instead {
+            let (dim, r) = (pal.dim, pal.reset);
+            o.push_str(&format!(
+                "  {dim}over HTTPS, a GET:{r} {}\n",
+                instead.render(pal).trim_end().replace('\n', "\n  ")
+            ));
+        }
+        o
+    }
+
+    /// The same as the document holds it.
+    fn answer(&self, target: &str) -> NetAnswer {
+        let blank = NetAnswer::of(target, "");
+        let decided = match &self.l4 {
+            allowlist::L4Decision::Splice(rule) => NetAnswer {
+                verdict: if self.refused.is_some() {
+                    "denied"
+                } else {
+                    "spliced"
+                },
+                reason: self.refused.as_ref().map(|_| ADDRESS_REFUSED),
+                ..blank.by(rule, rule.builtin)
+            },
+            allowlist::L4Decision::Suppressed(rule) => NetAnswer {
+                verdict: "not-spliced",
+                ..blank.by(rule, rule.builtin)
+            },
+            allowlist::L4Decision::NoMatch => NetAnswer {
+                verdict: "not-spliced",
+                ..blank
+            },
+        };
+        NetAnswer {
+            reserved: reservations_listed(&self.reserved),
+            over_https: self.instead.as_ref().map(|i| Box::new(i.answer())),
+            ..decided
+        }
+    }
+}
+
+/// The word of `sbx net logs` for a request to an address the proxy does not connect to.
+const ADDRESS_REFUSED: &str = "ssrf-blocked";
+
+/// What the proxy makes of a request for a URL, which the lines and the document are both written
+/// from.
+struct UrlVerdict<'a> {
+    /// The URL a client sends.
+    url: &'a str,
+    /// What was typed after its `#`, which a client keeps to itself.
+    fragment: Option<&'a str>,
+    host: String,
+    port: u16,
+    method: &'a str,
+    decided: Decided<'a>,
+    /// What holds the destination, for a request that is let through or asked about.
+    reserved: Vec<&'a allowlist::Reservation>,
+    /// Whether the host is a name that may turn out to be an address the proxy refuses.
+    refused_if_private: bool,
+    /// Whether the host is exempt from the cage's proxy, which an allowed request then never meets.
+    exempt_from_proxy: bool,
+    injected: Vec<&'a config::HeaderSecret>,
+}
+
+/// What decides a request, in the order the proxy asks.
+enum Decided<'a> {
+    /// A tunnel to an address, refused ahead of the policy. `named` is whether a rule reaches the
+    /// address for a client that opens none.
+    Literal { named: bool },
+    /// A target no plane decides, with the sentence the proxy answers.
+    Target(&'static str),
+    /// An address the policy permits, by a rule or by its mode, and the proxy does not connect to.
+    Address {
+        rule: Option<&'a allowlist::Rule>,
+        builtin: bool,
+        refusal: sandbox::AddrRefusal,
+    },
+    /// The policy. `by_method` is whether the request is refused for its method alone.
+    Policy {
+        decision: allowlist::Decision<'a>,
+        builtin: bool,
+        by_method: bool,
+    },
+}
+
+/// `url` as a client sends it, and what was typed after its `#`.
+fn without_fragment(url: &str) -> (&str, Option<&str>) {
+    match url.split_once('#') {
+        Some((sent, fragment)) => (sent, Some(fragment)),
+        None => (url, None),
+    }
+}
+
+/// [`judge_sent_url`] for the URL a client would send: one carrying a `#fragment` is tested without
+/// it, since a client keeps the fragment to itself, and the answer says what was left out. Read
+/// with it, the policy would answer for a request no client makes, and one the proxy's planes
+/// refuse outright.
+fn judge_url<'a>(
+    url: &'a str,
+    effective: &'a allowlist::EgressPolicy,
+    user: &allowlist::EgressPolicy,
+    method: &'a str,
+    secrets: &'a [config::HeaderSecret],
+) -> Result<UrlVerdict<'a>, String> {
+    let (sent, fragment) = without_fragment(url);
+    Ok(UrlVerdict {
+        fragment,
+        ..judge_sent_url(sent, effective, user, method, secrets)?
+    })
+}
+
+/// Decide a request for an `https://`/`http://` target.
 ///
-/// A presenter rather than inline printing, because the *order* of the checks is the answer this
-/// command exists to give and is therefore what a test has to be able to read. The proxy answers an
-/// IP-literal CONNECT before it consults the allowlist, so the refusal is rendered here ahead of the
-/// policy verdict; a rule allowing the address does not get to speak first. Every span is empty
-/// under a non-terminal palette, so a capture is plain text.
+/// The *order* of the checks is the answer this command exists to give. The proxy answers an
+/// IP-literal CONNECT before it consults the allowlist, so that refusal comes here ahead of the
+/// policy; a rule allowing the address does not get to speak first.
 ///
 /// `Err` carries the message for a target this command cannot parse as a URL; the caller reports it
 /// as a usage error.
-fn render_sent_url_verdict(
-    url: &str,
-    effective: &allowlist::EgressPolicy,
+fn judge_sent_url<'a>(
+    url: &'a str,
+    effective: &'a allowlist::EgressPolicy,
     user: &allowlist::EgressPolicy,
-    method: &str,
-    secrets: &[config::HeaderSecret],
-    pal: &style::Palette,
-) -> Result<String, String> {
+    method: &'a str,
+    secrets: &'a [config::HeaderSecret],
+) -> Result<UrlVerdict<'a>, String> {
     let (host, port, path) = allowlist::parse_url_target(url)?;
-    // The URL as the verdict lines show it: its path is the operator's to spell.
-    let shown = crate::diag::visible(url);
-    let mut o = String::new();
     // An `http://` URL is a cleartext (L7Clear) question, decided through the same
     // `explain_clear` the proxy's absolute-form handler uses (so the tester cannot drift from
     // the wire). Cleartext is strictly opt-in: only an explicit `http://` allow permits it —
     // the L7 default action does not open it, so a bare host stays HTTPS-only here too.
     let clear = url.starts_with("http://");
+    let decided = |host: String, decided: Decided<'a>| UrlVerdict {
+        url,
+        fragment: None,
+        host,
+        port,
+        method,
+        decided,
+        reserved: Vec::new(),
+        refused_if_private: false,
+        exempt_from_proxy: false,
+        injected: Vec::new(),
+    };
     // Decided **before** the policy verdict, because that is where the proxy decides it: an
     // IP-literal CONNECT is answered `403 ip-literal` ahead of the allowlist entirely, so a
     // rule allowing the address made this command print ALLOWED for a request the wire
@@ -423,13 +684,11 @@ fn render_sent_url_verdict(
             effective.explain(&host, port, &path, method),
             allowlist::Decision::AllowedBy(_) | allowlist::Decision::AllowedDefault
         );
-        o.push_str(&render_ip_literal_refusal(&shown, &host, port, named, pal));
-        return Ok(o);
+        return Ok(decided(host, Decided::Literal { named }));
     }
     // Decided ahead of the policy too, on every plane.
     if let Some(why) = sandbox::refused_target(&path) {
-        o.push_str(&render_refused_target(&shown, why, pal));
-        return Ok(o);
+        return Ok(decided(host, Decided::Target(why)));
     }
     let decision = if clear {
         effective.explain_clear(&host, port, &path, method)
@@ -470,45 +729,166 @@ fn render_sent_url_verdict(
         allowlist::Decision::AllowedBy(_) | allowlist::Decision::AllowedDefault
     );
     if allowed && let Some(refusal) = literal_addr_refusal(&host, deciding) {
-        let by = match deciding {
-            Some(rule) => format!("the policy allows it (allow rule: {})", shown_rule(rule)),
-            None => "the policy allows it (allow-by-default)".to_string(),
+        let rule = deciding;
+        let refused = Decided::Address {
+            rule,
+            builtin,
+            refusal,
         };
-        o.push_str(&render_addr_refusal(&shown, &by, &refusal, pal));
-        return Ok(o);
+        return Ok(decided(host, refused));
     }
-    let unmatched = unmatched(clear, method);
-    o.push_str(&render_net_decision(
-        &shown, &decision, unmatched, builtin, pal,
-    ));
     // The proxy asks who holds the connection once the request is let through, by a rule or by the
     // answer to a prompt.
-    if allowed || matches!(decision, allowlist::Decision::Ask) {
-        o.push_str(&render_reservations(effective, &host, port, pal));
-    }
-    if allowed
+    let reserved = match allowed || matches!(decision, allowlist::Decision::Ask) {
+        true => effective.reserved_for(&host, port).collect(),
+        false => Vec::new(),
+    };
+    let refused_if_private = allowed
         && host.parse::<std::net::IpAddr>().is_err()
-        && !sandbox::names_exact_host(&host, deciding)
-    {
-        o.push_str(&render_private_name_note(pal));
-    }
+        && !sandbox::names_exact_host(&host, deciding);
     // The policy permitting an inspected request is not the same as the cage being able to
     // make it: a loopback host is exempt from the cage's proxy and gets no in-cage listener,
     // so nothing inside takes this rule. Said here because this command is what an author
     // checks before concluding the host's loopback is unreachable.
-    if allowed && sandbox::egress::proxy_exempt(&host) {
-        o.push_str(&render_loopback_note(&host, port, pal));
-    }
+    let exempt_from_proxy = allowed && sandbox::egress::proxy_exempt(&host);
     // On an allowed request, surface any credential the proxy would inject for this exact
     // destination — by header and source locator only, never the value, and with no I/O. A
     // **cleartext** (`http://`) request never receives an injection (a bearer is not sent in
     // the clear — the proxy skips injection wholesale), so no note is shown for it.
-    if !clear && allowed {
-        for secret in injected_for(secrets, &host, port, &path) {
+    let injected = match !clear && allowed {
+        true => injected_for(secrets, &host, port, &path),
+        false => Vec::new(),
+    };
+    // Which of the two a refusal no rule took is, as the proxy tells them apart.
+    let by_method = matches!(decision, allowlist::Decision::DeniedDefault)
+        && match clear {
+            true => effective.method_denied_clear(&host, port, &path, method),
+            false => effective.method_denied(&host, port, &path, method),
+        };
+    let policy = Decided::Policy {
+        decision,
+        builtin,
+        by_method,
+    };
+    Ok(UrlVerdict {
+        reserved,
+        refused_if_private,
+        exempt_from_proxy,
+        injected,
+        ..decided(host, policy)
+    })
+}
+
+impl UrlVerdict<'_> {
+    /// Every line printed for it: the verdict, the notes that qualify it, and any credential the
+    /// proxy would inject. Every span is empty under a non-terminal palette, so a capture is plain
+    /// text.
+    fn render(&self, pal: &style::Palette) -> String {
+        // The URL as the verdict lines show it: its path is the operator's to spell.
+        let shown = crate::diag::visible(self.url);
+        let mut o = match &self.decided {
+            Decided::Literal { named } => {
+                render_ip_literal_refusal(&shown, &self.host, self.port, *named, pal)
+            }
+            Decided::Target(why) => render_refused_target(&shown, why, pal),
+            Decided::Address { rule, refusal, .. } => {
+                let by = match rule {
+                    Some(rule) => {
+                        format!("the policy allows it (allow rule: {})", shown_rule(rule))
+                    }
+                    None => "the policy allows it (allow-by-default)".to_string(),
+                };
+                render_addr_refusal(&shown, &by, refusal, pal)
+            }
+            Decided::Policy {
+                decision, builtin, ..
+            } => {
+                let unmatched = unmatched(self.url.starts_with("http://"), self.method);
+                render_net_decision(&shown, decision, unmatched, *builtin, pal)
+            }
+        };
+        o.push_str(&render_reservations(&self.reserved, pal));
+        if self.refused_if_private {
+            o.push_str(&render_private_name_note(pal));
+        }
+        if self.exempt_from_proxy {
+            o.push_str(&render_loopback_note(&self.host, self.port, pal));
+        }
+        for secret in &self.injected {
             o.push_str(&render_injection_note(secret, pal));
         }
+        if let Some(fragment) = self.fragment {
+            let (dim, r) = (pal.dim, pal.reset);
+            o.push_str(&format!(
+                "  {dim}note: the fragment `#{}` stays with the client and is not sent, so this is \
+                 the verdict for `{shown}`{r}\n",
+                crate::diag::visible(fragment),
+            ));
+        }
+        o
     }
-    Ok(o)
+
+    /// The same as the document holds it.
+    fn answer(&self) -> NetAnswer {
+        let blank = NetAnswer::of(self.url, self.method);
+        let refused = |reason| NetAnswer {
+            reason: Some(reason),
+            ..NetAnswer::of(self.url, self.method)
+        };
+        let decided = match &self.decided {
+            Decided::Literal { named } => NetAnswer {
+                reached_without_tunnel: *named,
+                ..refused("ip-literal")
+            },
+            Decided::Target(_) => refused("bad-request"),
+            Decided::Address { rule, builtin, .. } => match rule {
+                Some(rule) => refused(ADDRESS_REFUSED).by(rule, *builtin),
+                None => refused(ADDRESS_REFUSED),
+            },
+            Decided::Policy {
+                decision,
+                builtin,
+                by_method,
+            } => match decision {
+                allowlist::Decision::AllowedBy(rule) => NetAnswer {
+                    verdict: "allowed",
+                    any_host: rule.opens_every_host(),
+                    ..blank.by(rule, *builtin)
+                },
+                allowlist::Decision::AllowedDefault => NetAnswer {
+                    verdict: "allowed",
+                    ..blank
+                },
+                allowlist::Decision::DeniedBy(rule) => {
+                    refused("denied-by-rule").by(rule, rule.builtin)
+                }
+                allowlist::Decision::DeniedDefault if *by_method => refused("denied-method"),
+                allowlist::Decision::DeniedDefault => refused("denied-default"),
+                allowlist::Decision::Ask => NetAnswer {
+                    verdict: "ask",
+                    ..blank
+                },
+            },
+        };
+        NetAnswer {
+            fragment: self.fragment.map(str::to_string),
+            reserved: reservations_listed(&self.reserved),
+            refused_if_private: self.refused_if_private,
+            exempt_from_proxy: self.exempt_from_proxy,
+            injected: self
+                .injected
+                .iter()
+                .map(|secret| NetInjection {
+                    headers: secret.headers().iter().map(|h| h.to_string()).collect(),
+                    sources: (secret.sources.iter())
+                        .map(config::SecretSource::describe)
+                        .collect(),
+                    by: secret.by.clone(),
+                })
+                .collect(),
+            ..decided
+        }
+    }
 }
 
 /// The credentials of `secrets` a request to this destination may receive, as the proxy chooses
@@ -630,16 +1010,11 @@ fn render_net_decision(
 /// reservation covering it, whatever the plane, and what they come to together, since the proxy
 /// wants a program every one of them names. Without it, the verdict reads as an answer for every
 /// program in the cage.
-fn render_reservations(
-    policy: &allowlist::EgressPolicy,
-    host: &str,
-    port: u16,
-    pal: &style::Palette,
-) -> String {
+fn render_reservations(covering: &[&allowlist::Reservation], pal: &style::Palette) -> String {
     use std::fmt::Write as _;
     let (n, dim, r) = (pal.name, pal.dim, pal.reset);
     let mut o = String::new();
-    for held in policy.reserved_for(host, port) {
+    for held in covering {
         let by: Vec<String> = held
             .by()
             .iter()
@@ -665,8 +1040,8 @@ fn render_reservations(
 /// (its color is asserted in a test). A raw splice is strictly opt-in, so the verdict is binary:
 /// SPLICED (a `tcp://` allow rule covers this host:port and no host-level deny suppresses it — the
 /// proxy tunnels it uninspected) or NOT SPLICED (the connection would instead take the inspected L7
-/// path, which a non-HTTP protocol cannot satisfy). What that path answers is
-/// [`render_inspected`]'s to say. Every span is empty under a non-terminal, so a capture is plain
+/// path, which a non-HTTP protocol cannot satisfy). What that path answers is said under it, from
+/// [`SpliceVerdict::instead`]. Every span is empty under a non-terminal, so a capture is plain
 /// text.
 fn render_l4_decision(target: &str, l4: &allowlist::L4Decision, pal: &style::Palette) -> String {
     use std::fmt::Write as _;
@@ -920,13 +1295,34 @@ struct ProcTestArgs<'a> {
     /// The chain of programs that led to this exec, outermost first, as `--caller` gave them. Empty
     /// is the ordinary case: the flat policy ignores it, and only a `[proc.callers]` graph reads it.
     caller: Vec<String>,
+    /// Whether the answer is a document.
+    json: bool,
     program: &'a str,
 }
 
+/// What `sbx test proc --json` prints: everything the lines and the warnings say, as fields.
+#[derive(serde::Serialize)]
+struct ProcAnswer<'a> {
+    /// The app whose overlay the answer is for, or `null` for the project alone.
+    app: Option<&'a str>,
+    /// The `[proc] mode` in view. Under `off` and `observe` every program runs.
+    mode: &'static str,
+    program: &'a str,
+    /// The chain the answer is for, outermost first, as `--caller` gave it.
+    caller: &'a [String],
+    /// `allowed`, `denied`, or `ask` for one that waits for a person.
+    verdict: &'static str,
+    /// What may run depends on who runs it, and no caller was named.
+    caller_needed: bool,
+    /// The rules that hold a path and could decide the program, which a name alone is not compared
+    /// with.
+    path_needed: Vec<String>,
+}
+
 /// Parse `sbx test proc`'s arguments: an optional `--app/-a <name>`, a repeatable `--caller <path>`,
-/// and the positional program, in any order. Pure — it returns its refusal as the lines to print —
-/// so the grammar and the wording of its usage line are unit-tested, on the same terms as
-/// [`parse_net_test_args`].
+/// `--json`, and the positional program, in any order. Pure — it returns its refusal as the lines
+/// to print — so the grammar and the wording of its usage line are unit-tested, on the same terms
+/// as [`parse_net_test_args`].
 fn parse_proc_test_args(args: &[OsString]) -> Result<ProcTestArgs<'_>, Vec<String>> {
     let usage = || {
         vec![
@@ -948,6 +1344,7 @@ fn parse_proc_test_args(args: &[OsString]) -> Result<ProcTestArgs<'_>, Vec<Strin
     };
     let mut app: Option<String> = None;
     let mut caller: Vec<String> = Vec::new();
+    let mut json = false;
     let mut program: Option<&str> = None;
     let mut i = 0;
     while i < args.len() {
@@ -959,6 +1356,10 @@ fn parse_proc_test_args(args: &[OsString]) -> Result<ProcTestArgs<'_>, Vec<Strin
             Some("--caller") => {
                 caller.push(value_of(i, "--caller", "a program path")?);
                 i += 2;
+            }
+            Some("--json") => {
+                json = true;
+                i += 1;
             }
             // Refused rather than taken for the program, like its egress sibling: a mistyped flag
             // must not silently become the thing under test.
@@ -991,14 +1392,16 @@ fn parse_proc_test_args(args: &[OsString]) -> Result<ProcTestArgs<'_>, Vec<Strin
         Some(program) => Ok(ProcTestArgs {
             app,
             caller,
+            json,
             program,
         }),
         None => Err(usage()),
     }
 }
 
-/// `sbx test proc <program> [-a <app>] [--caller <path>]...`: report whether the resolved `[proc]`
-/// policy would let `<program>` exec, and under which mode — the exec sibling of `sbx test net`.
+/// `sbx test proc <program> [-a <app>] [--caller <path>]... [--json]`: report whether the resolved
+/// `[proc]` policy would let `<program>` exec, and under which mode — the exec sibling of
+/// `sbx test net`.
 ///
 /// It calls [`crate::proc_policy::ProcPolicy::decide`], which is the function the supervisor calls
 /// on a real `execve`, so the verdict here is the verdict on the wire. What it cannot answer is the
@@ -1009,6 +1412,7 @@ fn proc_test(args: &[OsString]) -> ExitCode {
     let ProcTestArgs {
         app,
         caller,
+        json,
         program,
     } = match parse_proc_test_args(args) {
         Ok(parsed) => parsed,
@@ -1036,6 +1440,10 @@ fn proc_test(args: &[OsString]) -> ExitCode {
         None => String::new(),
     };
     let policy = &resolved.proc;
+    if json {
+        let answer = proc_answer(policy, app.as_deref(), &caller, program);
+        return print_answer("test proc", &answer);
+    }
     let mode = match policy.mode {
         crate::proc_policy::ProcMode::Off => {
             outln!("{h}proc{scope}:{r} off — nothing is enforced; every program runs");
@@ -1105,14 +1513,109 @@ fn proc_test(args: &[OsString]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// The parsed form of `sbx test fs`: which app's overlay to fold in, and the path to ask about.
+/// What `policy` makes of `program`, as the document holds it.
+fn proc_answer<'a>(
+    policy: &crate::proc_policy::ProcPolicy,
+    app: Option<&'a str>,
+    caller: &'a [String],
+    program: &'a str,
+) -> ProcAnswer<'a> {
+    use crate::proc_policy::Verdict;
+    // A launch under a mode that is not enforcing asks nothing of its rules.
+    let decides = policy.enforcing();
+    let verdict = match decides.then(|| policy.decide(caller, program)) {
+        None | Some(Verdict::Allow) => "allowed",
+        Some(Verdict::Deny) => "denied",
+        Some(Verdict::Ask) => "ask",
+    };
+    let path_needed = match decides {
+        true => policy.left_out(caller, program),
+        false => Vec::new(),
+    };
+    ProcAnswer {
+        app,
+        mode: policy.mode.as_str(),
+        program,
+        caller,
+        verdict,
+        caller_needed: decides && policy.graph.is_some() && caller.is_empty(),
+        path_needed: path_needed
+            .iter()
+            .map(|rule| rule.as_str().to_string())
+            .collect(),
+    }
+}
+
+/// The parsed form of `sbx test fs`: which app's overlay to fold in, whether the answer is a
+/// document, and the path to ask about.
 #[derive(Debug)]
 struct FsTestArgs<'a> {
     app: Option<String>,
+    json: bool,
     target: &'a OsStr,
 }
 
-/// Parse `sbx test fs`'s arguments: an optional `--app/-a <name>` and the positional path.
+/// What `sbx test fs --json` prints: everything the lines say around the verdict, as fields. A path
+/// that is not UTF-8 is written with U+FFFD for what does not read.
+#[derive(Debug, PartialEq, serde::Serialize)]
+struct FsAnswer<'a> {
+    /// The app whose overlay the answer is for, or `null` for the project alone.
+    app: Option<&'a str>,
+    /// How many paths the masks close, and how many they hold read-only.
+    denied: usize,
+    readonly: usize,
+    /// The path asked about, with the links on the way to it followed.
+    path: String,
+    /// `denied`, `read-only` or `open`.
+    verdict: &'static str,
+    /// What decides: the list of `[fs]` the entry is in, `deny` or `readonly`, or `sbx` for what
+    /// sbx holds itself. `null` for an open path.
+    by: Option<&'static str>,
+    /// The entry that decides, or `null` where no config holds one.
+    entry: Option<&'a str>,
+    /// The path that is covered, when it is one above the path asked about.
+    covering: Option<String>,
+    /// The path is in a read-write bind, which no `[fs]` entry names.
+    in_bind: bool,
+    /// The entry that names the path once something is there, for one where nothing is yet.
+    to_come: Option<ToCome<'a>>,
+    /// How many shapes `[fs] scan` looks for in a file as it is opened, which is not answered here.
+    scan: usize,
+}
+
+/// An entry that names a path where nothing is yet. The masks are laid on what the launch finds, so
+/// what is created there is open until the session ends, and the next launch covers it.
+#[derive(Debug, PartialEq, serde::Serialize)]
+struct ToCome<'a> {
+    /// The list of `[fs]` the entry is in.
+    by: &'static str,
+    entry: &'a str,
+    /// Whether the entry names a directory alone, so nothing else created there is covered.
+    directory: bool,
+}
+
+impl ToCome<'_> {
+    /// The sentence that says it.
+    fn said(&self) -> String {
+        let does = match self.by {
+            "deny" => "closes it",
+            _ => "makes it read-only",
+        };
+        let created = match self.directory {
+            true => "created as a directory",
+            false => "created",
+        };
+        format!(
+            "nothing is there yet. `[fs] {}` entry `{}` names it: {created} during a session, it \
+             is open until that session ends, and the next launch {does}",
+            self.by,
+            sandbox::lens::shown_entry(self.entry)
+        )
+    }
+}
+
+/// Parse `sbx test fs`'s arguments: an optional `--app/-a <name>`, `--json`, and the positional
+/// path.
 ///
 /// The target stays an [`OsStr`] rather than becoming a `&str`. A mask compares *paths*, so a file
 /// whose name is not valid UTF-8 is closed by a literal `deny` entry naming it — refusing to ask
@@ -1122,6 +1625,7 @@ struct FsTestArgs<'a> {
 fn parse_fs_test_args(args: &[OsString]) -> Result<FsTestArgs<'_>, Vec<String>> {
     let usage = || format!("sbx: usage: {}", help::synopsis_of(&["test", "fs"]));
     let mut app: Option<String> = None;
+    let mut json = false;
     let mut target: Option<&OsStr> = None;
     let mut i = 0;
     while i < args.len() {
@@ -1141,6 +1645,10 @@ fn parse_fs_test_args(args: &[OsString]) -> Result<FsTestArgs<'_>, Vec<String>> 
                         ]);
                     }
                 }
+            }
+            Some("--json") => {
+                json = true;
+                i += 1;
             }
             // Refused rather than taken for the path, like its siblings: a mistyped flag must not
             // silently become the thing under test.
@@ -1166,7 +1674,7 @@ fn parse_fs_test_args(args: &[OsString]) -> Result<FsTestArgs<'_>, Vec<String>> 
         }
     }
     match target {
-        Some(target) => Ok(FsTestArgs { app, target }),
+        Some(target) => Ok(FsTestArgs { app, json, target }),
         None => Err(vec![
             "sbx: test fs: a path is required".to_string(),
             usage(),
@@ -1236,17 +1744,15 @@ fn resolve_under_project(project: &Path, target: &OsStr) -> Result<PathBuf, Stri
     Ok(out)
 }
 
-/// What is said of `path` when nothing is there yet and an entry of `policy` names it, or a
-/// directory above it. The masks are laid on what the launch finds, so what is created later is
-/// open until the next one. `root` is the canonical project and `path` is as
-/// [`resolve_under_project`] gives it.
+/// The entry of `policy` that names `path`, or a directory above it, when nothing is there yet.
+/// `root` is the canonical project and `path` is as [`resolve_under_project`] gives it.
 ///
 /// `deny` is looked through first, since it is what holds where both name a path.
-fn once_it_is_there(
+fn once_it_is_there<'a>(
     root: &Path,
-    policy: &config::fspolicy::FsPolicy,
+    policy: &'a config::fspolicy::FsPolicy,
     path: &Path,
-) -> Option<String> {
+) -> Option<ToCome<'a>> {
     let absent = |at: &&Path| {
         std::fs::symlink_metadata(at).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
     };
@@ -1261,31 +1767,24 @@ fn once_it_is_there(
                     .is_some_and(|name| config::fspolicy::matches_component(last, name))
         })
     };
-    let lists = [
-        ("deny", &policy.deny, "closes it"),
-        ("readonly", &policy.readonly, "makes it read-only"),
-    ];
-    lists.into_iter().find_map(|(field, entries, does)| {
+    let lists = [("deny", &policy.deny), ("readonly", &policy.readonly)];
+    lists.into_iter().find_map(|(by, entries)| {
         entries.iter().find_map(|entry| {
             let named = named_by(entry)?;
-            // An entry that ends in `/` names a directory alone.
-            let created = match entry.ends_with('/') && *named == path {
-                true => "created as a directory",
-                false => "created",
-            };
-            Some(format!(
-                "nothing is there yet. `[fs] {field}` entry `{}` names it: {created} during a \
-                 session, it is open until that session ends, and the next launch {does}",
-                sandbox::lens::shown_entry(entry)
-            ))
+            Some(ToCome {
+                by,
+                entry,
+                // An entry that ends in `/` names a directory alone.
+                directory: entry.ends_with('/') && *named == path,
+            })
         })
     })
 }
 
-/// `sbx test fs <path>`: report what the `[fs]` masks do to one project path, and which entry
-/// decides it.
+/// `sbx test fs [--json] <path>`: report what the `[fs]` masks do to one project path, and which
+/// entry decides it.
 fn fs_test(args: &[OsString]) -> ExitCode {
-    let FsTestArgs { app, target } = match parse_fs_test_args(args) {
+    let FsTestArgs { app, json, target } = match parse_fs_test_args(args) {
         Ok(parsed) => parsed,
         Err(lines) => {
             for line in lines {
@@ -1341,11 +1840,13 @@ fn fs_test(args: &[OsString]) -> ExitCode {
         Some(name) => format!(" (app {name})"),
         None => String::new(),
     };
-    outln!(
-        "{h}fs{scope}:{r} {} denied, {} read-only",
-        expanded.denied.len(),
-        expanded.readonly.len()
-    );
+    if !json {
+        outln!(
+            "{h}fs{scope}:{r} {} denied, {} read-only",
+            expanded.denied.len(),
+            expanded.readonly.len()
+        );
+    }
 
     // `[fs]` closes paths of the project it is declared in and nothing else, which is the same
     // sentence the expansion refuses an outside entry with. Said before the verdict, because "OPEN"
@@ -1364,7 +1865,9 @@ fn fs_test(args: &[OsString]) -> ExitCode {
     let in_bind = !path.starts_with(&root)
         && crate::sandbox::fsmask::Reach::of(&root, &resolved.binds, data).writes(&path);
     if !path.starts_with(&root) && !in_bind {
-        outln!("  {dim}{}{r}", shown(&path), dim = pal.dim);
+        if !json {
+            outln!("  {dim}{}{r}", shown(&path), dim = pal.dim);
+        }
         diag::error(
             "sbx: test fs: that path is outside the project and its read-write binds: `[fs]` \
              closes paths of the project it is declared in, and nothing else",
@@ -1376,13 +1879,43 @@ fn fs_test(args: &[OsString]) -> ExitCode {
     let own_root = (!in_bind)
         .then(|| config::control_plane_root_of(&root))
         .flatten();
-    let (word, hue, why) = match expanded.covering(&path) {
-        Some(crate::sandbox::fsmask::Cover::Denied(m)) => ("DENIED", pal.err, Some(("deny", m))),
-        Some(crate::sandbox::fsmask::Cover::ReadOnly(m)) => {
-            ("READ-ONLY", pal.warn, Some(("readonly", m)))
-        }
-        None if own_root.is_some() => ("READ-ONLY", pal.warn, None),
-        None => ("OPEN", pal.ok, None),
+    let (verdict, why) = match expanded.covering(&path) {
+        Some(crate::sandbox::fsmask::Cover::Denied(m)) => ("denied", Some(("deny", m))),
+        Some(crate::sandbox::fsmask::Cover::ReadOnly(m)) => ("read-only", Some(("readonly", m))),
+        None if own_root.is_some() => ("read-only", None),
+        None => ("open", None),
+    };
+    let to_come = match why.is_none() && !in_bind && own_root.is_none() {
+        true => once_it_is_there(&root, policy, &path),
+        false => None,
+    };
+    if json {
+        let (by, entry) = match why {
+            Some((_, m)) if m.builtin => (Some("sbx"), None),
+            Some((field, m)) => (Some(field), Some(m.pattern.as_str())),
+            None => (own_root.is_some().then_some("sbx"), None),
+        };
+        let covering = why.map(|(_, m)| &m.path).or(own_root.as_ref());
+        let covering = covering.filter(|above| **above != path);
+        let answer = FsAnswer {
+            app: app.as_deref(),
+            denied: expanded.denied.len(),
+            readonly: expanded.readonly.len(),
+            path: path.display().to_string(),
+            verdict,
+            by,
+            entry,
+            covering: covering.map(|above| above.display().to_string()),
+            in_bind,
+            to_come,
+            scan: policy.scan.len(),
+        };
+        return print_answer("test fs", &answer);
+    }
+    let (word, hue) = match verdict {
+        "denied" => ("DENIED", pal.err),
+        "read-only" => ("READ-ONLY", pal.warn),
+        _ => ("OPEN", pal.ok),
     };
     outln!("  {hue}{word}{r}  {}", shown(&path));
     match why {
@@ -1430,8 +1963,10 @@ fn fs_test(args: &[OsString]) -> ExitCode {
                      mounts it read-only",
                     shown(own)
                 ),
-                None => once_it_is_there(&root, policy, &path)
-                    .unwrap_or_else(|| "no `[fs]` entry names it".to_string()),
+                None => to_come.map_or_else(
+                    || "no `[fs]` entry names it".to_string(),
+                    |entry| entry.said(),
+                ),
             };
             outln!("  {dim}{why}{r}", dim = pal.dim);
         }
@@ -1459,6 +1994,57 @@ mod tests {
 
     fn os(xs: &[&str]) -> Vec<OsString> {
         xs.iter().map(OsString::from).collect()
+    }
+
+    /// Each kind takes `--json` at any place beside its other words, and asks for no document
+    /// without it.
+    #[test]
+    fn each_kind_takes_the_json_flag_wherever_it_is_written() {
+        for (args, json) in [
+            (&["x", "--app", "a"][..], false),
+            (&["--json", "x", "--app", "a"], true),
+            (&["x", "--json", "--app", "a"], true),
+            (&["x", "--app", "a", "--json"], true),
+        ] {
+            let args = os(args);
+            let net = parse_net_test_args(&args).expect("net");
+            assert_eq!((net.json, net.target), (json, "x"), "{args:?}");
+            let fs = parse_fs_test_args(&args).expect("fs");
+            assert_eq!((fs.json, fs.target), (json, OsStr::new("x")), "{args:?}");
+            let proc = parse_proc_test_args(&args).expect("proc");
+            assert_eq!((proc.json, proc.program), (json, "x"), "{args:?}");
+            for app in [net.app, fs.app, proc.app] {
+                assert_eq!(app.as_deref(), Some("a"), "{args:?}");
+            }
+        }
+    }
+
+    /// Every line printed for `url`.
+    fn render_url_verdict(
+        url: &str,
+        effective: &allowlist::EgressPolicy,
+        user: &allowlist::EgressPolicy,
+        method: &str,
+        secrets: &[config::HeaderSecret],
+        pal: &style::Palette,
+    ) -> Result<String, String> {
+        Ok(judge_url(url, effective, user, method, secrets)?.render(pal))
+    }
+
+    /// The document for the raw connection to `host` and `port`, and every line printed for it.
+    fn spliced(
+        host: &str,
+        port: u16,
+        policy: &allowlist::EgressPolicy,
+    ) -> (serde_json::Value, String) {
+        let target = format!("tcp://{}:{port}", allowlist::display_host(host));
+        let inspected = inspected_url(host, port);
+        let verdict = judge_splice(host, port, &inspected, policy, policy, &[]).unwrap();
+        let lines = verdict.render(&target, &style::Palette::plain());
+        (
+            serde_json::to_value(verdict.answer(&target)).unwrap(),
+            lines,
+        )
     }
 
     /// The `fs` grammar refuses a mistyped flag instead of testing it as a path.
@@ -1723,15 +2309,423 @@ mod tests {
             assert!(matches!(l4, allowlist::L4Decision::Suppressed(_)), "{deny}");
             let splice = render_l4_decision("tcp://t", &l4, &p);
             assert!(!splice.contains("is denied"), "{splice}");
-            let said = render_inspected(host, port, &policy, &policy, &[], &p).unwrap();
+            let (answer, lines) = spliced(host, port, &policy);
+            let at = lines.find("  over HTTPS, a GET: ").expect("the other path");
+            let (_, said) = lines.split_at(at);
             let expected = format!("  over HTTPS, a GET: {says}    ");
             assert!(said.starts_with(&expected), "{deny}: {said}");
+            // The document holds the same answer, under the one about the splice.
+            assert_eq!(answer["verdict"], "not-spliced", "{deny}");
+            assert_eq!(answer["rule"], rule(deny).to_string(), "{deny}");
+            let instead = &answer["over_https"];
+            let word = match says.split_once(' ').unwrap().0 {
+                "ALLOWED" => "allowed",
+                "DENIED" => "denied",
+                _ => "ask",
+            };
+            assert_eq!(instead["verdict"], word, "{deny}: {instead}");
+            assert_eq!(instead["method"], "GET", "{deny}: {instead}");
             assert!(
                 said.lines().skip(1).all(|l| l.starts_with("    ")),
                 "{said}"
             );
             // An address is refused ahead of the policy, whatever the mode would have said.
             assert_eq!(said.contains("ip-literal"), host.contains("::"), "{said}");
+        }
+    }
+
+    /// The document for `target` with nothing to say of it but `fields`.
+    fn net_answer(target: &str, fields: serde_json::Value) -> serde_json::Value {
+        let mut answer = serde_json::json!({
+            "target": target, "plane": "https", "method": "GET", "verdict": "denied",
+            "reason": null, "rule": null, "source": null, "any_host": false, "fragment": null,
+            "reserved": [], "refused_if_private": false, "exempt_from_proxy": false,
+            "reached_without_tunnel": false, "injected": [], "over_https": null,
+        });
+        for (key, value) in fields.as_object().expect("an object") {
+            assert!(answer.get(key).is_some(), "no field `{key}`");
+            answer[key] = value.clone();
+        }
+        answer
+    }
+
+    /// The document of a request says by its fields what the lines say in words, and nothing more:
+    /// each answer is held whole.
+    #[test]
+    fn the_document_of_a_request_holds_what_the_lines_say() {
+        use allowlist::DefaultAction::{Allow, Ask, Deny};
+        use serde_json::json;
+        let rules = |list: &[&str]| -> Vec<allowlist::Rule> {
+            list.iter()
+                .map(|rule| allowlist::classify(rule).unwrap())
+                .collect()
+        };
+        type Case<'a> = (
+            allowlist::DefaultAction,
+            &'a [&'a str],
+            &'a [&'a str],
+            (&'a str, &'a str),
+            serde_json::Value,
+        );
+        let cases: [Case; 20] = [
+            (
+                Deny,
+                &["h.test"],
+                &[],
+                ("GET", "https://h.test/"),
+                json!({"verdict": "allowed", "rule": "https://h.test", "source": "config"}),
+            ),
+            (
+                Deny,
+                &["*.h.test"],
+                &[],
+                ("GET", "https://a.h.test/"),
+                json!({
+                    "verdict": "allowed", "rule": "https://*.h.test", "source": "config",
+                    "refused_if_private": true,
+                }),
+            ),
+            (
+                Deny,
+                &["re:.*"],
+                &[],
+                ("GET", "https://h.test/"),
+                json!({
+                    "verdict": "allowed", "rule": "re:.*", "source": "config", "any_host": true,
+                    "refused_if_private": true,
+                }),
+            ),
+            (
+                Allow,
+                &[],
+                &[],
+                ("GET", "https://h.test/"),
+                json!({"verdict": "allowed", "refused_if_private": true}),
+            ),
+            (
+                Ask,
+                &[],
+                &[],
+                ("GET", "https://h.test/"),
+                json!({"verdict": "ask"}),
+            ),
+            (
+                Deny,
+                &[],
+                &[],
+                ("GET", "https://h.test/"),
+                json!({"reason": "denied-default"}),
+            ),
+            (
+                Allow,
+                &[],
+                &["h.test"],
+                ("GET", "https://h.test/"),
+                json!({
+                    "reason": "denied-by-rule", "rule": "https://h.test", "source": "config",
+                }),
+            ),
+            (
+                Deny,
+                &["{GET} h.test"],
+                &[],
+                ("POST", "https://h.test/"),
+                json!({"method": "POST", "reason": "denied-method"}),
+            ),
+            (
+                Deny,
+                &["{GET} h.test"],
+                &[],
+                ("GET", "http://h.test/"),
+                json!({"plane": "http", "reason": "denied-default"}),
+            ),
+            (
+                Deny,
+                &["{GET} http://h.test"],
+                &[],
+                ("POST", "http://h.test/"),
+                json!({"plane": "http", "method": "POST", "reason": "denied-method"}),
+            ),
+            (
+                Deny,
+                &["{GET} http://h.test"],
+                &[],
+                ("POST", "https://h.test/"),
+                json!({"method": "POST", "reason": "denied-default"}),
+            ),
+            (
+                Deny,
+                &["10.0.0.5"],
+                &[],
+                ("GET", "https://10.0.0.5/"),
+                json!({"reason": "ip-literal", "reached_without_tunnel": true}),
+            ),
+            (
+                Deny,
+                &[],
+                &[],
+                ("GET", "https://10.0.0.5/"),
+                json!({"reason": "ip-literal"}),
+            ),
+            (
+                Deny,
+                &["h.test"],
+                &[],
+                ("GET", "https://h.test/a//../b"),
+                json!({"reason": "bad-request"}),
+            ),
+            (
+                Deny,
+                &["http://169.254.169.254"],
+                &[],
+                ("GET", "http://169.254.169.254/"),
+                json!({
+                    "plane": "http", "reason": "ssrf-blocked",
+                    "rule": "http://169.254.169.254", "source": "config",
+                }),
+            ),
+            (
+                Allow,
+                &[],
+                &[],
+                ("GET", "https://127.0.0.1/"),
+                json!({"reason": "ssrf-blocked"}),
+            ),
+            (
+                Deny,
+                &["127.0.0.1"],
+                &[],
+                ("GET", "https://127.0.0.1/"),
+                json!({
+                    "verdict": "allowed", "rule": "https://127.0.0.1", "source": "config",
+                    "exempt_from_proxy": true,
+                }),
+            ),
+            (
+                Deny,
+                &[],
+                &[],
+                ("GET", "https://cache.nixos.org/"),
+                json!({
+                    "verdict": "allowed", "rule": "{GET,HEAD} https://cache.nixos.org",
+                    "source": "builtin",
+                }),
+            ),
+            (
+                Deny,
+                &["http://h.test"],
+                &[],
+                ("GET", "http://h.test/"),
+                json!({
+                    "plane": "http", "verdict": "allowed", "rule": "http://h.test",
+                    "source": "config",
+                }),
+            ),
+            (
+                Deny,
+                &["h.test"],
+                &["re:frag$"],
+                ("GET", "https://h.test/a#frag"),
+                json!({
+                    "target": "https://h.test/a", "fragment": "frag", "verdict": "allowed",
+                    "rule": "https://h.test", "source": "config",
+                }),
+            ),
+        ];
+        for (mode, allow, deny, (method, url), fields) in cases {
+            let user = allowlist::EgressPolicy::new(rules(allow), rules(deny)).with_default(mode);
+            let effective = sandbox::union_with_builtin(user.clone());
+            let verdict = judge_url(url, &effective, &user, method, &[]).unwrap();
+            let answer = serde_json::to_value(verdict.answer()).unwrap();
+            assert_eq!(
+                answer,
+                net_answer(url, fields),
+                "{mode:?} {allow:?} {deny:?} {url}"
+            );
+        }
+    }
+
+    /// The document lists who holds the destination and which credentials would be added, by header
+    /// and source, for a request that is let through and for no other.
+    #[test]
+    fn the_document_lists_the_reservations_and_the_credentials_of_a_request() {
+        use serde_json::json;
+        let rule = |raw: &str| allowlist::classify(raw).unwrap();
+        let held = allowlist::Reservation::new(rule("h.test"), vec!["curl".into(), "git".into()]);
+        let policy = allowlist::EgressPolicy::new(
+            vec![rule("h.test"), rule("free.test"), rule("http://h.test")],
+            vec![],
+        )
+        .with_reserved(vec![held.unwrap()]);
+        let sources = vec![
+            config::SecretSource::Env("ONE".into()),
+            config::SecretSource::File("/two".into()),
+        ];
+        let secret = config::HeaderSecret {
+            by_other: crate::config::ByOther::Bare,
+            by: vec!["curl".into()],
+            name: "h.test".into(),
+            description: None,
+            sources,
+            to: rule("h.test/v1/*"),
+            header: "X-Key".into(),
+            shape: config::HeaderShape::new("", false),
+            signer: None,
+            optional: false,
+        };
+        let secrets = [secret];
+        let answer = |url: &str| {
+            let verdict = judge_url(url, &policy, &policy, "GET", &secrets).unwrap();
+            serde_json::to_value(verdict.answer()).unwrap()
+        };
+        let reserved = json!([{"rule": "https://h.test", "by": ["curl", "git"]}]);
+        let added = json!([{
+            "headers": ["X-Key"], "sources": ["env ONE", "file /two"], "by": ["curl"],
+        }]);
+        let allowed = |rule: &str, reserved: &serde_json::Value, injected: serde_json::Value| {
+            json!({
+                "verdict": "allowed", "rule": rule, "source": "config",
+                "reserved": reserved, "injected": injected,
+            })
+        };
+        for (url, fields) in [
+            (
+                "https://h.test/v1/x",
+                allowed("https://h.test", &reserved, added),
+            ),
+            (
+                "https://h.test/v2",
+                allowed("https://h.test", &reserved, json!([])),
+            ),
+            (
+                "https://free.test/v1/x",
+                allowed("https://free.test", &json!([]), json!([])),
+            ),
+            (
+                "https://h.test:8443/v1/x",
+                json!({"reason": "denied-default"}),
+            ),
+        ] {
+            assert_eq!(answer(url), net_answer(url, fields), "{url}");
+        }
+    }
+
+    /// The document of a raw connection: spliced, spliced by a rule to an address the proxy does
+    /// not connect to, or not spliced at all.
+    #[test]
+    fn the_document_of_a_raw_connection_holds_what_the_lines_say() {
+        use serde_json::json;
+        let rules = ["tcp://db.test:5432", "tcp://169.254.169.254:80"];
+        let rules = rules.iter().map(|rule| allowlist::classify(rule).unwrap());
+        let policy = allowlist::EgressPolicy::new(rules.collect(), vec![]);
+        for (host, port, mut fields) in [
+            (
+                "db.test",
+                5432,
+                json!({
+                    "verdict": "spliced", "rule": "tcp://db.test:5432", "source": "config",
+                }),
+            ),
+            (
+                "169.254.169.254",
+                80,
+                json!({
+                    "reason": "ssrf-blocked", "rule": "tcp://169.254.169.254:80",
+                    "source": "config",
+                }),
+            ),
+            ("db.test", 22, json!({"verdict": "not-spliced"})),
+        ] {
+            fields["plane"] = json!("tcp");
+            fields["method"] = json!(null);
+            let (answer, lines) = spliced(host, port, &policy);
+            let target = format!("tcp://{host}:{port}");
+            assert_eq!(answer, net_answer(&target, fields), "{lines}");
+        }
+    }
+
+    /// The document of a program: the verdict under each mode, and the two things that make a
+    /// verdict on a name an incomplete one. Nothing is asked of the rules under a mode that does
+    /// not enforce them.
+    #[test]
+    fn the_document_of_a_program_holds_what_the_lines_say() {
+        use crate::proc_policy::{CallerGraph, ProcMode, ProcPolicy, ProcRule};
+        use serde_json::json;
+        let policy = |mode, allow: &[&str], deny: &[&str]| {
+            let owned = |list: &[&str]| -> Vec<String> {
+                list.iter().map(|rule| rule.to_string()).collect()
+            };
+            ProcPolicy::new(mode, &owned(allow), &owned(deny))
+        };
+        let graph = || {
+            ProcPolicy::confined(CallerGraph {
+                callers: [("/bin/make".to_string(), vec![ProcRule::new("/usr/bin/cc")])].into(),
+            })
+        };
+        let deny = ["curl", "/usr/bin/git"];
+        let answers = [
+            (
+                policy(ProcMode::Off, &[], &deny),
+                &[][..],
+                "curl",
+                json!({"mode": "off", "verdict": "allowed"}),
+            ),
+            (
+                policy(ProcMode::Observe, &[], &deny),
+                &[],
+                "git",
+                json!({"mode": "observe", "verdict": "allowed"}),
+            ),
+            (
+                policy(ProcMode::Enforce, &[], &deny),
+                &[],
+                "curl",
+                json!({"mode": "enforce", "verdict": "denied"}),
+            ),
+            (
+                policy(ProcMode::Enforce, &[], &deny),
+                &[],
+                "git",
+                json!({"mode": "enforce", "verdict": "allowed", "path_needed": ["/usr/bin/git"]}),
+            ),
+            (
+                policy(ProcMode::Ask, &["sh"], &[]),
+                &[],
+                "sh",
+                json!({"mode": "ask", "verdict": "allowed"}),
+            ),
+            (
+                policy(ProcMode::Ask, &["sh"], &[]),
+                &[],
+                "make",
+                json!({"mode": "ask", "verdict": "ask"}),
+            ),
+            (
+                graph(),
+                &[],
+                "/usr/bin/cc",
+                json!({"mode": "confine", "verdict": "denied", "caller_needed": true}),
+            ),
+            (
+                graph(),
+                &["/bin/sh", "/bin/make"],
+                "/usr/bin/cc",
+                json!({
+                    "mode": "confine", "verdict": "allowed", "caller": ["/bin/sh", "/bin/make"],
+                }),
+            ),
+        ];
+        for (policy, caller, program, fields) in answers {
+            let caller: Vec<String> = caller.iter().map(|link| link.to_string()).collect();
+            let mut whole = json!({
+                "app": "demo", "program": program, "caller": [], "caller_needed": false,
+                "path_needed": [],
+            });
+            for (key, value) in fields.as_object().unwrap() {
+                whole[key] = value.clone();
+            }
+            let answer = proc_answer(&policy, Some("demo"), &caller, program);
+            assert_eq!(serde_json::to_value(answer).unwrap(), whole, "{program}");
         }
     }
 
@@ -2084,10 +3078,12 @@ mod tests {
         for free in ["https://other.example.com/", "https://shut.example.com/"] {
             assert!(!said(free).contains("reserved"), "{}", said(free));
         }
-        assert!(
-            render_reservations(&policy, "git.example.com", 22, &p).contains("for: ssh\n"),
-            "a raw splice is held as well"
-        );
+        let (answer, raw) = spliced("git.example.com", 22, &policy);
+        assert!(raw.contains("for: ssh\n"), "a raw splice is held: {raw}");
+        let held_for_ssh = serde_json::json!([
+            { "rule": "tcp://git.example.com:22", "by": ["ssh"] }
+        ]);
+        assert_eq!(answer["reserved"], held_for_ssh);
 
         // Reserved for a raw splice alone, the destination is prompted for over HTTPS, and the
         // answer opens it to the same programs only.
@@ -2112,16 +3108,17 @@ mod tests {
                 held("*.example.com", "git"),
                 held("api.example.com", "curl"),
             ]);
+        let held_on = |host: &str| {
+            let covering: Vec<_> = both.reserved_for(host, 443).collect();
+            render_reservations(&covering, &p)
+        };
         assert_eq!(
-            render_reservations(&both, "api.example.com", 443, &p),
+            held_on("api.example.com"),
             "  reserved by https://*.example.com for: git\n  \
              reserved by https://api.example.com for: curl\n  \
              a program is refused unless every reservation above names it\n"
         );
-        assert!(
-            render_reservations(&both, "www.example.com", 443, &p)
-                .ends_with("for: git\n  any other program is refused\n"),
-        );
+        assert!(held_on("www.example.com").ends_with("for: git\n  any other program is refused\n"),);
     }
 
     /// A URL whose path a server may read otherwise than the policy does is reported as the proxy

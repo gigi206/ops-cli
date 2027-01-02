@@ -1865,6 +1865,89 @@ fn ask_mode_renders_across_config_rules_and_the_tester() {
     );
 }
 
+/// `--json` prints one document and no line beside it, for the project and for an app, for a raw
+/// connection, and under the two postures that read no rule. Where no verdict can be given,
+/// standard output stays empty.
+#[test]
+fn test_net_json_prints_the_verdict_and_nothing_beside_it() {
+    use serde_json::json;
+    let fx = Project::new("net");
+    fx.write_global(
+        "[network]\nmode = \"ask\"\nallow = [\"github.com\", \"tcp://db.test:443\"]\n\
+         deny = [\"http://db.test:443\"]\n",
+    );
+    fx.write_profile("open", "cmd = [\"sh\"]\nnetwork = \"shared\"\n");
+    fx.write_profile("shut", "cmd = [\"sh\"]\nnetwork = \"none\"\n");
+    fx.write_profile(
+        "keyed",
+        "cmd = [\"sh\"]\n[network]\nmode = \"deny\"\nallow = [\"github.com\"]\n\
+         [secret.\"github.com\"]\nfrom = \"env://DEMO_KEY\"\nheader = \"x-api-key\"\n\
+         type = \"raw\"\n",
+    );
+    for (args, fields) in [
+        (
+            &["github.com/x"][..],
+            json!({
+                "app": null, "mode": "ask", "target": "https://github.com/x", "plane": "https",
+                "method": "GET", "verdict": "allowed", "rule": "https://github.com",
+                "source": "config", "injected": [],
+            }),
+        ),
+        (
+            &["https://later.test/", "-X", "post"],
+            json!({"mode": "ask", "method": "POST", "verdict": "ask", "rule": null}),
+        ),
+        (
+            &["github.com", "--app", "keyed"],
+            json!({
+                "app": "keyed", "mode": "deny", "verdict": "allowed",
+                "injected": [
+                    {"headers": ["x-api-key"], "sources": ["env DEMO_KEY"], "by": []}
+                ],
+            }),
+        ),
+        (
+            &["https://later.test/", "-a", "keyed"],
+            json!({"mode": "deny", "verdict": "denied", "reason": "denied-default"}),
+        ),
+        (
+            &["later.test/a#b", "-a", "open"],
+            json!({
+                "app": "open", "mode": "shared", "target": "https://later.test/a",
+                "fragment": "b", "verdict": "allowed", "reason": null, "rule": null,
+            }),
+        ),
+        (
+            &["tcp://db.test:443", "-a", "shut"],
+            json!({
+                "app": "shut", "mode": "none", "target": "tcp://db.test:443", "plane": "tcp",
+                "method": null, "verdict": "denied", "reason": null,
+            }),
+        ),
+    ] {
+        let mut line = vec!["test", "net", "--json"];
+        line.extend_from_slice(args);
+        let out = fx.run_ok(&line);
+        let answer = common::json_of(&out);
+        for (key, value) in fields.as_object().unwrap() {
+            assert_eq!(&answer[key], value, "{args:?}, {key}: {answer}");
+        }
+    }
+
+    // A splice a deny took away, with what the connection meets instead.
+    let answer = common::json_of(&fx.run_ok(&["test", "net", "--json", "tcp://db.test:443"]));
+    assert_eq!(answer["verdict"], "not-spliced", "{answer}");
+    assert_eq!(answer["rule"], "http://db.test:443", "{answer}");
+    assert_eq!(answer["over_https"]["verdict"], "ask", "{answer}");
+
+    for target in ["https://", "tcp://db.test"] {
+        let out = fx.run(&["test", "net", "--json", target]);
+        assert_eq!(out.status.code(), Some(2), "{target}: {out:?}");
+        assert!(out.stdout.is_empty(), "{target}: {out:?}");
+        assert!(!out.stderr.is_empty(), "{target}: {out:?}");
+    }
+}
+
 #[test]
 fn net_pending_lists_nothing_when_no_session_is_parked() {
     let fx = Project::new("net");

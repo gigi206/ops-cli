@@ -3059,7 +3059,7 @@ pub(super) const PAGES: &[Page] = &[
     // ---- test subcommands ---------------------------------------------------------
     Page {
         path: &["test", "net"],
-        synopsis: "sbx test net [--app <name>] [-X|--method <verb>] <url|tcp://host:port>",
+        synopsis: "sbx test net [--app <name>] [-X|--method <verb>] [--json] <url|tcp://host:port>",
         summary: "test a URL (or an http:///tcp:// target) against the resolved network policy",
         options: &[
             (
@@ -3074,6 +3074,10 @@ pub(super) const PAGES: &[Page] = &[
                 "-X, --method <verb>",
                 "the HTTP method to test (default GET); a method-scoped rule like `{GET} host` only matches that verb (ignored for a tcp:// target — a raw stream has no method)",
             ),
+            (
+                "--json",
+                "emit the verdict as a JSON document, what the lines say around it included",
+            ),
         ],
         details: "Reports ALLOWED/DENIED/WOULD ASK and the rule that decides it, against the effective\n\
             egress policy a launch serves: the built-in self-equip allow-set is included, and a\n\
@@ -3086,7 +3090,7 @@ pub(super) const PAGES: &[Page] = &[
     },
     Page {
         path: &["test", "fs"],
-        synopsis: "sbx test fs [--app <name>] <path>",
+        synopsis: "sbx test fs [--app <name>] [--json] <path>",
         summary: "test a project path against the resolved [fs] masks",
         options: &[
             (
@@ -3096,6 +3100,10 @@ pub(super) const PAGES: &[Page] = &[
             (
                 "-a, --app <name>",
                 "test against that app's effective policy (baseline + overlay), not the baseline",
+            ),
+            (
+                "--json",
+                "emit the verdict as a JSON document, what the lines say around it included",
             ),
         ],
         details: "Reports DENIED/READ-ONLY/OPEN against the `[fs]` masks a launch mounts, and names the\n\
@@ -3124,7 +3132,7 @@ pub(super) const PAGES: &[Page] = &[
     },
     Page {
         path: &["test", "proc"],
-        synopsis: "sbx test proc [--app <name>] [--caller <path>]... <program>",
+        synopsis: "sbx test proc [--app <name>] [--caller <path>]... [--json] <program>",
         summary: "test a program against the resolved [proc] exec policy",
         options: &[
             (
@@ -3138,6 +3146,10 @@ pub(super) const PAGES: &[Page] = &[
             (
                 "--caller <path>",
                 "one link of the chain that leads to the exec, outermost first; repeatable. Only a `[proc.callers]` graph reads it, and under one a verdict without it answers a different question",
+            ),
+            (
+                "--json",
+                "emit the verdict as a JSON document, what the lines say around it included",
             ),
         ],
         details: "Reports ALLOWED/DENIED/PARKED against the effective `[proc]` policy a launch\n\

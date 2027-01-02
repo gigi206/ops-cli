@@ -2280,9 +2280,9 @@ impl EgressPolicy {
     /// only when each of them names it.
     pub(crate) fn reserved_for<'a>(
         &'a self,
-        host: &'a str,
+        host: &str,
         port: u16,
-    ) -> impl Iterator<Item = &'a Reservation> + 'a {
+    ) -> impl Iterator<Item = &'a Reservation> {
         self.reserved().iter().filter(move |r| r.covers(host, port))
     }
 
