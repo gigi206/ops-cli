@@ -914,6 +914,20 @@ mod tests {
             .replace("{{.Param.sha256}}", sha256)
     }
 
+    /// The guest runs no container engine: Lima installs one for its user unless the template turns
+    /// both of its settings off.
+    #[test]
+    fn the_guest_is_given_no_container_engine() {
+        let template = include_str!("../../dist/macos/sbx.yaml");
+        let mut block = template.lines().skip_while(|line| *line != "containerd:");
+        assert!(block.next().is_some(), "the template leaves Lima's default");
+        let set: Vec<&str> = block
+            .take_while(|line| line.starts_with("  "))
+            .map(str::trim)
+            .collect();
+        assert_eq!(set, ["system: false", "user: false"]);
+    }
+
     /// The wrapper takes a directory under the one the guest mounts, and no other, when its name
     /// holds a space and an accent as well: what the template records of the mount is the path of
     /// the directory, and not what the listing of the mounts writes for it.

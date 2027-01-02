@@ -174,6 +174,12 @@ jobs:
           grep -q "capability-bearing" "$HOME/doctor.txt" \
             || { echo "doctor passed without proving capability-bearing namespaces"; exit 1; }
 
+      - name: The guest must come without a container engine
+        timeout-minutes: 2
+        run: |
+          limactl shell --workdir / sbx-ci sh -c '! command -v containerd && ! command -v nerdctl' \
+            || { echo "the guest holds a container engine, which the template turns off"; exit 1; }
+
       - name: A real cage must launch, as the sandbox user, in the directory the Mac stood in
         # The first launch fetches the cage's tools through nix, the one long step after the guest
         # is up; it has taken six to nine minutes.

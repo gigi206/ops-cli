@@ -92,6 +92,12 @@ audio:
   # guest also needs a sound server, which the last provisioning step installs.
   device: "vz"
 
+# Lima installs containerd and nerdctl for the guest's user unless told not to. sbx runs no
+# container engine, and a cage is built by the guest's kernel alone.
+containerd:
+  system: false
+  user: false
+
 provision:
   # Lima's own documentation: provisioning scripts "need to be idempotent because they might be
   # called multiple times, e.g. when the host VM is being restarted". Every script below is
