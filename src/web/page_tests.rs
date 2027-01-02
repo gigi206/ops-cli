@@ -2483,7 +2483,7 @@ fn answered(socket: &Path, mut say: impl FnMut(&str) -> Option<String> + Send + 
 fn requests_at(asked: &[(u64, &str, String)]) -> String {
     let lines = asked.iter().enumerate().map(|(n, (at, verdict, host))| {
         let seq = n + 1;
-        format!("event seq={seq} at={at} port=443 verdict={verdict} proto=https reason=x host={host} method=GET path=/\n")
+        format!("event seq={seq} at={at} port=443 verdict={verdict} proto=https reason=x host={host} method=GET path=/ plane=agent\n")
     });
     format!(
         "head={}\namended=0\n{}ok\n",
@@ -2528,6 +2528,112 @@ fn a_session_slow_to_say_it_keeps_traffic_has_its_lines_opened_later() {
     stage
         .browser
         .until("document.querySelector('.journal .why')?.innerText === 'Open'");
+    assert_eq!(stage.browser.wrong(), Vec::<String>::new());
+}
+
+/// Tab stops once in the lines of a session, however many of them have buttons: at the line looked
+/// at, then at the one the keyboard was left on, and at the last one when that one shows no more.
+/// The arrows, Home and End go from it to the others.
+#[test]
+fn the_lines_of_a_session_are_one_stop_of_the_keyboard() {
+    let mut started = None;
+    let Some(mut stage) = Stage::on(|desk| {
+        let data = started.insert(TmpDir::new()).path().to_path_buf();
+        let me = registered(&data, &desk.project());
+        let mut asked: Vec<_> = (0..100)
+            .map(|n| (1_700_000_000_000 + 1000 * n, "allow", format!("h{n}.test")))
+            .collect();
+        asked[3].1 = "deny";
+        let all = requests_at(&asked);
+        answered(
+            &sandbox::control::control_socket(&data, me.pid),
+            move |command| {
+                Some(match command {
+                    "TRAFFIC" => "captures=bodies\nok\n".into(),
+                    of if of.starts_with("LOG after=100") => "head=100\namended=0\nok\n".into(),
+                    of if of.starts_with("LOG") => all.clone(),
+                    _ => "ok\n".into(),
+                })
+            },
+        );
+        data
+    }) else {
+        return;
+    };
+    within(
+        &mut stage.browser,
+        std::process::id(),
+        "Follow what it does",
+    );
+    stage
+        .browser
+        .until("document.querySelectorAll('.journal button').length === 199");
+    // The button named, with the host of its line: the one the keyboard is on, or each one Tab
+    // would stop at.
+    let told = |of: &str| {
+        format!(
+            "{of}.map((el) => `${{el.innerText}} ${{el.closest('.what')?.textContent.match(/h\\d+/)?.[0]}}`).join()"
+        )
+    };
+    let on = told("[document.activeElement]");
+    let stops =
+        told("[...document.querySelectorAll('.journal button')].filter((el) => el.tabIndex === 0)");
+    stage.browser.until(&format!("{stops} === 'Open h99'"));
+
+    let lines = "document.querySelector('.journal')";
+    stage
+        .browser
+        .tells(&format!("{lines}.focus(), {lines}.scrollTop = 0"));
+    for (key, reached) in [
+        ("Tab", "Open h0"),
+        ("ArrowUp", "Open h0"),
+        ("ArrowRight", "Deny h0"),
+        ("ArrowRight", "Deny h0"),
+        ("ArrowLeft", "Open h0"),
+        ("ArrowLeft", "Open h0"),
+        ("ArrowRight", "Deny h0"),
+        ("ArrowDown", "Deny h1"),
+        ("ArrowDown", "Deny h2"),
+        ("ArrowDown", "Why? h3"),
+        ("ArrowRight", "Why? h3"),
+        ("ArrowLeft", "Why? h3"),
+        ("ArrowUp", "Open h2"),
+        ("ArrowLeft", "Open h2"),
+        ("End", "Open h99"),
+        ("Home", "Open h0"),
+        ("ArrowDown", "Open h1"),
+    ] {
+        stage.browser.press(key);
+        assert_eq!(stage.browser.tells(&on), reached, "{key}");
+        assert_eq!(stage.browser.tells(&stops), reached, "{key}");
+    }
+    stage.browser.press("Tab");
+    assert_eq!(
+        stage
+            .browser
+            .tells(&format!("{lines}.contains(document.activeElement)")),
+        false,
+        "the next stop is past the lines"
+    );
+    // The lines are read again meanwhile, and the keyboard comes back where it was.
+    stage.browser.tells(
+        "globalThis.reads = performance.getEntriesByType('resource').filter((e) => e.name.endsWith('/journal')).length",
+    );
+    stage.browser.until(
+        "performance.getEntriesByType('resource').filter((e) => e.name.endsWith('/journal')).length > reads + 1",
+    );
+    stage.browser.press("Shift+Tab");
+    assert_eq!(stage.browser.tells(&on), "Open h1");
+
+    // Only a line that shows is stopped at, from the moment the lines are chosen: read in the same
+    // turn of the page, ahead of the next lines of the session, which have the stop chosen too.
+    for (words, left) in [("h2", "Open h29"), ("none of them", ""), ("", "Open h99")] {
+        let then = stage.browser.tells(&format!(
+            "(() => {{ const el = sbx.field('Find in these lines'); el.value = {words:?}; \
+             el.dispatchEvent(new Event('input', {{ bubbles: true }})); return {stops}; }})()"
+        ));
+        assert_eq!(then, left, "{words:?}");
+    }
     assert_eq!(stage.browser.wrong(), Vec::<String>::new());
 }
 

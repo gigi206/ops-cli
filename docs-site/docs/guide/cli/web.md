@@ -463,9 +463,10 @@ counts the refusals among the lines shown, so a search or a filter narrows what 
 
 It works the same on a session that has ended, from the record it left on disk.
 
-**Deny**, on a line that says a request or a program was let through, refuses it from then on. It shows
-on the line you point at, or reach with the keyboard. The page shows the rule before anything is
-written:
+**Deny**, on a line that says a request or a program was let through, refuses it from then on. It
+shows on the line you point at, or reach with the keyboard: Tab stops once in the lines, and the
+arrow keys go from there to the other lines and to the other buttons of a line, Home and End to the
+first line and the last. The page shows the rule before anything is written:
 
 - **Deny in this session** gives the rule to the session, while it runs. Its next request there is
   refused, and what is already open goes on. The rule is [taken back](#sessions) on the Sessions page.

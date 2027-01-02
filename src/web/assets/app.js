@@ -3098,7 +3098,9 @@ function sessionHead(here, lead, past) {
 }
 
 /** A column of lines, of which `fits` chooses the ones shown. The last one is kept in view until a
- * person scrolls up from it; what comes then is counted on a button that goes back down. */
+ * person scrolls up from it; what comes then is counted on a button that goes back down. Tab stops
+ * at one button of the lines, and the arrows go from it to the others: a button put in a line is
+ * given a `tabindex` of -1. */
 function lineBox(label, fits, empty) {
   let end = 0;
   let unseen = 0;
@@ -3114,6 +3116,57 @@ function lineBox(label, fits, empty) {
     seen();
   };
   new ResizeObserver(() => away() || toEnd()).observe(log);
+  const [up, down] = ["previousElementSibling", "nextElementSibling"];
+  /** `line`, or the first one the way `step` goes from it, that shows and has a button. */
+  const acted = (line, step) => {
+    while (line && (line.hidden || !$("button", line))) line = line[step];
+    return line;
+  };
+  /** The button Tab stops at, and whether the keyboard has been on it. */
+  let stop;
+  let used = false;
+  const stopAt = (button) => {
+    if (stop) stop.tabIndex = -1;
+    stop = button;
+    if (stop) stop.tabIndex = 0;
+  };
+  /** Stop at the last line, unless the keyboard was left on one that still shows. */
+  const restop = () => {
+    if (used && stop.isConnected && !stop.closest(".journal > div").hidden) return;
+    used = false;
+    const last = acted(log.lastElementChild, up);
+    stopAt(last && $("button", last));
+  };
+  log.addEventListener("focusin", (e) => {
+    if (e.target === log) return;
+    stopAt(e.target);
+    used = true;
+  });
+  log.addEventListener("keydown", (e) => {
+    if (e.ctrlKey || e.altKey || e.metaKey || e.shiftKey) return;
+    if (e.target === log) {
+      if (e.key !== "Tab") return;
+      // The arrows scroll the lines from here: Tab goes on with the one they were left at.
+      const from = box.looked([...log.children].filter((line) => !line.hidden));
+      const line = acted(from, down) ?? acted(from, up);
+      if (line) stopAt($("button", line));
+      return;
+    }
+    const line = e.target.closest(".journal > div");
+    const at = [...line.querySelectorAll("button")].indexOf(e.target);
+    const [to, nth] = {
+      ArrowLeft: [line, at - 1],
+      ArrowRight: [line, at + 1],
+      ArrowUp: [acted(line[up], up), at],
+      ArrowDown: [acted(line[down], down), at],
+      Home: [acted(log.firstElementChild, down), at],
+      End: [acted(log.lastElementChild, up), at],
+    }[e.key] ?? [];
+    if (!to) return;
+    const buttons = to.querySelectorAll("button");
+    buttons[Math.max(0, Math.min(nth, buttons.length - 1))].focus();
+    e.preventDefault();
+  });
   /** How far down the lines `line` begins. */
   const topOf = (line) => line.getBoundingClientRect().top - log.getBoundingClientRect().top + log.scrollTop;
   const show = (line) => {
@@ -3129,6 +3182,7 @@ function lineBox(label, fits, empty) {
     /** Choose the lines shown again. */
     filter() {
       for (const line of log.children) show(line);
+      restop();
       toEnd();
       box.tell();
     },
@@ -3146,6 +3200,7 @@ function lineBox(label, fits, empty) {
         earlier += log.firstElementChild.holds ?? 1;
         log.firstElementChild.remove();
       }
+      restop();
       if (!held) toEnd();
       else if (unseen) { latest.hidden = false; latest.textContent = count(unseen, "new line"); }
     },
@@ -3373,7 +3428,7 @@ function drawActivity() {
     // The buttons are no part of what the line says.
     const says = line.textContent;
     const acts = h("span", {});
-    const button = (label, shows, kind) => [" ", h("button", { class: kind ?? "why", type: "button", "aria-label": `${label} ${row.subject}`, onclick: () => shows(row, { pid, start }, whose()) }, label)];
+    const button = (label, shows, kind) => [" ", h("button", { class: kind ?? "why", type: "button", tabindex: -1, "aria-label": `${label} ${row.subject}`, onclick: () => shows(row, { pid, start }, whose()) }, label)];
     if (row.about) acts.append(...(row.tone === "refused" ? button("Why?", showRefused) : button("Deny", showAllowed, "why aside")));
     $(".what", line).append(acts);
     const open = () => acts.prepend(...button("Open", showTraffic));
