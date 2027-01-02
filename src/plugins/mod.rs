@@ -3187,6 +3187,29 @@ mod tests {
     use super::*;
     use std::fs;
 
+    /// The trees an operation left beside the plugins and the stores of `data`, under any of the
+    /// names one is set up or set aside under.
+    pub(super) fn left_staged(data: &Path) -> Vec<String> {
+        const STEPS: [&str; 6] = [
+            STAGE_PREFIX,
+            OLD_PREFIX,
+            RM_PREFIX,
+            STATE_RM_PREFIX,
+            stores::STAGE_PREFIX,
+            stores::PROBE_PREFIX,
+        ];
+        let is_one = |name: &String| {
+            STEPS
+                .iter()
+                .any(|step| crate::sandbox::atomicfile::temp_pid(name, step).is_some())
+        };
+        fs::read_dir(data)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(is_one)
+            .collect()
+    }
+
     fn write_plugin(root: &Path, name: &str, manifest: &str) {
         let dir = root.join(name);
         fs::create_dir_all(&dir).unwrap();
@@ -3292,13 +3315,7 @@ mod tests {
             }
         );
         assert!(!state.exists(), "the state directory is gone");
-        let residue: Vec<_> = std::fs::read_dir(layout.data_dir())
-            .unwrap()
-            .flatten()
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|n| n.starts_with(".plugin-state-rm-"))
-            .collect();
-        assert!(residue.is_empty(), "and so is its temp: {residue:?}");
+        assert_eq!(left_staged(layout.data_dir()), [""; 0]);
     }
 
     /// Two resolvers under one name are as ambiguous as two under one scheme, and disabled too.
@@ -5870,16 +5887,7 @@ mod tests {
         assert!(err.contains("not a regular file or directory"), "{err}");
         assert!(!layout.plugins_dir().join("pass").exists());
         // the staging temp was cleaned up on the error path
-        let leaked: Vec<_> = fs::read_dir(data.path())
-            .unwrap()
-            .flatten()
-            .filter(|e| {
-                e.file_name()
-                    .to_string_lossy()
-                    .starts_with(".plugin-stage-")
-            })
-            .collect();
-        assert!(leaked.is_empty(), "a staging temp leaked: {leaked:?}");
+        assert_eq!(left_staged(data.path()), [""; 0]);
     }
 
     #[test]
@@ -6508,16 +6516,7 @@ mod tests {
             "the private state outlived the plugin it belonged to: {state:?}"
         );
         // And the aside-rename is cleaned up like the plugin tree's own.
-        let leaked: Vec<_> = fs::read_dir(data.path())
-            .unwrap()
-            .flatten()
-            .filter(|e| {
-                e.file_name()
-                    .to_string_lossy()
-                    .starts_with(".plugin-state-rm-")
-            })
-            .collect();
-        assert!(leaked.is_empty(), "a state removal temp leaked: {leaked:?}");
+        assert_eq!(left_staged(data.path()), [""; 0]);
     }
 
     /// A removal cut short, or a tree deleted by hand, leaves what is filed under the plugin's name
@@ -6869,12 +6868,7 @@ mod tests {
                 Some("first"),
                 "{shape}: {warnings:?}"
             );
-            let staged = fs::read_dir(data.path()).unwrap().flatten();
-            let staged: Vec<_> = staged
-                .map(|e| e.file_name())
-                .filter(|n| n.to_string_lossy().starts_with(".plugin-"))
-                .collect();
-            assert!(staged.is_empty(), "{shape}: {staged:?}");
+            assert_eq!(left_staged(data.path()), [""; 0], "{shape}");
         }
     }
 
@@ -6897,12 +6891,7 @@ mod tests {
         let (reg, _w) = load(&layout.plugins_dir());
         assert!(reg.is_empty());
         // no removal temp left behind
-        let leaked: Vec<_> = fs::read_dir(data.path())
-            .unwrap()
-            .flatten()
-            .filter(|e| e.file_name().to_string_lossy().starts_with(".plugin-rm-"))
-            .collect();
-        assert!(leaked.is_empty(), "a removal temp leaked: {leaked:?}");
+        assert_eq!(left_staged(data.path()), [""; 0]);
     }
 
     #[test]
@@ -7075,15 +7064,7 @@ mod tests {
         assert!(placed.contains("newer"), "{placed}");
         assert_eq!(integrity(&layout, "kp"), Integrity::Intact);
         // Nothing is left behind in the data dir by the swap.
-        let leaked: Vec<_> = fs::read_dir(data.path())
-            .unwrap()
-            .flatten()
-            .filter(|e| {
-                let n = e.file_name().to_string_lossy().into_owned();
-                n.starts_with(".plugin-old-") || n.starts_with(".plugin-stage-")
-            })
-            .collect();
-        assert!(leaked.is_empty(), "a swap temp leaked: {leaked:?}");
+        assert_eq!(left_staged(data.path()), [""; 0]);
     }
 
     #[test]
@@ -7180,16 +7161,7 @@ mod tests {
                 "{placement}: the tree was placed"
             );
         }
-        let leaked: Vec<_> = fs::read_dir(data.path())
-            .unwrap()
-            .flatten()
-            .filter(|e| {
-                e.file_name()
-                    .to_string_lossy()
-                    .starts_with(".plugin-stage-")
-            })
-            .collect();
-        assert!(leaked.is_empty(), "a stage leaked: {leaked:?}");
+        assert_eq!(left_staged(data.path()), [""; 0]);
     }
 
     #[test]

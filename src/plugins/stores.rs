@@ -2205,6 +2205,7 @@ impl Drop for Stage {
 mod tests {
     use super::*;
     use crate::plugins::catalogue::{decode_hex, dir_digest, to_hex};
+    use crate::plugins::tests::left_staged;
     use std::os::unix::fs::PermissionsExt;
 
     fn keypair() -> Ed25519KeyPair {
@@ -2633,7 +2634,7 @@ mod tests {
         // the working git metadata is not carried into the trusted cache
         assert!(!store.join("checkout/.git").exists());
         // no staging tree leaked
-        assert!(!leaked_stage(data.path()));
+        assert_eq!(left_staged(data.path()), [""; 0]);
     }
 
     /// A publisher's file that only its group or others may execute is committed, and cloned, as
@@ -2682,7 +2683,7 @@ mod tests {
         assert!(err.contains("signature"), "{err}");
         // fail-closed: nothing was placed, no stage leaked
         assert!(!layout.store_path("default").exists());
-        assert!(!leaked_stage(data.path()));
+        assert_eq!(left_staged(data.path()), [""; 0]);
     }
 
     #[test]
@@ -3026,7 +3027,7 @@ mod tests {
         assert_eq!(read_lock(&layout, "default"), 5);
         // the replacement is a fresh checkout, with no git metadata and no leaked staging tree
         assert!(!layout.store_path("default").join("checkout/.git").exists());
-        assert!(!leaked_stage(data.path()));
+        assert_eq!(left_staged(data.path()), [""; 0]);
     }
 
     #[test]
@@ -3048,7 +3049,7 @@ mod tests {
         assert!(err.contains("roll back"), "{err}");
         // the cache is untouched: still the accepted revision
         assert_eq!(read_lock(&layout, "default"), 5);
-        assert!(!leaked_stage(data.path()));
+        assert_eq!(left_staged(data.path()), [""; 0]);
     }
 
     /// A `git` that clones as the real one does, then runs `after`: what another command did to the
@@ -3136,7 +3137,7 @@ mod tests {
                     what == "a key rotated",
                     "{what}"
                 );
-                assert!(!leaked_stage(data.path()), "{what}");
+                assert_eq!(left_staged(data.path()), [""; 0], "{what}");
             }
         }
     }
@@ -3297,7 +3298,7 @@ mod tests {
         assert!(err.contains("signature"), "{err}");
         // the pinned key held: the cache is still the original revision
         assert_eq!(read_lock(&layout, "default"), 3);
-        assert!(!leaked_stage(data.path()));
+        assert_eq!(left_staged(data.path()), [""; 0]);
     }
 
     #[test]
@@ -3714,7 +3715,7 @@ mod tests {
         assert_eq!(cfg.pubkey, pubkey_of(&kp));
         assert_eq!(cfg.locked_rev, 3);
         assert!(cfg.tofu);
-        assert!(!leaked_stage(data.path()));
+        assert_eq!(left_staged(data.path()), [""; 0]);
     }
 
     #[test]
@@ -3731,7 +3732,7 @@ mod tests {
         let err = add_tofu(&layout, "acme", &url, &git).unwrap_err();
         assert!(err.contains("pubkey"), "{err}");
         assert!(!layout.store_path("acme").exists());
-        assert!(!leaked_stage(data.path()));
+        assert_eq!(left_staged(data.path()), [""; 0]);
     }
 
     #[test]
@@ -3805,7 +3806,7 @@ mod tests {
         assert!(err.contains("has CHANGED"), "{err}");
         assert!(err.contains("store rekey acme"), "{err}");
         assert_eq!(read_lock(&layout, "acme"), 5);
-        assert!(!leaked_stage(data.path()));
+        assert_eq!(left_staged(data.path()), [""; 0]);
     }
 
     #[test]
@@ -3961,13 +3962,7 @@ mod tests {
         );
         let kept = std::fs::read_to_string(dest.join("resolve")).unwrap();
         assert!(kept.contains("local"), "the local plugin is kept: {kept}");
-        let leaked: Vec<_> = std::fs::read_dir(data.path())
-            .unwrap()
-            .flatten()
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|n| n.starts_with(".plugin-old-") || n.starts_with(".plugin-stage-"))
-            .collect();
-        assert!(leaked.is_empty(), "a swap temp leaked: {leaked:?}");
+        assert_eq!(left_staged(data.path()), [""; 0]);
     }
 
     #[test]
@@ -5514,14 +5509,6 @@ mod tests {
             !repo.path().join(CATALOGUE).exists(),
             "and no catalogue is left behind for the operator to commit"
         );
-    }
-
-    /// Whether any `.store-stage-` staging tree survives under the data directory.
-    fn leaked_stage(data: &Path) -> bool {
-        std::fs::read_dir(data)
-            .unwrap()
-            .flatten()
-            .any(|e| e.file_name().to_string_lossy().starts_with(".store-stage-"))
     }
 
     /// A failed clone is reported with all of git's diagnosis, on one line nothing in it can drive
