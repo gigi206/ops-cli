@@ -2213,6 +2213,21 @@ pub(crate) fn resolved_channels(
     cfg
 }
 
+/// A package that says neither a `main` nor extra libraries, which most tests have no use for.
+pub(crate) fn package(
+    name: &str,
+    backend: crate::config::Backend,
+    state: crate::trust::TrustState,
+) -> crate::config::Package {
+    crate::config::Package {
+        name: name.to_string(),
+        backend,
+        state,
+        libs: Vec::new(),
+        main: String::new(),
+    }
+}
+
 /// An app overlay declaring only `packages`, for a test that asserts how the baseline and an app's
 /// own layer combine. `cmd` is a placeholder -- the overlay is never launched.
 pub(crate) fn app_with(packages: Vec<crate::config::Package>) -> crate::config::ResolvedApp {

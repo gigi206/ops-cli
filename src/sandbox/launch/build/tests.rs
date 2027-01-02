@@ -1640,7 +1640,7 @@ fn stand_in_prepared(
 /// fails here since the engine does not exist.
 #[test]
 fn a_launch_roots_its_builds_in_its_runtimes_directory() {
-    use crate::config::{Backend, Package};
+    use crate::config::Backend;
     use crate::sandbox::prebuilt::{Pin, lock_file, write_pins};
     let dir = TmpDir::new();
     let cfg = crate::testutil::resolved_channels(None, None);
@@ -1676,13 +1676,11 @@ fn a_launch_roots_its_builds_in_its_runtimes_directory() {
         ),
     ];
     for (backend, runtime, expected) in launches {
-        prep.cfg.packages = vec![Package {
-            name: "tool".into(),
+        prep.cfg.packages = vec![crate::testutil::package(
+            "tool",
             backend,
-            state: crate::trust::TrustState::Trusted,
-            libs: Vec::new(),
-            main: String::new(),
-        }];
+            crate::trust::TrustState::Trusted,
+        )];
         assert!(
             provision_tools(&prep, runtime).is_err(),
             "nothing can be built without an engine"
@@ -2710,13 +2708,11 @@ fn the_project_lane_installs_what_is_missing_and_the_app_lane_pins() {
             b"[tools]\n\"core:demo-runtime\" = \"2\"\n".to_vec(),
         )],
     });
-    cfg.packages.push(crate::config::Package {
-        name: "demo-tool".into(),
-        backend: crate::config::Backend::Mise("aqua:example/demo-tool".into()),
-        state: crate::trust::TrustState::Trusted,
-        libs: Vec::new(),
-        main: String::new(),
-    });
+    cfg.packages.push(crate::testutil::package(
+        "demo-tool",
+        crate::config::Backend::Mise("aqua:example/demo-tool".into()),
+        crate::trust::TrustState::Trusted,
+    ));
     let mut prep = stand_in_prepared(dir.path(), cfg, stand_in_userland(bash, mise));
 
     let app_lane = "mise -C / use -g --pin -- aqua:example/demo-tool";
@@ -3432,13 +3428,11 @@ fn every_withholding_of_a_launch_is_announced_as_a_trust_drop() {
             ("node", TrustState::Trusted),
             ("figlet", state),
         ] {
-            cfg.packages.push(crate::config::Package {
-                name: name.into(),
-                backend: crate::config::Backend::Nix(name.into()),
-                state: verdict,
-                libs: Vec::new(),
-                main: String::new(),
-            });
+            cfg.packages.push(crate::testutil::package(
+                name,
+                crate::config::Backend::Nix(name.into()),
+                verdict,
+            ));
         }
         cfg.mise = Some(crate::config::MiseConfig {
             name: ".mise.toml".into(),

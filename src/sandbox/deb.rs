@@ -1429,17 +1429,15 @@ mod tests {
     }
 
     fn deb_pkg(name: &str, url: &str, trusted: bool) -> crate::config::Package {
-        crate::config::Package {
-            name: name.into(),
-            backend: crate::config::Backend::Deb(url.into()),
-            state: if trusted {
+        crate::testutil::package(
+            name,
+            crate::config::Backend::Deb(url.into()),
+            if trusted {
                 crate::trust::TrustState::Trusted
             } else {
                 crate::trust::TrustState::Untrusted
             },
-            libs: Vec::new(),
-            main: String::new(),
-        }
+        )
     }
 
     #[test]

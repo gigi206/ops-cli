@@ -664,33 +664,29 @@ mod tests {
     }
 
     fn tarball_pkg(name: &str, url: &str, trusted: bool) -> crate::config::Package {
-        crate::config::Package {
-            name: name.into(),
-            backend: crate::config::Backend::Tarball(url.into()),
-            state: if trusted {
+        crate::testutil::package(
+            name,
+            crate::config::Backend::Tarball(url.into()),
+            if trusted {
                 crate::trust::TrustState::Trusted
             } else {
                 crate::trust::TrustState::Untrusted
             },
-            libs: Vec::new(),
-            main: String::new(),
-        }
+        )
     }
 
     fn tarball_resolve_pkg(name: &str, command: &[&str], trusted: bool) -> crate::config::Package {
-        crate::config::Package {
-            name: name.into(),
-            backend: crate::config::Backend::TarballResolve {
+        crate::testutil::package(
+            name,
+            crate::config::Backend::TarballResolve {
                 command: command.iter().map(|s| s.to_string()).collect(),
             },
-            state: if trusted {
+            if trusted {
                 crate::trust::TrustState::Trusted
             } else {
                 crate::trust::TrustState::Untrusted
             },
-            libs: Vec::new(),
-            main: String::new(),
-        }
+        )
     }
 
     #[test]

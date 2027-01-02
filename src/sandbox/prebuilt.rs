@@ -2177,13 +2177,11 @@ mod tests {
         let kind = Recording::default();
         let url = "https://example.com/demo-app.tar.gz";
         let cfg = resolved(
-            vec![crate::config::Package {
-                name: "demo-app".to_string(),
-                backend: crate::config::Backend::Tarball(url.to_string()),
-                state: crate::trust::TrustState::Trusted,
-                libs: Vec::new(),
-                main: String::new(),
-            }],
+            vec![crate::testutil::package(
+                "demo-app",
+                crate::config::Backend::Tarball(url.to_string()),
+                crate::trust::TrustState::Trusted,
+            )],
             vec![],
         );
 
@@ -2477,15 +2475,13 @@ mod tests {
         let layout = Layout::under(data.path());
         let kind = Recording::default();
         let cfg = resolved(
-            vec![crate::config::Package {
-                name: "demo-app".to_string(),
-                backend: crate::config::Backend::TarballResolve {
+            vec![crate::testutil::package(
+                "demo-app",
+                crate::config::Backend::TarballResolve {
                     command: vec!["sh".into(), "-c".into(), "echo https://e/a.tar.gz".into()],
                 },
-                state: crate::trust::TrustState::Trusted,
-                libs: Vec::new(),
-                main: String::new(),
-            }],
+                crate::trust::TrustState::Trusted,
+            )],
             vec![],
         );
 
@@ -2544,17 +2540,15 @@ mod tests {
     }
 
     fn pkg(name: &str, backend: crate::config::Backend, trusted: bool) -> crate::config::Package {
-        crate::config::Package {
-            name: name.into(),
+        crate::testutil::package(
+            name,
             backend,
-            state: if trusted {
+            if trusted {
                 crate::trust::TrustState::Trusted
             } else {
                 crate::trust::TrustState::Untrusted
             },
-            libs: Vec::new(),
-            main: String::new(),
-        }
+        )
     }
 
     /// A dry run asks each source for its URL and stops there: nothing is hashed, so nothing is
@@ -3742,12 +3736,8 @@ error: unable to download 'https://example.com/app.deb': Could not resolve hostn
         // literals that merely happen to agree with the write side, and this asserts against what
         // each actually returns rather than against a literal, so a rename cannot leave one side
         // behind.
-        let pkg = |name: &str, backend| crate::config::Package {
-            name: name.to_string(),
-            backend,
-            state: crate::trust::TrustState::Trusted,
-            libs: Vec::new(),
-            main: String::new(),
+        let pkg = |name: &str, backend| {
+            crate::testutil::package(name, backend, crate::trust::TrustState::Trusted)
         };
         let url = "https://example.com/app".to_string();
         for (kind, backend) in [

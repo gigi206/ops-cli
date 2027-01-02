@@ -139,27 +139,23 @@ fn transition_regression_reads_the_versions_off_the_arrow() {
 }
 
 fn mise_pkg(name: &str, token: &str, trusted: bool) -> crate::config::Package {
-    crate::config::Package {
-        name: name.into(),
-        backend: crate::config::Backend::Mise(token.into()),
-        state: if trusted {
+    crate::testutil::package(
+        name,
+        crate::config::Backend::Mise(token.into()),
+        if trusted {
             crate::trust::TrustState::Trusted
         } else {
             crate::trust::TrustState::Untrusted
         },
-        libs: Vec::new(),
-        main: String::new(),
-    }
+    )
 }
 
 fn nix_pkg(name: &str, attr: &str) -> crate::config::Package {
-    crate::config::Package {
-        name: name.into(),
-        backend: crate::config::Backend::Nix(attr.into()),
-        state: crate::trust::TrustState::Trusted,
-        libs: Vec::new(),
-        main: String::new(),
-    }
+    crate::testutil::package(
+        name,
+        crate::config::Backend::Nix(attr.into()),
+        crate::trust::TrustState::Trusted,
+    )
 }
 
 fn app_overlay(

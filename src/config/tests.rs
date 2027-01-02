@@ -13,34 +13,14 @@ fn a_mise_nix_package_warns_to_use_the_plain_nix_backend() {
     // otherwise fixes. Warn, pointing at the aligned `nix:<pkg>` form; only for a *trusted* package
     // (a withheld one never equips), and never for a real shared mise backend or a plain `nix:`.
     let pkgs = vec![
-        Package {
-            name: "jq".into(),
-            backend: Backend::Mise("nix:jq".into()),
-            state: TrustState::Trusted,
-            libs: Vec::new(),
-            main: String::new(),
-        },
-        Package {
-            name: "rg".into(),
-            backend: Backend::Mise("aqua:BurntSushi/ripgrep".into()),
-            state: TrustState::Trusted,
-            libs: Vec::new(),
-            main: String::new(),
-        },
-        Package {
-            name: "hello".into(),
-            backend: Backend::Nix("hello".into()),
-            state: TrustState::Trusted,
-            libs: Vec::new(),
-            main: String::new(),
-        },
-        Package {
-            name: "fd".into(),
-            backend: Backend::Mise("nix:fd".into()),
-            state: TrustState::Untrusted,
-            libs: Vec::new(),
-            main: String::new(),
-        },
+        crate::testutil::package("jq", Backend::Mise("nix:jq".into()), TrustState::Trusted),
+        crate::testutil::package(
+            "rg",
+            Backend::Mise("aqua:BurntSushi/ripgrep".into()),
+            TrustState::Trusted,
+        ),
+        crate::testutil::package("hello", Backend::Nix("hello".into()), TrustState::Trusted),
+        crate::testutil::package("fd", Backend::Mise("nix:fd".into()), TrustState::Untrusted),
     ];
     let mut warnings = Vec::new();
     warn_mise_nix_packages("app `demo` ", &pkgs, &mut warnings);
@@ -6898,13 +6878,11 @@ fn apply_flakes_refuses_an_untrusted_override_of_a_trusted_tool() {
     // The integrity guard at tool granularity: an untrusted layer's inline flake may not replace a
     // tool a trusted layer already supplied (else an untrusted project could swap a trusted app's
     // tool for its own build), but it may add a new one.
-    let mut out = vec![Package {
-        name: "guarded".into(),
-        backend: Backend::Nix("jq".into()),
-        state: TrustState::Trusted,
-        libs: Vec::new(),
-        main: String::new(),
-    }];
+    let mut out = vec![crate::testutil::package(
+        "guarded",
+        Backend::Nix("jq".into()),
+        TrustState::Trusted,
+    )];
     let mut warnings = Vec::new();
     let flakes: BTreeMap<String, RawInlineFlake> = [("guarded", FLAKE_SRC), ("fresh", FLAKE_SRC)]
         .into_iter()
@@ -7375,13 +7353,11 @@ fn apply_tarball_resolvers_refuses_an_untrusted_override_of_a_trusted_tool() {
     // The integrity guard at tool granularity: an untrusted layer's tarball resolver may not
     // replace a tool a trusted layer already supplied, but may add a new one — so an untrusted
     // project cannot swap a trusted app's tool for its own command.
-    let mut out = vec![Package {
-        name: "guarded".into(),
-        backend: Backend::Nix("jq".into()),
-        state: TrustState::Trusted,
-        libs: Vec::new(),
-        main: String::new(),
-    }];
+    let mut out = vec![crate::testutil::package(
+        "guarded",
+        Backend::Nix("jq".into()),
+        TrustState::Trusted,
+    )];
     let mut warnings = Vec::new();
     let tarball: BTreeMap<String, RawResolve> = ["guarded", "fresh"]
         .into_iter()

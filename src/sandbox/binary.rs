@@ -326,16 +326,11 @@ mod tests {
     /// stay out of this one's universe.
     #[test]
     fn only_this_backends_packages_are_claimed() {
-        use crate::config::{Backend, Package};
+        use crate::config::Backend;
         use prebuilt::Kind;
 
-        let pkg = |backend| Package {
-            name: "demo".to_string(),
-            backend,
-            state: crate::trust::TrustState::Trusted,
-            libs: Vec::new(),
-            main: String::new(),
-        };
+        let pkg =
+            |backend| crate::testutil::package("demo", backend, crate::trust::TrustState::Trusted);
 
         assert!(matches!(
             Binary.form(&pkg(Backend::Binary("https://example.com/x".into()))),

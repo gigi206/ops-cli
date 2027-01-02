@@ -3009,18 +3009,11 @@ mod tests {
 
     #[test]
     fn a_pinned_deb_hash_surfaces_keyed_by_the_url_locator() {
-        use crate::config::Package;
         // A deb package's locator is its URL; the merged pin map keys deb hashes by that URL, so the
         // same locator-keyed lookup that serves flake serves deb (disjoint key spaces, one map).
         let url = "https://e/app-linux-amd64.deb";
         let pins = BTreeMap::from([(url.to_string(), "jBGtMS5l".to_string())]);
-        let deb = Package {
-            name: "app".into(),
-            backend: Backend::Deb(url.into()),
-            state: TrustState::Trusted,
-            libs: Vec::new(),
-            main: String::new(),
-        };
+        let deb = crate::testutil::package("app", Backend::Deb(url.into()), TrustState::Trusted);
         assert_eq!(deb.backend.locator(), url);
         assert_eq!(
             package_view(&deb, &pins).pinned_rev.as_deref(),
@@ -3037,19 +3030,17 @@ mod tests {
     /// package in an app overlay rather than the baseline.
     #[test]
     fn a_pinned_flake_revision_surfaces_keyed_by_the_locator() {
-        use crate::config::{Package, ResolvedApp};
+        use crate::config::ResolvedApp;
 
         let reference = "github:example/pinned-tool#default";
         let rev = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
         let pins = BTreeMap::from([(reference.to_string(), rev.to_string())]);
 
-        let flake = Package {
-            name: "pinned-tool".into(),
-            backend: Backend::Flake(reference.into()),
-            state: TrustState::Trusted,
-            libs: Vec::new(),
-            main: String::new(),
-        };
+        let flake = crate::testutil::package(
+            "pinned-tool",
+            Backend::Flake(reference.into()),
+            TrustState::Trusted,
+        );
         // The key the upgrade/launch path writes is the package locator, so a view that looks up by
         // locator hits it. This equality is what makes the lookup work; pin it against drift.
         assert_eq!(flake.backend.locator(), reference);
@@ -3060,13 +3051,7 @@ mod tests {
         assert_eq!(package_view(&flake, &BTreeMap::new()).pinned_rev, None);
 
         // A non-flake package never carries a rev, whether or not pins exist.
-        let nixpkg = Package {
-            name: "jq".into(),
-            backend: Backend::Nix("jq".into()),
-            state: TrustState::Trusted,
-            libs: Vec::new(),
-            main: String::new(),
-        };
+        let nixpkg = crate::testutil::package("jq", Backend::Nix("jq".into()), TrustState::Trusted);
         assert_eq!(package_view(&nixpkg, &pins).pinned_rev, None);
 
         // App projection: the compact list carries the same pin, keyed identically.

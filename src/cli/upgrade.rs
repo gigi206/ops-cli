@@ -2925,13 +2925,11 @@ mod tests {
         // rolled" — exactly what these three messages replace. The refusal asks the roll's own
         // question, so the two cannot drift apart.
         let mut untrusted = crate::testutil::app_with(vec![]);
-        untrusted.packages = vec![config::Package {
-            name: "evil".into(),
-            backend: config::Backend::Mise("aqua:attacker/x".into()),
-            state: crate::trust::TrustState::Untrusted,
-            libs: Vec::new(),
-            main: String::new(),
-        }];
+        untrusted.packages = vec![crate::testutil::package(
+            "evil",
+            config::Backend::Mise("aqua:attacker/x".into()),
+            crate::trust::TrustState::Untrusted,
+        )];
         cfg.apps.insert("shady".into(), untrusted);
         let withheld =
             app_selector_refusal(&cfg, Path::new("/demo/project"), "shady", "mise", "upgrade")
@@ -3056,13 +3054,7 @@ mod tests {
 
     /// A package with one backend, trusted unless said otherwise.
     fn pkg(name: &str, backend: config::Backend) -> config::Package {
-        config::Package {
-            name: name.into(),
-            backend,
-            state: crate::trust::TrustState::Trusted,
-            libs: Vec::new(),
-            main: String::new(),
-        }
+        crate::testutil::package(name, backend, crate::trust::TrustState::Trusted)
     }
 
     /// The notice printed before an app's install step names what the step costs: it runs again in

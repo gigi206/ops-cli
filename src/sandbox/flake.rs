@@ -1069,17 +1069,15 @@ mod tests {
     }
 
     fn flake_pkg(name: &str, reference: &str, trusted: bool) -> crate::config::Package {
-        crate::config::Package {
-            name: name.into(),
-            backend: crate::config::Backend::Flake(reference.into()),
-            state: if trusted {
+        crate::testutil::package(
+            name,
+            crate::config::Backend::Flake(reference.into()),
+            if trusted {
                 crate::trust::TrustState::Trusted
             } else {
                 crate::trust::TrustState::Untrusted
             },
-            libs: Vec::new(),
-            main: String::new(),
-        }
+        )
     }
 
     #[test]

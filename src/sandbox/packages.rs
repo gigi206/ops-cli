@@ -631,13 +631,7 @@ mod tests {
     }
 
     fn package(name: &str, attr: &str, state: TrustState) -> Package {
-        Package {
-            name: name.to_string(),
-            backend: Backend::Nix(attr.to_string()),
-            state,
-            libs: Vec::new(),
-            main: String::new(),
-        }
+        crate::testutil::package(name, Backend::Nix(attr.to_string()), state)
     }
 
     /// Two packages whose builds would be rooted at one place are refused before anything is built,
@@ -647,12 +641,12 @@ mod tests {
     #[test]
     fn packages_rooted_at_one_place_are_refused_before_any_build() {
         let trusted = TrustState::Trusted;
-        let deb = |name: &str| Package {
-            name: name.to_string(),
-            backend: Backend::Deb("https://example.com/a.deb".to_string()),
-            state: trusted,
-            libs: Vec::new(),
-            main: String::new(),
+        let deb = |name: &str| {
+            crate::testutil::package(
+                name,
+                Backend::Deb("https://example.com/a.deb".to_string()),
+                trusted,
+            )
         };
         let tmp = crate::testutil::TmpDir::new();
         let layout = Layout::under(tmp.path());
@@ -764,36 +758,22 @@ mod tests {
     }
 
     fn mise_package(name: &str, token: &str, state: TrustState) -> Package {
-        Package {
-            name: name.to_string(),
-            backend: Backend::Mise(token.to_string()),
-            state,
-            libs: Vec::new(),
-            main: String::new(),
-        }
+        crate::testutil::package(name, Backend::Mise(token.to_string()), state)
     }
 
     fn flake_package(name: &str, reference: &str, state: TrustState) -> Package {
-        Package {
-            name: name.to_string(),
-            backend: Backend::Flake(reference.to_string()),
-            state,
-            libs: Vec::new(),
-            main: String::new(),
-        }
+        crate::testutil::package(name, Backend::Flake(reference.to_string()), state)
     }
 
     fn inline_flake_package(name: &str, content: &str, attr: &str, state: TrustState) -> Package {
-        Package {
-            name: name.to_string(),
-            backend: Backend::FlakeInline {
+        crate::testutil::package(
+            name,
+            Backend::FlakeInline {
                 content: content.to_string(),
                 attr: attr.to_string(),
             },
             state,
-            libs: Vec::new(),
-            main: String::new(),
-        }
+        )
     }
 
     #[test]

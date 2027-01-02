@@ -53,18 +53,18 @@ fn gc_refuses_when_the_session_registry_cannot_be_read() {
 /// throw away builds the config still asks for.
 #[test]
 fn a_lapse_in_trust_does_not_look_like_a_removed_inline_flake() {
-    use crate::config::{Backend, Package};
+    use crate::config::Backend;
     use crate::trust::TrustState;
 
-    let inline = |name: &str, state| Package {
-        name: name.to_string(),
-        backend: Backend::FlakeInline {
-            content: "{ outputs = _: {}; }".to_string(),
-            attr: "default".to_string(),
-        },
-        state,
-        libs: Vec::new(),
-        main: String::new(),
+    let inline = |name: &str, state| {
+        crate::testutil::package(
+            name,
+            Backend::FlakeInline {
+                content: "{ outputs = _: {}; }".to_string(),
+                attr: "default".to_string(),
+            },
+            state,
+        )
     };
 
     let declared = vec![
@@ -73,13 +73,11 @@ fn a_lapse_in_trust_does_not_look_like_a_removed_inline_flake() {
         inline("never-approved", TrustState::Untrusted),
         // A `nix:` package roots as a data-dir out-link, not as `sbx-flake-<name>`; including
         // it here would make the prune keep a root that this set does not own.
-        Package {
-            name: "ripgrep".to_string(),
-            backend: Backend::Nix("ripgrep".to_string()),
-            state: TrustState::Trusted,
-            libs: Vec::new(),
-            main: String::new(),
-        },
+        crate::testutil::package(
+            "ripgrep",
+            Backend::Nix("ripgrep".to_string()),
+            TrustState::Trusted,
+        ),
     ];
 
     assert_eq!(

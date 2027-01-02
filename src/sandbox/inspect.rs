@@ -1692,13 +1692,8 @@ mod tests {
         ];
         for (kind, backend) in kinds {
             let key = prebuilt_pin_key(&backend, "cursor");
-            let package = crate::config::Package {
-                name: "cursor".to_string(),
-                backend,
-                state: crate::trust::TrustState::Trusted,
-                libs: Vec::new(),
-                main: String::new(),
-            };
+            let package =
+                crate::testutil::package("cursor", backend, crate::trust::TrustState::Trusted);
             assert_eq!(Some(key), kind.lock_key(&package), "{}", kind.name());
         }
     }
