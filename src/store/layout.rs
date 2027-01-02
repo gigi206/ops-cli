@@ -668,12 +668,11 @@ pub(crate) fn ensure(layout: &Layout) -> io::Result<()> {
 /// path. Inside-sandbox uses (`PATH`, the loader) keep the logical path.
 ///
 /// **The result is always under the store root**, and this is the one place that says so. A plain
-/// `join` does not constrain anything: a `logical` carrying `..` produced a path outside the store,
-/// and the callers are where that would have mattered — of thirteen in production, five read the
-/// path and **eight are bind sources**. Rather than thirteen checks that could each be forgotten,
-/// the walk resolves the path itself: `.` is dropped, `..` steps back through what has been built,
-/// and a `..` at the top is dropped rather than followed, because the store root *is* the root
-/// here. So a benign `a/../b` still means `b`, and an escape means nothing at all.
+/// `join` does not constrain anything: with a `logical` carrying `..` it makes a path outside the
+/// store, and most callers bind what they are given. Rather than a check in each, which could be
+/// forgotten, the walk resolves the path itself: `.` is dropped, `..` steps back through what has
+/// been built, and a `..` at the top is dropped rather than followed, because the store root *is*
+/// the root here. So a benign `a/../b` still means `b`, and an escape means nothing at all.
 pub(crate) fn physical_path(layout: &Layout, logical: &Path) -> PathBuf {
     use std::path::Component;
     let mut out = layout.store_dir();

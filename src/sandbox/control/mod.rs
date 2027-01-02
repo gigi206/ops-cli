@@ -779,8 +779,7 @@ impl LogVerdict {
     /// the value of the line, because `deny` alone does not say what to change.
     ///
     /// Shared because two views render the same event: `sbx net logs` and the unified `sbx logs`
-    /// feed. They disagreed once, and the disagreement showed as `resolved  example.com:53
-    /// (resolved)` in one of them.
+    /// feed. One that did not ask would show `resolved  example.com:53 (resolved)`.
     pub(crate) fn reason_restates_verdict(self) -> bool {
         matches!(self, LogVerdict::Allow | LogVerdict::Resolved)
     }

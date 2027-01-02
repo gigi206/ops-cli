@@ -446,9 +446,9 @@ pub(crate) fn is_reserved_env_key(key: &str) -> bool {
         // [`overrides`]) and *sets* parts of it into the cage (`SBX_SANDBOX`,
         // `SBX_UPGRADE`, `SBX_TASK_CLI`). Reserving one name at a time would have to be redone
         // for every control variable added later, and a single missed one is the whole hole; the
-        // prefix cannot fall behind. `SBX_UPGRADE` is the concrete case that motivated it: set, it
-        // tells a bundle's install step to re-install rather than honor its own "already there"
-        // guard, so an untrusted project could turn every launch into a re-download.
+        // prefix cannot fall behind. `SBX_UPGRADE` is a concrete case: set, it tells a bundle's
+        // install step to re-install rather than honor its own "already there" guard, so an
+        // untrusted project could turn every launch into a re-download.
         //
         // A prefix, not a substring: `TRAE_SBX_UPDATE` and `HERMES_WEBUI_SBX_GATEWAY` are an app's
         // own variables and stay free.

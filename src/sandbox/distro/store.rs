@@ -650,10 +650,10 @@ fn place(partial: &Path, dir: &Path) -> io::Result<()> {
 /// directory that no launch will ever name, rather than a root filesystem missing half its files.
 /// The name comes from [`partial_staging_name`], which carries this process's pid **and a sequence
 /// number** so two launches provisioning the same image at once each assemble their own, and the
-/// loser of the rename finds the winner's tree already there. The pid alone did not say that: a
-/// single process provisions more than one image — a roll walks every declared one — and two of
-/// those sharing a name meant the second emptied the tree the first was still writing into, since
-/// the staging directory is cleared on the way in. The sequence number is what makes the name this
+/// loser of the rename finds the winner's tree already there. The pid alone would not say that: a
+/// single process provisions more than one image — a roll walks every declared one — and the second
+/// of two that shared a name would empty the tree the first is still writing into, since the
+/// staging directory is cleared on the way in. The sequence number is what makes the name this
 /// *call's* rather than this process's.
 ///
 /// The staging is removed by [`crate::sandbox::gc::force_remove_dir_all`], since the commands of a

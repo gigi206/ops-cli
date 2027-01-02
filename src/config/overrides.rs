@@ -982,16 +982,15 @@ fn overlay_into(mut base: RawConfig, higher: RawConfig) -> RawConfig {
 /// uses ([`crate::config::fspolicy`]): the **larger** window wins. That reads backwards until the
 /// field is read as what it is — how many bytes of a file the content lens examines before letting
 /// the open through — so a bigger number closes *more* files and a smaller one closes fewer, and
-/// taking the minimum would let one tier widen what another had narrowed. `FsPolicy::union` was
-/// corrected to `max` for exactly that reason; this fold, which runs *before* it and decides what
-/// it is handed, kept the `min` and so let a stale ambient `SBX_CONFIG` ceiling beat the one an
-/// invoker typed on the command line — against this module's own precedence rule.
+/// taking the minimum would let one tier widen what another had narrowed. `FsPolicy::union` takes
+/// the `max` for exactly that reason. This fold runs *before* it and decides what it is handed, so
+/// a `min` here would let a stale ambient `SBX_CONFIG` ceiling beat the one an invoker typed on
+/// the command line — against this module's own precedence rule.
 ///
 /// The higher side is **destructured exhaustively** rather than read field by field. A field added
 /// to [`RawFs`] and forgotten here is dropped in silence, and silence on this table means the thing
-/// the invoker asked to close stays open. That has now happened three times (see the test below),
-/// the third being `scan`, which the hand-written list of fields did not mention. Destructuring
-/// makes the fourth a compile error instead of a launch that quietly protects nothing.
+/// the invoker asked to close stays open. Destructuring makes that a compile error instead of a
+/// launch that quietly protects nothing.
 fn union_fs_opt(base: Option<RawFs>, higher: Option<RawFs>) -> Option<RawFs> {
     match (base, higher) {
         (b, None) => b,

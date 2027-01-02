@@ -4864,10 +4864,10 @@ pub(crate) fn lay_proc_rule(
 ///
 /// The write is skipped precisely when nothing changed, which is what [`Written`] already promises
 /// ("nothing was written, so what is attested to is the document as read") and what
-/// [`remove_rule_from`] already does for its own no-op. Writing anyway made an idempotent
+/// [`remove_rule_from`] already does for its own no-op. Writing anyway would make an idempotent
 /// `sbx net allow <rule>` fail on a config the invoker can read but not write — a `--local` project
 /// file in a read-only checkout, a `--global` config in a directory sbx does not own — reporting a
-/// write error for an operation that decided "already present, no change". It also touched the
+/// write error for an operation that decided "already present, no change". It would also touch the
 /// file's mtime and inode on every repeat, for nothing.
 fn commit_rule(
     path: &Path,

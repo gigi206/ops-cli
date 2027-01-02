@@ -883,18 +883,17 @@ pub(crate) struct RawObserve {
 
 /// The `[mise]` table: which build of the mise engine sbx provisions.
 ///
-/// The engine already pins its revision in a lock of its own, separate from the global channel's,
-/// so the two roll forward independently. What this table adds is the other half of that
-/// separation: the *source* the engine's lock tracks, which until now was the global one.
+/// The engine pins its revision in a lock of its own, separate from the global channel's, so the
+/// two roll forward independently. This table is the other half of that separation: the *source*
+/// the engine's lock tracks.
 ///
 /// Global-only, like `[bundle]`. The engine is what installs every `mise:` tool in every cage, so
 /// choosing its build is infrastructure rather than a project's business, and a project — trusted
 /// or not — does not get to redirect it.
 #[derive(Debug, Default, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) struct RawMise {
-    /// Where the engine comes from. Unset follows the global `nixpkgs` source, which is the
-    /// behaviour that predates this table. Three spellings are accepted, and
-    /// `config::is_valid_mise_engine` is where each is checked:
+    /// Where the engine comes from. Unset follows the global `nixpkgs` source. Three spellings are
+    /// accepted, and `config::is_valid_mise_engine` is where each is checked:
     ///
     /// * a channel or branch (`nixos-unstable`) — tracked, and rolled by `sbx upgrade mise`;
     /// * a bare 40-hex revision, or `github:NixOS/nixpkgs/<rev>` — a frozen nixpkgs pin;

@@ -2344,21 +2344,18 @@ const DOC_ABBREVIATIONS: &[&str] = &["e.g.", "i.e.", "etc.", "vs.", "cf."];
 ///
 /// The first guard catches the *victim* — the item left with no prose. This one catches the
 /// *merge*, and it reaches where the other cannot: a struct field, an enum variant, a second summary
-/// line on the same function. Two of the forty-seven severed blocks lived below module level, and
-/// nothing but this would see them come back.
+/// line on the same function.
 ///
 /// What it asserts is that a paragraph break inside a doc block is written as one. A `///` line that
 /// closes a sentence well short of the margin ([`DOC_WRAP`]) ended a paragraph, so a bare `///` has
-/// to follow it before the next paragraph opens. That is already how the crate is written — 1751
-/// separators against the 110 that were missing when this was added — so the rule records existing
-/// practice rather than imposing a new one.
+/// to follow it before the next paragraph opens.
 ///
 /// Markdown structure is exempt: list items and their indented continuations, and anything inside a
 /// fenced block, where a blank line changes what renders rather than how it reads.
 ///
 /// The bound leaves a gap it cannot close: a severed block whose last line happens to land within a
-/// few characters of the margin reads as a wrapped line and passes. That is roughly one in
-/// twenty-five, and the price of a check that is quiet on the other twenty-four.
+/// few characters of the margin reads as a wrapped line and passes. That is the price of a check
+/// that is quiet on every line that is one.
 #[test]
 fn a_paragraph_break_inside_a_doc_comment_is_written_as_one() {
     let list_item = regex::Regex::new(r"^([*+-] |[0-9]+[.)] )").expect("the list pattern compiles");

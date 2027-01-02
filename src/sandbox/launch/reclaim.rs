@@ -83,14 +83,14 @@ pub(crate) fn gc(prune: bool, all: bool, optimise: bool, pal: &crate::style::Pal
     }
 }
 
-/// Prune dead session records and report it (the dedicated housekeeping pass the registry deferred:
-/// an `sbx run` record with no post-exec hook lingered until the next `sbx session ls`). Returns the ids of
-/// projects with a *live* session — hashing each recorded canonical path — so the dead-tree reap
-/// can skip a tree a session still holds without scanning the registry a second time.
+/// Prune dead session records and report it: an `sbx run` has no hook after its exec to take its
+/// own away, and it would stay until the next `sbx session ls`. Returns the ids of projects with a
+/// *live* session — hashing each recorded canonical path — so the dead-tree reap can skip a tree a
+/// session still holds without scanning the registry a second time.
 ///
 /// The unreadable registry leaves through the `Err`, not through an empty set. A set has no way to
-/// say "I could not tell", so returning one turned "I cannot say what is running" into "nothing is
-/// running" for every caller at once — and the callers are the ones that delete. What each does
+/// say "I could not tell", so returning one would turn "I cannot say what is running" into "nothing
+/// is running" for every caller at once — and the callers are the ones that delete. What each does
 /// about it differs, which is why the answer is handed over rather than decided here.
 pub(in crate::sandbox) fn session_housekeeping(
     layout: &crate::store::Layout,

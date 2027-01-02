@@ -3026,7 +3026,7 @@ mod tests {
     #[test]
     fn a_config_that_is_a_fifo_does_not_stall_the_completion() {
         // A Tab reads the config files in front of it, and a cloned repository decides what its
-        // `.sbx.toml` is. A FIFO there held the prompt for good: nothing writes to it, and a
+        // `.sbx.toml` is. A FIFO there would hold the prompt for good: nothing writes to it, and a
         // blocking open waits for a writer.
         let _lock = env_lock();
         let tmp = TmpDir::new();
@@ -3076,9 +3076,8 @@ mod tests {
 
     #[test]
     fn a_config_key_is_offered_to_the_verbs_that_take_it() {
-        // `config get <TAB>` offered the tables of the file and its tasks, which `get` refuses as
-        // not a single value or does not know, and none of the keys it takes; and each verb was
-        // offered the same words, whatever shape of key it takes.
+        // `get` refuses a table of the file, which is not a single value, and a task, which it does
+        // not know; and each verb takes the keys of one shape.
         let _lock = env_lock();
         let tmp = TmpDir::new();
         std::fs::create_dir_all(tmp.join("sbx")).unwrap();
@@ -3121,9 +3120,8 @@ mod tests {
     #[test]
     fn the_keys_offered_are_those_of_the_file_the_line_names() {
         // A key verb reads one file, the project's unless a flag names another, and an `--app` key
-        // in that app's own table. Read off both config files whatever the line said, a key of
-        // the global file was offered to a verb that would read the project's, and `--app` was not
-        // read at all.
+        // in that app's own table. Read off both config files whatever the line says, a key of the
+        // global file would be offered to a verb that reads the project's.
         use config::manage::KeyVerb::{Add, Get, Remove};
         let _lock = env_lock();
         let tmp = TmpDir::new();

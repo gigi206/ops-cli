@@ -83,14 +83,14 @@ impl PendingExec {
     ///
     /// The path is sanitised on the way in, for the reason
     /// [`crate::sandbox::proc_control::ExecRing::push_verdict`] states about the ring beside it: this
-    /// is the **third** producer on that same line-based control wire, and it was the one written
-    /// apart. `dispatch_enforced` renders these as `pending id=… pid=… path={path}` and
-    /// `answered path={path}`, while the client reads the reply with `.lines()` and stops at the
-    /// first bare `ok` — so a newline in a target the cage named (paths may carry one, and this one
-    /// is read out of the cage's own memory) ends the row early and lets what follows read as
-    /// another. A cage could hide a park behind a forged one, or paint rows the operator never had.
-    /// Sanitising is idempotent, so the ring's copy of the same string is unaffected; the verdict
-    /// itself was reached on the raw path, above.
+    /// is the **third** producer on that same line-based control wire. `dispatch_enforced` renders
+    /// these as `pending id=… pid=… path={path}` and `answered path={path}`, while the client reads
+    /// the reply with `.lines()` and stops at the first bare `ok` — so a newline in a target the
+    /// cage named (paths may carry one, and this one is read out of the cage's own memory) would
+    /// end the row early and let what follows read as another: a cage could hide a park behind a
+    /// forged one, or paint rows the operator never had. Sanitising is idempotent, so the ring's
+    /// copy of the same string is unaffected; the verdict itself was reached on the raw path,
+    /// above.
     pub(crate) fn park(&self, notif_fd: libc::c_int, id: u64, pid: u32, path: &str) -> bool {
         use std::os::unix::io::FromRawFd;
         let path = crate::sandbox::sanitize(path);

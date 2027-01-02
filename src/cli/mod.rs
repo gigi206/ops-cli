@@ -41,10 +41,10 @@ use std::process::ExitCode;
 /// Write a whole rendered document to stdout, surviving a reader that has gone away.
 ///
 /// Rust ignores `SIGPIPE`, so a bare `print!` whose write fails **panics**: `sbx config show |
-/// head -1` ended in `failed printing to stdout` and exit 101, on a pipeline the shell reports as
-/// having worked. The verbs that stream (`logs`, `net logs --follow`, `proc live`) have carried
-/// this discipline from the start and say so in [`logs`]'s own module documentation; the verbs
-/// that render one document and return had not, and `config show` is the largest thing sbx prints.
+/// head -1` would end in `failed printing to stdout` and exit 101, on a pipeline the shell reports
+/// as having worked. The verbs that stream (`logs`, `net logs --follow`, `proc live`) hold to the
+/// same rule, which [`logs`]'s own module documentation gives; this is for the verbs that render
+/// one document and return, and `config show` is the largest thing sbx prints.
 ///
 /// A reader that has gone away is the end of the write rather than something to act on, which is
 /// the opposite of what a follow loop must do and right for the same reason: a document is written
@@ -282,11 +282,11 @@ pub(crate) fn reject_extra(path: &[&str], extra: &[OsString]) -> Result<(), Exit
 /// Refuse an **option** standing where a verb's single positional belongs, in the wording
 /// [`reject_extra`] already uses for one standing after it.
 ///
-/// `sbx plugins install --json` took `--json` as the directory to install from and answered
-/// `cannot install plugin: --json is not a plugin`, at exit 1, while `sbx plugins install foo
-/// --json` — the same mistake one token later — was a usage error at exit 2. A verb whose page
-/// documents no option at all should answer both the same way, and a caller that scripts on exit
-/// codes reads 1 as "the command ran and the thing was wrong" rather than "I mistyped".
+/// Without it `sbx plugins install --json` takes `--json` as the directory to install from and
+/// fails at exit 1, while `sbx plugins install foo --json` — the same mistake one token later — is
+/// a usage error at exit 2. A verb whose page documents no option at all answers both the same
+/// way, and a caller that scripts on exit codes reads 1 as "the command ran and the thing was
+/// wrong" rather than "I mistyped".
 ///
 /// A token that is not valid UTF-8 is left alone: it cannot be an option spelling, and the verbs
 /// that care refuse it with a message about the name it failed to be.

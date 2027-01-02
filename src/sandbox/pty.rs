@@ -841,8 +841,8 @@ impl Drop for RawMode {
 ///
 /// `openpty` opens both ends without the flag, and setting it afterwards leaves a window: the
 /// supervisor runs other threads by then (the egress proxy's, the port forwarder's), and a
-/// process one of them started in that window carried a copy of the slave through its `exec`,
-/// holding the session's terminal for as long as it ran, or of the master, with the terminal's
+/// process one of them starts in that window carries a copy of the slave through its `exec`,
+/// holding the session's terminal for as long as it runs, or of the master, with the terminal's
 /// whole stream. The master comes from `posix_openpt` with the flag, and the slave from the master
 /// itself (`TIOCGPTPEER`, Linux 4.13) with the flag in the same call; a kernel without that
 /// request opens it by name instead, flag included. The child's `login_tty` puts the slave on its

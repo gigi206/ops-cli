@@ -476,8 +476,8 @@ fn split_for_flag(args: &[OsString]) -> Result<(Option<Held>, Vec<OsString>), St
 ///
 /// The `--json` twin of [`split_session_flags`], and it exists for that function's own reason
 /// rather than to save six lines: a bare `--` ends the options here too, so a verb that takes a
-/// positional cannot lose it to a flag spelled after the terminator. Reading the flag with a bare
-/// `any()` over the whole argv is precisely the shape that bug took the first time.
+/// positional cannot lose it to a flag spelled after the terminator, as it would to a bare `any()`
+/// over the whole argv.
 ///
 /// For the verbs whose arguments are already walked in a loop (`sbx proc ls`, `sbx bundle`,
 /// `sbx net rules`) the loop keeps reading its own `--json` arm: this is for the ones that have no

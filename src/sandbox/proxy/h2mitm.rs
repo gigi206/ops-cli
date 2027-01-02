@@ -4926,12 +4926,11 @@ mod tests {
 
     /// A `401` from an injection target re-resolves the credential on this plane too.
     ///
-    /// Both HTTP/1.1 planes have done this since the refresher existed, beside their own
-    /// `set_status`. This one recorded the status and stopped there, so a token that went stale
-    /// mid-session stayed stale for every later h2 stream while the very same credential refreshed
-    /// on the other two. The refused stream itself is already lost — its head reached the cage
-    /// before the status was read — so what is asserted is the credential state, which is what the
-    /// *next* stream would carry.
+    /// Both HTTP/1.1 planes do so beside their own `set_status`. Were this one to record the status
+    /// and stop there, a token that goes stale mid-session would stay stale for every later h2
+    /// stream while the very same credential is renewed on the other two. The refused stream itself
+    /// is already lost — its head reached the cage before the status was read — so what is asserted
+    /// is the credential state, which is what the *next* stream would carry.
     ///
     /// The two negative arms are what keep the gate from being satisfied by refreshing on
     /// everything: a `200` says nothing about the credential, and a `401` from a host sbx injects

@@ -1612,8 +1612,8 @@ mod tests {
         );
     }
 
-    /// The `#!` grammar this walk reads is the kernel's own, so each arm here was measured against
-    /// a real `execve` before it was written down.
+    /// The `#!` grammar this walk reads is the kernel's own: each arm here is what a real `execve`
+    /// makes of the line.
     #[test]
     fn a_shebang_line_names_its_interpreter_and_one_argument() {
         use ScriptHead::{Interpreter, NotScript, Unsettled};
@@ -1627,7 +1627,7 @@ mod tests {
             shebang_interpreter(b"#!/bin/sh\necho hi\n"),
             interp("/bin/sh")
         );
-        // Spaces and tabs between `#!` and the path are skipped, both measured.
+        // Spaces and tabs between `#!` and the path are skipped.
         assert_eq!(shebang_interpreter(b"#! /bin/sh\n"), interp("/bin/sh"));
         assert_eq!(shebang_interpreter(b"#!\t/bin/sh\n"), interp("/bin/sh"));
         // One argument may follow, blanks inside it and all: `env` is the interpreter here.
@@ -1650,7 +1650,7 @@ mod tests {
                 head.escape_ascii()
             );
         }
-        // A NUL cuts the line exactly as a newline does, which is what the kernel was seen to do.
+        // A NUL cuts the line exactly as a newline does.
         assert_eq!(shebang_interpreter(b"#!/bin/sh\0-x\n"), interp("/bin/sh"));
         // A last line with no newline at all is still a whole line: the file ended it.
         assert_eq!(shebang_interpreter(b"#!/bin/sh"), interp("/bin/sh"));
