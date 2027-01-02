@@ -23,7 +23,8 @@ export BFL_API_KEY=…
 - **Host:** `api.bfl.ai` — the global endpoint (regional variants
   `api.eu.bfl.ai` / `api.us.bfl.ai`, same header, separate blocks). Generation
   is async: submit `POST /v1/flux-2-…`, then poll the **`polling_url`** given
-  in the response — the same `x-key` applies there.
+  in the response, with the same `x-key`. Where that address is on a regional
+  host, it takes that host's own block: this one covers `api.bfl.ai` alone.
 - **Header is `x-key`, not `Authorization`:** the official API takes the key
   in the `x-key` request header, so this page uses `header = "x-key"` with
   `type = "raw"` (no `Bearer` prefix is applied). This is the provider-making

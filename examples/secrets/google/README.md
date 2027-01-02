@@ -29,7 +29,7 @@ export GEMINI_API_KEY=…
 sbx run -- curl -sS -w '\n%{http_code}\n' https://generativelanguage.googleapis.com/v1beta/models
 ```
 
-A `200` with the model listing means the header arrived. A `401` means it did not, or that the key
-is not a valid one: check the filtering posture, then the key. An answer that says
+A `200` with the model listing means the header arrived. A `403` means it did not: check the
+filtering posture. A `400` means it did, with a key that is not a valid one. An answer that says
 `sbx egress refused this request` is sbx's own, not the service's: the allowlist does not reach
 the host (see the shared page).
