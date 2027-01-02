@@ -2657,41 +2657,6 @@ fn plugins_install_refuses_a_path_that_is_not_a_plugin() {
     );
 }
 
-/// Whether `git` is on PATH, so the publish→clone→install end-to-end can run (it clones a
-/// `file://` store the publish produced). Absent → the test skips rather than fails.
-fn git_available() -> bool {
-    common::git()
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-}
-
-/// Run a git subcommand in `dir` under an identity of its own, held from the host's git as
-/// [`common::git`] says. Asserts success.
-///
-/// git's output is captured and carried by the failure, which is located at the line that called
-/// this. Inherited, it reached the test binary's own stderr, outside the report of the test that
-/// failed.
-#[track_caller]
-fn git_in(dir: &Path, args: &[&str]) {
-    let out = common::git()
-        .arg("-C")
-        .arg(dir)
-        .args(["-c", "user.email=t@t", "-c", "user.name=t"])
-        .args(["-c", "init.defaultBranch=main"])
-        .args(args)
-        .output()
-        .expect("spawn git");
-    assert!(
-        out.status.success(),
-        "git {args:?} failed ({}):\n{}{}",
-        out.status,
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
-
 /// The producing side feeds the consuming side through a *real* git clone: `sbx plugins store
 /// publish` signs a plugin tree, the operator commits exactly that tree, and `store add`/`store
 /// install` fetch it via `file://`. This is the only proof the signed format survives a clone —
@@ -2700,7 +2665,7 @@ fn git_in(dir: &Path, args: &[&str]) {
 /// refuse. Skips, never fails, when git is absent.
 #[test]
 fn publish_then_add_and_install_through_a_real_clone() {
-    if !git_available() {
+    if !common::git_works() {
         skip_incapable!("skipping publish e2e: git is not available");
         return;
     }
@@ -2740,9 +2705,9 @@ fn publish_then_add_and_install_through_a_real_clone() {
     );
 
     // Commit exactly the published tree — the operator's step.
-    git_in(&repo, &["init", "-q"]);
-    git_in(&repo, &["add", "-A"]);
-    git_in(&repo, &["commit", "-q", "-m", "store"]);
+    common::git_run(&repo, &["-c", "init.defaultBranch=main", "init", "-q"]);
+    common::git_run(&repo, &["add", "-A"]);
+    common::git_run(&repo, &["commit", "-q", "-m", "store"]);
     let url = common::file_url(&repo);
 
     // Add via a real clone: trust-on-first-use reads the shipped `pubkey` and verifies the cloned
@@ -8302,7 +8267,6 @@ fn spawn_onto(
     let said =
         std::fs::File::create(said).unwrap_or_else(|e| panic!("create {}: {e}", said.display()));
     p.cmd(args)
-        .env_remove("SBX_DATA_DIR")
         .stdin(std::process::Stdio::null())
         .stdout(stdout)
         .stderr(said)
