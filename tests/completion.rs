@@ -643,9 +643,11 @@ fn a_flag_completed_with_no_value_against_it_is_one_the_verb_refuses_there() {
             .current_dir(dir.path())
             .env("XDG_CONFIG_HOME", dir.join("config"))
             .env("XDG_DATA_HOME", dir.join("data"))
-            .env("XDG_STATE_HOME", dir.join("state"))
-            .stdin(std::process::Stdio::null());
-        command.output().expect("spawn sbx")
+            .env("XDG_STATE_HOME", dir.join("state"));
+        // A flag read where it is refused today would run its verb, and one of them serves until it
+        // is stopped.
+        common::procs::output_within(&mut command, Duration::from_secs(60))
+            .unwrap_or_else(|| panic!("`sbx {}` did not end", words.join(" ")))
     };
     let offered = |path: &[&str], cursor: &[&str]| -> Vec<String> {
         let out = run(&[&["__complete", "--"], path, cursor].concat());

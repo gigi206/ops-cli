@@ -946,6 +946,65 @@ fn doctor_reports_the_locked_channel_revision() {
     );
 }
 
+/// A pinned base image is reported by its locator, its digest and whether its tree is there, the
+/// tree of one built upon it being found under the name the store gives it. A pin that cannot be
+/// read is a warning naming the file, and a machine with none has no such line.
+#[test]
+fn doctor_reports_the_pinned_base_image() {
+    let data = TmpDir::new("dr");
+    let sbx_dir = data.path().join("sbx");
+    std::fs::create_dir_all(&sbx_dir).unwrap();
+    let report = || {
+        let out = sbx()
+            .arg("doctor")
+            .env("XDG_DATA_HOME", data.path())
+            .output()
+            .expect("spawn sbx doctor");
+        verdict(&out);
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let named = |report: &str| {
+        reported(report)
+            .iter()
+            .filter(|check| detail(check.text, "distro").is_some())
+            .count()
+    };
+    assert_eq!(named(&report()), 0, "nothing is pinned");
+
+    let lock = sbx_dir.join("distro.lock");
+    let digest = "0123456789abcdef".repeat(4);
+    for (key, tree) in [
+        (format!("sha256:{digest}"), format!("sha256-{digest}")),
+        (
+            format!("derived:sha256:{digest}"),
+            format!("derived-sha256-{digest}"),
+        ),
+    ] {
+        std::fs::write(&lock, format!("oci:demo.test/base:1\n{key}\n")).unwrap();
+        let rootfs = sbx_dir.join("distro").join(tree).join("rootfs");
+        for state in ["not unpacked — fetched on the next launch", "unpacked"] {
+            let text = report();
+            let check = the_check(&text, "distro");
+            assert_eq!(
+                (check.tag, detail(check.text, "distro")),
+                (
+                    "ok",
+                    Some(&format!("oci:demo.test/base:1 @ 0123456 ({state})")[..])
+                ),
+                "{key}"
+            );
+            std::fs::create_dir_all(&rootfs).unwrap();
+        }
+    }
+
+    std::fs::remove_file(&lock).unwrap();
+    std::fs::create_dir(&lock).unwrap();
+    let text = report();
+    let check = the_check(&text, "distro");
+    assert_eq!(check.tag, "warn");
+    assert!(check.text.contains("distro.lock"), "{}", check.text);
+}
+
 #[test]
 fn no_arguments_is_a_usage_error() {
     let out = sbx().output().expect("spawn sbx");
