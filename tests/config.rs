@@ -8008,46 +8008,115 @@ fn bundle_rm_refuses_an_absent_name_and_a_bad_one() {
 /// would hand a consumer text where a document was asked for. Parsing the output is the assertion,
 /// so a verb that prints a document *and* a stray line fails too.
 ///
-/// The list is written out rather than derived from the help table: deriving it would make this
-/// test agree with whatever the table says, and the table is the thing a new verb is added to.
+/// The list is written out rather than derived from the help: a verb whose page offers the option
+/// is in it or in [`JSON_ASKED_ELSEWHERE`], and the test below says which one is in neither.
 #[test]
 fn every_listing_verb_that_offers_json_emits_a_document_even_when_empty() {
     let p = Project::new("jsonparity");
-    for verb in [
-        vec!["session", "ls"],
-        vec!["app", "list"],
-        vec!["proc", "rules"],
-        vec!["proc", "pending"],
-        vec!["secret", "list"],
-        vec!["plugins", "list"],
-        vec!["plugins", "store", "list"],
-        vec!["bundle"],
-        vec!["net", "rules"],
-        vec!["net", "groups"],
-        vec!["net", "logs"],
-        vec!["net", "pending"],
-        vec!["net", "stats"],
-        vec!["projects", "list"],
-        vec!["store"],
-        vec!["config", "show"],
-    ] {
-        let mut args = verb.clone();
-        args.push("--json");
+    for verb in JSON_WITH_NOTHING_TO_LIST {
+        let args: Vec<&str> = verb.split(' ').chain(["--json"]).collect();
         let out = p.run(&args);
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(
             out.status.success(),
-            "`sbx {} --json` failed: {}",
-            verb.join(" "),
+            "`sbx {verb} --json` failed: {}",
             String::from_utf8_lossy(&out.stderr)
         );
         serde_json::from_str::<serde_json::Value>(&stdout).unwrap_or_else(|e| {
-            panic!(
-                "`sbx {} --json` did not emit a JSON document ({e}):\n{stdout}",
-                verb.join(" ")
-            )
+            panic!("`sbx {verb} --json` did not emit a JSON document ({e}):\n{stdout}")
         });
     }
+}
+
+/// The verbs that answer with a document where there is nothing to list.
+const JSON_WITH_NOTHING_TO_LIST: &[&str] = &[
+    "app list",
+    "bundle",
+    "config check",
+    "config show",
+    "net groups",
+    "net logs",
+    "net pending",
+    "net rules",
+    "net stats",
+    "path",
+    "plugins list",
+    "plugins store list",
+    "plugins verify",
+    "proc pending",
+    "proc rules",
+    "projects list",
+    "secret check",
+    "secret list",
+    "session ls",
+    "storage status",
+    "store",
+];
+
+/// The verbs that offer `--json` and have no such answer, each with what it waits for instead.
+const JSON_ASKED_ELSEWHERE: &[(&str, &[&str])] = &[
+    (
+        "a name, a path or an address",
+        &[
+            "app show",
+            "plugins info",
+            "plugins store info",
+            "projects show",
+            "test fs",
+            "test net",
+            "test proc",
+        ],
+    ),
+    (
+        "a live session, or the record of one",
+        &[
+            "fs logs",
+            "logs",
+            "proc live",
+            "proc logs",
+            "proc ls",
+            "ssh-agent logs",
+            "task list",
+            "task logs",
+            "task result",
+            "task run",
+            "task secrets",
+            "task show",
+            "task status",
+        ],
+    ),
+    ("what this host can do", &["doctor"]),
+    ("the package index", &["search"]),
+    ("the one that stops it", &["net live"]),
+    ("`--dry-run`", &["plugins upgrade"]),
+];
+
+/// A verb whose page offers `--json` is asked for its document where there is nothing to list, or
+/// is named with what it has to be given first.
+#[test]
+fn a_verb_that_offers_json_is_asked_for_it_with_nothing_to_list_or_says_what_it_waits_for() {
+    let mut offered: Vec<String> = Vec::new();
+    for path in common::page_paths() {
+        let args: Vec<&str> = std::iter::once("help")
+            .chain(path.iter().map(String::as_str))
+            .collect();
+        let page = common::stdout_of(&common::output_ok(&mut common::sbx_command(&args)));
+        if page
+            .lines()
+            .any(|line| line.trim_start().starts_with("--json"))
+        {
+            offered.push(path.join(" "));
+        }
+    }
+    offered.sort_unstable();
+    let elsewhere = JSON_ASKED_ELSEWHERE.iter().flat_map(|(_, verbs)| *verbs);
+    let mut listed: Vec<&str> = JSON_WITH_NOTHING_TO_LIST
+        .iter()
+        .chain(elsewhere)
+        .copied()
+        .collect();
+    listed.sort_unstable();
+    assert_eq!(offered, listed);
 }
 
 /// Run `sbx <args>` with its standard output a [`closed_pipe`].
