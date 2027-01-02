@@ -309,6 +309,24 @@ fn each_kind_of_test_completes_its_own_flags() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// Each verb of `plugins` that answers a document offers the flag that asks for it.
+#[test]
+fn the_plugin_verbs_complete_their_json_flag() {
+    for (path, want) in [
+        (&["plugins", "verify"][..], &["--help", "--json"][..]),
+        (&["plugins", "upgrade"], &["--dry-run", "--help", "--json"]),
+        (&["plugins", "store", "info"], &["--help", "--json"]),
+    ] {
+        let listed = stdout_of(&sbx(&[&["__complete", "--"], path, &["--"]].concat()));
+        let mut offered: Vec<&str> = listed
+            .lines()
+            .filter_map(|line| line.split('\t').next())
+            .collect();
+        offered.sort();
+        assert_eq!(offered, want, "behind `{}`", path.join(" "));
+    }
+}
+
 /// Each listing of the task plane offers `--json` beside its other flags, and `stop`, which lists
 /// nothing, does not.
 #[test]

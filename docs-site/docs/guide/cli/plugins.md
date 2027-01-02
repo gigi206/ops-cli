@@ -29,8 +29,8 @@ See also: [Plugins](../plugins/) · [Signed plugin stores](../plugins/stores) ·
 | `info <scheme\|name>` \[`--json`\] | show a plugin's manifest, sandbox grant, and origin |
 | `install <dir>` | install a local plugin directory (`<data>/plugins/<name>`); the built-in schemes are always present, not installed |
 | `rm <name>...` | remove installed plugins of any kind; several names may be given, each removed on its own |
-| `verify [name]` | check installed plugins against the digest recorded at install |
-| `upgrade [name] [--dry-run]` | replace installed plugins with what their store lists now |
+| `verify [name]` \[`--json`\] | check installed plugins against the digest recorded at install |
+| `upgrade [name] [--dry-run]` \[`--json`\] | replace installed plugins with what their store lists now |
 
 `install` is a deliberate user act (an agent in the cage cannot run it); the staged
 copy is validated exactly as the launcher will and refused, fail-closed, on any flaw.
@@ -61,7 +61,8 @@ line or a line separator, in the `exec` path, a grant path, a `[broker.<name>] a
 `[plugin.<name>] env` value or a file name an integrity error quotes, is written out as an escape
 (`\x1b`, `\u{202e}`, `\u{2028}`, a line break as `\x0a`).
 
-`--json` on `list`, `info` and `store list` emits a document instead of the listing. `list` keeps
+`--json` on `list`, `info`, `verify`, `upgrade --dry-run`, `store list` and `store info` emits a
+document instead of the listing, with the exit code the listing has. `list` keeps
 one array per kind rather than flattening them, because the distinction is load-bearing: a
 `scheme://` reaches a resolver and never a broker. `info` carries the sandbox grant whole, which is
 the reason that verb exists, and for a broker or a signer what its own page adds, under `broker` or
@@ -74,7 +75,40 @@ standard error: why a directory is left out, and what an installed plugin is loa
 scheme or a name several plugins claim, `info` emits `"kind": "conflict"` with their directories
 under `plugins`, and exits 1.
 
-`store list` gives each store's `url` and pinned `key`, and marks an unconfirmed key as a field
+Under `host`, `info` gives what this machine has for the plugin, apart from what its manifest asks:
+
+| Key | Value |
+|---|---|
+| `programs` | each `program` the grant names, the `path` it is found at and whether that is `from` the `PATH` or `provisioned`, and the attribute the config has `configured` for it. A program found nowhere has a null `path` and a null `from`; with an attribute, it is configured and not built yet |
+| `config_known` | `false` when the config could not be read: the two lists below are then empty for that reason |
+| `env` | each variable of `[plugin.<name>] env`, by `name` and `value` |
+| `programs_configured` | each entry of `[plugin.<name>] programs`, by `program` and `locator` |
+
+An entry of the last two that a launch leaves out says why in `ignored`, which is null otherwise.
+
+`verify` gives each plugin under `plugins`, by its `name`, with its `integrity` and its `origin` as
+`list` has them, and in `why` the error of an `unreadable` tree. `all_read` is false when a plugin
+directory could not be read.
+
+`upgrade --dry-run` gives the same two keys, and for each plugin what an upgrade would find:
+
+| `state` | The plugin |
+|---|---|
+| `installed` | is the build its store lists |
+| `other-build` | would be replaced by another build, the one its store lists |
+| `changed` | is the build its store lists with files changed since, and would be put back |
+| `unknown` | cannot be compared, for the reason in `why` |
+| `no-store` | came from no store, and has nothing to be upgraded from |
+
+Beside it are the `store` and the revision (`rev`) it is compared with, the installed `version`
+and the `listed_version`, whether its files changed (`files_changed`), and whether the store is
+signed by another key now (`other_key`). `held` is true for a plugin a bare `upgrade` leaves as it
+is for that key. For one that would be replaced, `gains` and `refused` are those of `store list`,
+below. What was not compared is null. `--json` without `--dry-run` is refused: the document is
+about what an upgrade would do, and an upgrade that does it builds programs on the way.
+
+`store list` gives each store under `stores`, and `store info` the one it is asked for, as the
+document itself. Each has its `url` and pinned `key`, and marks an unconfirmed key as a field
 rather than as the `[key not confirmed elsewhere]` bracket. As in every listing, the `url` leaves out
 a user name or a password it holds. It lists no stores as an empty array rather than as the line
 telling you how to add one, and `--installed` keeps the entries the listing keeps. For a store
@@ -150,7 +184,7 @@ sbx plugins store update [name]
 sbx plugins store install <store> <plugin>
 sbx plugins store verify <name> --key <hex|@file>
 sbx plugins store rekey <name> (--key <hex|@file> | --trust) [--yes]
-sbx plugins store info <name>
+sbx plugins store info <name> [--json]
 sbx plugins store rm <name>
 sbx plugins store publish <dir> --key <key-file> [--rev <n>]
 ```

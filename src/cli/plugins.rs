@@ -54,19 +54,20 @@ pub(crate) fn plugins_cmd(args: &[OsString]) -> ExitCode {
         Some("rm") => plugins_remove(&args[1..]),
         Some("upgrade") => plugins_upgrade(&args[1..]),
         Some("verify") => {
-            match crate::cli::reject_option_as_name(&["plugins", "verify"], args.get(1)).and_then(
-                |()| crate::cli::reject_extra(&["plugins", "verify"], args.get(2..).unwrap_or(&[])),
+            let (json, rest) = crate::split_json_flag(&args[1..]);
+            match crate::cli::reject_option_as_name(&["plugins", "verify"], rest.first()).and_then(
+                |()| crate::cli::reject_extra(&["plugins", "verify"], rest.get(1..).unwrap_or(&[])),
             ) {
                 Err(code) => code,
                 // A name that is not text is refused by name: folded into `None` it would read as
                 // "no name given", which this verb answers by verifying every installed plugin —
                 // so an unrelated modified tree would report as the named one having changed.
-                Ok(()) => match args.get(1).map(|a| a.to_str()) {
+                Ok(()) => match rest.first().map(|a| a.to_str()) {
                     Some(None) => {
                         diag::error("sbx: plugins verify: argument is not valid UTF-8");
                         ExitCode::from(2)
                     }
-                    given => plugins_verify(given.flatten()),
+                    given => plugins_verify(given.flatten(), json),
                 },
             }
         }
@@ -1280,15 +1281,16 @@ fn plugins_store(args: &[OsString]) -> ExitCode {
         Some("verify") => plugins_store_verify(&args[1..]),
         Some("rekey") => plugins_store_rekey(&args[1..]),
         Some("info") => {
-            match crate::cli::reject_option_as_name(&["plugins", "store", "info"], args.get(1))
+            let (json, rest) = crate::split_json_flag(&args[1..]);
+            match crate::cli::reject_option_as_name(&["plugins", "store", "info"], rest.first())
                 .and_then(|()| {
                     crate::cli::reject_extra(
                         &["plugins", "store", "info"],
-                        args.get(2..).unwrap_or(&[]),
+                        rest.get(1..).unwrap_or(&[]),
                     )
                 }) {
                 Err(code) => code,
-                Ok(()) => plugins_store_info(args.get(1).and_then(|a| a.to_str())),
+                Ok(()) => plugins_store_info(rest.first().and_then(|a| a.to_str()), json),
             }
         }
         Some("rm") => {
@@ -1905,11 +1907,11 @@ fn plugins_store_install(args: &[OsString]) -> ExitCode {
     }
 }
 
-/// `sbx plugins store info <name>`: a configured remote store in detail — its origin URL, the
-/// pinned public key, the accepted catalogue revision, and each plugin it lists. Reads only the
+/// `sbx plugins store info <name> [--json]`: a configured remote store in detail — its origin URL,
+/// the pinned public key, the accepted catalogue revision, and each plugin it lists. Reads only the
 /// owner-only cache (trusted by location): no fetch, no network. What it lists is the answer, so a
 /// catalogue that cannot be read fails it.
-fn plugins_store_info(name: Option<&str>) -> ExitCode {
+fn plugins_store_info(name: Option<&str>, json: bool) -> ExitCode {
     let Some(name) = name else {
         diag::error(&format!(
             "sbx: usage: {}",
@@ -1928,6 +1930,21 @@ fn plugins_store_info(name: Option<&str>) -> ExitCode {
             return store_failure(&layout, name);
         }
     };
+    let catalogue = stores::cached_catalogue(&layout, name);
+    if json {
+        let installed = InstalledIndex::scan(&layout);
+        let doc = store_document(&layout, &cfg, &catalogue, &installed, false);
+        if let Err(code) = crate::print_json("plugins store info", &doc) {
+            return code;
+        }
+        return match catalogue {
+            Ok(_) => ExitCode::SUCCESS,
+            Err(why) => {
+                diag::error(&format!("sbx: store '{name}': {why}"));
+                ExitCode::FAILURE
+            }
+        };
+    }
 
     let pal = style::Palette::for_stream(std::io::stdout().is_terminal());
     let (h, n, dim, r) = (pal.head, pal.name, pal.dim, pal.reset);
@@ -1949,7 +1966,7 @@ fn plugins_store_info(name: Option<&str>) -> ExitCode {
         outln!("  trust:    a key you supplied out of band, pinned");
     }
     outln!("  revision: {}", cfg.locked_rev);
-    match stores::cached_catalogue(&layout, name) {
+    match catalogue {
         Ok(cat) if cat.plugins.is_empty() => outln!("  plugins:  (none)"),
         Ok(cat) => {
             // The same rows `store list` prints, including which are already in place and what
@@ -2379,6 +2396,75 @@ fn listed_from_catalogue(cat: &catalogue::Catalogue) -> Vec<Listed<'_>> {
         .collect()
 }
 
+/// One configured store as a document: what it is, and each plugin its catalogue lists with how it
+/// stands on this machine. `only_installed` keeps the entries in place from it.
+fn store_document(
+    layout: &store::Layout,
+    cfg: &stores::Configured,
+    catalogue: &Result<catalogue::Catalogue, String>,
+    installed: &InstalledIndex,
+    only_installed: bool,
+) -> serde_json::Value {
+    let name = cfg.name.as_str();
+    let entries: Vec<serde_json::Value> = match catalogue {
+        Ok(cat) => listed_from_catalogue(cat)
+            .iter()
+            .filter(|e| !only_installed || e.in_place_from(name, installed))
+            .map(|e| {
+                // An entry nothing known stands in the way of may still be held by a plugin that
+                // could not be read.
+                let standing = installed.standing(e.name, e.scheme, e.version, e.sha256, name);
+                let untold = !installed.whole && standing == Standing::Free;
+                let standing = (!untold).then_some(standing);
+                let told = standing.as_ref().map(Standing::told);
+                let other = matches!(standing, Some(Standing::OtherBuild(_)));
+                let gains = other.then(|| stores::gains_ahead(layout, name, e.name));
+                let held = installed.by_name.get(e.name);
+                // Told of the build it was as well: files that changed are put back from the store,
+                // whose key is then the one the plugin comes under.
+                let here = other || standing == Some(Standing::Installed);
+                let other_key = here.then(|| held.is_some_and(|held| held.other_key));
+                serde_json::json!({
+                    "name": e.name,
+                    "kind": e.kind.token(),
+                    "scheme": e.scheme,
+                    "version": e.version.map(plugins::shown_version),
+                    "description": e.description.map(plugins::shown_description),
+                    "sha256": e.sha256,
+                    "state": told.map(|(state, _)| state),
+                    "why": told.and_then(|(_, why)| why),
+                    "other_key": other_key,
+                    "gains": gains.as_ref().and_then(|gains| gains.as_ref().ok()),
+                    "refused": gains.as_ref().and_then(|gains| gains.as_ref().err()),
+                })
+            })
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    serde_json::json!({
+        "name": name,
+        "url": stores::shown_url(&cfg.url),
+        "key": catalogue::to_hex(&cfg.pubkey),
+        "locked_rev": cfg.locked_rev,
+        // The human listing marks this `[key not confirmed elsewhere]`; the field says the same
+        // thing without the bracket, because it is the one fact here a consumer might gate on.
+        "key_unconfirmed": cfg.tofu,
+        "catalogue_readable": catalogue.is_ok(),
+        "catalogue_error": catalogue.as_ref().err(),
+        // Null when what the store lists is not known.
+        "delisted": catalogue.as_ref().ok().map(|catalogue| installed
+            .delisted(name, catalogue)
+            .map(|(name, plugin)| serde_json::json!({
+                "name": name,
+                "version": plugin.version.as_deref().map(plugins::shown_version),
+                "why": plugin.withdrawn(),
+                "other_key": plugin.other_key,
+            }))
+            .collect::<Vec<_>>()),
+        "plugins": entries,
+    })
+}
+
 /// The body of `store list`. `only_installed` keeps just the entries in place from the source being
 /// listed, for answering "what do I actually have from here" without reading past everything on
 /// offer. The sources themselves are still all shown: a store with nothing installed says so,
@@ -2468,65 +2554,13 @@ fn plugins_store_list(only_installed: bool, only_store: Option<&str>, json: bool
                 unread = true;
                 diag::warn(&format!("store '{name}': {why}"));
             }
-            let entries: Vec<serde_json::Value> = match &catalogue {
-                Ok(cat) => listed_from_catalogue(cat)
-                    .iter()
-                    .filter(|e| !only_installed || e.in_place_from(name, &installed))
-                    .map(|e| {
-                        // An entry nothing known stands in the way of may still be held by a plugin
-                        // that could not be read.
-                        let standing =
-                            installed.standing(e.name, e.scheme, e.version, e.sha256, name);
-                        let standing =
-                            (!(untold && standing == Standing::Free)).then_some(standing);
-                        let told = standing.as_ref().map(Standing::told);
-                        let other = matches!(standing, Some(Standing::OtherBuild(_)));
-                        let gains = other.then(|| stores::gains_ahead(&layout, name, e.name));
-                        let held = installed.by_name.get(e.name);
-                        // Told of the build it was as well: files that changed are put back
-                        // from the store, whose key is then the one the plugin comes under.
-                        let here = other || standing == Some(Standing::Installed);
-                        let other_key = here.then(|| held.is_some_and(|held| held.other_key));
-                        serde_json::json!({
-                            "name": e.name,
-                            "kind": e.kind.token(),
-                            "scheme": e.scheme,
-                            "version": e.version.map(plugins::shown_version),
-                            "description": e.description.map(plugins::shown_description),
-                            "sha256": e.sha256,
-                            "state": told.map(|(state, _)| state),
-                            "why": told.and_then(|(_, why)| why),
-                            "other_key": other_key,
-                            "gains": gains.as_ref().and_then(|gains| gains.as_ref().ok()),
-                            "refused": gains.as_ref().and_then(|gains| gains.as_ref().err()),
-                        })
-                    })
-                    .collect(),
-                Err(_) => Vec::new(),
-            };
-            stores_out.push(serde_json::json!({
-                "name": name,
-                "url": stores::shown_url(&cfg.url),
-                "key": catalogue::to_hex(&cfg.pubkey),
-                "locked_rev": cfg.locked_rev,
-                // The human listing marks this `[key not confirmed elsewhere]`; the field says the
-                // same thing without the bracket, because it is the one fact here a consumer might
-                // gate on.
-                "key_unconfirmed": cfg.tofu,
-                "catalogue_readable": catalogue.is_ok(),
-                "catalogue_error": catalogue.as_ref().err(),
-                // Null when what the store lists is not known.
-                "delisted": catalogue.as_ref().ok().map(|catalogue| installed
-                    .delisted(name, catalogue)
-                    .map(|(name, plugin)| serde_json::json!({
-                        "name": name,
-                        "version": plugin.version.as_deref().map(plugins::shown_version),
-                        "why": plugin.withdrawn(),
-                        "other_key": plugin.other_key,
-                    }))
-                    .collect::<Vec<_>>()),
-                "plugins": entries,
-            }));
+            stores_out.push(store_document(
+                &layout,
+                &cfg,
+                &catalogue,
+                &installed,
+                only_installed,
+            ));
         }
         if let Err(code) = crate::print_json(
             "plugins store list",
@@ -2796,14 +2830,24 @@ fn tell_gains(lead: &str, gains: &[String], pal: &style::Palette) {
     }
 }
 
-/// The plugin the arguments of `upgrade` name and whether they ask for a dry run, or the usage exit
-/// having said what they do not.
-fn parse_upgrade_args(args: &[OsString]) -> Result<(Option<&str>, bool), ExitCode> {
+/// What the arguments of `upgrade` ask for.
+#[derive(Debug, PartialEq, Eq)]
+struct UpgradeAsk<'a> {
+    /// The plugin they name, or every one installed from a store.
+    name: Option<&'a str>,
+    dry_run: bool,
+    /// The dry run as a document.
+    json: bool,
+}
+
+/// What the arguments of `upgrade` ask for, or the usage exit having said what they do not.
+fn parse_upgrade_args(args: &[OsString]) -> Result<UpgradeAsk<'_>, ExitCode> {
     let mut name: Option<&str> = None;
-    let mut dry_run = false;
+    let (mut dry_run, mut json) = (false, false);
     for a in args {
         match a.to_str() {
             Some("--dry-run") => dry_run = true,
+            Some("--json") => json = true,
             Some(tok) if !tok.starts_with('-') && name.is_none() => name = Some(tok),
             other => {
                 diag::error(&format!(
@@ -2818,11 +2862,141 @@ fn parse_upgrade_args(args: &[OsString]) -> Result<(Option<&str>, bool), ExitCod
             }
         }
     }
-    Ok((name, dry_run))
+    // The document tells what an upgrade would do. One that does it builds programs, whose output
+    // would share the stream with it.
+    if json && !dry_run {
+        diag::error("sbx: plugins upgrade: `--json` goes with `--dry-run`");
+        diag::note(&format!(
+            "usage: {}",
+            help::synopsis_of(&["plugins", "upgrade"])
+        ));
+        return Err(ExitCode::from(2));
+    }
+    Ok(UpgradeAsk {
+        name,
+        dry_run,
+        json,
+    })
 }
 
-/// `sbx plugins upgrade [<name>] [--dry-run]`: replace installed plugins with what their store
-/// lists now. Bare, it considers every plugin installed from a store, like `store update`.
+/// What an upgrade finds of one installed plugin.
+enum Due {
+    /// It came from no store: there is nothing to upgrade it from.
+    NoStore,
+    /// It cannot be compared ([`StoreVerdict::unknown`]).
+    Unknown(StoreVerdict),
+    /// It is the build its store lists.
+    Current(StoreVerdict),
+    /// It would be replaced: its store lists another build, or its files are not the ones that were
+    /// installed any more (`changed`).
+    Stale {
+        verdict: StoreVerdict,
+        changed: bool,
+    },
+}
+
+/// What an upgrade finds of the plugin installed in `dir_name`.
+///
+/// The record tells which build was installed and the tree what became of it: one that changed is
+/// replaced by the build it was, as one the store has moved on from is.
+fn due(layout: &store::Layout, dir_name: &str, installed: &InstalledPlugin) -> Due {
+    let Some(verdict) = store_verdict(layout, dir_name, installed) else {
+        return Due::NoStore;
+    };
+    if verdict.unknown.is_some() {
+        return Due::Unknown(verdict);
+    }
+    let changed = plugins::integrity(layout, dir_name).is_a_change();
+    match verdict.current && !changed {
+        true => Due::Current(verdict),
+        false => Due::Stale { verdict, changed },
+    }
+}
+
+/// `sbx plugins upgrade --dry-run --json`: the document of what an upgrade would do to `targets`,
+/// with the exit code the same dry run has as text. `named` is whether one was asked for by name,
+/// and `all_read` whether every plugin directory could be read.
+fn print_dues(
+    layout: &store::Layout,
+    index: &InstalledIndex,
+    targets: &[String],
+    named: bool,
+    all_read: bool,
+) -> ExitCode {
+    let mut answered = all_read;
+    let mut rows = Vec::new();
+    for dir_name in targets {
+        let Some(installed) = index.by_name.get(dir_name) else {
+            continue;
+        };
+        let due = due(layout, dir_name, installed);
+        if let Due::Unknown(verdict) = &due {
+            answered &= !(verdict.unread || named);
+        }
+        let (row, refused) = due_document(layout, dir_name, installed, &due, named);
+        if let Some(why) = refused {
+            answered = false;
+            diag::error(&format!("sbx: cannot upgrade `{dir_name}`: {why}"));
+        }
+        rows.push(row);
+    }
+    let doc = serde_json::json!({ "plugins": rows, "all_read": all_read });
+    match crate::print_json("plugins upgrade", &doc) {
+        Err(code) => code,
+        Ok(()) if answered => ExitCode::SUCCESS,
+        Ok(()) => ExitCode::FAILURE,
+    }
+}
+
+/// One plugin of `upgrade --dry-run --json`: what `due` holds of it, and what an upgrade would make
+/// of it. `named` is whether it was asked for by name. The second half is why an upgrade would fail
+/// on it, when it would.
+fn due_document(
+    layout: &store::Layout,
+    dir_name: &str,
+    installed: &InstalledPlugin,
+    due: &Due,
+    named: bool,
+) -> (serde_json::Value, Option<String>) {
+    let (state, verdict, changed) = match due {
+        Due::NoStore => ("no-store", None, None),
+        Due::Unknown(verdict) => ("unknown", Some(verdict), None),
+        Due::Current(verdict) => ("installed", Some(verdict), Some(false)),
+        Due::Stale { verdict, changed } if verdict.current => {
+            ("changed", Some(verdict), Some(*changed))
+        }
+        Due::Stale { verdict, changed } => ("other-build", Some(verdict), Some(*changed)),
+    };
+    let compared = verdict.filter(|verdict| verdict.unknown.is_none());
+    let gains = match due {
+        Due::Stale { verdict, .. } => Some(stores::gains_ahead(layout, &verdict.store, dir_name)),
+        _ => None,
+    };
+    let (gains, refused) = match gains {
+        Some(Ok(gains)) => (Some(gains), None),
+        Some(Err(why)) => (None, Some(why)),
+        None => (None, None),
+    };
+    let document = serde_json::json!({
+        "name": dir_name,
+        "state": state,
+        "why": verdict.and_then(|verdict| verdict.unknown.as_deref()),
+        "store": verdict.map(|verdict| &verdict.store),
+        "rev": compared.map(|verdict| verdict.rev),
+        "version": installed.version.as_deref().map(plugins::shown_version),
+        "listed_version": compared.map(|verdict| plugins::shown_version(&verdict.listed_version)),
+        "files_changed": changed,
+        "other_key": compared.map(|_| installed.other_key),
+        // A bare upgrade leaves it as it is, for the key its store has today.
+        "held": matches!(due, Due::Stale { .. }) && installed.other_key && !named,
+        "gains": gains,
+        "refused": refused,
+    });
+    (document, refused)
+}
+
+/// `sbx plugins upgrade [<name>] [--dry-run [--json]]`: replace installed plugins with what their
+/// store lists now. Bare, it considers every plugin installed from a store, like `store update`.
 ///
 /// The decision is the **digest**, not the version string: the catalogue pins the tree it offers
 /// and the install recorded the tree it placed, so "you already have this" is a fact rather than a
@@ -2839,7 +3013,11 @@ fn parse_upgrade_args(args: &[OsString]) -> Result<(Option<&str>, bool), ExitCod
 /// A plugin it replaced has its configured programs built, as an install has, and so does the one it
 /// is given by name, replaced or not ([`provision_configured_programs`]).
 fn plugins_upgrade(args: &[OsString]) -> ExitCode {
-    let (name, dry_run) = match parse_upgrade_args(args) {
+    let UpgradeAsk {
+        name,
+        dry_run,
+        json,
+    } = match parse_upgrade_args(args) {
         Ok(asked) => asked,
         Err(code) => return code,
     };
@@ -2865,6 +3043,9 @@ fn plugins_upgrade(args: &[OsString]) -> ExitCode {
     if unanswered {
         diag::error("sbx: not every installed plugin could be read, so not every one is upgraded");
     }
+    if json {
+        return print_dues(&layout, &index, &targets, name.is_some(), !unanswered);
+    }
 
     // Each with whether its files are not the ones that were installed any more.
     let mut stale: Vec<(String, StoreVerdict, bool)> = Vec::new();
@@ -2872,10 +3053,10 @@ fn plugins_upgrade(args: &[OsString]) -> ExitCode {
         let Some(installed) = index.by_name.get(dir_name) else {
             continue;
         };
-        match store_verdict(&layout, dir_name, installed) {
-            // Not from a store: there is nothing to upgrade *from*. Named only when it was asked
-            // for by name, so a bare run is not a list of things it will never do.
-            None => {
+        match due(&layout, dir_name, installed) {
+            // Named only when it was asked for by name, so a bare run is not a list of things it
+            // will never do.
+            Due::NoStore => {
                 // Written out: a plugin no store installed may be one whose directory was named
                 // by hand, held to UTF-8 and nothing more.
                 if name.is_some() {
@@ -2886,27 +3067,19 @@ fn plugins_upgrade(args: &[OsString]) -> ExitCode {
                     );
                 }
             }
-            Some(v) if v.unknown.is_some() => {
+            Due::Unknown(v) => {
                 unanswered |= v.unread || name.is_some();
                 outln!(
                     "  {n}{dir_name}{r}  {warn}cannot be compared{r} {dim}({}){r}",
                     v.unknown.as_deref().unwrap_or_default()
                 );
             }
-            // The record tells which build was installed and the tree what became of it: one that
-            // changed is replaced by the build it was, as one the store has moved on from is.
-            Some(v) => {
-                let changed = plugins::integrity(&layout, dir_name).is_a_change();
-                if !v.current || changed {
-                    stale.push((dir_name.clone(), v, changed));
-                    continue;
-                }
-                outln!(
-                    "  {n}{dir_name}{r}  {ok}already the build store '{}' lists{r} {dim}(rev {}){r}",
-                    v.store,
-                    v.rev
-                );
-            }
+            Due::Stale { verdict, changed } => stale.push((dir_name.clone(), verdict, changed)),
+            Due::Current(v) => outln!(
+                "  {n}{dir_name}{r}  {ok}already the build store '{}' lists{r} {dim}(rev {}){r}",
+                v.store,
+                v.rev
+            ),
         }
     }
 
@@ -3018,16 +3191,17 @@ fn plugins_upgrade(args: &[OsString]) -> ExitCode {
     }
 }
 
-/// `sbx plugins verify [<name>]`: re-hash one installed plugin's tree — or every one — and compare
-/// it against the digest recorded when it was placed. On demand only, as the `list` marker and the
-/// `info` line that read the same digest are: it reads every file of every plugin, which is why it
-/// never runs on the launch path. What sets it apart is its exit, which a script can branch on.
+/// `sbx plugins verify [<name>] [--json]`: re-hash one installed plugin's tree — or every one — and
+/// compare it against the digest recorded when it was placed. On demand only, as the `list` marker
+/// and the `info` line that read the same digest are: it reads every file of every plugin, which is
+/// why it never runs on the launch path. What sets it apart is its exit, which a script can branch
+/// on.
 ///
 /// Exit is non-zero when a tree **changed**, or could not be checked. A plugin with no recorded
 /// digest is reported plainly and does not fail the command: nothing was attested, which is a
 /// different answer from "this was tampered with" and calls for a different action (reinstall,
 /// which records one).
-fn plugins_verify(name: Option<&str>) -> ExitCode {
+fn plugins_verify(name: Option<&str>, json: bool) -> ExitCode {
     let layout = match layout_or_fail() {
         Ok(l) => l,
         Err(code) => return code,
@@ -3050,12 +3224,26 @@ fn plugins_verify(name: Option<&str>) -> ExitCode {
     let unchecked = name.is_none() && !index.whole;
     if unchecked {
         diag::error("sbx: not every installed plugin could be read, so not every one is checked");
-    } else if names.is_empty() {
+    } else if names.is_empty() && !json {
         outln!("no installed plugins to verify");
     }
     let mut changed = 0usize;
+    let mut rows = Vec::new();
     for dir_name in &names {
         let verdict = plugins::integrity(&layout, dir_name);
+        if json {
+            changed += usize::from(verdict.is_a_change());
+            rows.push(serde_json::json!({
+                "name": dir_name,
+                "integrity": verdict.token(),
+                "why": match &verdict {
+                    plugins::Integrity::Unreadable(why) => Some(why),
+                    _ => None,
+                },
+                "origin": plugins::origin::read(&layout, dir_name).document(),
+            }));
+            continue;
+        }
         let line = match &verdict {
             plugins::Integrity::Intact => {
                 format!("{ok}unchanged since install{r}")
@@ -3082,6 +3270,12 @@ fn plugins_verify(name: Option<&str>) -> ExitCode {
                 "    {dim}from: {}{r}",
                 plugins::origin::read(&layout, dir_name).label()
             );
+        }
+    }
+    if json {
+        let doc = serde_json::json!({ "plugins": rows, "all_read": !unchecked });
+        if let Err(code) = crate::print_json("plugins verify", &doc) {
+            return code;
         }
     }
     if changed == 0 {
@@ -3203,7 +3397,10 @@ fn plugins_info(key: Option<&str>, json: bool) -> ExitCode {
     };
     tell_unplaced(&registry, p.dir_name());
     if json {
-        return print_info_json(&layout, p.dir_name(), p.check_exec(), resolver_document(p));
+        let here = config_here(GRANT_UNREAD);
+        let on_host = host_document(&layout, &p.dir, &p.name, &p.sandbox, here.as_ref());
+        let doc = resolver_document(p);
+        return print_info_json(&layout, p.dir_name(), p.check_exec(), doc, on_host);
     }
     let (h, n, err, r) = (pal.head, pal.name, pal.err, pal.reset);
     outln!("{h}resolver plugin:{r} {n}{}{r}", p.name);
@@ -3249,7 +3446,10 @@ fn info_of_a_name(
     if let Some(b) = registry.broker(name) {
         tell_unplaced(registry, b.dir_name());
         return Some(if json {
-            print_info_json(layout, b.dir_name(), b.check_exec(), broker_document(b))
+            let here = config_here(GRANT_UNREAD);
+            let on_host = host_document(layout, &b.dir, &b.name, &b.sandbox, here.as_ref());
+            let doc = broker_document(b, here.as_ref());
+            print_info_json(layout, b.dir_name(), b.check_exec(), doc, on_host)
         } else {
             info_broker(layout, b, pal)
         });
@@ -3257,7 +3457,15 @@ fn info_of_a_name(
     if let Some(s) = registry.signer(name) {
         tell_unplaced(registry, s.dir_name());
         return Some(if json {
-            print_info_json(layout, s.dir_name(), s.check_exec(), signer_document(s))
+            let here = config_here(GRANT_UNREAD);
+            let on_host = host_document(layout, &s.dir, &s.name, &s.sandbox, here.as_ref());
+            print_info_json(
+                layout,
+                s.dir_name(),
+                s.check_exec(),
+                signer_document(s),
+                on_host,
+            )
         } else {
             info_signer(layout, s, pal)
         });
@@ -3342,18 +3550,73 @@ fn with_record(
     doc
 }
 
-/// Print the document of one installed plugin.
+/// Print the document of one installed plugin, `on_host` being what [`host_document`] found of it.
 fn print_info_json(
     layout: &store::Layout,
     dir_name: &str,
     runnable: Result<(), String>,
     doc: serde_json::Value,
+    on_host: serde_json::Value,
 ) -> ExitCode {
-    let doc = with_record(layout, dir_name, runnable, doc);
+    let mut doc = with_record(layout, dir_name, runnable, doc);
+    doc["host"] = on_host;
     match crate::print_json("plugins info", &doc) {
         Ok(()) => ExitCode::SUCCESS,
         Err(code) => code,
     }
+}
+
+/// What this host gives the plugin `name` of `dir`, apart from what its manifest asks: where each
+/// program its grant names is found here and now ([`find_programs`]), and what the host's
+/// `[plugin.<name>]` holds, each entry with why a launch ignores it when it does. `config_known` is
+/// false when the config was not read, and `env` and `programs_configured` are then empty for that
+/// reason alone.
+fn host_document(
+    layout: &store::Layout,
+    dir: &Path,
+    name: &str,
+    grant: &plugins::SandboxGrant,
+    here: Option<&crate::config::Resolved>,
+) -> serde_json::Value {
+    let found: Vec<_> = find_programs(layout, dir, name, &grant.programs, here)
+        .into_iter()
+        .map(|found| {
+            let (path, from) = match found.at {
+                Some((path, At::Path)) => (Some(path), Some("PATH")),
+                Some((path, At::Provisioned)) => (Some(path), Some("provisioned")),
+                None => (None, None),
+            };
+            serde_json::json!({
+                "program": found.program,
+                "path": path.map(|path| path.display().to_string()),
+                "from": from,
+                "configured": found.configured,
+            })
+        })
+        .collect();
+    let raw = here.and_then(|resolved| resolved.plugin.get(name));
+    let env: Vec<_> = raw
+        .iter()
+        .flat_map(|raw| &raw.env)
+        .map(|(key, value)| {
+            let ignored = (!declares_env(grant, key)).then_some(UNDECLARED_ENV);
+            serde_json::json!({ "name": key, "value": value, "ignored": ignored })
+        })
+        .collect();
+    let configured: Vec<_> = raw
+        .iter()
+        .flat_map(|raw| &raw.programs)
+        .map(|(program, locator)| {
+            let ignored = crate::config::program_attr(&grant.programs, program, locator).err();
+            serde_json::json!({ "program": program, "locator": locator, "ignored": ignored })
+        })
+        .collect();
+    serde_json::json!({
+        "programs": found,
+        "config_known": here.is_some(),
+        "env": env,
+        "programs_configured": configured,
+    })
 }
 
 /// What a plugin may run, read and reach: the reason `info` exists, so the document carries it
@@ -3397,10 +3660,11 @@ fn resolver_document(p: &plugins::ResolverPlugin) -> serde_json::Value {
 /// The document of an installed broker: its grant, the protocol it rules on, and the host resource
 /// the global config binds it to. `bound` is null when none does; `bound_known` is false when that
 /// config is not read.
-fn broker_document(p: &plugins::broker::BrokerPlugin) -> serde_json::Value {
-    let here = config_here(GRANT_UNREAD);
+fn broker_document(
+    p: &plugins::broker::BrokerPlugin,
+    here: Option<&crate::config::Resolved>,
+) -> serde_json::Value {
     let bound = here
-        .as_ref()
         .and_then(|cfg| cfg.brokers.iter().find(|b| b.name == p.name))
         .map(|b| serde_json::json!({ "socket": b.socket.describe(), "allow": b.allow }));
     serde_json::json!({
@@ -3519,35 +3783,37 @@ fn unbuilt_program_line(program: &str, attr: &str, dir: &Path, err: &str, r: &st
     )
 }
 
-/// One `sbx plugins info` grant line per declared program, resolved **here and now** against the
-/// same `PATH` a launch would search, so the listing answers the question a user actually has:
-/// will this plugin find its tool on *this* machine, and which one will it get. A program that
-/// resolves to nothing is flagged rather than merely listed — it is the difference between a
-/// plugin that works and one that fails at the first secret.
-///
-/// Four states are possible and each has a different remedy, so each is said rather than collapsed
-/// into "found" and "missing": on `PATH` (any configured package is inert); not on `PATH` but
-/// already provisioned; not on `PATH`, configured, and **not yet built** — the state a user reaches
-/// by adding `programs` after installing, whose remedy [`unbuilt_program_line`] spells out; and
-/// neither, which is what fails a launch. Nothing here builds: the answer must be free to ask.
+/// Which of the two places a launch takes a plugin's program from.
+enum At {
+    /// The `PATH` of this host, which wins over a package configured for the program.
+    Path,
+    /// The package `[plugin.<name>] programs` configures, already built.
+    Provisioned,
+}
+
+/// Where one program of a grant is found on this host.
+struct FoundProgram<'a> {
+    program: &'a str,
+    at: Option<(PathBuf, At)>,
+    /// The attribute the host's config builds it from, which a launch uses where `PATH` has no such
+    /// program.
+    configured: Option<String>,
+}
+
+/// Where each of `programs`, which the grant of the plugin `name` of `dir` names, is found **here
+/// and now**, in the order a launch looks. Nothing here builds: the answer must be free to ask.
 ///
 /// Takes the grant's parts rather than a plugin, because every kind of plugin runs a program and
 /// the question is the same for all three: a signer that cannot find its interpreter fails exactly
 /// where a resolver that cannot find its CLI does.
-fn print_grant_programs(
+fn find_programs<'a>(
     layout: &store::Layout,
     dir: &Path,
     name: &str,
-    programs: &[String],
+    programs: &'a [String],
     here: Option<&crate::config::Resolved>,
-    err: &str,
-    r: &str,
-) {
+) -> Vec<FoundProgram<'a>> {
     let dir_name = plugins::dir_name_of(dir, name);
-    if programs.is_empty() {
-        outln!("    programs:    (none)");
-        return;
-    }
     let configured: std::collections::BTreeMap<String, String> = here
         .and_then(|c| c.plugin.get(name).cloned())
         .map(|raw| {
@@ -3558,24 +3824,66 @@ fn print_grant_programs(
         })
         .unwrap_or_default();
 
-    let shown = programs
+    programs
         .iter()
-        .map(|name| {
-            // Written out: the path is a `PATH` entry's, the environment's.
-            if let Some(path) = crate::sandbox::resolver::locate_program(name) {
-                let mut line = format!("{name} -> {}", diag::visible_path(&path));
-                if configured.contains_key(name) {
-                    line.push_str(" (on PATH, so the configured package is unused)");
+        .map(|program| {
+            let on_path = crate::sandbox::resolver::locate_program(program);
+            let at = on_path.map(|path| (path, At::Path)).or_else(|| {
+                let built = plugins::programs::provisioned(layout, dir_name, program)?;
+                Some((built, At::Provisioned))
+            });
+            FoundProgram {
+                program,
+                at,
+                configured: configured.get(program).cloned(),
+            }
+        })
+        .collect()
+}
+
+/// One `sbx plugins info` grant line per declared program, resolved against the same `PATH` a
+/// launch would search, so the listing answers the question a user actually has: will this plugin
+/// find its tool on *this* machine, and which one will it get. A program that resolves to nothing
+/// is flagged rather than merely listed — it is the difference between a plugin that works and one
+/// that fails at the first secret.
+///
+/// Four states are possible and each has a different remedy, so each is said rather than collapsed
+/// into "found" and "missing": on `PATH` (any configured package is inert); not on `PATH` but
+/// already provisioned; not on `PATH`, configured, and **not yet built** — the state a user reaches
+/// by adding `programs` after installing, whose remedy [`unbuilt_program_line`] spells out; and
+/// neither, which is what fails a launch.
+fn print_grant_programs(
+    layout: &store::Layout,
+    dir: &Path,
+    name: &str,
+    programs: &[String],
+    here: Option<&crate::config::Resolved>,
+    err: &str,
+    r: &str,
+) {
+    if programs.is_empty() {
+        outln!("    programs:    (none)");
+        return;
+    }
+    let shown = find_programs(layout, dir, name, programs, here)
+        .into_iter()
+        .map(|found| {
+            let name = found.program;
+            // Written out: a path is a `PATH` entry's, the environment's, or is read off an
+            // out-link under the data directory.
+            match (found.at, found.configured) {
+                (Some((path, At::Path)), None) => {
+                    format!("{name} -> {}", diag::visible_path(&path))
                 }
-                return line;
-            }
-            // Written out: the path is read off an out-link under the data directory.
-            if let Some(path) = plugins::programs::provisioned(layout, dir_name, name) {
-                return format!("{name} -> {} (provisioned)", diag::visible_path(&path));
-            }
-            match configured.get(name) {
-                Some(attr) => unbuilt_program_line(name, attr, dir, err, r),
-                None => format!("{name} -> {err}not on PATH{r}"),
+                (Some((path, At::Path)), Some(_)) => format!(
+                    "{name} -> {} (on PATH, so the configured package is unused)",
+                    diag::visible_path(&path)
+                ),
+                (Some((path, At::Provisioned)), _) => {
+                    format!("{name} -> {} (provisioned)", diag::visible_path(&path))
+                }
+                (None, Some(attr)) => unbuilt_program_line(name, &attr, dir, err, r),
+                (None, None) => format!("{name} -> {err}not on PATH{r}"),
             }
         })
         .collect::<Vec<_>>()
@@ -3891,13 +4199,12 @@ fn print_plugin_host_config(
         crate::config::table_header("plugin", name)
     );
     for (k, v) in &raw.env {
-        let declared =
-            grant.allow_env.iter().any(|d| d == k) || grant.allow_env_paths.iter().any(|d| d == k);
+        let declared = declares_env(grant, k);
         // A config's key and value, held to no charset: shown as text, as `sbx config show` does.
         let (k, v) = (diag::visible(k), diag::visible(v));
         match declared {
             true => outln!("    {k}={v}"),
-            false => outln!("    {k}={v}  {err}[ignored: the manifest does not declare it]{r}"),
+            false => outln!("    {k}={v}  {err}[ignored: {UNDECLARED_ENV}]{r}"),
         }
     }
     for (program, locator) in &raw.programs {
@@ -3906,6 +4213,14 @@ fn print_plugin_host_config(
             configured_program_line(&grant.programs, program, locator, err, r)
         );
     }
+}
+
+/// Why a launch ignores a variable of `[plugin.<name>] env` that [`declares_env`] refuses.
+const UNDECLARED_ENV: &str = "the manifest does not declare it";
+
+/// Whether the manifest asks for the variable `key`, which is what a launch hands it on.
+fn declares_env(grant: &plugins::SandboxGrant, key: &str) -> bool {
+    (grant.allow_env.iter().chain(&grant.allow_env_paths)).any(|declared| declared == key)
 }
 
 /// One `[plugin.<name>] programs` entry as [`print_plugin_host_config`] shows it, with why a launch
@@ -4338,7 +4653,12 @@ mod tests {
         assert_eq!(parse_remove_args(&removed), Ok(vec!["kp"]));
         for plugin in [None, Some("kp")] {
             let line = built(Ask::Upgrade(plugin), &["plugins", "upgrade"]);
-            assert_eq!(parse_upgrade_args(&line), Ok((plugin, false)));
+            let asked = UpgradeAsk {
+                name: plugin,
+                dry_run: false,
+                json: false,
+            };
+            assert_eq!(parse_upgrade_args(&line), Ok(asked));
             let line = built(Ask::UpdateStore(plugin), &["plugins", "store", "update"]);
             assert_eq!(parse_store_update_args(&line), Ok(plugin));
         }

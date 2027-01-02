@@ -854,6 +854,30 @@ fn a_bare_upgrade_leaves_a_plugin_whose_store_is_signed_by_another_key() {
     assert_eq!(installed.matches(withdrawn).count(), 1, "{installed}");
     assert_eq!(document["stores"][0]["delisted"][0]["other_key"], true);
 
+    let dry_run = |args: &[&str]| {
+        let line = [&["plugins", "upgrade", "--dry-run", "--json"], args].concat();
+        let told: serde_json::Value = serde_json::from_str(&run(&line, home.path())).unwrap();
+        let rows = told["plugins"].as_array().unwrap().iter();
+        rows.map(|row| {
+            (
+                row["name"].clone(),
+                row["other_key"].clone(),
+                row["held"].clone(),
+            )
+        })
+        .map(|row| serde_json::json!(row))
+        .collect::<Vec<_>>()
+    };
+    let held = serde_json::json!([
+        ["gone", null, false],
+        ["kp", true, true],
+        ["old", false, false],
+        ["same", true, false],
+    ]);
+    assert_eq!(serde_json::json!(dry_run(&[])), held);
+    let named = serde_json::json!([["kp", true, false]]);
+    assert_eq!(serde_json::json!(dry_run(&["kp"])), named);
+
     let left = "left as it is: `sbx plugins upgrade kp` takes it";
     for (args, moved) in [
         (&["plugins", "upgrade", "--dry-run"][..], false),
@@ -1962,6 +1986,17 @@ fn the_page_of_a_plugin_accounts_for_a_program_sbx_built_and_repeats_no_warning(
     );
     assert_eq!(code, 0, "{out}{err}");
     assert!(out.contains("(provisioned)"), "{out}{err}");
+    let mut page = sbx(&["plugins", "info", "kp", "--json"], home.path());
+    let (_, told, _) = both(page.env(nix_bin, &nix));
+    let told: serde_json::Value = serde_json::from_str(&told).expect("a document");
+    let program = &told["host"]["programs"][0];
+    assert_eq!(program["from"], "provisioned", "{told:#}");
+    assert_eq!(program["configured"], "hello", "{told:#}");
+    let path = program["path"].as_str().expect("where it is");
+    assert!(
+        out.contains(&format!("{path} (provisioned)")),
+        "{path}: {out}"
+    );
     assert!(out.contains("nix closure: 2 store paths"), "{out}{err}");
     let said = err
         .lines()
@@ -3071,6 +3106,7 @@ fn a_catalogue_that_cannot_be_read_fails_what_asks_what_it_lists() {
     let catalogue = store.join("checkout/catalogue.toml");
     let verbs = [
         (&["plugins", "store", "info", "mine"][..], 1),
+        (&["plugins", "store", "info", "mine", "--json"], 1),
         (&["plugins", "store", "list", "--installed"], 1),
         (&["plugins", "store", "list", "--installed", "--json"], 1),
         (&["plugins", "store", "list"], 0),
@@ -3084,7 +3120,8 @@ fn a_catalogue_that_cannot_be_read_fails_what_asks_what_it_lists() {
             assert_eq!(err.contains("catalogue"), exits, "{args:?}: {err}");
             if args.contains(&"--json") {
                 let told: serde_json::Value = serde_json::from_str(&out).unwrap();
-                let told = &told["stores"][0];
+                // The page of one store is its document, and the listing holds one for each.
+                let told = told.get("stores").map_or(&told, |stores| &stores[0]);
                 assert_eq!(told["catalogue_readable"], !exits, "{told:#}");
                 let why = told["catalogue_error"].as_str();
                 assert_eq!(why.is_some(), exits, "{told:#}");
@@ -3093,7 +3130,7 @@ fn a_catalogue_that_cannot_be_read_fails_what_asks_what_it_lists() {
         }
     }
     std::fs::write(store.join("store.toml"), "not toml at all [").unwrap();
-    for (args, exit) in &verbs[1..] {
+    for (args, exit) in &verbs[2..] {
         let (code, out, err) = run_both(args, home.path());
         assert_eq!(code, *exit, "{args:?}: {out}{err}");
     }
@@ -4027,6 +4064,8 @@ fn the_json_listings_say_what_the_human_ones_mark() {
 
     let stores = document(&["plugins", "store", "list", "--json"], home.path());
     let store = &stores["stores"][0];
+    let page = ["plugins", "store", "info", "mine", "--json"];
+    assert_eq!(&document(&page, home.path()), store);
     assert_eq!(store["url"], url.as_str(), "{store:#}");
     assert_eq!(store["key"], key.as_str(), "{store:#}");
     let kept = document(
@@ -4120,6 +4159,7 @@ fn the_json_listings_say_what_the_human_ones_mark() {
         home.path(),
     );
     let offered = run_both(&["plugins", "store", "list", "--json"], home.path());
+    let alone = run_both(&page, home.path());
     std::fs::set_permissions(&placed, std::fs::Permissions::from_mode(0o700)).unwrap();
     assert!(
         installed.0 == 1 && !installed.1.contains("nothing from this store is installed"),
@@ -4136,4 +4176,277 @@ fn the_json_listings_say_what_the_human_ones_mark() {
             .all(|entry| entry["state"].is_null()),
         "{offered_doc:#}"
     );
+    let alone_doc: serde_json::Value = serde_json::from_str(&alone.1).expect("a document");
+    assert_eq!(alone.0, 0, "{alone:?}");
+    assert_eq!(alone_doc, offered_doc["stores"][0]);
+}
+
+/// `verify --json` says of each plugin what the listing says, with the same exit and the same words
+/// on standard error: a tree that changed, or that cannot be hashed, fails it, and one with no
+/// digest recorded does not.
+#[test]
+fn verify_answers_a_document_with_the_exit_of_its_listing() {
+    use serde_json::{Value, json};
+    use std::os::unix::fs::PermissionsExt as _;
+    let home = TmpDir::new("plugins");
+    let src = TmpDir::new("plugins");
+    let verify = |args: &[&str]| {
+        let line = [&["plugins", "verify"], args].concat();
+        let text = run_both(&line, home.path());
+        let (code, out, err) = run_both(&[&line[..], &["--json"]].concat(), home.path());
+        assert_eq!((code, &err), (text.0, &text.2), "{args:?}: {out}");
+        let told: Value = match out.as_str() {
+            "" => Value::Null,
+            out => serde_json::from_str(out).unwrap_or_else(|e| panic!("{args:?}: {e}: {out}")),
+        };
+        (code, told)
+    };
+    assert_eq!(verify(&[]), (0, json!({"plugins": [], "all_read": true})));
+
+    for name in ["edited", "kept", "linked"] {
+        install(&local_plugin(src.path(), name, name), home.path());
+    }
+    let placed = home.path().join("sbx/plugins");
+    std::fs::write(placed.join("edited/resolve"), "#!/bin/sh\necho edited\n").unwrap();
+    std::os::unix::fs::symlink("resolve", placed.join("linked/leak")).unwrap();
+    local_plugin(&placed, "by-hand", "hand");
+    let (code, told) = verify(&[]);
+    assert_eq!(code, 1, "{told:#}");
+    let why = told["plugins"][3]["why"].clone();
+    assert!(why.as_str().is_some_and(|w| w.contains("leak")), "{told:#}");
+    let from = |name: &str| json!({"kind": "local", "path": src.path().join(name)});
+    let row = |name: &str, integrity: &str, why: &Value, origin: Value| {
+        json!({
+            "name": name, "integrity": integrity, "why": why, "origin": origin,
+        })
+    };
+    let rows = [
+        row(
+            "by-hand",
+            "unrecorded",
+            &Value::Null,
+            json!({"kind": "unknown"}),
+        ),
+        row("edited", "modified", &Value::Null, from("edited")),
+        row("kept", "unchanged", &Value::Null, from("kept")),
+        row("linked", "unreadable", &why, from("linked")),
+    ];
+    assert_eq!(told, json!({"plugins": rows, "all_read": true}));
+    for (row, exit) in rows.iter().zip([0, 1, 0, 1]) {
+        let name = row["name"].as_str().unwrap();
+        let alone = json!({"plugins": [row], "all_read": true});
+        assert_eq!(verify(&[name]), (exit, alone));
+    }
+    assert_eq!(verify(&["none"]), (2, Value::Null));
+
+    std::fs::set_permissions(&placed, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let readable = std::fs::read_dir(&placed).is_ok();
+    let unread = (!readable).then(|| verify(&[]));
+    std::fs::set_permissions(&placed, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let Some(unread) = unread else {
+        skip_incapable!("skipping: this process reads a directory without a read bit");
+        return;
+    };
+    assert_eq!(unread, (1, json!({"plugins": [], "all_read": false})));
+}
+
+/// `upgrade --dry-run --json` says of each plugin what the dry run says of it, with the same exit
+/// and the same words on standard error. An upgrade itself has no document: asked for one, it does
+/// nothing.
+#[test]
+fn the_dry_run_of_an_upgrade_answers_a_document() {
+    use serde_json::{Value, json};
+    use std::os::unix::fs::PermissionsExt as _;
+    if !common::git_works() {
+        skip_incapable!("skipping: no working git on PATH");
+        return;
+    }
+    let home = TmpDir::new("plugins");
+    let repo = TmpDir::new("plugins");
+    let src = TmpDir::new("plugins");
+    let listed = repo.path().join("plugins");
+    let key_file = home.path().join("signing-key");
+    let names = ["edited", "gone", "moved", "same"];
+    for name in names {
+        versioned_plugin(&listed, name, name, "1.0.0", "one");
+    }
+    let (url, key) = signed_store(home.path(), repo.path(), &key_file, None);
+    let add = ["plugins", "store", "add", "--name", "mine", "--url", &url];
+    run(&[&add[..], &["--key", &key]].concat(), home.path());
+    for name in names {
+        run(&["plugins", "store", "install", "mine", name], home.path());
+    }
+    install(&local_plugin(src.path(), "own", "own"), home.path());
+    let placed = home.path().join("sbx/plugins");
+    std::fs::write(placed.join("edited/resolve"), "#!/bin/sh\necho edited\n").unwrap();
+    versioned_plugin(&listed, "moved", "moved", "1.1.0", "two");
+    let manifest = listed.join("moved/plugin.toml");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    std::fs::write(&manifest, format!("{text}[sandbox]\nnetwork = true\n")).unwrap();
+    std::fs::remove_dir_all(listed.join("gone")).unwrap();
+    signed_store(home.path(), repo.path(), &key_file, None);
+    run(&["plugins", "store", "update", "mine"], home.path());
+
+    let dry_run = |args: &[&str]| {
+        let line = [&["plugins", "upgrade", "--dry-run"], args].concat();
+        let text = run_both(&line, home.path());
+        let (code, out, err) = run_both(&[&line[..], &["--json"]].concat(), home.path());
+        assert_eq!((code, &err), (text.0, &text.2), "{args:?}: {out}");
+        let told: Value =
+            serde_json::from_str(&out).unwrap_or_else(|e| panic!("{args:?}: {e}: {out}"));
+        (code, told)
+    };
+    let (code, told) = dry_run(&[]);
+    assert_eq!(code, 0, "{told:#}");
+    let why = told["plugins"][1]["why"].clone();
+    let no_longer = "no longer lists a plugin named `gone`";
+    assert!(
+        why.as_str().is_some_and(|w| w.contains(no_longer)),
+        "{told:#}"
+    );
+    let rev =
+        &document(&["plugins", "store", "list", "--json"], home.path())["stores"][0]["locked_rev"];
+    assert!(rev.is_u64(), "{rev}");
+    let (edited, same) = (
+        json!({
+            "name": "edited", "state": "changed", "why": null, "store": "mine", "rev": rev,
+            "version": "1.0.0", "listed_version": "1.0.0", "files_changed": true,
+            "other_key": false, "held": false, "gains": [], "refused": null,
+        }),
+        json!({
+            "name": "same", "state": "installed", "why": null, "store": "mine", "rev": rev,
+            "version": "1.0.0", "listed_version": "1.0.0", "files_changed": false,
+            "other_key": false, "held": false, "gains": null, "refused": null,
+        }),
+    );
+    let gone = json!({
+        "name": "gone", "state": "unknown", "why": why, "store": "mine", "rev": null,
+        "version": "1.0.0", "listed_version": null, "files_changed": null,
+        "other_key": null, "held": false, "gains": null, "refused": null,
+    });
+    let moved = json!({
+        "name": "moved", "state": "other-build", "why": null, "store": "mine", "rev": rev,
+        "version": "1.0.0", "listed_version": "1.1.0", "files_changed": false,
+        "other_key": false, "held": false, "gains": ["reach the network"], "refused": null,
+    });
+    let own = json!({
+        "name": "own", "state": "no-store", "why": null, "store": null, "rev": null,
+        "version": null, "listed_version": null, "files_changed": null,
+        "other_key": null, "held": false, "gains": null, "refused": null,
+    });
+    let rows = [edited, gone, moved, own, same];
+    assert_eq!(told, json!({"plugins": rows, "all_read": true}));
+    for (row, exit) in rows.iter().zip([0, 1, 0, 0, 0]) {
+        let name = row["name"].as_str().unwrap();
+        let alone = json!({"plugins": [row], "all_read": true});
+        assert_eq!(dry_run(&[name]), (exit, alone));
+    }
+
+    // A build that is not the one the catalogue pins is refused, and its files were changed here.
+    std::fs::write(placed.join("moved/resolve"), "#!/bin/sh\necho edited\n").unwrap();
+    let checkout = home.path().join("sbx/stores/mine/checkout");
+    std::fs::write(checkout.join("plugins/moved/resolve"), "other").unwrap();
+    let (code, told) = dry_run(&[]);
+    assert_eq!(code, 1, "{told:#}");
+    let row = &told["plugins"][2];
+    assert_eq!(row["files_changed"], true, "{row:#}");
+    assert_eq!(row["state"], "other-build", "{row:#}");
+    assert_eq!(row["gains"], Value::Null, "{row:#}");
+    let refused = row["refused"].as_str().unwrap_or_default();
+    assert!(refused.contains("does not match the catalogue"), "{row:#}");
+
+    // A catalogue that cannot be read leaves every plugin of its store uncompared.
+    std::fs::write(checkout.join("catalogue.toml"), "not a catalogue").unwrap();
+    let (code, told) = dry_run(&[]);
+    assert_eq!(code, 1, "{told:#}");
+    let states = told["plugins"].as_array().unwrap().iter();
+    let states: Vec<_> = states.map(|row| row["state"].as_str().unwrap()).collect();
+    let unknown = "unknown";
+    assert_eq!(states, [unknown, unknown, unknown, "no-store", unknown]);
+
+    let (code, out, err) = run_both(&["plugins", "upgrade", "--json"], home.path());
+    assert_eq!((code, out.as_str()), (2, ""), "{err}");
+    assert!(err.contains("`--json` goes with `--dry-run`"), "{err}");
+
+    std::fs::set_permissions(&placed, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let readable = std::fs::read_dir(&placed).is_ok();
+    let unread = (!readable).then(|| dry_run(&[]));
+    std::fs::set_permissions(&placed, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let Some(unread) = unread else {
+        skip_incapable!("skipping: this process reads a directory without a read bit");
+        return;
+    };
+    assert_eq!(unread, (1, json!({"plugins": [], "all_read": false})));
+}
+
+/// Beside what a manifest asks, `info --json` says what this host has for it, for every kind of
+/// plugin: where each program is found, and the entries of `[plugin.<name>]` with why one is left
+/// out. Of a config that cannot be read it says that, and what it can still say.
+#[test]
+fn info_answers_what_this_host_gives_a_plugin() {
+    use serde_json::{Value, json};
+    let home = TmpDir::new("plugins");
+    let src = TmpDir::new("plugins");
+    let grant = "[sandbox]\nprograms=[\"sh\", \"sbxunbuilt\", \"sbxnowhere\"]\n\
+                 allow_env=[\"DEMO_ONE\"]\nallow_env_paths=[\"DEMO_TWO\"]\n";
+    let resolver = local_plugin(src.path(), "vault", "kp");
+    let manifest = resolver.join("plugin.toml");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    std::fs::write(&manifest, format!("{text}{grant}")).unwrap();
+    install(&resolver, home.path());
+    install(&local_broker(src.path(), "agent", grant), home.path());
+    let signer = local_signer(src.path(), "stamp", "authorization", grant);
+    install(&signer, home.path());
+    let config = home.path().join("sbx/sbx.toml");
+    let declared = |name: &str| {
+        format!(
+            "[plugin.{name}]\nenv = {{ DEMO_ONE = \"1\", DEMO_TWO = \"/two\", OTHER = \"x\" }}\n\
+             programs = {{ sh = \"nix:dash\", sbxunbuilt = \"nix:hello\", other = \"nix:o\" }}\n"
+        )
+    };
+    std::fs::write(&config, ["vault", "agent", "stamp"].map(declared).concat()).unwrap();
+
+    let host =
+        |key: &str| document(&["plugins", "info", key, "--json"], home.path())["host"].clone();
+    let undeclared =
+        "the plugin's manifest does not run it (it declares: sh, sbxunbuilt, sbxnowhere)";
+    // The file the name leads to, which on a host may be another shell.
+    let path = std::env::var_os("PATH").unwrap();
+    let sh = std::env::split_paths(&path)
+        .find_map(|dir| dir.join("sh").canonicalize().ok())
+        .expect("a shell on PATH");
+    let found = |sh_from: &Value, unbuilt: &Value| {
+        json!([
+            {"program": "sh", "path": sh, "from": "PATH", "configured": sh_from},
+            {"program": "sbxunbuilt", "path": null, "from": null, "configured": unbuilt},
+            {"program": "sbxnowhere", "path": null, "from": null, "configured": null},
+        ])
+    };
+    let whole = json!({
+        "programs": found(&json!("dash"), &json!("hello")),
+        "config_known": true,
+        "env": [
+            {"name": "DEMO_ONE", "value": "1", "ignored": null},
+            {"name": "DEMO_TWO", "value": "/two", "ignored": null},
+            {"name": "OTHER", "value": "x", "ignored": "the manifest does not declare it"},
+        ],
+        "programs_configured": [
+            {"program": "other", "locator": "nix:o", "ignored": undeclared},
+            {"program": "sbxunbuilt", "locator": "nix:hello", "ignored": null},
+            {"program": "sh", "locator": "nix:dash", "ignored": null},
+        ],
+    });
+    for key in ["kp", "agent", "stamp"] {
+        assert_eq!(host(key), whole, "{key}");
+    }
+    std::fs::write(&config, "not toml [").unwrap();
+    let bare = json!({
+        "programs": found(&Value::Null, &Value::Null),
+        "config_known": false,
+        "env": [],
+        "programs_configured": [],
+    });
+    for key in ["kp", "agent", "stamp"] {
+        assert_eq!(host(key), bare, "{key}");
+    }
 }

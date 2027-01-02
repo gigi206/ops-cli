@@ -4078,7 +4078,10 @@ pub(super) const PAGES: &[Page] = &[
         synopsis: "sbx plugins info <scheme|name> [--json]",
         summary: "show a plugin's manifest and sandbox grant",
         options: &[
-            ("--json", "emit the manifest and sandbox grant as JSON"),
+            (
+                "--json",
+                "emit the manifest, the sandbox grant and what this host gives it as JSON",
+            ),
             (
                 "<scheme|name>",
                 "the resolver scheme, or the plugin name, to detail; `<scheme>://` is the scheme alone",
@@ -4134,7 +4137,7 @@ pub(super) const PAGES: &[Page] = &[
     },
     Page {
         path: &["plugins", "upgrade"],
-        synopsis: "sbx plugins upgrade [name] [--dry-run]",
+        synopsis: "sbx plugins upgrade [name] [--dry-run] [--json]",
         summary: "replace installed plugins with what their store lists now",
         options: &[
             (
@@ -4142,6 +4145,10 @@ pub(super) const PAGES: &[Page] = &[
                 "the plugin to upgrade (the token `rm` takes); every store-installed one when omitted",
             ),
             ("--dry-run", "report what would change, install nothing"),
+            (
+                "--json",
+                "with `--dry-run`, print that report as one JSON document on stdout",
+            ),
         ],
         details: "What decides is the **digest**, not the version string: a store's catalogue pins\n\
             the tree it offers and an install records the tree it placed, so \"you already\n\
@@ -4178,12 +4185,18 @@ pub(super) const PAGES: &[Page] = &[
     },
     Page {
         path: &["plugins", "verify"],
-        synopsis: "sbx plugins verify [name]",
+        synopsis: "sbx plugins verify [name] [--json]",
         summary: "check installed plugins against the digest recorded at install",
-        options: &[(
-            "[name]",
-            "the plugin's install name (the token `rm` takes); every one when omitted",
-        )],
+        options: &[
+            (
+                "[name]",
+                "the plugin's install name (the token `rm` takes); every one when omitted",
+            ),
+            (
+                "--json",
+                "print the verdicts as one JSON document on stdout",
+            ),
+        ],
         details: "Re-hashes each plugin's tree and compares it against the digest its origin\n\
             record holds. Exit 1 means a tree changed, or that one or the directory it is\n\
             in could not be read, and only that; a name that names no installed plugin is a\n\
@@ -4349,9 +4362,12 @@ pub(super) const PAGES: &[Page] = &[
     },
     Page {
         path: &["plugins", "store", "info"],
-        synopsis: "sbx plugins store info <name>",
+        synopsis: "sbx plugins store info <name> [--json]",
         summary: "detail a configured remote store",
-        options: &[("<name>", "the configured store to detail")],
+        options: &[
+            ("<name>", "the configured store to detail"),
+            ("--json", "emit the store and its catalogue as JSON"),
+        ],
         details: "Its origin URL, the pinned public key, whether that key was supplied or merely\n\
             accepted on first use, the accepted revision, and each plugin it lists, marked as\n\
             installed from this store or blocked by what holds the name or scheme. Reads only\n\

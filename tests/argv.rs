@@ -593,7 +593,6 @@ fn a_name_only_verb_refuses_an_option_in_the_name_slot() {
     let home = TmpDir::new("argv");
     let cases: &[&[&str]] = &[
         &["plugins", "install", "--json"],
-        &["plugins", "verify", "--json"],
         &["plugins", "store", "info", "--json"],
         &["plugins", "store", "rm", "--json"],
     ];
