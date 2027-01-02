@@ -2706,24 +2706,6 @@ mod tests {
     /// Set one file's modification time, so the prune's ordering is asserted on a known order rather
     /// than on how fast the test's own writes happen to run.
     fn filetime_set(path: &Path, at: std::time::SystemTime) {
-        let secs = at
-            .duration_since(std::time::SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        // Converted by inference rather than through the `time_t` alias, which musl's bindings
-        // deprecate while its width changes.
-        let times = [
-            libc::timeval {
-                tv_sec: secs as _,
-                tv_usec: 0,
-            },
-            libc::timeval {
-                tv_sec: secs as _,
-                tv_usec: 0,
-            },
-        ];
-        let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
-        // SAFETY: a valid path and a two-element `timeval` array, as `utimes(2)` requires.
-        assert_eq!(unsafe { libc::utimes(c.as_ptr(), times.as_ptr()) }, 0);
+        std::fs::File::open(path).unwrap().set_modified(at).unwrap();
     }
 }
