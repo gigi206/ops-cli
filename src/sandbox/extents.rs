@@ -654,4 +654,29 @@ mod tests {
         assert_eq!(report.owners[0].exclusive_bytes, 2 * 128 * 1024);
         assert_eq!(report.owners[0].inodes, 4, "two directories, two files");
     }
+
+    /// A file in more pieces than one request has room for is read to its end, each piece once: a
+    /// request starts where the one before it stopped.
+    #[test]
+    fn a_file_in_more_pieces_than_a_request_holds_is_read_to_its_end() {
+        use std::os::unix::fs::FileExt;
+        const PIECE: usize = 64 * 1024;
+        const PIECES: usize = BATCH + BATCH / 2;
+        let base = crate::testutil::TmpDir::new();
+        let file = std::fs::File::create(base.path().join("data")).unwrap();
+        // A hole as long as a piece follows each, so that no two of them are one extent.
+        for at in (0..PIECES).map(|n| 2 * n * PIECE) {
+            file.write_all_at(&[1; PIECE], at as u64).unwrap();
+        }
+        file.sync_all().unwrap();
+        let report = match measure(base.path(), &[]) {
+            Ok(r) => r,
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+                skip_incapable!("skipping: the fixtures' filesystem has no FIEMAP: {e}");
+                return;
+            }
+            Err(e) => panic!("{e}"),
+        };
+        assert_eq!(report.total().extent_bytes, (PIECES * PIECE) as u64);
+    }
 }
